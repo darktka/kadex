@@ -447,10 +447,9 @@ So the key is a **32-byte secret stored per-account in `Accounts.dat`**. Changin
 the password rewrites it, which is why §4.2's run D changed the key; the login
 name is merely the lookup handle, which is why run E did not.
 
-`GUESS` — whether `account+0x74` is a hash of the password or an independently
-generated secret that is merely *replaced* when the password changes.
-*Experiment:* create two accounts with the same password and compare their stored
-keys — identical means password-derived, different means random per account.
+§4.4 identifies `account+0x74` concretely: it is `SHA1(password)`, unsalted. The
+account record therefore stores the password's SHA-1 directly, and that value is
+the session key.
 
 `CONFIRMED` — **the authentication token.** After scheduling the key, the same
 function builds a 44-byte buffer interleaving the eight key words with three
