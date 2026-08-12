@@ -667,26 +667,32 @@ the icon bytes run without a break to `0x226` and the name begins at `0x227`.
 name. There is none — it was an artifact of an arbitrary slice in the analysis
 script, not a feature of the data.)
 
-`GUESS` — the `0008` at offset `0x18` is the name's length, held in a **length
-table near the head of the payload, well away from the string body at the end**.
-It is the right value in the one sample available, and a big-endian `u16` there
-would match the header convention (§3.1).
+`CONFIRMED` — **the name length is a field at fixed offset `0x18`, separate from
+the body at the end.** Differential capture with three name lengths:
 
-This is worth stating as the unifying hypothesis, because it is exactly the
-convention already observed in the server's settings file (`%KDXSSTG`), where
-string lengths are grouped in a table and the bodies follow together at the end.
-If that is the rule, §6.1 and §6.2 stop being two conventions and become one:
-`Server Info` would simply be a payload whose length table happens to sit close
-to its single string, making `0x0a` look like an adjacent prefix when it is
-really a table entry. That reading also explains why the `User List` name has a
-trailing NUL and the `Server Info` name does not — terminators would be
-incidental rather than structural, since the length is authoritative.
+| User name | length @ `0x18` | payload len | name body offset |
+|---|---|---|---|
+| `A` (1) | `0001` | 552 | (end) |
+| `TESTUSER` (8) | `0008` | 560 | 0x227 |
+| `ABAB…` (40) | `0028` | 592 | 0x227 |
 
-*Experiment:* reconnect with a 3-character and then a 300-character user name.
-The field at `0x18` should track, and a `u16` will hold 300 where a `u8` cannot.
-Run it together with the server-name variation from §6.2: under the unifying
-hypothesis, both lengths move in their respective tables while the bodies stay
-at the end.
+The value at `0x18` tracks the name length exactly, the payload grows by that
+length, and the body stays at the tail (0x227) while its length lives up in the
+header region — 0x20e bytes apart. So the string is **not** length-prefixed
+inline; the length is carried in a table near the head and the body at the end.
+
+This unifies §6.1 and §6.2 into **one rule**: KDX payloads carry string lengths
+in a header table, with the string bodies grouped at the end — the same
+convention as the settings file (`%KDXSSTG`). `Server Info`'s length only *looked*
+adjacent to its body because that payload has one short string; it is the same
+structure. The trailing NUL on the `User List` name is incidental — the length
+is authoritative.
+
+`LIKELY` — the length field is a **big-endian u16** (`00 28` for 40 matches the
+BE header convention; the high byte is present and zero). Not yet pushed past 255
+— the name-entry dialog appears to cap length — so u16-vs-wider is not fully
+nailed. *Experiment:* reach a >255-byte string through a field without an input
+cap (e.g. a news post body or chat text) to confirm the width.
 
 ### 6.2 Type 105 — Server Info
 
