@@ -224,9 +224,28 @@ nblocks = len >> 4
 for each block:  cipher(ctx, dst, src, flag)   ; ctx = connection + 0x4d4
 ```
 
-The cipher entry point is `0x0806565c` and its context lives at offset `0x4d4`
-(1236) inside the connection object. The **header is encrypted as the first
-block** — nothing on the wire is plaintext, which matches the brief.
+The payload cipher entry point is `0x0806565c` (§5.1) and its context lives at
+offset `0x4d4` inside the connection object.
+
+`CONFIRMED` — **the 16-byte header is encrypted by a *different* function from the
+payload.** The frame builder calls an indirect method `conn->[0x08](header, 1)`
+for the header block, then `0x0806565c` in a loop for the payload blocks. Proof
+by capture (`captures/session-fp.log`): for one type-101 frame, encrypting the
+known plaintext payload block with §5.1's cipher reproduces the wire payload
+block exactly, but the wire *header* block decrypts to a value that is not the
+plaintext header and is near-identical across frames of different message types —
+so the header does not go through §5.1's cipher. An earlier draft's "header is
+encrypted as the first block" (with the same cipher) was wrong.
+
+`GUESS` — the header cipher (`conn+0x08`) is the counterpart function
+`0x08066024` (the matched pair of `0x0806565c` from §5), or the same cipher under
+a header-specific keying. Not yet resolved. **Consequence for a decoder:** frame
+payloads are decryptable with §5.1 today; recovering the message *type* and
+*length* from the header needs this function. This is one of two remaining gaps
+for a full client (the other is the key schedule, §5.1).
+
+Nothing on the wire is plaintext regardless — both header and payload are
+enciphered, just by different routines.
 
 `CONFIRMED` — **the padding is not random.** If `len & 0x0f` is non-zero, the
 final short block is filled by a linear congruential generator:
