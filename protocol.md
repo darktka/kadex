@@ -14,21 +14,51 @@ wire look like* — where a claim rests on one and not the other, the tag says s
 
 ## 0. Subject binaries
 
-| File | Build | Notes |
+| File | Version string | Notes |
 |---|---|---|
-| `KDXServer.lexe` | 1.620 | ELF 32-bit LSB x86, SYSV, dynamically linked, stripped |
-| `KDXClient.lexe` | (not surfaced in strings) | ELF 32-bit LSB x86, stripped; additionally needs `libX11.so.6`, `libgcc_s.so.1` |
+| `KDXServer.lexe` | **1.620** | ELF 32-bit LSB x86, SYSV, dynamically linked, stripped |
+| `KDXClient.lexe` | **1.620** | ELF 32-bit LSB x86, stripped; also needs `libX11.so.6`, `libgcc_s.so.1` |
+| `KDXServer.exe` | **1.600** | PE32, Windows |
+| `KDXClient.exe` | **1.600** | PE32, Windows |
 
-`CONFIRMED` — Server version string is **1.620**, not 1.600 as stated in the
-project brief. Read from the version literal adjacent to the console banner
-(`KDX Server `, `1.620`). The brief's "final release 1.600" should be treated as
-unverified.
+`CONFIRMED` — the Linux pair are both **1.620** and the Windows pair are both
+**1.600**; none of the four contains the string `beta` in any case. So the
+captures in §4 and §6 are a **version-matched 1.620 client against a 1.620
+server**, not a mismatched pair.
+
+This corrects two earlier errors in this document: the client version was
+recorded as "not surfaced in strings" (it is present — the earlier grep was
+simply inadequate), and the brief's "final release 1.600" was recorded as
+unverified when in fact 1.600 is exactly what the Windows builds report.
+
+`GUESS` — the *distribution* story behind those numbers. Download filenames
+reported by the project owner (`KDXServer1620-Lnx.zip` but
+`KDXClient-Lnx-beta5.tar.gz`, against `KDXClient1600`/`KDXServer1600` for Windows
+and Mac) suggest 1.600 was the last cross-platform release and 1.620 a
+Linux-only continuation, with the Linux client only ever shipping as a beta. The
+binaries cannot confirm this — a beta package may perfectly well contain a
+build stamped with its target version — and no packaging metadata survives in
+`vendor/`. Recorded because it affects how representative the Linux pair is,
+not because it is established.
+
+*Experiment worth running before Phase 5:* drive the **Windows 1.600 client**
+against the 1.620 Linux server under Wine and compare the handshake. Identical
+44/36/44/44 would demonstrate protocol stability across both a version gap and a
+different compiler, which is materially stronger than anything shown so far. A
+difference is better found now than during message-catalog work.
 
 `CONFIRMED` — Default listen port is **10700/tcp**; the console `setport`
-command validates the range 1–65534 and its usage text reads
-`setport 10700`. Separate, independently configurable **alternate** and **file
-transfer** port numbers exist, both of which can be disabled — so file transfer
-does *not* necessarily share the control port.
+command validates the range 1–65534 and its usage text reads `setport 10700`.
+Separate, independently configurable **alternate** and **file transfer** port
+numbers exist, both of which can be left unset.
+
+`CONFIRMED` — **file transfers use the control port by default.** The vendor
+documentation (1.520, `vendor/Documentation.pdf`) states that the File Transfer
+Port Number box is normally left empty, "and then file transfers (downloads and
+uploads) are conducted on the same port as above". An earlier draft here said
+transfers do *not* necessarily share the control port — the reverse of the
+default. The alternate port is a second *listening* port for the same service,
+not a second channel.
 
 ## 1. Message type codes
 
@@ -234,8 +264,9 @@ encrypt with the same key. This corroborates the static reading — the cipher
 takes the same context pointer for every block and does not write to it.
 
 The security consequences are severe and worth stating plainly in the spec:
-frame contents leak structure directly, blocks can be replayed or reordered
-undetectably, and the padding is a known-plaintext oracle (§3.2).
+frame contents leak structure directly, and blocks can be replayed or reordered
+undetectably. (The padding is only *conditionally* a known-plaintext oracle —
+see the `GUESS` above; it is not listed here as an established weakness.)
 
 ### 3.3 Unresolved header fields
 
@@ -311,38 +342,69 @@ function `0x08062840` (single caller, `0x0808584c`) and dump its key input.
 coincidence. *Experiment:* repeat the login several times and see whether `0x88`
 is stable.
 
-### 4.2 The handshake does not produce a session-unique key
+### 4.2 The session key is derived from the account password
 
-`CONFIRMED` — **the encryption key does not vary between sessions.** Two
-independent logins were compared: different container instances, each with a
-freshly-generated server (new `Accounts.dat`, new `KDXServer.stg`), and all four
-handshake messages differing byte-for-byte between the two runs.
+`CONFIRMED` — **the cipher key is a deterministic function of the login
+password.** It is not hard-coded, and it is not session-random.
 
-Despite that, in the 576-byte `User List` frame **34 of 36 ciphertext blocks are
-byte-identical at the same positions across the two sessions**, and 14 of the 17
-distinct blocks are shared. Only the header block differs — which is expected,
-since the header carries per-frame varying fields (§3.1).
+Established by dumping the cipher context directly from
+`connection + 0x4d4` (4352 bytes, `tools/frida/keydump.gdb`) across four runs,
+each a fresh container with a freshly-initialised server, and byte-comparing:
 
-Identical plaintext encrypting to identical ciphertext *in a different session*
-means the key is the same in both. So whatever the four handshake messages carry,
-they do **not** feed a per-session key: the key is either hard-coded or derived
-deterministically from something constant across these runs.
+| Run | Login | Password | Client name | Key vs. baseline |
+|---|---|---|---|---|
+| A | `admin` | `adminpass` | `TESTUSER` | baseline |
+| B | `zoltan` | `Xq7vertigo2026` | `WHOLLYDIFFERENT` | **differs** (4236/4352 bytes) |
+| C | `admin` | `adminpass` | `WHOLLYDIFFERENT` | **byte-identical** (0/4352 differ) |
+| D | `admin` | `totallyother` | `TESTUSER` | **differs** (4243/4352 bytes) |
 
-This is the most consequential finding in this document. It means a single
-recovered key decrypts every KDX session — past captures included — and no
-per-connection work is needed. It also gives a much cheaper route to the cipher
-than reversing the key schedule: dump the expanded key at `connection + 0x4d4`
-once, from a breakpoint, and it should apply universally.
+Run C changes only the client's display name and reproduces the key exactly,
+including all 160 bytes of round keys at `ctx+0x1000`. Run D changes only the
+password and produces a completely different key. So the password is an input
+and the client name is not.
 
-*Experiment to narrow it:* repeat with a different admin password, then a
-different server name, then a different client name, and see which (if any)
-changes the shared blocks. That distinguishes hard-coded from
-credential-derived.
+The ciphertext agrees: across sessions sharing a password, 18 encrypted blocks
+are byte-identical; across sessions with different passwords, **zero** blocks
+are shared.
 
-`CONFIRMED` — the receive path is a narrow chokepoint: the `recv` wrapper
-`0x08098368` has exactly **one** caller, `0x08087024`. The decrypt-side
-counterpart of `0x0806565c` is `0x08066024`, called from `0x080879c4`. These are
-the two functions to hook for inbound plaintext.
+#### Correction to an earlier claim in this document
+
+A previous revision of §4.2 stated that "the encryption key does not vary
+between sessions" and that "a single recovered key decrypts every KDX session".
+**That was wrong.** It generalised from two runs that happened to share every
+input, including the password. The block-level constancy was real; the
+explanation was not. Dumping the key directly — rather than inferring constancy
+from ciphertext — is what caught it, and is the reason that method is now
+preferred here over inference from block repetition.
+
+#### What follows
+
+- **No forward secrecy, and no per-session randomness.** Every session under a
+  given password uses the same key, so one recovered key decrypts every past and
+  future session for that account. The four handshake messages differ between
+  sessions but evidently do not feed the key.
+- **The key is password-equivalent.** Recovering it is as damaging as recovering
+  the password, and it is reusable indefinitely.
+- **Captured traffic is offline-attackable.** An attacker can guess a password,
+  run the key derivation, decrypt one block and check it against the known frame
+  structure of §3.1 — a self-verifying oracle needing no interaction with the
+  server. Password strength is the *only* thing protecting a recorded session.
+- `LIKELY` — SHA-1 (§5) is the derivation function. It is present, stock, and has
+  no other identified role; a password-to-key step is the obvious one. This also
+  answers "where is SHA-1 used" more plausibly than frame integrity, since
+  nothing observed so far authenticates a frame.
+- `GUESS` — the four handshake messages are a challenge-response proving
+  knowledge of the password, not a key exchange. Nothing needs transmitting if
+  both ends derive the key independently. *Experiment:* log in twice with the
+  same password and check whether the handshake bytes still differ — they do,
+  which fits a challenge-response with a random nonce and rules out the messages
+  being the key itself.
+
+`GUESS` — **what key a guest connection uses.** Guest access was enabled in every
+run above but never exercised. If guest sessions derive from an empty or fixed
+password, they would all share one universal key. That is worth knowing before
+any client ships. *Experiment:* connect with guest access and dump
+`connection + 0x4d4`.
 
 ## 5. Cryptographic primitives
 
@@ -422,11 +484,26 @@ the icon bytes run without a break to `0x226` and the name begins at `0x227`.
 name. There is none — it was an artifact of an arbitrary slice in the analysis
 script, not a feature of the data.)
 
-`GUESS` — the `0008` at offset `0x18` is the name's length. It is the right value
-in the one sample available, and a big-endian `u16` there would match the header
-convention (§3.1). *Experiment:* reconnect with a 3-character and then a
-300-character user name; the field should track, and a `u16` will hold 300 where
-a `u8` cannot.
+`GUESS` — the `0008` at offset `0x18` is the name's length, held in a **length
+table near the head of the payload, well away from the string body at the end**.
+It is the right value in the one sample available, and a big-endian `u16` there
+would match the header convention (§3.1).
+
+This is worth stating as the unifying hypothesis, because it is exactly the
+convention already observed in the server's settings file (`%KDXSSTG`), where
+string lengths are grouped in a table and the bodies follow together at the end.
+If that is the rule, §6.1 and §6.2 stop being two conventions and become one:
+`Server Info` would simply be a payload whose length table happens to sit close
+to its single string, making `0x0a` look like an adjacent prefix when it is
+really a table entry. That reading also explains why the `User List` name has a
+trailing NUL and the `Server Info` name does not — terminators would be
+incidental rather than structural, since the length is authoritative.
+
+*Experiment:* reconnect with a 3-character and then a 300-character user name.
+The field at `0x18` should track, and a `u16` will hold 300 where a `u8` cannot.
+Run it together with the server-name variation from §6.2: under the unifying
+hypothesis, both lengths move in their respective tables while the bodies stay
+at the end.
 
 ### 6.2 Type 105 — Server Info
 
