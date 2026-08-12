@@ -349,10 +349,36 @@ token's 44-byte hash input (§4.3) — the token is the obvious payload of one o
 these messages. All four are high-entropy with no visible structure, consistent
 with hashed/encrypted token material rather than a key on the wire.
 
-`LIKELY` — three of the four handshake messages end with the byte `0x88`
-(the 36-byte one does not). Noted rather than interpreted; it may be a trailer or
-coincidence. *Experiment:* repeat the login several times and see whether `0x88`
-is stable.
+### 4.1a Handshake message contents
+
+`CONFIRMED` — the two server→client handshake messages were captured
+pre-encryption (`tools/frida/hs-plaintext.gdb`, `captures/hsplain-p*.log`):
+
+- **36-byte message (challenge).** Nine 32-bit words of PRNG output, copied from
+  `conn+0x68` and sent by `0x080872f4` via send_A with **no cipher call** — i.e.
+  raw on the wire. The emitter first calls `0x0807aac0` (a rotate-heavy routine,
+  the nonce generator). This must be unencrypted: the server sends it before it
+  knows which account is connecting, so it cannot yet hold a key. High entropy
+  because it is random, not because it is encrypted.
+- **44-byte message (token).** Built by `0x0808751c` from the interleave of the
+  eight master-key words with three of the challenge nonce words, at buffer
+  offsets 4/16/28 — the §4.3 construction — and SHA-1'd at `0x0807bbfc`. Sent via
+  send_B, ending in `0x88` like the wire capture.
+
+`CONFIRMED` — the nonces are **per-connection**: two logins hashed different nonce
+triples (`b7ec03a2/48f65821/68966df5` vs `6e8a03a2/48f65978/4c4501ca`). This is a
+genuine challenge-response and is why same-password sessions differ on the wire.
+
+`GUESS` — the exact transform from the 44-byte SHA-1 input to the 44-byte wire
+message. The wire token is **not** the 20-byte digest, nor a simple XOR mask of
+the input, and 44 is not a multiple of the 16-byte block, so it is not ordinary
+ECB of the buffer. Resolving it needs a closer read of `0x0808751c` between the
+hash and the send. Not load-bearing for the security conclusions, which rest on
+the key (§4.4), not on the token format.
+
+`LIKELY` — three of the four handshake messages end with the byte `0x88`; the
+36-byte challenge does not. Consistent with a 4-byte trailer on the token-format
+messages. *Experiment:* correlate `0x88` with message type across more captures.
 
 ### 4.2 The session key varies only with the password
 
