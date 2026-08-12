@@ -344,8 +344,9 @@ is stable.
 
 ### 4.2 The session key varies only with the password
 
-`CONFIRMED` — **the cipher key is a deterministic function of the login
-password.** It is not hard-coded, and it is not session-random.
+`CONFIRMED` — **the cipher key is a deterministic function of the account
+password** (and §4.4 identifies it as unsalted `SHA1(password)`). It is not
+hard-coded per build, and it is not session-random.
 
 Established by dumping the cipher context directly from
 `connection + 0x4d4` (4352 bytes, `tools/frida/keydump.gdb`) across four runs,
@@ -405,11 +406,8 @@ preferred here over inference from block repetition.
   and §4.3 identifies a token construction bound to per-session words that fits
   exactly.
 
-`GUESS` — **what key a guest connection uses.** Guest access was enabled in every
-run above but never exercised. If guest sessions derive from an empty or fixed
-password, they would all share one universal key. That is worth knowing before
-any client ships. *Experiment:* connect with guest access and dump
-`connection + 0x4d4`.
+**Guest connections** are covered in §4.4: they use a single universal constant
+key (`SHA1("")` baked into every binary), confirmed identical across servers.
 
 ### 4.3 Where the key actually comes from
 
