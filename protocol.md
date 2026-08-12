@@ -369,12 +369,34 @@ pre-encryption (`tools/frida/hs-plaintext.gdb`, `captures/hsplain-p*.log`):
 triples (`b7ec03a2/48f65821/68966df5` vs `6e8a03a2/48f65978/4c4501ca`). This is a
 genuine challenge-response and is why same-password sessions differ on the wire.
 
-`GUESS` — the exact transform from the 44-byte SHA-1 input to the 44-byte wire
-message. The wire token is **not** the 20-byte digest, nor a simple XOR mask of
-the input, and 44 is not a multiple of the 16-byte block, so it is not ordinary
-ECB of the buffer. Resolving it needs a closer read of `0x0808751c` between the
-hash and the send. Not load-bearing for the security conclusions, which rest on
-the key (§4.4), not on the token format.
+`CONFIRMED` — the token construction, read from `0x0808751c` between the hash and
+the send:
+
+```
+buf44 = interleave(master_key[0..7], nonce[0..2])   ; the SHA-1 input
+digest = SHA1(buf44)                                 ; 0x0807bbfc, 20 bytes
+token  = E_k(digest)                                 ; 0x0806565c, the session
+                                                      ; cipher, one 16-byte block
+```
+
+So the token is **`E_k(SHA1(master_key ⋈ nonces))`** — the digest encrypted with
+the *same* block cipher used for frames. This resolves every earlier puzzle: the
+raw digest does not appear on the wire because it is encrypted; the message is
+not 16-aligned because the 20-byte-ish token is carried inside handshake framing,
+not block-encrypted as a whole.
+
+`CONFIRMED` — handshake **header obfuscation.** The framing word is
+`bswap32( conn[0x78] XOR 0x201f7790 )`. The magic `0x201f7790` appears exactly
+once in each of all four binaries (both Linux, both Windows), and the client uses
+it in the same place — it is a fixed, shared framing constant, not a key. This is
+why the handshake messages look high-entropy despite the challenge itself being
+raw nonces: the header word is scrambled by a constant XOR, and the token body is
+cipher output. `conn[0x78]` is `LIKELY` a per-message counter (it is read here and
+updated nearby).
+
+The security reading is unchanged and worth restating: the header "encryption" is
+a fixed XOR anyone can undo, and the token proves knowledge of a key that is
+unsalted `SHA1(password)` (§4.4). Neither adds real protection.
 
 `LIKELY` — three of the four handshake messages end with the byte `0x88`; the
 36-byte challenge does not. Consistent with a 4-byte trailer on the token-format
