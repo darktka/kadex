@@ -237,15 +237,45 @@ plaintext header and is near-identical across frames of different message types 
 so the header does not go through §5.1's cipher. An earlier draft's "header is
 encrypted as the first block" (with the same cipher) was wrong.
 
-`GUESS` — the header cipher (`conn+0x08`) is the counterpart function
-`0x08066024` (the matched pair of `0x0806565c` from §5), or the same cipher under
-a header-specific keying. Not yet resolved. **Consequence for a decoder:** frame
-payloads are decryptable with §5.1 today; recovering the message *type* and
-*length* from the header needs this function. This is one of two remaining gaps
-for a full client (the other is the key schedule, §5.1).
+`CONFIRMED` — the header cipher is `0x0804a510`, a small **keyless** routine
+(fixed constants, no key material). Recovered in full and validated against
+captured plaintext/wire header pairs (`captures/session-hc.log`). Working on the
+four big-endian header words `p0..p3` (§3.1):
 
-Nothing on the wire is plaintext regardless — both header and payload are
-enciphered, just by different routines.
+```
+encode (server, flag=1):
+    wire0 = ror(p1, 19) ^ 0x6e7dfd34
+    wire1 = rol(p2, 26) ^ 0xe152da04
+    wire2 = rol(p0,  7) ^ 0xa95a759b
+    wire3 = ror(p3,  3) ^ 0x06992e25
+    (wire words written big-endian)
+
+decode (inverse):
+    p1 = rol(wire0 ^ 0x6e7dfd34, 19)
+    p2 = ror(wire1 ^ 0xe152da04, 26)
+    p0 = ror(wire2 ^ 0xa95a759b,  7)
+    p3 = rol(wire3 ^ 0x06992e25,  3)
+```
+
+Note the word **permutation** (`p1→wire0, p2→wire1, p0→wire2, p3→wire3`). Because
+the routine is keyless, any client can decode the header — no key needed to read
+a frame's type and length. This removes one of the two remaining client gaps;
+only the key schedule (§5.1) is left.
+
+**The header is enciphered twice.** The builder first applies this keyless
+obfuscation to the header block, then the block cipher (§5.1) runs over the whole
+buffer — the header block included, as its first block. So on the wire:
+
+```
+wire[0:16]   = blockcipher( headercipher( plaintext_header ) )
+wire[16:...] = blockcipher( payload )         # padded to 16
+```
+
+To decode a received frame: block-decrypt every block, then undo the keyless
+header obfuscation on block 0. Verified end to end — the clean-room
+`impl/kdx/frame.decode_frame` recovers type, sequence, length and payload from
+real wire frames byte-for-byte (`impl/tests/test_full_frame.py`). This fully
+closes frame decode; the only remaining client gap is the key schedule (§5.1).
 
 `CONFIRMED` — **the padding is not random.** If `len & 0x0f` is non-zero, the
 final short block is filled by a linear congruential generator:
@@ -289,10 +319,10 @@ see the `GUESS` above; it is not listed here as an established weakness.)
 
 ### 3.3 Unresolved header fields
 
-`GUESS` — field `0x00`. Zero at the one call site examined. It doubles as the
-LCG padding seed, which suggests a value that varies per frame — a sequence or
-transaction id. *Experiment:* capture several frames and check whether it
-increments.
+`CONFIRMED` — field `0x00` is a **per-frame sequence number**. Two consecutive
+frames from one session decoded to `0x3202a561` then `0x3202a562`
+(`captures/session-hc.log`). It increments by one per frame and also seeds the
+LCG padding (§3.2). Its base value is per-connection (a large non-zero start).
 
 `LIKELY` — field `0x08` is a **fragment index**: a big-endian `u16` holding the
 outer-loop counter, which is initialised to 1 before the loop. For the first
