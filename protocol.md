@@ -326,16 +326,28 @@ server transmitted four times (36, 44, 576, 112 bytes) while the frame builder
 `0x080863b4` was called **exactly twice** — for the 576 and the 112. The 36- and
 44-byte handshake messages therefore never pass through the builder at all.
 
-So a **second, separate transmit path exists** and has not yet been located.
-Finding it is the concrete Phase 4 task: it is the code that emits the key
-exchange. §3's framing applies only from the fifth message onward.
+`CONFIRMED` — that second transmit path is now located. Hooking all three send
+wrappers shows the handshake is emitted by the **connection engine**, not the
+frame builder:
 
-`GUESS` — the four opening messages are the key exchange, and `SKPK` (code 117)
-is what they carry. The 44/36/44/44 sizes are consistent with fixed-size key or
-nonce material (e.g. 32 bytes plus a 4- or 12-byte wrapper). All four are
-high-entropy with no visible structure, so they are either raw key material or
-are obfuscated under a fixed initial key. *Experiment:* break on the key-schedule
-function `0x08062840` (single caller, `0x0808584c`) and dump its key input.
+| Message | Bytes | Emitted by | Via wrapper |
+|---|---|---|---|
+| handshake 1 | 36 | `0x080872f4` | `0x08098104`, called directly |
+| handshake 2 | 44 | `0x0808751c` | `0x08098270` |
+| User List | 576 | frame builder `0x080863b4` | `0x08098104` |
+| Server Info | 112 | frame builder `0x080863b4` | `0x08098104` |
+
+The inbound half is `0x08087024`, sole caller of the `recv` wrapper. These
+connection-engine functions are what to read to recover the handshake message
+layouts; §3's framing applies only from the fifth message onward. Detail in
+`analysis/findings/handshake-path-and-accountdb.md`.
+
+`LIKELY` — the four opening messages are a **challenge-response**, not a key
+exchange (§4.2, §4.3): both ends already hold the key as `SHA1(password)`, so
+nothing secret needs transmitting. The 44-byte size matches the authentication
+token's 44-byte hash input (§4.3) — the token is the obvious payload of one of
+these messages. All four are high-entropy with no visible structure, consistent
+with hashed/encrypted token material rather than a key on the wire.
 
 `LIKELY` — three of the four handshake messages end with the byte `0x88`
 (the 36-byte one does not). Noted rather than interpreted; it may be a trailer or
