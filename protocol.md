@@ -616,15 +616,69 @@ pair. Both tables also appear in the client, at the same `0x100` spacing.
 `CONFIRMED` — the cipher is **not** AES, Blowfish, TEA, RC5/RC6 or SHA-256 by
 constant and S-box signature; all were tested and are absent.
 
-`LIKELY` — `0x08062840` is the bulk cipher round function, with `0x0806565c` and
-`0x08066024` as its matched encrypt/decrypt or key-schedule pair. The two are
-near-identical in instruction mix and both work over a ≥4 KB buffer, suggesting
-a large expanded key.
+### 5.1 The block cipher — CONFIRMED
 
-`GUESS` — the cipher is Hinkley's own construction. The project brief asserts
-this; the evidence so far is only that it matches nothing standard that was
-tested, which is weaker. Note the brief is demonstrably wrong that the crypto is
-wholly non-stdlib: SHA-1 and CRC-32 are stock.
+`CONFIRMED` — the bulk cipher is a **custom 128-bit block cipher**, recovered in
+full from `0x0806565c` (encrypt) and **validated**: a Python reference built from
+the disassembly reproduces a captured `(expanded-key, plaintext, ciphertext)`
+triple exactly, inverts it, and — encrypting known plaintext payload blocks with
+the derived key — reproduces blocks seen **on the wire**. Reference and validation
+in `analysis/cipher_reference.py`.
+
+**Block:** four 32-bit words `A,B,C,D`, each little-endian from consecutive
+4-byte groups of the 16-byte block.
+
+**Expanded-key context** (the ~4 KB at connection `+0x4d4`, produced by the key
+schedule `0x08062840` from the 32-byte master key of §4.4):
+
+| Region | Contents |
+|---|---|
+| `+0x000, +0x400, +0x800, +0xc00` | four key-dependent S-boxes `S0..S3`, 256 × u32 each |
+| `+0x1000 … +0x100c` | input whitening `K0..K3` |
+| `+0x1010 … +0x101c` | output whitening `K4..K7` |
+| `+0x1020 … +0x109c` | 32 round subkeys (`K8..K39`), two per half-round |
+
+**Round function:**
+
+```
+F(x, r) = S[r][x0] ^ S[r+1][x1] ^ S[r+2][x2] ^ S[r+3][x3]      (indices mod 4)
+```
+
+where `x0..x3` are the bytes of `x` LSB-first. The rotation `r` is **0** when the
+source word is `A` or `C`, and **1** when it is `B` or `D`.
+
+**Encryption:**
+
+```
+A^=K0; B^=K1; C^=K2; D^=K3                          # input whitening
+for half in 0..15:                                  # 16 half-rounds
+    (Ka,Kb) = (K[8+2*half], K[9+2*half])
+    if half even:                                   # update C,D from A,B
+        s = F(A,0) + F(B,1)                          # 32-bit add, mod 2^32
+        C = rol(C ^ (s+Ka), 31)
+        D = rol(D,1) ^ (F(B,1) + s + Kb)
+    else:                                            # update A,B from C,D
+        s = F(C,0) + F(D,1)
+        A = rol(A ^ (s+Ka), 31)
+        B = rol(B,1) ^ (F(D,1) + s + Kb)
+C^=K4; D^=K5; A^=K6; B^=K7                           # output whitening
+output = LE(C) ++ LE(D) ++ LE(A) ++ LE(B)           # note the C,D,A,B word order
+```
+
+All additions are mod 2³². `rol` is 32-bit left-rotate. Decryption reverses the
+half-rounds (`ror`, subtracting the subkeys in the mix) — see the reference.
+
+This is a **Feistel-like construction over four words** with key-dependent S-boxes
+— Blowfish-shaped (four 32-bit S-boxes, ~4 KB expanded key) but with a 128-bit
+block and a different, XOR-combined F-function. It is Hinkley's own design, as the
+brief said; the earlier "matches nothing standard" is now "recovered and
+specified", and the round function is no longer a black box.
+
+### 5.2 Standard primitives
+
+`CONFIRMED` — SHA-1 and CRC-32 are stock (§5 header above). The brief's claim that
+the crypto is wholly non-stdlib is wrong: only the block cipher and the key
+schedule are custom.
 
 Still unknown: the key exchange, where SHA-1 is used (password hashing, key
 derivation, or frame integrity), and the cipher's round structure.
