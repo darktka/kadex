@@ -728,3 +728,45 @@ Note both differ again from the static literal format (`[len:u8][chars][NUL]`,
 §2) and from the settings-file format, which groups lengths in a table away from
 the string bodies. Several conventions coexist in one program — which is exactly
 why the wire encoding must be measured rather than assumed.
+
+### 6.3 Type 401 — File List
+
+148-byte payload from opening the File Browser (`captures/session-tour.log`). A
+count followed by fixed-size records, each ending in a name — the grouped-length
+convention of §6.1 applied per record.
+
+| Offset | Bytes | Reading |
+|---|---|---|
+| `0x00` | `00000002` | **entry count** (u32be) — here 2 |
+| `0x04`… | 72-byte records | one per file/folder |
+
+Each record (72 bytes incl. name), offsets relative to record start:
+
+| Rec off | Example (entry 1) | Reading |
+|---|---|---|
+| `+0x00` | `00000000` | `??` |
+| `+0x04` | `00001000` | `??` — `0x1000`; size or flags |
+| `+0x08` | `000003a2` | `??` |
+| `+0x0c` | `490b3ad0` | `??` — `GUESS` timestamp, but `0x490b3ad0` is 2008 as Unix seconds while the folders were created in the 2026 test, so it is either a non-Unix epoch or not a time at all |
+| `+0x10` | `000003a2` | `??` (repeat of +0x08) |
+| `+0x14` | `490b3ad0` | `??` — second copy of `+0x0c` |
+| `+0x18`–`+0x2f` | zeros / `01000002` | `??` flags |
+| `+0x30` | `002b0000` / `002c0000` | **per-entry id** — differs between the two entries (0x2b, 0x2c); `LIKELY` the handle used to reference the item in later requests |
+| `+0x34` | `05` / `04` | `??` — item type/icon |
+| `+0x35` | `0c` / `12` | **name length** (12, 18) — matches the two names |
+| `+0x38` | `"Uploads [UL]"` / `"Admin Dropbox [DB]"` | **name** (NUL-terminated) |
+
+`CONFIRMED` — the count and the two name lengths (12, 18) match the captured
+names exactly. The names carry `[UL]` and `[DB]` suffixes on the wire — the
+Uploads and Drop Box folder types named in the 1.520 manual.
+
+`GUESS` — the name-length width. Here it reads as a single byte at `+0x35` with a
+non-zero byte (`05`/`04`) just before it, so it is *not* the same u16be layout as
+the User List name field (§6.1). Either file records use a `u8` length with a
+preceding type byte, or `+0x34` is a separate field and the length is still a
+narrow int. Needs a >255-char filename to settle, which also settles §6.1's
+open width question. Two string conventions may genuinely coexist here.
+
+`GUESS` — `+0x30` is the item handle. It increments across entries (0x2b→0x2c),
+which fits an id the client would send back to open or download the item.
+*Experiment:* open a subfolder and see whether the request carries `0x2b`/`0x2c`.
