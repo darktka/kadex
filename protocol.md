@@ -770,3 +770,62 @@ open width question. Two string conventions may genuinely coexist here.
 `GUESS` — `+0x30` is the item handle. It increments across entries (0x2b→0x2c),
 which fits an id the client would send back to open or download the item.
 *Experiment:* open a subfolder and see whether the request carries `0x2b`/`0x2c`.
+
+### 6.4 Type 203 — Chat Window Info
+
+51-byte payload, sent when a client joins a chat room
+(`captures/session-chat3.log`). Sending the room's identity, state, and name.
+
+```
+0000  00 00 03 a2  49 15 3b 5f  00 00 00 01  00 00 00 00
+0010  00 00 00 00  00 00 00 01  00 00 00 00  00 00 00 00
+0020  0b 00 00 00  00 00 00 01  50 75 62 6c 69 63 20 43   "Public C
+0030  68 61 74                                            hat"
+```
+
+| Offset | Bytes | Reading |
+|---|---|---|
+| `0x00` | `000003a2` | `??` — `0x3a2`; recurs in other messages (also in File List §6.3), so `LIKELY` a fixed server/session constant, not per-object |
+| `0x04` | `49153b5f` | `??` — a varying 32-bit handle/time (a File List record had a similar `0x49xxxxxx`); reads as ~2008 if Unix seconds, so epoch/units unknown |
+| `0x08` | `00000001` | **chat id** — `LIKELY`; 1 for the default public chat |
+| `0x0c`–`0x1f` | mostly zero, `00000001` at `0x18` | `??` flags/state |
+| `0x20` | `0b` | **room-name length** (11) — a header-table entry |
+| `0x24`–`0x27` | `00000001` | `??` |
+| `0x28` | `"Public Chat"` | **room name** (11 bytes) |
+
+`CONFIRMED` — the room name "Public Chat" (11 bytes) with its length `0x0b` at
+offset `0x20`, body at `0x28` — again the grouped-length-table convention of
+§6.1, this time with an 8-byte gap between length and body. The default public
+chat has id 1.
+
+### 6.5 Type 208 — Receive Chat Text
+
+25-byte payload, broadcast to the room when a user sends chat
+(`captures/session-chat4.log`). Text `CHATMARKER123` (13 bytes):
+
+```
+0000  00 00 00 01  00 00 00 01  00 00 00 00  43 48 41 54   ...........CHAT
+0010  4d 41 52 4b  45 52 31 32  33                          MARKER123
+```
+
+| Offset | Bytes | Reading |
+|---|---|---|
+| `0x00` | `00000001` | **chat id** (1 = public chat, matching §6.4) |
+| `0x04` | `00000001` | `LIKELY` **sender user id** |
+| `0x08` | `00000000` | `??` — flags/style |
+| `0x0c`… | `"CHATMARKER123"` | **message text**, to end of payload |
+
+`CONFIRMED` — the message text carries **no length prefix and no terminator**; it
+is simply the remainder of the payload (`payload_len − 12` bytes). This is a
+second, distinct string convention:
+
+- **Length-table strings** (User List §6.1, File List §6.3, Chat Window Info
+  §6.4): used when other fields follow the string; length in a header table,
+  body grouped at the end.
+- **Tail strings** (Chat Text here): used when the string is the last field; no
+  length is stored because the frame length (§3.1) already bounds it.
+
+So a decoder must know, per field, which form applies — the message layout
+dictates it. This also means the >255 width question (§6.1) can be sidestepped
+for tail strings: their length comes from the 32-bit frame length, so chat text
+and news bodies are not capped at 255.
