@@ -342,7 +342,7 @@ function `0x08062840` (single caller, `0x0808584c`) and dump its key input.
 coincidence. *Experiment:* repeat the login several times and see whether `0x88`
 is stable.
 
-### 4.2 The session key is derived from the account password
+### 4.2 The session key varies only with the password
 
 `CONFIRMED` — **the cipher key is a deterministic function of the login
 password.** It is not hard-coded, and it is not session-random.
@@ -354,14 +354,20 @@ each a fresh container with a freshly-initialised server, and byte-comparing:
 | Run | Login | Password | Client name | Key vs. baseline |
 |---|---|---|---|---|
 | A | `admin` | `adminpass` | `TESTUSER` | baseline |
-| B | `zoltan` | `Xq7vertigo2026` | `WHOLLYDIFFERENT` | **differs** (4236/4352 bytes) |
-| C | `admin` | `adminpass` | `WHOLLYDIFFERENT` | **byte-identical** (0/4352 differ) |
-| D | `admin` | `totallyother` | `TESTUSER` | **differs** (4243/4352 bytes) |
+| B | `zoltan` | `Xq7vertigo2026` | `WHOLLYDIFFERENT` | **differs** (4236/4352) |
+| C | `admin` | `adminpass` | `WHOLLYDIFFERENT` | **identical** (0/4352) |
+| D | `admin` | `totallyother` | `TESTUSER` | **differs** (4243/4352) |
+| E | `zoltan` | `adminpass` | `TESTUSER` | **identical** (0/4352) |
+| G | *(guest — no login or password)* | | `GUESTUSER` | **differs** (4244/4352) |
 
-Run C changes only the client's display name and reproduces the key exactly,
-including all 160 bytes of round keys at `ctx+0x1000`. Run D changes only the
-password and produces a completely different key. So the password is an input
-and the client name is not.
+Runs C and E each change exactly one thing — the client's display name, and the
+account's **login name** — and both reproduce the key byte-for-byte, including
+all 160 bytes of round keys. Run D changes only the password and produces a
+completely different key.
+
+So of the inputs tested, **only the password matters.** The login name is not an
+input, which is worth noting explicitly: the key is not bound to the identity it
+authenticates.
 
 The ciphertext agrees: across sessions sharing a password, 18 encrypted blocks
 are byte-identical; across sessions with different passwords, **zero** blocks
@@ -389,22 +395,80 @@ preferred here over inference from block repetition.
   run the key derivation, decrypt one block and check it against the known frame
   structure of §3.1 — a self-verifying oracle needing no interaction with the
   server. Password strength is the *only* thing protecting a recorded session.
-- `LIKELY` — SHA-1 (§5) is the derivation function. It is present, stock, and has
-  no other identified role; a password-to-key step is the obvious one. This also
-  answers "where is SHA-1 used" more plausibly than frame integrity, since
-  nothing observed so far authenticates a frame.
-- `GUESS` — the four handshake messages are a challenge-response proving
-  knowledge of the password, not a key exchange. Nothing needs transmitting if
-  both ends derive the key independently. *Experiment:* log in twice with the
-  same password and check whether the handshake bytes still differ — they do,
-  which fits a challenge-response with a random nonce and rules out the messages
-  being the key itself.
+- SHA-1's role is now identified, and it is **not** key derivation — see §4.3.
+  It builds the authentication token. (An earlier revision guessed derivation
+  here; reading `fcn.0808584c` settled it.)
+- `LIKELY` — the four handshake messages are a challenge-response proving
+  knowledge of the key, not a key exchange. Nothing needs transmitting when both
+  ends already hold the key. Two sessions with the same password produce
+  different handshake bytes, which rules out the messages being the key itself,
+  and §4.3 identifies a token construction bound to per-session words that fits
+  exactly.
 
 `GUESS` — **what key a guest connection uses.** Guest access was enabled in every
 run above but never exercised. If guest sessions derive from an empty or fixed
 password, they would all share one universal key. That is worth knowing before
 any client ships. *Experiment:* connect with guest access and dump
 `connection + 0x4d4`.
+
+### 4.3 Where the key actually comes from
+
+`CONFIRMED` — **the master key is stored on the server, not derived at login.**
+Read from `fcn.0808584c`, the sole caller of the key schedule; full detail in
+`analysis/findings/key-derivation.md`.
+
+```
+fcn_0808584c(conn, key32):
+    if (conn[0x90] == 0) return 0          ; gate
+    memcpy(conn + 0x4b4, key32, 0x20)      ; 32-byte master key, verbatim
+    key_schedule(conn + 0x4d4, key32)      ; expand into the cipher context
+```
+
+and its caller supplies `key32` as `account_record + 0x74`, after a
+case-insensitive comparison of the login name held at `account + 0x58` as
+`[len:u8][chars]`.
+
+| Offset | Size | Contents |
+|---|---|---|
+| `conn+0x4b4` | 32 | master key, copied verbatim from the account record |
+| `conn+0x4d4` | ~4352 | expanded key / cipher context |
+
+So the key is a **32-byte secret stored per-account in `Accounts.dat`**. Changing
+the password rewrites it, which is why §4.2's run D changed the key; the login
+name is merely the lookup handle, which is why run E did not.
+
+`GUESS` — whether `account+0x74` is a hash of the password or an independently
+generated secret that is merely *replaced* when the password changes.
+*Experiment:* create two accounts with the same password and compare their stored
+keys — identical means password-derived, different means random per account.
+
+`CONFIRMED` — **the authentication token.** After scheduling the key, the same
+function builds a 44-byte buffer interleaving the eight key words with three
+session words from `conn+0x68`, hashes it, and encrypts the digest in place:
+
+```
+token = E_k( SHA1( key_words ⋈ session_words ) )     ; 44 bytes in, 16 out
+```
+
+This is the first identified use of SHA-1 in the protocol, and it is
+**authentication, not key derivation** — which revises the `LIKELY` in §4.2. It
+also explains why two sessions sharing a password still produce different
+handshake bytes: the session words vary, so the token varies while the key does
+not.
+
+`GUESS` — `conn+0x68..0x73` holds nonces carried in the 44/36/44/44 opening
+messages. The 44-byte hash input is a suggestive match for the 44-byte wire
+messages, but the two have not been shown to be the same buffer.
+
+#### Consequences
+
+- **`Accounts.dat` contains live decryption keys.** Read access to that file
+  yields, for every account, the key that decrypts all of that account's traffic
+  including previously recorded sessions — with no cracking step. That is
+  materially worse than a salted password hash, and worth stating in any
+  deployment guidance.
+- Because the token proves knowledge of the key, the same file is sufficient to
+  authenticate as any user.
 
 ## 5. Cryptographic primitives
 
