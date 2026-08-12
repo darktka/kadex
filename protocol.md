@@ -470,6 +470,68 @@ messages, but the two have not been shown to be the same buffer.
 - Because the token proves knowledge of the key, the same file is sufficient to
   authenticate as any user.
 
+### 4.4 The account key is `SHA1(password)`, unsalted; the guest key is a universal constant
+
+`CONFIRMED` — **an account's 32-byte master key begins with the unsalted SHA-1 of
+its password.** Dumped from `conn+0x4b4` for `admin`/`adminpass`:
+
+```
+master = 74913f5c d5f61ec0 bcfdb775 414c2fb3 d161b620  74913f5c d5f61ec0 22feae01
+         └──────────── SHA1("adminpass") ───────────┘  └ repeat[0:8] ┘ └  ?  ┘
+```
+
+The first 20 bytes are `SHA1("adminpass")` **exactly and contiguously** — no
+salt, no login name, no server value mixed in. The trailing 12 bytes are the
+first 8 bytes of the same digest repeated, then 4 bytes not yet identified. The
+digest does **not** appear in `Accounts.dat` in the clear, so the on-disk form is
+transformed; but the value the cipher keys on is `SHA1(password)`.
+
+`LIKELY` — those trailing 12 bytes are a fixed padding rule to stretch a 20-byte
+digest to the 32-byte key width, not additional entropy. Only 4 of the 32 bytes
+are unaccounted for and they may be constant. *Experiment:* dump a second
+account's master key and see whether the tail follows the same rule.
+
+#### The guest key is a universal constant
+
+`CONFIRMED` — a guest connection (empty password) uses a key that is **identical
+across independently-initialised servers**: runs G and H, on two separate
+servers, produced byte-identical expanded keys (0 of 4352 differ). The guest
+master key is a **literal hard-coded in all four binaries** — it appears as inline
+`mov` immediates at `0x080669eb` in the server (and corresponding sites in the
+client and both PEs):
+
+```
+da39a3ee caaebe6e 5e6b4b0d ba8e29ba 3255bfef 18a2b5c4 95601890 afd80709
+```
+
+The five words `da39a3ee 5e6b4b0d 3255bfef 95601890 afd80709` are `SHA1("")`,
+the SHA-1 of the empty string — so the guest key is precisely "the empty-password
+case" precomputed and baked in. (Its byte layout differs from the runtime
+`admin` key above, because it is a stored literal rather than freshly
+constructed; the two are not required to match byte-for-byte and do not.)
+
+Therefore **every KDX server's guest traffic, on any host and in any era, is
+encrypted under the same key** — one that is computable from published constants
+with no capture and no server access.
+
+#### Consequences
+
+- **Guest sessions have no confidentiality at all.** The key is a global
+  constant. Any guest session, anywhere, live or recorded, decrypts with a key
+  an attacker already has.
+- **For password accounts there is no salt.** The key is `SHA1(password)`, the
+  same for a given password on every server. A single precomputed
+  password→SHA-1 table (which already exists publicly for common passwords)
+  serves every KDX deployment ever made. The offline attack of §4.2 reduces to
+  one SHA-1 per guess with no per-target work.
+- Combined with §4.3 (the server stores this value and it is the key), the whole
+  scheme offers confidentiality only as strong as an unsalted SHA-1 of the
+  password — which for weak passwords is effectively none.
+
+`GUESS` — the exact 32-byte construction (the tail rule, and whether the empty
+literal is genuinely the same function's output on `""`). Not load-bearing for
+the headline finding, which rests only on the contiguous 20-byte match.
+
 ## 5. Cryptographic primitives
 
 Located statically. Full detail and method in
