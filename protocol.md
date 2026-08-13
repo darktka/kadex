@@ -1240,3 +1240,53 @@ All of the following answer a request with an **empty payload**:
   description (`"Public Chat"` / `"For all users"`).
 - **410 File/Folder Info** (request 409) — item record ending in a name and a
   type string (`"Default"`, `"folder"`).
+
+### 7.2 News subsystem
+
+`CONFIRMED` — request/response pairs, all verified live with the clean-room
+client (`impl/news*.py`):
+
+| Request | Payload | Response |
+|---|---|---|
+| 605 Get Newsgroup List | empty | 606 Newsgroup List |
+| 602 Get Newsgroup | `u32be` group id | 603 Newsgroup Info |
+| 607 Get News Messages | `u32be` group id | 608 News Messages |
+| 611 Post News Message | see below | 613 News Message Posted |
+
+**606 Newsgroup List** — `u32be` count, then per-group records; the group **id**
+is at record+0x08, a `u8` name length at record+0x16, then the name. A fresh
+server has one group, `"General News"`, id 1.
+
+**603 Newsgroup Info** — the group record. Notably it carries two 8-byte
+**access bitmaps**: read access at `+0x18` (`ff…ff` = all account classes) and
+post access at `+0x20` (`01 00 …` = class 0 only, i.e. Administrator).
+
+**608 News Messages** — a 0x28-byte header (`u32be` group id at 0, `u32be`
+message count at +4), then per message:
+
+```
+u16be body_length        # length of the record from +4
+u8    pad
+u8    len_app, len_from, len_title
+      <app> <from> <title> <body>
+```
+
+Confirmed by decoding the stock welcome post: app `"KDX"`, from `"KDX"`,
+title `"Welcome"`, body `"Welcome to KDX!…"`.
+
+**611 Post News Message** — request layout read from the handler
+(`0x0805d758`), which requires ≥16 bytes:
+
+```
++0x00  u32be  newsgroup id
++0x0c  u16be  body length      (capped at 0x4000)
++0x0e  u8     title length     (capped at 0x80)
++0x10  title bytes, then body bytes
+```
+
+`CONFIRMED` — a well-formed post is **acknowledged with 613 but silently
+discarded** unless the account's class bit is set in the group's post bitmap
+(`0x0805d81e` tests `bit[class]` of the per-group ACL). This is an
+authorisation outcome, not a format error: the stock `General News` group grants
+post rights to class 0 only. A client must therefore expect 613 without the
+message appearing.
