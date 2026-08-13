@@ -582,15 +582,29 @@ messages, but the two have not been shown to be the same buffer.
 its password.** Dumped from `conn+0x4b4` for `admin`/`adminpass`:
 
 ```
-master = 74913f5c d5f61ec0 bcfdb775 414c2fb3 d161b620  74913f5c d5f61ec0 22feae01
-         └──────────── SHA1("adminpass") ───────────┘  └ repeat[0:8] ┘ └  ?  ┘
+adminpass : 74913f5c d5f61ec0 bcfdb775 414c2fb3 d161b620 | 74913f5c d5f61ec0 | 22feae01
+secondpass: 5d3f4b62 ebca5f48 d5cfb26a 3b1eed5e 2e0c1f77 | 5d3f4b62 ebca5f48 | 6796f04a
+            └────────────── SHA1(password) ───────────┘   └ SHA1[0:8] repeat ┘ └ tail ┘
 ```
 
-The first 20 bytes are `SHA1("adminpass")` **exactly and contiguously** — no
-salt, no login name, no server value mixed in. The trailing 12 bytes are the
-first 8 bytes of the same digest repeated, then 4 bytes not yet identified. The
-digest does **not** appear in `Accounts.dat` in the clear, so the on-disk form is
-transformed; but the value the cipher keys on is `SHA1(password)`.
+Confirmed over **two** passwords: the first 20 bytes are `SHA1(password)`
+exactly and contiguously — no salt, no login name, no server value — and bytes
+20..27 repeat `SHA1(password)[0:8]`.
+
+`CONFIRMED` — the 4-byte **tail is deterministic from the password**, not random
+per account: runs A and C of §4.2 used the same password on *separately
+initialised* servers and produced byte-identical expanded contexts. It is also
+genuinely load-bearing — zeroing it changes 4255 of 4256 context bytes.
+
+`GUESS` — the tail's formula. It is **not** a plain repeat of the digest
+(`SHA1[8:12]` would be `bcfdb775`, observed `22feae01`), and does not match
+SHA-1 or CRC-32 (reflected or the binary's non-reflected variant) over the
+password, the digest, or the first 28 bytes, in either byte order.
+*Experiment:* locate the code that writes the 32-byte key into the account
+record (`account+0x74`) at password-set time; that is the construction site.
+
+The digest does not appear in `Accounts.dat` in the clear because the account
+database is itself encrypted (§4.3).
 
 `LIKELY` — those trailing 12 bytes are a fixed padding rule to stretch a 20-byte
 digest to the 32-byte key width, not additional entropy. Only 4 of the 32 bytes
@@ -725,22 +739,59 @@ specified", and the round function is no longer a black box.
 
 ### 5.3 Key schedule — structure mapped, reconstruction pending
 
-`LIKELY` — the schedule `0x08062840` expands the 32-byte master key (§4.4) into
-the §5.1 context. Structure recovered (full detail and extracted tables in
-`analysis/findings/key-schedule.md`):
+`CONFIRMED` — the schedule `0x08062840` expands the 32-byte master key (§4.4)
+into the §5.1 context, and is **recovered and validated byte-exact**: an
+executable model reproduces the full used region (4096 bytes of S-boxes + all
+160 bytes of round keys) for **two independent captured master keys** — the
+`admin` account key and the guest key. Model and validation:
+`analysis/emulate_keysched.py`; structure and extracted tables in
+`analysis/findings/key-schedule.md`.
 
-1. a ~17-byte key state is derived by mixing each master-key byte through a
-   256-entry table (`0x80b0cbf`) and cycling columns of a 608-byte table;
-2. each output S-box entry is a **state-driven permutation of a fixed source
-   table** (`0x80afcc0`, 4 KB), the permutation index built by chaining state
-   bytes through two fixed byte-permutation S-boxes;
-3. round keys are computed last.
+**Constant tables** (extracted to `analysis/keysched-tables/`):
 
-This is the one component not yet reconstructed byte-exact. It is bounded: the
-tables are extracted and there is a hard validation oracle (a captured master
-key must expand to a captured 4 KB context). Until it lands, the clean-room
-client uses expanded keys dumped from the server; everything downstream of the
-key is implemented and validated (§5.1, §3, §4, §6).
+| Name | vaddr | size | role |
+|---|---|---|---|
+| `sbox1` | `0x080afac0` | 256 | byte permutation |
+| `sbox2` | `0x080afbc0` | 256 | byte permutation |
+| `source` | `0x080afcc0` | 4096 | 1024 u32 values; the pool the output S-boxes are drawn from |
+| `mix` | `0x080b0cbf` | 608 | key-state mixing table (index table + 22 overlapping columns) |
+| `data` | `0x080db3c0` | 512 | fill-chain seed table |
+
+**Phase 1 — key state.** A 16-byte state (all zero initially) is derived from the
+32 master-key bytes. For each key byte `k` at index `i`, *if `k` is non-zero*
+(a zero byte is skipped entirely), an index `idx = mix[k]` is formed and four
+state bytes are XORed with four column entries `mix[c_j + idx]`. The four target
+state bytes advance in groups as `i` advances, and the column offsets `c_j`
+follow a fixed cycling sequence of 22 values.
+
+**Phase 2 — S-box fill.** `CONFIRMED` exactly. With state bytes `s[0..15]`, and
+loop counter `n = 0..255` using two data-table indices `p = 2n` and `q = 2n+1`:
+
+```
+S0[n] = source[  chain(s0,  data[q], sbox2, s4, sbox1, s8,  sbox1, s12) ]
+S1[n] = source[  chain(s1,  data[p], sbox2, s5, sbox2, s9,  sbox1, s13) + 256 ]
+S2[n] = source[  chain(s2,  data[p], sbox1, s6, sbox1, s10, sbox2, s14) + 512 ]
+S3[n] = source[  chain(s3,  data[q], sbox1, s7, sbox2, s11, sbox2, s15) + 768 ]
+
+where chain(a, d, B1, b, B2, c, B3, e):
+    t = a ^ d ;  t = b ^ B1[t] ;  t = c ^ B2[t] ;  t = e ^ B3[t] ;  return t
+```
+
+So each output S-box is a **state-selected permutation of a quarter of the
+`source` pool**.
+
+**Phase 3 — round keys.** The 40 subkeys (`ctx+0x1000 … +0x109c`) are computed
+directly from master-key bytes: per subkey, two 4-stage chains over key bytes
+(each stage XORing a key byte and passing through `sbox1`/`sbox2`, with a
+per-subkey XOR constant) produce two indices, and the subkey is
+`source[i1] ^ source[i2 + 256]`.
+
+`GUESS` — the exact per-position parameter tables of phases 1 and 3 (which state
+bytes, which columns, which constants, per index). These are fully determined by
+the binary and mechanically extractable, but are not yet transcribed into a
+compact table here. Consequence: the executable model in `analysis/` is
+byte-exact and can key any session, while the clean-room `impl/` still needs
+these tables to derive keys from a password on its own.
 
 ### 5.2 Standard primitives
 
