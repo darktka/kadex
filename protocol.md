@@ -596,12 +596,38 @@ per account: runs A and C of §4.2 used the same password on *separately
 initialised* servers and produced byte-identical expanded contexts. It is also
 genuinely load-bearing — zeroing it changes 4255 of 4256 context bytes.
 
-`GUESS` — the tail's formula. It is **not** a plain repeat of the digest
-(`SHA1[8:12]` would be `bcfdb775`, observed `22feae01`), and does not match
-SHA-1 or CRC-32 (reflected or the binary's non-reflected variant) over the
-password, the digest, or the first 28 bytes, in either byte order.
-*Experiment:* locate the code that writes the 32-byte key into the account
-record (`account+0x74`) at password-set time; that is the construction site.
+`CONFIRMED` — **the complete derivation**, read from `0x080669cc` and verified
+against all three captured master keys (two passwords plus guest):
+
+```
+master_key(password):
+    if password is empty:                 # guest — a hard-coded literal
+        return da39a3ee caaebe6e 5e6b4b0d ba8e29ba
+               3255bfef 18a2b5c4 95601890 afd80709
+    d = SHA1(password)                    # 20 bytes
+    out[0:20]  = d
+    out[20:24] = d[0:4]                   # repeat digest word 0
+    out[24:28] = d[4:8]                   # repeat digest word 1
+    out[28:32] = big-endian( FNV1(password) )
+```
+
+where `FNV1` is the 32-bit **FNV-1** hash (multiply *then* XOR) with an initial
+value of **1** rather than the usual offset basis:
+
+```
+h = 1
+for each byte b of password:
+    h = (h * 0x01000193) mod 2^32
+    h = h XOR b
+```
+
+The result is byte-swapped before storing, so the four tail bytes are the FNV-1
+value in big-endian order. The guest branch returns the constants above verbatim
+— which is why the guest key is universal (§4.4) and why it contains `SHA1("")`
+in the digest positions.
+
+Everything about the key is therefore computable from the password with no
+capture and no server contact.
 
 The digest does not appear in `Accounts.dat` in the clear because the account
 database is itself encrypted (§4.3).
