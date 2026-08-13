@@ -723,6 +723,25 @@ block and a different, XOR-combined F-function. It is Hinkley's own design, as t
 brief said; the earlier "matches nothing standard" is now "recovered and
 specified", and the round function is no longer a black box.
 
+### 5.3 Key schedule — structure mapped, reconstruction pending
+
+`LIKELY` — the schedule `0x08062840` expands the 32-byte master key (§4.4) into
+the §5.1 context. Structure recovered (full detail and extracted tables in
+`analysis/findings/key-schedule.md`):
+
+1. a ~17-byte key state is derived by mixing each master-key byte through a
+   256-entry table (`0x80b0cbf`) and cycling columns of a 608-byte table;
+2. each output S-box entry is a **state-driven permutation of a fixed source
+   table** (`0x80afcc0`, 4 KB), the permutation index built by chaining state
+   bytes through two fixed byte-permutation S-boxes;
+3. round keys are computed last.
+
+This is the one component not yet reconstructed byte-exact. It is bounded: the
+tables are extracted and there is a hard validation oracle (a captured master
+key must expand to a captured 4 KB context). Until it lands, the clean-room
+client uses expanded keys dumped from the server; everything downstream of the
+key is implemented and validated (§5.1, §3, §4, §6).
+
 ### 5.2 Standard primitives
 
 `CONFIRMED` — SHA-1 and CRC-32 are stock (§5 header above). The brief's claim that
