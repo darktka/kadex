@@ -1147,3 +1147,45 @@ server name (`"New Server"`). So the on-wire settings message and the on-disk
 settings file share one serialisation. Field-level layout of the blob is not yet
 broken out; the magic, the port block near the head, and the trailing name string
 are identified.
+
+### 6.8 Type 215 — Chat List
+
+Response to Get Chat List (214, empty request). A `u32` count then one record per
+chat, each ending in two adjacent length-prefixed strings:
+
+| Field | Bytes | Reading |
+|---|---|---|
+| count | u32be | number of chats |
+| per chat: `chat_id` | u32be | chat id (join with type 202) |
+| … 14 bytes | | `??` flags/state |
+| `name_len` | u8 | at record+0x12 |
+| `desc_len` | u8 | at record+0x13 |
+| `name` | name_len | chat name |
+| `desc` | desc_len | description |
+
+`CONFIRMED` — a fresh server lists three: `Public Chat` / "For all users"
+(id 1), `Voice Chat` / "Voice Chat with anyone who joins this chat" (id 2),
+`Admin Lounge` / "For the administrators only!" (id 3).
+
+### 6.9 Type 216 — Create Private Chat (R)
+
+Response to Create Private Chat (200, empty request); 49 bytes. Carries the new
+chat's id, an 8-byte DCC-address/handle, and the chat name (`"Private 1"`) as a
+`u8`-length-prefixed string. The client then joins it with type 202.
+
+### 6.10 Chat presence & broadcasts
+
+Captured with two clean-room clients (`impl/two_client.py`): one joins and
+listens while the other acts.
+
+- **Type 103 — User Joined** (server-level): when any user connects, all clients
+  receive a 556-byte record in the User List format (§6.1) with the new user's
+  icon and name. **Type 104 — User Departed** is the mirror on disconnect.
+- **Type 205 — Chat User Joined** / **206 Chat User Departed** (12 bytes):
+  `chat_id` (u32be) then `user_id` (u32be), sent to chat members when someone
+  joins or leaves that chat. Confirmed 205 = `00000001 00000002 00000000`
+  (chat 1, user 2, flags).
+
+`GUESS` — Set Chat Topic (209) / Chat Topic Changed (210) and Chat Invite
+(211/212) are not yet confirmed; the topic request format resisted several
+guesses and needs a GUI capture or handler read. Recorded as open.
