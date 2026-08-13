@@ -447,9 +447,54 @@ The security reading is unchanged and worth restating: the header "encryption" i
 a fixed XOR anyone can undo, and the token proves knowledge of a key that is
 unsalted `SHA1(password)` (§4.4). Neither adds real protection.
 
-`LIKELY` — three of the four handshake messages end with the byte `0x88`; the
-36-byte challenge does not. Consistent with a 4-byte trailer on the token-format
-messages. *Experiment:* correlate `0x88` with message type across more captures.
+#### Handshake message framing
+
+`CONFIRMED` — handshake messages are 44 bytes with a **subtype byte at offset
+40**; `0x10` marks the authentication token. The client and server share this
+code: the client's framer is `0x080ec280` and the server's `0x0808751c`, and they
+are instruction-for-instruction the same shape (same `push 0x2c`, same
+`cmp <sub>, 0x10`, same magic constant).
+
+`CONFIRMED` — the framing is a **keyless obfuscation**, read from
+`0x080ec2a8`–`0x080ec347`:
+
+```
+buf[0]  = bswap32( seq XOR 0x201f7790 )        # seq = connection counter
+x = bswap32( buf[0] )
+for i in 0..9:                                  # dwords 1..10, i.e. bytes 4..43
+    x = (2*x + 0x4878) mod 2^32
+    buf[1+i] ^= bswap32(x)
+```
+
+So the whole message after the first dword is XORed with a linear-congruential
+keystream seeded from the first dword. No key is involved — this is obfuscation,
+not encryption, and any client can reproduce it.
+
+Note the keystream **converges**: because the recurrence multiplies by 2, the
+seed is shifted out after 32 iterations and later words tend to a fixed pattern
+(observed high byte `0x88`). That, not a trailer, is the likely explanation of
+the `0x88` seen at the end of handshake messages.
+
+`CONFIRMED` — the **client builds its token exactly as the server does** (§4.3):
+it interleaves the eight master-key words with three per-connection session words
+(at `conn+0x74` in the client's object layout, `conn+0x68` in the server's),
+SHA-1s the 44-byte result, and encrypts the digest with the session cipher. Read
+from `0x080ec357` onward. Captured pre-framing, a client token message is:
+
+```
+[0:16]  = E_k(SHA1(master_key ⋈ session_words))
+[16:20] = ??            (e.g. 48a3840f)
+[20:40] = zero
+[40]    = 0x10          (subtype: token)
+[41:44] = zero
+```
+
+`GUESS` — the client's **opening** 44-byte message (the one that precedes the
+server's challenge) is built by a different path and has not been captured; its
+layout is unknown. This is the main remaining unknown for an active client.
+
+(The trailing `0x88` noted on handshake messages is explained above as keystream
+convergence, not a trailer.)
 
 ### 4.2 The session key varies only with the password
 
