@@ -522,21 +522,23 @@ server token uses the client's opener nonces. The nonce words are carried
 verbatim (no byte-order conversion). All of this reproduces real client tokens
 exactly (`impl/kdx/handshake.py`, verified against `captures/clienttok-*.log`).
 
-`CONFIRMED` — but there is a **story-text integrity check** that gates login.
-Before verifying the token crypto, the server compares a 20-byte region of the
-received message against a slice of the embedded "Sale of the Cesspool" story
-blob (`0x080ab5a0`, also present in the client). The slice position advances per
-connection (observed offsets 40 and 587), seeded from a global counter and the
-connection RNG (`0x807aac0`/`0x807ab20`) at accept time (`0x08085328`). A real
-client fills this region with the matching slice; a client that sends zeros is
-rejected with a subtype-`0x01` response **before** any crypto check.
+`CONFIRMED` — a **story-text integrity check** gates login, *and it is fully
+recovered*. Before verifying the token crypto, the server compares 20 bytes of
+the received token against a slice of the embedded "Sale of the Cesspool" story
+blob (`0x080ab5a0`, identical in the client, 1739 bytes). The slice **position is
+chosen by the server** as `random mod (len − 19)` when it emits the challenge
+(`0x080872f4`), stored at `conn+0x9c`, **and transmitted to the client in the
+challenge at byte offset 22 as a big-endian u16**. The client reads it and places
+`story[pos:pos+20]` in its token at bytes [20:40]. Verified end to end — with the
+correct slice the server's story comparison matches and login proceeds.
 
-`GUESS` — how client and server synchronise the story position (each has its own
-global counter, so it must be communicated or derived from shared handshake
-values). This is the one remaining unknown blocking an independent *active*
-client. The clean-room client (`impl/kdx/client.py`) performs the preamble,
-opener, framing and token crypto correctly and reaches this check; it fails only
-here. Evidence: `captures/srvcmp*.log` (the server's own comparison buffers).
+`CONFIRMED` — **token framing differs from other handshake messages.** Ordinary
+handshake messages replace dword 0 with the obfuscated sequence word; a *token*
+message keeps its own dword 0 (the first word of `E_k`), and the LCG keystream is
+seeded from it either way. With this, the server's 20-byte crypto comparison
+matches and it replies with subtype `0x10` (accept). The clean-room client
+(`impl/kdx/client.py`) performs the whole handshake and **logs in to the real
+server**, then lists files and chats.
 
 (The trailing `0x88` noted on handshake messages is explained above as keystream
 convergence, not a trailer.)
