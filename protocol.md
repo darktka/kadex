@@ -1189,3 +1189,54 @@ listens while the other acts.
 `GUESS` — Set Chat Topic (209) / Chat Topic Changed (210) and Chat Invite
 (211/212) are not yet confirmed; the topic request format resisted several
 guesses and needs a GUI capture or handler read. Recorded as open.
+
+## 7. Request routing (server)
+
+`CONFIRMED` — the server routes decrypted inbound messages in
+`fcn.0804fdac`, a long `cmp <type>` chain that maps each request opcode to its
+handler. The map (38 entries) is in `analysis/router-map.json`; it is the
+authoritative source for **which requests exist** and where their parsers live.
+Extracted with the recipe in `analysis/asm-router-0804fdac.txt`.
+
+This resolved a long-standing confusion: several requests appeared to be
+"silently ignored" when in fact the wrong opcode was being sent. For example the
+newsgroup list request is **605**, not 121 (121 is unassigned in the request
+router); the account list is **512**, the account-class list **505**.
+
+Selected request → handler mappings:
+
+| Opcode | Request | Handler |
+|---|---|---|
+| 100 | Set Identity | `0x0804b304` |
+| 200 | Create Private Chat | `0x08058420` |
+| 202 | Join Chat | `0x08058710` |
+| 207 | Send Chat Text | `0x08058d74` |
+| 209 | Set Chat Topic | `0x08058eac` |
+| 214 | Get Chat List | `0x080594dc` |
+| 218 | Get Chat | `0x08059be8` |
+| 400 | Get File List | `0x0804d938` |
+| 409 | Get File/Folder Info | `0x0804ef00` |
+| 505 | Get Account Class List | `0x0805572c` |
+| 512 | Get Account List | `0x080566bc` |
+| 605 | Get Newsgroup List | `0x0805d038` |
+| 609 | Get News Message | `0x0805d54c` |
+| 611 | Post News Message | `0x0805d758` |
+| 802 | Get Process List | `0x0805b454` |
+
+### 7.1 Newly confirmed responses (empty request payload)
+
+All of the following answer a request with an **empty payload**:
+
+- **606 Newsgroup List** — `u32` count, then records ending in a `u8`-length
+  name at record+0x14. Fresh server: one group, `"General News"`.
+- **513 Account List** — `u32` count, then records with two `u8`-length strings
+  (login, class) at +0x1c/+0x1d. Fresh server: `admin`/Administrator,
+  `guest`/Guest.
+- **506 Account Class List** — the class table: `Administrator`, `User`,
+  `Guest`, `Custom Class 1…9`.
+- **803 Process List** — the server host's process table (command line + user).
+  Note this exposes the host's running processes to any client permitted to ask.
+- **219 Chat Info** (request 218 with `u32` chat id) — chat record with name and
+  description (`"Public Chat"` / `"For all users"`).
+- **410 File/Folder Info** (request 409) — item record ending in a name and a
+  type string (`"Default"`, `"folder"`).
