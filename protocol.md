@@ -1120,3 +1120,30 @@ So a decoder must know, per field, which form applies — the message layout
 dictates it. This also means the >255 width question (§6.1) can be sidestepped
 for tail strings: their length comes from the 32-bit frame length, so chat text
 and news bodies are not capped at 255.
+
+### 6.6 Type 114 — Extra Server Info
+
+132-byte response to Get Extra Server Info (113); captured live by the clean-room
+client (`impl/catalog_probe.py`).
+
+| Offset | Bytes | Reading |
+|---|---|---|
+| `0x00`–`0x0f` | zero | `??` |
+| `0x10` | `000003a2 4eb96bea` | `??` — the recurring `0x3a2` constant + a 32-bit handle/time |
+| `0x18` | `000003a2 4eb9a765` | `??` — same shape, second value |
+| `0x20` | `0000000f 00001000 000003e8` | `??` — small ints (15, 0x1000, 1000) |
+| `0x2c` | `54` (=84) | **length** of the OS string that follows |
+| `0x30`… | `"Linux 6.8.0-117-generic …"` | **OS uname string**, `length` bytes, to end of payload |
+
+`CONFIRMED` — the trailing OS string is `uname`-style and its length (84) is at
+`0x2c`; it is a tail field bounded by the payload length.
+
+### 6.7 Type 171 — Server Settings Info
+
+216-byte response to Get Server Settings (170). Its body **is the `%KDXSSTG`
+settings blob** — the same format the server persists to disk (`KDXServer.stg`),
+opening with the magic `25 4b 44 58 53 53 54 47` (`%KDXSSTG`) and ending with the
+server name (`"New Server"`). So the on-wire settings message and the on-disk
+settings file share one serialisation. Field-level layout of the blob is not yet
+broken out; the magic, the port block near the head, and the trailing name string
+are identified.
