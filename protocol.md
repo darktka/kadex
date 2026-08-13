@@ -489,9 +489,54 @@ from `0x080ec357` onward. Captured pre-framing, a client token message is:
 [41:44] = zero
 ```
 
-`GUESS` — the client's **opening** 44-byte message (the one that precedes the
-server's challenge) is built by a different path and has not been captured; its
-layout is unknown. This is the main remaining unknown for an active client.
+`CONFIRMED` — the client's **opening** 44-byte message, recovered by
+deobfuscating captured traffic (the framing is keyless, §4.1a). Layout:
+
+```
+[0:4]   seq word (framing)
+[4:8]   "%TXP"
+[8:12]  "%KDX"
+[12:16] client version (0x01100005 observed)
+[16:20] 0
+[20:24] 0x000002LL   where LL = login length
+[24:36] three client session words (nonces)
+[36:44] login name, NUL-padded to 8 bytes
+```
+
+`CONFIRMED` — the full exchange, with directions and the crypto verified against
+the real server:
+
+| # | Dir | Bytes | Contents |
+|---|---|---|---|
+| 0 | S→C | 8 | fixed greeting `01000b0000005309` |
+| 1 | C→S | 44 | opener (above) with client nonces |
+| 2 | S→C | 36 | challenge: `%TXP %KDX version 0 words[3]` (server nonces) |
+| 3 | C→S | 44 | token |
+| 4 | S→C | 44 | server token |
+
+`CONFIRMED` — the **token** message: `E_k(SHA1(master_key ⋈ nonces)[0:16])` at
+[0:16], then the digest's last 4 bytes at [16:20], then a 20-byte story slice
+(below) at [20:40], then subtype `0x10` at [40]. Each side signs the *other*
+side's nonces — the client token uses the **server's challenge** nonces, the
+server token uses the client's opener nonces. The nonce words are carried
+verbatim (no byte-order conversion). All of this reproduces real client tokens
+exactly (`impl/kdx/handshake.py`, verified against `captures/clienttok-*.log`).
+
+`CONFIRMED` — but there is a **story-text integrity check** that gates login.
+Before verifying the token crypto, the server compares a 20-byte region of the
+received message against a slice of the embedded "Sale of the Cesspool" story
+blob (`0x080ab5a0`, also present in the client). The slice position advances per
+connection (observed offsets 40 and 587), seeded from a global counter and the
+connection RNG (`0x807aac0`/`0x807ab20`) at accept time (`0x08085328`). A real
+client fills this region with the matching slice; a client that sends zeros is
+rejected with a subtype-`0x01` response **before** any crypto check.
+
+`GUESS` — how client and server synchronise the story position (each has its own
+global counter, so it must be communicated or derived from shared handshake
+values). This is the one remaining unknown blocking an independent *active*
+client. The clean-room client (`impl/kdx/client.py`) performs the preamble,
+opener, framing and token crypto correctly and reaches this check; it fails only
+here. Evidence: `captures/srvcmp*.log` (the server's own comparison buffers).
 
 (The trailing `0x88` noted on handshake messages is explained above as keystream
 convergence, not a trailer.)
