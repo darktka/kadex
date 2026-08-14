@@ -1828,9 +1828,15 @@ editing `UL`'s description takes effect and the privilege masks are preserved.
 the strings from +0xb8. (The 1107 *List* is the more compact per-item format
 described above.)
 
-`OPEN` — **150 Disconnect User** and **422 Volume Info** are dispatched by the
-server but stayed silent on every payload tried (a bare `u32be` user id / base
-id, and empty). Both likely need a structured request.
+`CONFIRMED` — **150 Disconnect User**: the target `u32be` user id at +0x00, a
+ban/option field in the zeroed area that follows, the message length at **+0x14**
+(then three pad bytes) and the message from **+0x18**. A bare user id is too
+short, which is why the first probe was silent. Verified two-client: the target
+receives **151 Disconnect Message** carrying the text and the admin's name, and
+the server broadcasts *User Departed*.
+
+`OPEN` — **422 Volume Info** is dispatched but silent on empty, a path and a base
+id.
 
 ### 7.11 Remaining chat and file operations
 
