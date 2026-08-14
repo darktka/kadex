@@ -1569,3 +1569,29 @@ list / 103 User Joined.
 Newsgroup records (606) carry the group **id at record+0x08** and the name
 (u8 length at +0x16, name at +0x18), 4-byte-padded — the id is what 601/602/609
 take.
+
+### 7.7 Private messages
+
+`CONFIRMED` — captured from the real client (User List → click a user → *Send
+Private Message*) and validated two-client clean-room.
+
+**300 Send Private Message** — a 16-byte header whose first word is the
+**target user id** (`u32be`, the remaining 12 bytes zero), then the message text
+as raw bytes to the end of the payload:
+
+```
++0x00  u32be  target user id
++0x04  12 zero bytes
++0x10  message text (no length prefix; server caps at 0x4000)
+```
+
+Requires the *Can Send Messages* privilege (bit `0x80` at `conn+0x48`); the
+minimum payload is 17 bytes (header + at least one character).
+
+**301 Incoming Private Message** — the server forwards the payload **verbatim**
+to the target, having overwritten the leading id with the **sender's** user id.
+So 301 has the same layout, read as `{from, text}`.
+
+User ids come from the user list / 103 User Joined. Implemented as
+`kdx.messages.build_private_message` / `parse_private_message` and
+`Client.send_private_message`.
