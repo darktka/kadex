@@ -1668,7 +1668,38 @@ at +0xaf. The strings follow.
 length to match exactly**, so the message must be padded to a 4-byte boundary.
 Getting this wrong is silently reported as a generic error.
 
-`OPEN` — the meaning of the individual privilege bits inside the 0xb8 header.
-The captured client message had all-zero privileges, so a second capture with
-privileges set is needed to map them. The manual names the privileges (Can
-Delete Files/Folders, Can Move Files/Folders, Can View All Drop Boxes, …).
+**Privilege table.** `CONFIRMED` — each account class has a **`u32be` privilege
+mask**; the table sits at **+0x0c** in the 1100 record (class 0 = Administrator,
+4-byte stride, 32 slots), followed by the special **`[Owner]` entry at +0x8c**.
+Established by two controlled captures: setting one privilege for the
+Administrator row put the bit at +0x0c, and the same privilege for the `[Owner]`
+row put it at +0x8c. In the 1104 Folder Access Info reply the same masks appear
+from **+0x10** (with the item id at +0x04 and the linked folder id at +0x08).
+
+`CONFIRMED` — **bit 31 (`0x80000000`) is "Can See Folder"**, isolated by creating
+an item with exactly that one privilege set.
+
+`LIKELY` — the remaining bits follow the order of the client's privilege menu,
+descending from bit 31:
+
+| Bit | Privilege | | Bit | Privilege |
+|---|---|---|---|---|
+| 31 | Can See Folder | | 23 | Can See Folder Content |
+| 30 | Can Create/UL Files | | 22 | Can Read/DL Files |
+| 29 | Can Create/UL Folders | | 21 | Can Alias-Out Items |
+| 28 | Can Move-In Items | | 20 | Can Duplicate-Out Items |
+| 27 | Can Alias-In Items | | 19 | Can Rename Items |
+| 26 | Can Duplicate-In Items | | 18 | Can Set Item Attributes |
+| 25 | Can Delete Items | | 17 | Can Modify File Contents |
+| 24 | Can Move-Out Items | | | |
+
+Corroboration: decoding the built-in items with this order gives sensible
+semantics — `UL` (Uploads) grants create/upload and read but **not** delete, and
+`DB` (Dropbox) grants the move/alias/duplicate-**in** bits while **lacking
+"Can See Folder Content"**, which is precisely what makes a drop box a drop box.
+
+Verified end to end: a mask built with `folder_privilege_mask("see_folder",
+"see_folder_content", "read_files")` is stored and read back byte-identical via
+1103/1104. Implemented as `kdx.messages.folder_privilege_mask` /
+`decode_folder_privileges`, with `build_create_folder_access(...,
+class_privileges={class_id: mask}, owner_privileges=mask)`.
