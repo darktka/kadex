@@ -1769,7 +1769,13 @@ which the 1.520 manual confirms — the Trackers panel registers your server wit
 tracker at its own address, "like a directory or a phone book".
 
 So a KDX *client* implementation would need them to browse tracker listings, but
-a KDX *server* implementation does not. Recovering them would require a tracker
-server to talk to, which this project does not have. (One byte sequence in the
-server matches the 720 immediate; it is not at a dispatch site and is treated as
-coincidence.)
+a KDX *server* implementation does not. (One byte sequence in the server matches
+the 720 immediate; it is not at a dispatch site and is treated as coincidence.)
+
+`OPEN` — **the tracker peer is available**: the Mac suite bundles
+`KDXTracker.exe` (PE32, 496 KB) inside its Wine prefix, and it does reference the
+tracker opcodes (700/701/703/711/713/721 each appear as immediates). The tracker
+protocol is therefore recoverable in principle — we hold both ends, client and
+tracker. What it needs is new tooling: the binary is **Windows-only** (no ELF
+build ships in the suite; the `.app` is a Wineskin launcher), so it would have to
+run under Wine rather than the existing i386-Linux harness.
