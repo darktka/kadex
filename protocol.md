@@ -1290,3 +1290,42 @@ discarded** unless the account's class bit is set in the group's post bitmap
 authorisation outcome, not a format error: the stock `General News` group grants
 post rights to class 0 only. A client must therefore expect 613 without the
 message appearing.
+
+### 7.3 File subsystem
+
+`CONFIRMED` — **path encoding.** Recovered by capturing the real client
+navigating into a folder (`captures/fb2-cli.log`). A path is:
+
+```
+u16be  component_count
+u16    0            (pad)
+then per component:  u8 length, then the name bytes
+```
+
+Example, listing `Uploads [UL]`: `0001 0000 0c "Uploads [UL]"`. An empty payload
+means the server root. Implemented as `kdx.messages.build_path`.
+
+`CONFIRMED` — request/response pairs verified live:
+
+| Request | Payload | Response |
+|---|---|---|
+| 400 Get File List | path (empty = root) | 401 File List |
+| 409 Get File/Folder Info | path | 410 File/Folder Info |
+
+**401 File List** — `u32be` count then 72-byte records; per record an **item id**
+at +0x30 (observed `0x2b`, `0x2c` — increments per item), a `u8` name length at
++0x35, and the name at +0x38. A fresh server root holds `Uploads [UL]` and
+`Admin Dropbox [DB]`; the `[UL]`/`[DB]` suffixes are the upload/drop-box folder
+types named in the 1.520 manual.
+
+**410 File/Folder Info** — item record ending in the item name and a type string
+(`"folder"`). Confirmed for both the root (`"Default"`) and a named folder
+(`"Uploads [UL]"`).
+
+`GUESS` — **402 Create Folder** request format. The handler (`0x0804e0f8`)
+requires ≥0x17 bytes and reads length bytes at +0x13, +0x16, +0x17 plus a `u16`
+at +0x14, with string data from +0x18 — so it is a fixed header followed by the
+parent path and the new name, not a bare path. Combinations tried so far are
+rejected with the type-1 error. Needs a GUI capture of the real client creating a
+folder (its context menu did not open under Xvfb automation) or a closer read of
+the header fields.
