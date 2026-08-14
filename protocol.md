@@ -1779,3 +1779,48 @@ protocol is therefore recoverable in principle — we hold both ends, client and
 tracker. What it needs is new tooling: the binary is **Windows-only** (no ELF
 build ships in the suite; the `.app` is a Wineskin launcher), so it would have to
 run under Wine rather than the existing i386-Linux harness.
+
+### 7.10 Server administration and session extras
+
+`CONFIRMED` — verified live (`impl/adm_test.py` exercises all of these in one run):
+
+| Request | Payload | Response |
+|---|---|---|
+| 108 Ping | empty | 109 Pong |
+| 113 Get Extra Server Info | empty | 114 Extra Server Info |
+| 115 Get My Address | empty | 116 Your Address |
+| 152 Get User Info | `u32be` user id | 153 User Info |
+| 170 Get Server Settings | empty | 171 Server Settings Info |
+| 180 Server History Join | empty | 181 (R), then 183 pushes |
+| 182 Server History Leave | empty | — |
+| 154 Send Broadcast Message | 16-byte header, then the text | every user receives 155 |
+| 504 Set Account Class | the 503 record, echoed back | success |
+| 550 Change Own Password | the new **master key** (§4.4) | 551 Done |
+| 1103 Get Folder Access | raw item name | 1104 Folder Access Info |
+
+**116 Your Address** is a `u8`-length-prefixed string. **114 Extra Server Info**
+carries the server host's OS description — a `u8` length at +0x2c, three pad
+bytes, then the string (e.g. `Linux 6.8.0-117-generic …`). **171 Server Settings
+Info** returns the server's settings blob, which begins with the `%KDXSSTG`
+magic — the same format as the on-disk `KDXServer.stg`.
+
+**180 Server History Join** subscribes to a **live administrative audit log**:
+after joining, the server pushes a 183 *Server History Added* for each action
+(logins, folder-access reads, password changes …) naming the address, nickname
+and login responsible.
+
+**550 Change Own Password** never sends the plaintext — the request body is the
+new password's 32-byte master key, exactly as §4.4 derives it. Verified end to
+end: after the call the old password is rejected and the new one logs in.
+
+`CONFIRMED` — **504 Set Account Class** takes the class record exactly as 503
+returns it, so the edit pattern is fetch-modify-send.
+
+`OPEN` — **1105 Set Folder Access** does not accept either the 1104 record or a
+1100-shaped create record; it presumably wants the create record plus something
+that identifies the existing item (compare 511 Set Account, which appends an
+identifying login). Not yet resolved.
+
+`OPEN` — **150 Disconnect User** and **422 Volume Info** are dispatched by the
+server but stayed silent on every payload tried (a bare `u32be` user id / base
+id, and empty). Both likely need a structured request.
