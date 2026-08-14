@@ -400,6 +400,9 @@ with hashed/encrypted token material rather than a key on the wire.
 
 ### 4.1a Handshake message contents
 
+`CONFIRMED` — **the opener length and version track the login-name length.** The login name sits at offset 36 as `name + NUL`, padded to a 4-byte boundary; the message is `36 + field` bytes and the version's low nibble is `2·(field/4)+1`. A 1–4-char name → 4-byte field → **40-byte opener, version 0x01100003**; a 5–8-char name → 8-byte field → **44-byte opener, version 0x01100005**. The server derives the name length from the message length, so a short name padded to a fixed 8 bytes fails to match its account (it falls back to another account and rejects the token). Implemented in `kdx.handshake.build_opener`.
+
+
 `CONFIRMED` — the two server→client handshake messages were captured
 pre-encryption (`tools/frida/hs-plaintext.gdb`, `captures/hsplain-p*.log`):
 
@@ -1482,18 +1485,18 @@ offsets; validator `0x8053a88` requires ≥`0x80`+string-lengths bytes):
 Verified: admin's +0x20 is `master_key("adminpass")`, guest's is `master_key("")`
 (= SHA1("")+…). Needs create permission (bit `0x10` at `+0x45`).
 
-`CONFIRMED` — a wire Create Account with this body **creates the account**: it
-appears in the 513 list and persists to `Accounts.dat` across a restart.
+`CONFIRMED` — a wire Create Account with this body creates a **fully login-able
+account**: `impl/accounts_demo.py` creates an account clean-room and then logs in
+as it. The one non-obvious field is **byte 0x76 = 0x02** (an account-type flag);
+the permission bitmap may be all-zero (a Guest-class account still logs in). The
+request format was confirmed against a capture of the real client's account
+editor (reached via Commands → server submenu → Accounts → Create…, driven under
+a window manager — see below).
 
-`OPEN` — **wire-created accounts cannot yet log in.** Instrumenting the login
-(`tools/frida/keysetup.gdb`) shows the server never builds the key for a
-wire-created login — it is rejected at the account-name lookup, before key setup,
-so the account is in the main collection (513 lists it) but not in the login
-name-index that setup-created accounts populate. The real admin client's Create
-clearly produces login-able accounts, so our request is missing whatever triggers
-that indexing; pinning it down needs a capture of the real client's account
-editor (blocked here: the editor is behind a nested Commands submenu that needs a
-window manager, which conflicts with the headless login automation).
+The earlier belief that wire-created accounts could not log in was a **client
+bug, not a server one**: the clean-room login opener padded every name to a fixed
+8 bytes, which only matches 5–8-char account names (see §4.1a). Short names like
+`bob` were mismatched and fell back to another account. Fixed.
 
 `GUESS` — 509 Get / 511 Set / 508 Delete Account. Get Account (`0x8055e98`) parses
 a structured request via `0x8053a88` and needs a permission bit (`0x20` at
