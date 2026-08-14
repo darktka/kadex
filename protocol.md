@@ -1568,7 +1568,8 @@ a structured request via `0x8053a88` and needs a permission bit (`0x20` at
 
 | Request | Payload | Response |
 |---|---|---|
-| 600 Create Newsgroup | 0x40 header, name len at +0x3c, name at +0x40 | 606 refresh |
+| 600 Create Newsgroup | newsgroup record (below) with group id 0 | 606 refresh |
+| 604 Set Newsgroup | the same record with the group id filled in | 606 refresh |
 | 601 Delete Newsgroup | `u32be` group id | 606 refresh |
 | 602 Get Newsgroup | `u32be` group id | 603 Newsgroup Info |
 | 609 Get News Message | `u32be` group id, `u32be` message id (1-based) | 610 News Message |
@@ -1586,6 +1587,22 @@ Verified live: the new chat appears in the 215 Chat List.
 The chat reference for 211 is the `u32be` at +0x08 of the 216 Create-Private-Chat
 reply (the first word of the chat's 8-byte token); user ids come from the user
 list / 103 User Joined.
+
+**Newsgroup record** — shared by 600 Create and 604 Set (the client's *Edit
+Newsgroup*), captured from the real client:
+
+```
++0x00  u32be   group id (0 when creating)
++0x18  8 bytes read-access bitmap (per account class)
++0x20  8 bytes post-access bitmap
++0x30  u32be   archive size in KB (default 50)
++0x3c  u8      name length
++0x3d  u8      description length
++0x40  <name> <description>
+```
+
+Verified live: creating a group with a description and renaming an existing one
+both take effect in the 606 list.
 
 Newsgroup records (606) carry the group **id at record+0x08** and the name
 (u8 length at +0x16, name at +0x18), 4-byte-padded — the id is what 601/602/609
