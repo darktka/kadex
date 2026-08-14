@@ -1431,3 +1431,36 @@ download header.
 payloads (block-cipher ECB); a 417 of length 0 ends the file.
 
 **Completion — 418 Upload File (C).** Server sends a length-0 418 to confirm.
+
+### 7.5 Accounts
+
+`CONFIRMED` — read operations, verified live with the clean-room client
+(`impl/acct2.py`):
+
+| Request | Payload | Response |
+|---|---|---|
+| 512 Get Account List | empty | 513 Account List |
+| 505 Get Account Class List | empty | 506 Account Class List |
+| 502 Get Account Class | u8 class id | 503 Account Class Info |
+
+Routing note: the account opcodes split across the main router (§7) and a second
+dispatcher at `0x08050540` (Create Account 507 → `0x8055928`, Get Account 509 →
+`0x8055e98`), the same pattern as file transfers.
+
+**513 Account List** — `u32be` count, then per account a **0x28-byte fixed
+record** (two `u64be` timestamps, a flags dword at +0x18), a `u8` login length at
++0x24, a `u8` real-name length at +0x25, a `u16` pad, then the login and
+real-name strings; records are padded to a 4-byte boundary. Fresh server:
+`admin`/"Administrator" and `guest`/"Guest".
+
+**506 Account Class List** — `u32be` count, then per class a **0x30-byte fixed
+record** (a 16-byte permission bitmap at +0x00, a timestamp, flags) with a `u8`
+name length at +0x2c and the class name at +0x30, 4-byte padded. The class id is
+the record index. Fresh server has 12: Administrator (0), User (1), Guest (2),
+and Custom Class 1–9 (3–11).
+
+`GUESS` — administration (507 Create / 509 Get / 511 Set / 508 Delete Account).
+Create Account (`0x8055928`) requires ≥127 bytes with length fields at +0x76 and
++0x7a–0x7c; Get Account (`0x8055e98`) parses a structured request via a helper
+(`0x8053a88`) and needs a permission bit (`0x20` at `+0x4a`). Formats not yet
+recovered — best obtained from a capture of the client's account editor.
