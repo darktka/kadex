@@ -1398,3 +1398,36 @@ the 40-byte `hello.txt` decrypts to `HELLO KDX DOWNLOAD TEST 1234567890ABCDEF`.
 an empty login name, and byte 40 = `0x01`. The download request header (§ above)
 carries `0xFF*8` at bytes [8:16] to mean "whole file". The connection is matched
 to the login session by its key alone — no prior control-connection registration.
+
+#### Upload (415–418)
+
+`CONFIRMED` — the mirror of download, on the same kind of transfer connection,
+verified clean-room end to end (`impl/upload_test.py`: upload then download-back
+round-trips byte-for-byte, and the file lands on the server's disk).
+
+**Request — 415 Upload File.** A 0x4c-byte header, then four strings, then the
+destination folder path (§7.3):
+
+```
++0x04  u32be  file size
++0x18  u64be  created timestamp
++0x20  u64be  modified timestamp
++0x30  u32be  1
++0x46  u16be  byte length of the trailing path block
++0x48  u8     filename length
++0x49  u8     mime-type length
++0x4a  u8     type-string length      (Mac file type; may be 0)
++0x4b  u8     creator-string length   (Mac creator; may be 0)
++0x4c  filename, mime, type, creator, then the destination path
+```
+
+Needs upload permission (account flag `0x10` at `+0x45`; download uses `0x20`).
+
+**Reply — 416 Upload File (R).** 24 bytes; bytes [8:16] are the **resume point**
+(`0xFF..FF` = server has nothing, send from offset 0), same shape as the 412
+download header.
+
+**Data — 417 Upload File (D).** The client sends the file bytes as 417 frame
+payloads (block-cipher ECB); a 417 of length 0 ends the file.
+
+**Completion — 418 Upload File (C).** Server sends a length-0 418 to confirm.
