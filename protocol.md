@@ -1519,3 +1519,21 @@ bug, not a server one**: the clean-room login opener padded every name to a fixe
 Superseded note: 509 Get / 511 Set / 508 Delete Account. Get Account (`0x8055e98`) parses
 a structured request via `0x8053a88` and needs a permission bit (`0x20` at
 `+0x4a`).
+
+### 7.6 News & chat completions
+
+`CONFIRMED` — verified live (`impl/nc_*.py`):
+
+| Request | Payload | Response |
+|---|---|---|
+| 600 Create Newsgroup | 0x40 header, name len at +0x3c, name at +0x40 | 606 refresh |
+| 601 Delete Newsgroup | `u32be` group id | 606 refresh |
+| 602 Get Newsgroup | `u32be` group id | 603 Newsgroup Info |
+| 609 Get News Message | `u32be` group id, `u32be` message id (1-based) | 610 News Message |
+| 612 Delete News Message | `u32be` group id, `u32be` message id | 614 News Message Deleted |
+| 209 Set Chat Topic | `u32be` chat id, topic len at +0x0a, topic at +0x0c | 210 Chat Topic Changed |
+| 218 Get Chat | `u32be` chat id | 219 Chat Info |
+
+Newsgroup records (606) carry the group **id at record+0x08** and the name
+(u8 length at +0x16, name at +0x18), 4-byte-padded — the id is what 601/602/609
+take.
