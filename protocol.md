@@ -1308,8 +1308,13 @@ Examples: listing `Uploads [UL]` = `0001 0000 0c "Uploads [UL]"`; the two-part
 path `Uploads [UL]/hello.txt` = `0002 0000 0c "Uploads [UL]" 0000 09 "hello.txt"`.
 The `0000` prefixes **each** component (a single-component path makes the
 per-component and per-message readings look identical — only multi-part paths
-distinguish them). An empty payload means the server root. Implemented as
-`kdx.messages.build_path`.
+distinguish them). An empty payload means the server root. Implemented as `kdx.messages.build_path`.
+
+`CONFIRMED` — **402 Create Folder** (captured from the real client): a 0x18-byte
+header (`u16be` path-block length at +0x14, `u8` new-name length at +0x16, `u8`
+owner-login length at +0x17), then the new folder name, the parent folder path
+(the encoding above), and an optional owner login. Verified: the folder appears
+in the listing and on the server's disk.
 
 `CONFIRMED` — request/response pairs verified live:
 
@@ -1498,6 +1503,19 @@ bug, not a server one**: the clean-room login opener padded every name to a fixe
 8 bytes, which only matches 5–8-char account names (see §4.1a). Short names like
 `bob` were mismatched and fell back to another account. Fixed.
 
-`GUESS` — 509 Get / 511 Set / 508 Delete Account. Get Account (`0x8055e98`) parses
+`CONFIRMED` — the rest of account administration, verified live
+(`impl/acct_crud.py` round-trips create → get → rename → delete):
+
+- **509 Get Account** — request is the **raw login name** (no length prefix; the
+  message length delimits it) → **510 Account Info**, the account record with the
+  master key at +0x20 zeroed (never disclosed to the client).
+- **511 Set Account** — the same 0x80-byte record as Create Account, plus an
+  **identifying-login** string: a `u8` length at **+0x7d** and the current login
+  appended after name+real-name. The record's name (+0x7a) is the *new* login, so
+  this also renames. The master key is re-derived from the supplied password, so
+  a caller must pass the password (510 does not expose it).
+- **508 Delete Account** — request is the raw login name.
+
+Superseded note: 509 Get / 511 Set / 508 Delete Account. Get Account (`0x8055e98`) parses
 a structured request via `0x8053a88` and needs a permission bit (`0x20` at
 `+0x4a`).
