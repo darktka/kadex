@@ -1703,3 +1703,34 @@ Verified end to end: a mask built with `folder_privilege_mask("see_folder",
 1103/1104. Implemented as `kdx.messages.folder_privilege_mask` /
 `decode_folder_privileges`, with `build_create_folder_access(...,
 class_privileges={class_id: mask}, owner_privileges=mask)`.
+
+### 7.9 Search and monitoring
+
+`CONFIRMED` — verified live (`impl/opt_test.py`):
+
+| Request | Payload | Response |
+|---|---|---|
+| 450 Generate Catalog | empty | 451 Generate Catalog (S) progress |
+| 452 File Search | 0x58 header, term length at +0x54, term at +0x58 | 453 File Search (R) |
+| 802 Get Process List | empty | 803 Process List |
+| 142 Get Connection Monitor Info | empty (send 140 Open first) | 143 Connection Monitor Info |
+
+**File search** requires a catalog: the server refuses 452 unless a catalog has
+been generated (450), and the request needs the *file search* privilege
+(bit `0x04` at `conn+0x4b`) and a payload of at least 88 bytes.
+
+**453 File Search (R)** — `u32be` count, then per hit a 0x38-byte header (file
+size at +0x04, created/modified timestamps at +0x08/+0x10) followed by the file's
+**full path in the §7.3 path encoding**, 4-byte aligned. Verified: searching
+`txt` returned `Uploads [UL]/notes.txt` (5 bytes) and `Uploads [UL]/readme.txt`.
+
+**803 Process List** returns the processes running on the server host (command
+line and owner as length-prefixed strings) — the manual's Process Monitor, which
+can also terminate processes (804). **143 Connection Monitor Info** lists the
+server's connections (nickname, login, account class and peer address). Both
+responses are confirmed working and their strings are readable; the full binary
+record layouts are **not yet mapped**.
+
+`OPEN` — the **tracker** opcodes (700/702/710/720) return nothing on a stock
+server; they most likely require tracker registration to be configured (or belong
+to the separate TrackerServ product). Not pursued.
