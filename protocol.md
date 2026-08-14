@@ -1324,6 +1324,19 @@ encoding above, so several items can be deleted at once:
 Verified live: the file disappears from the listing and from the server's disk.
 Implemented as `kdx.messages.build_fs_items` / `Client.move_to_trash`.
 
+`CONFIRMED` — **407 Move File/Folder** and **403 Create Alias** share a body that
+puts the **destination folder path first**, then the same parent-path + name-list
+pair:
+
+```
+<dest folder path>  <source parent path>  <item names>
+```
+
+Argument order matters: destination-last is rejected. Verified live — a moved file
+disappears from the source listing and appears in the destination on disk, and an
+alias appears in the destination. Implemented as `kdx.messages.build_fs_move` /
+`Client.move_item` / `Client.create_alias`.
+
 `CONFIRMED` — **402 Create Folder** (captured from the real client): a 0x18-byte
 header (`u16be` path-block length at +0x14, `u8` new-name length at +0x16, `u8`
 owner-login length at +0x17), then the new folder name, the parent folder path
