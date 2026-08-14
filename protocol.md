@@ -1310,6 +1310,20 @@ The `0000` prefixes **each** component (a single-component path makes the
 per-component and per-message readings look identical — only multi-part paths
 distinguish them). An empty payload means the server root. Implemented as `kdx.messages.build_path`.
 
+`CONFIRMED` — **405 Move To Trash** is what the client's **Delete** command
+sends (opcodes 404/406/408 are defined in the catalog but are **not dispatched**
+by the 1.620 server — they fall through to the unknown-opcode path). Its body is
+the **parent folder path followed by an item-name list**, both using the path
+encoding above, so several items can be deleted at once:
+
+```
+0001 0000 0c "Uploads [UL]"      <- parent folder path
+0001 0000 09 "alpha.txt"         <- item names
+```
+
+Verified live: the file disappears from the listing and from the server's disk.
+Implemented as `kdx.messages.build_fs_items` / `Client.move_to_trash`.
+
 `CONFIRMED` — **402 Create Folder** (captured from the real client): a 0x18-byte
 header (`u16be` path-block length at +0x14, `u8` new-name length at +0x16, `u8`
 owner-login length at +0x17), then the new folder name, the parent folder path
