@@ -1575,7 +1575,13 @@ a structured request via `0x8053a88` and needs a permission bit (`0x20` at
 | 612 Delete News Message | `u32be` group id, `u32be` message id | 614 News Message Deleted |
 | 209 Set Chat Topic | `u32be` chat id, topic len at +0x0a, topic at +0x0c | 210 Chat Topic Changed |
 | 218 Get Chat | `u32be` chat id | 219 Chat Info |
+| 217 Create Chat | 0x30 header (access masks at +0x14/+0x18/+0x1c, name len at +0x2a, desc len at +0x2b), then name + description | 215 refresh |
 | 211 Chat Invite | chat ref (u32be) at +0x00, user count (u16be) at +0x08, u32be user ids from +0x10 | invitees get 212 Chat Invitation |
+
+**217 Create Chat** is the client's *Create Permanent Chat* (Chat window → right-click
+the server → Create Permanent Chat…). The three `u32be` masks are per-account-class
+access bitmaps — read, send, and set-topic — with bit 31 = class 0 (Administrator).
+Verified live: the new chat appears in the 215 Chat List.
 
 The chat reference for 211 is the `u32be` at +0x08 of the 216 Create-Private-Chat
 reply (the first word of the chat's 8-byte token); user ids come from the user
