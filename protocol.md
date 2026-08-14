@@ -1724,12 +1724,20 @@ size at +0x04, created/modified timestamps at +0x08/+0x10) followed by the file'
 **full path in the §7.3 path encoding**, 4-byte aligned. Verified: searching
 `txt` returned `Uploads [UL]/notes.txt` (5 bytes) and `Uploads [UL]/readme.txt`.
 
-**803 Process List** returns the processes running on the server host (command
-line and owner as length-prefixed strings) — the manual's Process Monitor, which
-can also terminate processes (804). **143 Connection Monitor Info** lists the
-server's connections (nickname, login, account class and peer address). Both
-responses are confirmed working and their strings are readable; the full binary
-record layouts are **not yet mapped**.
+**143 Connection Monitor Info** — `CONFIRMED`: a 4-byte preamble, then per
+connection a **0x64-byte header** whose last fields are four `u8` string lengths
+at **+0x5c** (nickname, login, account class, peer address) and a 4-byte pad,
+with the strings from +0x64; records are padded to an **8-byte** boundary. The
+leading dword is not a usable count, so parse until the buffer ends. Verified
+with two simultaneous logins:
+`AlphaOne / admin / Administrator / 127.0.0.1:40496` and
+`BetaTwo / guest / Guest / 127.0.0.1:40508`.
+
+**803 Process List** — `CONFIRMED`: a **0x20-byte preamble**, then per process a
+**0x3c-byte header** with the owner length at **+0x39** and the command-line
+length at **+0x3a**; the command line and then the owner follow at +0x3c, each
+record padded to a **4-byte** boundary. Verified against the container's real
+process table. The manual's Process Monitor can also terminate processes (804).
 
 `OPEN` — the **tracker** opcodes (700/702/710/720) return nothing on a stock
 server; they most likely require tracker registration to be configured (or belong
