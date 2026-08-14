@@ -1860,8 +1860,19 @@ tracker opcodes) and is silent on the wire. 800 Open and 804 Terminate are real;
 
 `OPEN` — still unresolved, all dispatched but refusing the payloads tried:
 
-- **420 Launch File** — rejected a §7.3 parent+names body.
+- ~~420 Launch File~~ — `CONFIRMED`: an 8-byte zero header then the **full item
+  path** (§7.3); my earlier probe wrongly used the parent+names shape. This is
+  **remote execution on the server host** — the client shows an explicit warning
+  before sending, greys the command out for non-executables, and it needs the
+  launch privilege. The server accepts the request (kind-0 reply); whether the
+  process actually spawns was not verified in the headless container.
 - **422 Volume Info** — silent on empty, a path, and a base id.
-- **222 Get Chat DCC Addresses** — returns error `0x14`, which looks like a
-  privilege or a disabled feature (DCC is the direct client-to-client path).
-- **1105 Set Folder Access**, **150 Disconnect User** — see §7.10.
+- **222 Get Chat DCC Addresses** — returns error `0x14` against a server, and
+  that is expected: **DCC (Direct Client Connection) is a peer-to-peer feature**.
+  Per Haxial's own description, KDX clients "can connect to each other directly
+  to communicate without requiring the use of a server". So 222/223 exchange
+  addresses for a client↔client session and are not really server protocol;
+  exercising them needs two clients connecting directly, not this harness.
+- **422 Volume Info** — dispatched but silent on empty, a path and a base id.
+  Note its catalog name lacks a `Get` prefix, so it may be a *response* the
+  server pushes (perhaps after 423 Set Volume Info) rather than a request.
