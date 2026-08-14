@@ -1816,10 +1816,17 @@ end: after the call the old password is rejected and the new one logs in.
 `CONFIRMED` — **504 Set Account Class** takes the class record exactly as 503
 returns it, so the edit pattern is fetch-modify-send.
 
-`OPEN` — **1105 Set Folder Access** does not accept either the 1104 record or a
-1100-shaped create record; it presumably wants the create record plus something
-that identifies the existing item (compare 511 Set Account, which appends an
-identifying login). Not yet resolved.
+`CONFIRMED` — **1105 Set Folder Access** is the 0xb8 record plus **three**
+strings: the name, the description, and an **identifying name** naming the item
+to modify, whose length sits at **+0xb1** (the name length is at +0xad and the
+description length at +0xaf, as in 1100). Padded to a 4-byte boundary. This is
+the same shape as 511 Set Account, which appends an identifying login. Verified:
+editing `UL`'s description takes effect and the privilege masks are preserved.
+
+**1104 Folder Access Info** uses that same 0xb8 record — linked folder id at
++0x08, privilege masks from +0x0c, name/description lengths at +0xad/+0xaf and
+the strings from +0xb8. (The 1107 *List* is the more compact per-item format
+described above.)
 
 `OPEN` — **150 Disconnect User** and **422 Volume Info** are dispatched by the
 server but stayed silent on every payload tried (a bare `u32be` user id / base
