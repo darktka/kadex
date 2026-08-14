@@ -1337,6 +1337,21 @@ disappears from the source listing and appears in the destination on disk, and a
 alias appears in the destination. Implemented as `kdx.messages.build_fs_move` /
 `Client.move_item` / `Client.create_alias`.
 
+`CONFIRMED` — **411 Set File/Folder Info** is how the client **renames** (there is
+no Rename command; you edit the name in the item's Get-Info window). Captured
+from the real client:
+
+```
+0x34-byte header
+  +0x28  u32be  1        (fields-present flag)
+  +0x2e  u16be  length of the path block
+  +0x31  u8     length of the new name
+  +0x34  <full item path (§7.3)> <new name>
+```
+
+Verified live for both a file and a folder. Implemented as
+`kdx.messages.build_set_file_info` / `Client.rename_item`.
+
 `CONFIRMED` — **402 Create Folder** (captured from the real client): a 0x18-byte
 header (`u16be` path-block length at +0x14, `u8` new-name length at +0x16, `u8`
 owner-login length at +0x17), then the new folder name, the parent folder path
