@@ -1760,6 +1760,16 @@ length at **+0x3a**; the command line and then the owner follow at +0x3c, each
 record padded to a **4-byte** boundary. Verified against the container's real
 process table. The manual's Process Monitor can also terminate processes (804).
 
-`OPEN` — the **tracker** opcodes (700/702/710/720) return nothing on a stock
-server; they most likely require tracker registration to be configured (or belong
-to the separate TrackerServ product). Not pursued.
+`CONFIRMED` (negative) — the **tracker opcodes (700–721) are not part of the
+KDX Server protocol at all.** They are silent on a stock server because the
+server never dispatches them: scanning both binaries for each opcode as an
+immediate finds **zero references in `KDXServer.lexe`** and **3–7 references each
+in `KDXClient.lexe`**. The client speaks them to a **separate KDX Tracker host**,
+which the 1.520 manual confirms — the Trackers panel registers your server with a
+tracker at its own address, "like a directory or a phone book".
+
+So a KDX *client* implementation would need them to browse tracker listings, but
+a KDX *server* implementation does not. Recovering them would require a tracker
+server to talk to, which this project does not have. (One byte sequence in the
+server matches the 720 immediate; it is not at a dispatch site and is treated as
+coincidence.)
