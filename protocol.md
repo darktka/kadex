@@ -1533,6 +1533,11 @@ a structured request via `0x8053a88` and needs a permission bit (`0x20` at
 | 612 Delete News Message | `u32be` group id, `u32be` message id | 614 News Message Deleted |
 | 209 Set Chat Topic | `u32be` chat id, topic len at +0x0a, topic at +0x0c | 210 Chat Topic Changed |
 | 218 Get Chat | `u32be` chat id | 219 Chat Info |
+| 211 Chat Invite | chat ref (u32be) at +0x00, user count (u16be) at +0x08, u32be user ids from +0x10 | invitees get 212 Chat Invitation |
+
+The chat reference for 211 is the `u32be` at +0x08 of the 216 Create-Private-Chat
+reply (the first word of the chat's 8-byte token); user ids come from the user
+list / 103 User Joined.
 
 Newsgroup records (606) carry the group **id at record+0x08** and the name
 (u8 length at +0x16, name at +0x18), 4-byte-padded — the id is what 601/602/609
