@@ -1824,3 +1824,31 @@ identifying login). Not yet resolved.
 `OPEN` — **150 Disconnect User** and **422 Volume Info** are dispatched by the
 server but stayed silent on every payload tried (a bare `u32be` user id / base
 id, and empty). Both likely need a structured request.
+
+### 7.11 Remaining chat and file operations
+
+`CONFIRMED` — verified live:
+
+| Request | Payload | Notes |
+|---|---|---|
+| 201 Delete Chat | `u32be` chat id | permanent chats only; deleting the stock Public Chat is refused |
+| 220 Set Chat | the 219 Chat Info record, echoed back | fetch-modify-send, like 504 |
+| 421 Empty Trash | empty | |
+
+The **fetch-modify-send** idiom recurs across the admin surface: 504 Set Account
+Class, 220 Set Chat and (per §7.5) 511 Set Account all take the record their
+corresponding *Get* returns. Where a `Set` refuses a hand-built record, echoing
+the `Get` reply is the reliable route.
+
+`CONFIRMED` (negative) — **801 Close Process Monitor is not implemented**: it has
+no dispatch reference in the server (the same test that cleared 404/406 and the
+tracker opcodes) and is silent on the wire. 800 Open and 804 Terminate are real;
+801 is a catalog name only.
+
+`OPEN` — still unresolved, all dispatched but refusing the payloads tried:
+
+- **420 Launch File** — rejected a §7.3 parent+names body.
+- **422 Volume Info** — silent on empty, a path, and a base id.
+- **222 Get Chat DCC Addresses** — returns error `0x14`, which looks like a
+  privilege or a disabled feature (DCC is the direct client-to-client path).
+- **1105 Set Folder Access**, **150 Disconnect User** — see §7.10.
