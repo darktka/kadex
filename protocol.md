@@ -1633,3 +1633,42 @@ So 301 has the same layout, read as `{from, text}`.
 User ids come from the user list / 103 User Joined. Implemented as
 `kdx.messages.build_private_message` / `parse_private_message` and
 `Client.send_private_message`.
+
+### 7.8 Folder Access (per-folder ACLs)
+
+Folder Access items hold a set of access privileges (per account class). A folder
+is **linked to an item by putting the item name in square brackets at the end of
+the folder name** — which is what the stock `Uploads [UL]` and
+`Admin Dropbox [DB]` folders do (§7.3). Source: the 1.520 manual, confirmed by
+the built-in items below.
+
+`CONFIRMED` — verified live (`impl/fa_test2.py` round-trips create → list →
+delete):
+
+| Request | Payload | Response |
+|---|---|---|
+| 1106 Get Folder Access List | empty | 1107 Folder Access List |
+| 1100 Create Folder Access | item record (below) | success, list refresh |
+| 1101 Delete Folder Access | raw item name | 1102 Folder Access Deleted |
+
+**1107 Folder Access List** — `u32be` count, then per item a 0x14-byte header
+(item id at +0x00, the **linked folder id** at +0x04, name length `u16be` at
++0x10, description length `u16be` at +0x12) followed by the name and
+description, each record padded to a 4-byte boundary. A fresh server has three
+items: `[Default]`, `DB` (Dropbox) and `UL` (Uploads folder) — and their folder
+ids match the base ids in the 401 File List.
+
+**1100 Create Folder Access** — a 0xb8-byte header, the bulk of which is the
+per-account-class privilege table (all zero = no access), with **eleven length
+bytes at +0xad..+0xb7**; the name length is at +0xad and the description length
+at +0xaf. The strings follow.
+
+`CONFIRMED` — the server recomputes the expected size as
+`round_up_4(0xb8 + sum of those eleven length bytes)` and **requires the payload
+length to match exactly**, so the message must be padded to a 4-byte boundary.
+Getting this wrong is silently reported as a generic error.
+
+`OPEN` — the meaning of the individual privilege bits inside the 0xb8 header.
+The captured client message had all-zero privileges, so a second capture with
+privileges set is needed to map them. The manual names the privileges (Can
+Delete Files/Folders, Can Move Files/Folders, Can View All Drop Boxes, …).
