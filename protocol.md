@@ -1329,3 +1329,55 @@ parent path and the new name, not a bare path. Combinations tried so far are
 rejected with the type-1 error. Needs a GUI capture of the real client creating a
 folder (its context menu did not open under Xvfb automation) or a closer read of
 the header fields.
+
+### 7.4 File transfers (download) — architecture
+
+`CONFIRMED` — **transfers run on a separate TCP connection.** A download does
+not use the logged-in control connection. The client opens a *new* connection to
+the same host/port and performs the full standard handshake (opener / challenge /
+token / token, §4.1a), then issues the download request and receives the file on
+that connection. Confirmed by capture: during a download the client's socket
+table shows a second fd whose first four records are 44 / 36 / 44 / 44 bytes —
+the handshake shape — and whose token even carries a valid story slice.
+
+Two details distinguish the transfer connection's opener from a login opener:
+
+- the **login-name field (offset 36) is empty** — the server matches the
+  connection to the pending transfer by other means, not the username;
+- everything else (magics `%TXP`/`%KDX`, version, session words, token) is
+  identical to a normal login.
+
+**Request — 412 Download File.** Read from handler `0x8050984`. Requires download
+permission (account flag `0x20` at `+0x45`) and a payload of **≥25 bytes**: a
+**24-byte fixed header** followed by the standard path encoding (§7.3) of the
+file to fetch. Byte `+0x17` of the header is a resume/options flag. Without the
+24-byte header the request is silently dropped.
+
+**Reply — 413 Download File (R).** Captured in cleartext at the server frame
+builder. The frame's **field0 carries the transfer reference** (e.g.
+`0xf1435282`). Payload layout (verified against a 40-byte file `hello.txt`):
+
+```
++0x04  u32be  file size in bytes           (0x28 = 40)
++0x18  u64be  created timestamp
++0x20  u64be  modified timestamp
+ ...          (mostly zero metadata)
+ near end: u8 name_len, u8 mime_len, u16 pad,
+           <name>, <mime>                   ("hello.txt", "text/plain")
+```
+
+**Data — 414 Download File (D).** The file bytes are sent by a **separate bulk
+sender** (`0x80868b4`, distinct from the normal frame builder `0x80863b4`), which
+encrypts through the block cipher (`0x806565c`). The transfer state stored on the
+connection sets a **64 KiB block size** (`[conn+0x1a0] = 0x10000`).
+
+`OPEN` — **the transfer connection's data key is not the login password key.**
+Proven with a known-plaintext oracle: the 413 reply is available in cleartext
+(server-side capture) and in ciphertext (client socket capture, same session),
+and no password-, guest-, or account-derived key ECB-encrypts the one to the
+other, while the *control* connection in the same run decodes normally with the
+password key. So the transfer connection establishes its own key during its
+handshake — most likely a session key bound to the transfer reference or the
+per-connection nonces. Deriving it is the one remaining piece for a clean-room
+client to read file bytes; the oracle pair needed to solve it is recorded in
+`analysis/open-questions.md`.
