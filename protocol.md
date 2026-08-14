@@ -1459,8 +1459,42 @@ name length at +0x2c and the class name at +0x30, 4-byte padded. The class id is
 the record index. Fresh server has 12: Administrator (0), User (1), Guest (2),
 and Custom Class 1–9 (3–11).
 
-`GUESS` — administration (507 Create / 509 Get / 511 Set / 508 Delete Account).
-Create Account (`0x8055928`) requires ≥127 bytes with length fields at +0x76 and
-+0x7a–0x7c; Get Account (`0x8055e98`) parses a structured request via a helper
-(`0x8053a88`) and needs a permission bit (`0x20` at `+0x4a`). Formats not yet
-recovered — best obtained from a capture of the client's account editor.
+#### Account record / Create Account (507)
+
+`LIKELY` — the account object layout, dumped live from the server as Get Account
+List iterates accounts (`tools/frida/acctdump.gdb`). It is also the Create Account
+(507) request body (the handler `0x8055928` copies request→struct at matching
+offsets; validator `0x8053a88` requires ≥`0x80`+string-lengths bytes):
+
+```
++0x00  16 bytes  permission bitmap
++0x10  16 bytes  permission bitmap (second copy)
++0x20  32 bytes  master key = master_key(password)  (§4.4)
++0x40  u64be     created timestamp   (server sets)
++0x48  u64be     modified timestamp  (server sets)
++0x50  u64be     last-login timestamp
++0x7a  u8        login length
++0x7b  u8        real-name length
++0x7c  u8        type-string length (0)
++0x80  login, real-name, type strings
+```
+
+Verified: admin's +0x20 is `master_key("adminpass")`, guest's is `master_key("")`
+(= SHA1("")+…). Needs create permission (bit `0x10` at `+0x45`).
+
+`CONFIRMED` — a wire Create Account with this body **creates the account**: it
+appears in the 513 list and persists to `Accounts.dat` across a restart.
+
+`OPEN` — **wire-created accounts cannot yet log in.** Instrumenting the login
+(`tools/frida/keysetup.gdb`) shows the server never builds the key for a
+wire-created login — it is rejected at the account-name lookup, before key setup,
+so the account is in the main collection (513 lists it) but not in the login
+name-index that setup-created accounts populate. The real admin client's Create
+clearly produces login-able accounts, so our request is missing whatever triggers
+that indexing; pinning it down needs a capture of the real client's account
+editor (blocked here: the editor is behind a nested Commands submenu that needs a
+window manager, which conflicts with the headless login automation).
+
+`GUESS` — 509 Get / 511 Set / 508 Delete Account. Get Account (`0x8055e98`) parses
+a structured request via `0x8053a88` and needs a permission bit (`0x20` at
+`+0x4a`).
