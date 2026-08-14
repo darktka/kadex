@@ -1679,24 +1679,45 @@ from **+0x10** (with the item id at +0x04 and the linked folder id at +0x08).
 `CONFIRMED` — **bit 31 (`0x80000000`) is "Can See Folder"**, isolated by creating
 an item with exactly that one privilege set.
 
-`LIKELY` — the remaining bits follow the order of the client's privilege menu,
-descending from bit 31:
+`CONFIRMED` — the fifteen privileges occupy **bits 31..17** of each mask (an
+account class with every privilege has mask `0xfffe0000`, which is exactly what
+the Administrator row holds on the built-in items, and the client's menu lists
+exactly fifteen items).
+
+**The bit order is not the menu order** — the in/out operations are paired:
 
 | Bit | Privilege | | Bit | Privilege |
 |---|---|---|---|---|
-| 31 | Can See Folder | | 23 | Can See Folder Content |
-| 30 | Can Create/UL Files | | 22 | Can Read/DL Files |
-| 29 | Can Create/UL Folders | | 21 | Can Alias-Out Items |
-| 28 | Can Move-In Items | | 20 | Can Duplicate-Out Items |
-| 27 | Can Alias-In Items | | 19 | Can Rename Items |
-| 26 | Can Duplicate-In Items | | 18 | Can Set Item Attributes |
-| 25 | Can Delete Items | | 17 | Can Modify File Contents |
-| 24 | Can Move-Out Items | | | |
+| 31 | Can See Folder | | 23 | Can Alias-Out Items |
+| 30 | Can See Folder Content | | 22 | Can Duplicate-In Items |
+| 29 | Can Read/DL Files | | 21 | Can Duplicate-Out Items |
+| 28 | Can Create/UL Files | | 20 | Can Delete Items |
+| 27 | Can Create/UL Folders | | 19 | Can Rename Items `LIKELY` |
+| 26 | Can Move-In Items | | 18 | Can Set Item Attributes `LIKELY` |
+| 25 | Can Move-Out Items `LIKELY` | | 17 | Can Modify File Contents `LIKELY` |
+| 24 | Can Alias-In Items | | | |
 
-Corroboration: decoding the built-in items with this order gives sensible
-semantics — `UL` (Uploads) grants create/upload and read but **not** delete, and
-`DB` (Dropbox) grants the move/alias/duplicate-**in** bits while **lacking
-"Can See Folder Content"**, which is precisely what makes a drop box a drop box.
+Derived from four independent observations that all agree:
+
+1. An item created with **only** "Can See Folder" set produced bit 31.
+2. `UL`'s stored User-class mask `0xfde00000` decodes to exactly the ten
+   privileges the client shows ticked for that item (and the five it shows
+   unticked).
+3. `DB`'s stored User-class mask `0x9d400000` decodes to exactly the six ticked
+   privileges the client shows — see-folder plus the three *-in operations and
+   the two create operations, **without** "Can See Folder Content", which is what
+   makes a drop box a drop box.
+4. An item created with three privileges ticked (Create/UL Files, Delete Items,
+   Read/DL Files) produced `0x30100000`, matching this table exactly.
+
+The four marked `LIKELY` are never set in any observed item and were not tested
+individually; they are placed by elimination and menu order. Everything else is
+pinned by at least one observation where the bit is set.
+
+**Class indexing.** In the 1104 Folder Access Info reply the per-class masks start
+at **+0x0c** (class 0 = Administrator, then User, Guest, Custom Class 1…), which
+is why the built-in items show `0xfffe0000` there — administrators hold every
+privilege.
 
 Verified end to end: a mask built with `folder_privilege_mask("see_folder",
 "see_folder_content", "read_files")` is stored and read back byte-identical via
