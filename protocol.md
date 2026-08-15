@@ -2055,3 +2055,48 @@ The 4-byte reply reads as two `u16be` fields, `0x0064` (100) and `0x0007` (7) �
 followed, because neither client had a real microphone: PulseAudio's virtual
 source produces silence, and the clients transmit only when there is input (the
 *Transmit Only When Key Is Down* option implies a gate).
+
+### 9.3 Voice format and data — recovered
+
+Captured with a 440 Hz tone fed into the virtual microphone (PulseAudio
+`module-null-sink` + `module-virtual-source`, so the clients see a mic that is
+actually producing signal), both Voice Controls windows open, and *Start
+Microphone* pressed on the initiator.
+
+`CONFIRMED` — **the remote peer must have its Voice Controls window open**, or the
+initiator refuses with *"The remote user does not have his/her Voice Controls
+window open."* This is the precondition that made every earlier attempt fail: our
+clean-room peer had no such window, so the client aborted with a protocol breach
+before sending anything.
+
+**1002 Set Voice Format** — 24 bytes, sent by the initiator right after 1000:
+
+```
++0x0e  u16be   sample rate in Hz      (0x2b11 = 11025)
++0x10  4 bytes codec FourCC           ("ADPC" — ADPCM)
++0x14  u16be   latency in ms          (0x01f4 = 500)
++0x16  2 bytes 01 10
+```
+
+Every field matches what the client's Voice Controls window displays
+(*Rate: 11025 Hz (5.3KB/sec)*, *Latency: 500 ms*), which is a good independent
+check on the decode.
+
+**1003 Voice Data** — a steady stream of frames with a **2760-byte payload**, one
+per latency period. The arithmetic confirms the codec: 500 ms at 11025 Hz is 5512
+samples, and 2760 bytes over 5512 samples is **exactly 4 bits per sample** — 2756
+bytes of 4-bit ADPCM plus a 4-byte per-frame header (the leading bytes vary
+per frame, consistent with an ADPCM predictor/step-index state).
+
+`LIKELY` — the 1001 Start Voice (R) payload `00 64 00 07` reads as `100` and `7`:
+100 is the *Sensitivity* shown in Voice Controls, and 7 is plausibly the rate
+selector, since the rate menu offers a small set of values.
+
+**The complete voice sequence**, all over the dedicated voice connection (§9.2):
+
+```
+initiator -> peer :  1000 Start Voice        (empty)
+peer -> initiator :  1001 Start Voice (R)    00 64 00 07
+initiator -> peer :  1002 Set Voice Format   rate / "ADPC" / latency
+initiator -> peer :  1003 Voice Data         2760-byte ADPCM frames, repeating
+```
