@@ -907,12 +907,33 @@ directly from master-key bytes: per subkey, two 4-stage chains over key bytes
 per-subkey XOR constant) produce two indices, and the subkey is
 `source[i1] ^ source[i2 + 256]`.
 
-`GUESS` — the exact per-position parameter tables of phases 1 and 3 (which state
-bytes, which columns, which constants, per index). These are fully determined by
-the binary and mechanically extractable, but are not yet transcribed into a
-compact table here. Consequence: the executable model in `analysis/` is
-byte-exact and can key any session, while the clean-room `impl/` still needs
-these tables to derive keys from a password on its own.
+`CONFIRMED` — **phases 1 and 2 are now implemented natively and validated
+byte-exact**: `impl/kdx/keysched.py` reproduces the whole 4096-byte S-box region
+of the context for five different master keys, with no vendor binary involved.
+The per-key-byte mixing table is `impl/kdx/tables/phase1.json`, and the state's
+stack layout is the one quirk worth recording: **the 16 state bytes live at raw
+frame offsets 17–31 and 33 — offset 32 is skipped.**
+
+**Table extraction gotcha.** The `data` seed table is in `.data`, whose
+vaddr→file mapping differs from `.rodata` by 0x1000 in this binary
+(`.rodata` 0x080ab580→0x63580, `.data` 0x080db380→0x92380). Extracting it with
+the `.rodata` offset silently yields 512 zero bytes, which makes the phase-2
+chain look wrong when it is in fact exactly as documented above. The correct file
+offset for `0x080db3c0` is `0x923c0`.
+
+`OPEN` — **phase 3 (the 40 round keys at ctx+0x1000) is not yet reconstructed.**
+Its shape is as described above, and the chain shapes are clearly regular: eight
+key-index tuples `(24+j, 16+j, 8+j, j)` for `j = 0..7`, with the three byte-S-box
+choices cycling on `j mod 4`. What does not yet fit is the mapping from subkey to
+chains and constants: fitting the per-subkey constant pair against three known
+keys simultaneously finds **no solution** for any source-quarter pairing, so at
+least one of the assumed chain shape, the two-chains-per-subkey structure, or the
+constant indexing is wrong. The extracted tables are also visibly over-parsed
+(153 chains and 157 constants against an expected 80). Settling it means
+re-deriving the round-key section from the disassembly rather than fitting.
+
+Consequence: `impl/` still calls the executable model for key expansion, so it is
+**not yet standalone** — the last gate on shipping a self-contained client.
 
 ### 5.2 Standard primitives
 
