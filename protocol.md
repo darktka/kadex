@@ -1884,9 +1884,16 @@ tracker opcodes) and is silent on the wire. 800 Open and 804 Terminate are real;
   to communicate without requiring the use of a server". So 222/223 exchange
   addresses for a client↔client session and are not really server protocol;
   exercising them needs two clients connecting directly, not this harness.
-- **422 Volume Info** — dispatched but silent on empty, a path and a base id.
-  Note its catalog name lacks a `Get` prefix, so it may be a *response* the
-  server pushes (perhaps after 423 Set Volume Info) rather than a request.
+- ~~422 Volume Info~~ — `CONFIRMED` (negative): **it is not a request at all.**
+  Scanning the server binary, 422 appears only as a *pushed argument* (at
+  `0x0804f60a`, inside the Get File/Folder Info code path, and again at
+  `0x0809c607`) and **never in a `cmp`**, i.e. the server only ever *sends* it and
+  never dispatches it as an incoming message. That is why every probe was silent,
+  and it matches the catalog name lacking a `Get` prefix. A client implementation
+  needs only to **parse** 422 if it arrives — the server substitutes it for a 410
+  File/Folder Info reply when the target is a volume rather than a file or folder.
+  The stock single-base test server never takes that branch, so the exact trigger
+  is unexercised here.
 
 ## 8. Direct Client Connection (DCC)
 
