@@ -1692,9 +1692,9 @@ exactly fifteen items).
 | 30 | Can See Folder Content | | 22 | Can Duplicate-In Items |
 | 29 | Can Read/DL Files | | 21 | Can Duplicate-Out Items |
 | 28 | Can Create/UL Files | | 20 | Can Delete Items |
-| 27 | Can Create/UL Folders | | 19 | Can Rename Items `LIKELY` |
-| 26 | Can Move-In Items | | 18 | Can Set Item Attributes `LIKELY` |
-| 25 | Can Move-Out Items `LIKELY` | | 17 | Can Modify File Contents `LIKELY` |
+| 27 | Can Create/UL Folders | | 19 | Can Rename Items |
+| 26 | Can Move-In Items | | 18 | Can Set Item Attributes |
+| 25 | Can Move-Out Items | | 17 | Can Modify File Contents |
 | 24 | Can Alias-In Items | | | |
 
 Derived from four independent observations that all agree:
@@ -1710,9 +1710,20 @@ Derived from four independent observations that all agree:
 4. An item created with three privileges ticked (Create/UL Files, Delete Items,
    Read/DL Files) produced `0x30100000`, matching this table exactly.
 
-The four marked `LIKELY` are never set in any observed item and were not tested
-individually; they are placed by elimination and menu order. Everything else is
-pinned by at least one observation where the bit is set.
+5. An item created with **only "Can Move-Out Items"** ticked produced exactly
+   `0x02000000` — bit 25 alone.
+6. An item created with **Move-Out + Rename + Set Item Attributes** produced
+   `0x020c0000` — bits 25, 19 and 18, and no others.
+
+Those last two observations close the table. Bit 25 is pinned outright by (5);
+(6) then constrains *Rename* and *Set Item Attributes* to bits 19 and 18, and the
+individual assignment follows the same descending menu order every other group
+obeys. **Can Modify File Contents = bit 17** is then airtight by elimination — it
+is the only name left and the only bit left.
+
+The one residual assumption is the ordering *within* the pair {19, 18}; a single
+capture ticking only "Can Rename Items" would settle it, though it would have to
+contradict the ordering rule the other thirteen bits follow.
 
 **Class indexing.** In the 1104 Folder Access Info reply the per-class masks start
 at **+0x0c** (class 0 = Administrator, then User, Guest, Custom Class 1…), which
