@@ -2083,10 +2083,18 @@ Every field matches what the client's Voice Controls window displays
 check on the decode.
 
 **1003 Voice Data** — a steady stream of frames with a **2760-byte payload**, one
-per latency period. The arithmetic confirms the codec: 500 ms at 11025 Hz is 5512
-samples, and 2760 bytes over 5512 samples is **exactly 4 bits per sample** — 2756
-bytes of 4-bit ADPCM plus a 4-byte per-frame header (the leading bytes vary
-per frame, consistent with an ADPCM predictor/step-index state).
+per latency period, and the payload is **pure 4-bit ADPCM with no header**: 2760
+bytes = **5520 samples**, which at 11025 Hz is 500.7 ms — the latency 1002
+announced. (5520 is 11025/2 rounded up to a multiple of 16.)
+
+`CONFIRMED` — **the ADPCM state resets at every frame.** An earlier reading of
+these bytes as a 4-byte header was wrong; the giveaway is statistical. Across 54
+captured frames the first four bytes are **95% nibbles `7` and `f`** — the two
+maximum-magnitude step codes — while the rest of the frame spreads evenly over
+the low nibbles. That is exactly the signature of a decoder starting from a
+zeroed predictor and taking maximum steps to catch up with the signal. Frames are
+therefore independently decodable, which is the sensible design for a real-time
+stream that tolerates loss.
 
 `LIKELY` — the 1001 Start Voice (R) payload `00 64 00 07` reads as `100` and `7`:
 100 is the *Sensitivity* shown in Voice Controls, and 7 is plausibly the rate
