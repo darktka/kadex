@@ -1955,3 +1955,29 @@ open an audio device appears never to enter voice state 2.
 Recovering voice therefore needs either an environment where the client has a
 working audio device, or a static reconstruction of the three message formats
 from `KDXClient.lexe` followed by replay against a peer that will accept them.
+
+### 8.2 The responder side (partially recovered)
+
+Captured by having the clean-room client dial a real client and logging what the
+real peer sends back (`impl/dcc_peek.py`):
+
+`CONFIRMED` — the **DCC challenge uses version `0x01100000`**, not the
+`0x01200000` a *server* sends. Its `field20` at +0x14 carries the story position
+in its low 16 bits, so the position read as a `u16be` at +0x16 and the `u32be` at
++0x14 are the same number.
+
+`CONFIRMED` — the responder's **accept token signs the initiator's opener
+nonces** (checked directly: `E_k` equals `SHA1(guest key ⋈ our opener nonces)`).
+
+`CONFIRMED` — the accept's 20-byte story slice is taken at a position **unrelated
+to the one in the challenge** (observed: challenge said 1478, the accept's slice
+sat at 517). So the slice is a "prove you hold the story blob" check that the
+receiver locates by search, not by an agreed offset.
+
+`OPEN` — **a clean-room responder is not yet accepted.** With the correct
+challenge version, an accept whose `E_k` verifies against the initiator's nonces,
+a valid story slice and subtype `0x10`, and an immediately following SKPK plus
+Set Identity (mirroring what a real peer sends), the real client still hangs up
+right after the accept. Something in the responder's reply is still not what the
+initiator wants. This only blocks acting **as** a DCC peer — dialling out
+(§8.1) works fully.
