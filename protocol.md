@@ -921,19 +921,49 @@ the `.rodata` offset silently yields 512 zero bytes, which makes the phase-2
 chain look wrong when it is in fact exactly as documented above. The correct file
 offset for `0x080db3c0` is `0x923c0`.
 
-`OPEN` — **phase 3 (the 40 round keys at ctx+0x1000) is not yet reconstructed.**
-Its shape is as described above, and the chain shapes are clearly regular: eight
-key-index tuples `(24+j, 16+j, 8+j, j)` for `j = 0..7`, with the three byte-S-box
-choices cycling on `j mod 4`. What does not yet fit is the mapping from subkey to
-chains and constants: fitting the per-subkey constant pair against three known
-keys simultaneously finds **no solution** for any source-quarter pairing, so at
-least one of the assumed chain shape, the two-chains-per-subkey structure, or the
-constant indexing is wrong. The extracted tables are also visibly over-parsed
-(153 chains and 157 constants against an expected 80). Settling it means
-re-deriving the round-key section from the disassembly rather than fitting.
+`CONFIRMED` — **phase 3 (the 40 round keys at ctx+0x1000) is fully
+reconstructed.** The earlier "two 4-stage chains per subkey" reading was wrong;
+the real shape is:
 
-Consequence: `impl/` still calls the executable model for key expansion, so it is
-**not yet standalone** — the last gate on shipping a self-contained client.
+The 40 words are produced in **20 blocks of two**. Each block runs **eight
+chains**. Chain `j` (`j = 0..7`) reads master-key bytes
+`(0x18+j, 0x10+j, 0x08+j, j)`, XORs the chain's constant into the first, and
+passes through three byte S-boxes:
+
+```
+t = key[0x18+j] ^ const
+t = B1[t] ^ key[0x10+j]
+t = B2[t] ^ key[0x08+j]
+t = B3[t] ^ key[j]
+value = source[ (j mod 4)*256 + t ]
+```
+
+with `(B1,B2,B3)` selected by `j mod 4` as
+`(S2,S1,S1) (S2,S2,S1) (S1,S1,S2) (S1,S2,S2)`.
+
+Chains 0–3 XOR together into `a`, chains 4–7 into `b`, and the pair is then
+mixed and stored:
+
+```
+b = rol(b, 8)
+a = (a + b) mod 2^32
+b = (b + a) mod 2^32
+b = rol(b, 9)
+ctx[0x1000 + 8*blk] = a ;  ctx[0x1004 + 8*blk] = b
+```
+
+The **160 chain constants** (8 per block, in order) are in
+`impl/kdx/tables/phase3_consts.json`. Note when transcribing them from the
+disassembly: a chain whose constant is **zero** is compiled *without* the
+`xor eax, imm`, so a parser keyed on that instruction silently drops it — which
+is what produced the earlier over/under-counted tables.
+
+`CONFIRMED` — **the key schedule is now implemented natively end to end.**
+`impl/kdx/keysched.py` reproduces the **entire 0x1100-byte context, byte for
+byte**, against the executable model for 14 master keys including random ones,
+an all-zero key and an all-0xFF key. `impl/` no longer references any vendor
+binary: a tree containing only `impl/` logs in to a live server, lists files and
+lists accounts (`docker/standalone.sh`).
 
 ### 5.2 Standard primitives
 
