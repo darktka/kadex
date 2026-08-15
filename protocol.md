@@ -1981,3 +1981,34 @@ Set Identity (mirroring what a real peer sends), the real client still hangs up
 right after the accept. Something in the responder's reply is still not what the
 initiator wants. This only blocks acting **as** a DCC peer — dialling out
 (§8.1) works fully.
+
+### 9.1 Voice over DCC — how far the live path gets
+
+With the Wine + virtual-audio platform (`docker/README-voice.md`) the trigger path
+works end to end up to the point of negotiation:
+
+1. A clean-room peer dials the Windows client's DCC port and holds the link
+   (`impl/dcc_hold.py`).
+2. The peer appears **by name in the client's Commands menu**, with a submenu
+   offering *Send Message… / Voice Chat / Get Info / Disconnect*.
+3. Clicking **Voice Chat** opens the client's **Voice Controls** window — so the
+   client does try to start a voice session with our peer.
+
+`CONFIRMED` — at that point the client raises **"An unknown error has occurred
+(protocol breach). (ID 1/3)"** and **sends nothing**. Raw socket logging shows the
+only traffic from the client is its opening SKPK and Set Identity; no 1000 Start
+Voice is ever emitted. So the breach is a local precondition check, not a reply
+we mishandled.
+
+`CONFIRMED` — **SKPK (117)** is part of the DCC opening exchange, 48 bytes, and
+carries recognisable material: fragments of `SHA1("")` (the guest key the link is
+keyed with), the sender's **DCC port** as a `u16be` at +0x22 (observed `0x2968` =
+10600), a `1` at +0x24 and `0x0640` at +0x28 (version 1600). Its name suggests a
+session/public key exchange.
+
+`OPEN` — the precondition for voice is not yet met. Sending a structurally
+similar SKPK back does **not** satisfy it. The likeliest candidates are that SKPK
+carries a real key the peer must answer correctly, or that Set Identity must
+advertise a voice capability our server-shaped identity omits. Recovering voice
+needs that precondition identified — most cheaply by diffing what two *real*
+clients exchange before voice against what our peer sends.
