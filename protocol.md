@@ -2012,3 +2012,46 @@ carries a real key the peer must answer correctly, or that Set Identity must
 advertise a voice capability our server-shaped identity omits. Recovering voice
 needs that precondition identified — most cheaply by diffing what two *real*
 clients exchange before voice against what our peer sends.
+
+### 9.2 Voice negotiation — recovered
+
+Captured between **two real Windows clients** under Wine, with loopback packet
+capture (`docker/wine-two.sh`, decoded by `impl/pcap_dcc.py`). Client A dials
+client B over DCC, then *Commands → B → Voice Chat*.
+
+`CONFIRMED` — **voice runs on its own TCP connection**, opened to the peer's DCC
+port, exactly as file transfers open a second connection to the server (§7.4).
+The DCC control link stays up alongside it.
+
+**The voice connection's handshake** differs from the DCC control handshake:
+
+| | control DCC (§8.1) | voice connection |
+|---|---|---|
+| opener | 36 bytes, version `0x01100000` | **44 bytes, version `0x01100005`**, field20 `0x00000201` |
+| challenge | version `0x01100000` | version `0x01100000`, field20 varies |
+
+`CONFIRMED` — **the voice link is keyed by SKPK, not the guest key.** The 48-byte
+SKPK (117) exchanged on the DCC control connection carries a **32-byte master key**
+in its first 32 bytes, and the voice connection's frames decrypt under it exactly.
+Structurally it is the guest key with four of its eight words replaced by
+per-session random values — words 1, 3, 4 and 7 match `master_key("")` while
+words 0, 2, 5 and 6 are fresh each session. The remainder of SKPK carries the
+sender's DCC port (`u16be` at +0x22, e.g. `0x2968` = 10600), a `1` at +0x24 and
+`0x0640` (version 1600) at +0x28.
+
+This mirrors the file-transfer design (§7.4): a second connection whose key is
+handed over in-band on the already-encrypted primary link.
+
+**The negotiation itself:**
+
+```
+initiator -> peer :  1000 Start Voice        (empty payload)
+peer -> initiator :  1001 Start Voice (R)    payload 00 64 00 07
+```
+
+The 4-byte reply reads as two `u16be` fields, `0x0064` (100) and `0x0007` (7) —
+`LIKELY` a volume/percentage and a format or codec selector, which would fit
+1002 Set Voice Format being the follow-up that changes them. No 1003 Voice Data
+followed, because neither client had a real microphone: PulseAudio's virtual
+source produces silence, and the clients transmit only when there is input (the
+*Transmit Only When Key Is Down* option implies a gate).
