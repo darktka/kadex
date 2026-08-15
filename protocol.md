@@ -2114,9 +2114,21 @@ zeroed predictor and taking maximum steps to catch up with the signal. Frames ar
 therefore independently decodable, which is the sensible design for a real-time
 stream that tolerates loss.
 
-`LIKELY` — the 1001 Start Voice (R) payload `00 64 00 07` reads as `100` and `7`:
-100 is the *Sensitivity* shown in Voice Controls, and 7 is plausibly the rate
-selector, since the rate menu offers a small set of values.
+`CONFIRMED` — **the 1001 Start Voice (R) payload is a result, not settings.** It
+is four bytes read as two `u16be` fields:
+
+| observed | peer state | meaning |
+|---|---|---|
+| `00 00 00 00` | peer's Voice Controls window **open** | accepted |
+| `00 64 00 07` | peer's Voice Controls window **closed** | refused |
+
+An earlier draft read `00 64 00 07` as `100` = the *Sensitivity* field shown in
+Voice Controls (which does default to 100) and `7` as a rate selector. That was a
+coincidence: setting the peer's Sensitivity to **50** and repeating the capture
+produced `00 00 00 00`, not `00 32 …`. The variable that actually changed the
+payload was whether the peer had its Voice Controls window open — the same
+condition behind the *"The remote user does not have his/her Voice Controls
+window open"* refusal.
 
 **The complete voice sequence**, all over the dedicated voice connection (§9.2):
 
