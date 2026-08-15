@@ -1921,3 +1921,37 @@ message layer works over DCC exactly as it does to a server.
 `CONFIRMED` — the accept token signs the **initiator's opener nonces** (verified
 offline against a real login capture: the server's token `E_k` matches
 `SHA1(master ⋈ client-opener nonces)`, not its own challenge nonces).
+
+## 9. Voice (reconnaissance)
+
+Voice rides on **DCC** (§8), not on the server connection: the manual is explicit
+that you "first connect to someone using DCC… then Commands → the person → Voice
+Chat", and a conference call is a **full mesh** of DCC links ("in order for
+everyone in the conversation to hear everyone else, they must connect to everyone
+else"). A chat room flagged *Voice Chat* just automates the mesh — joining it
+makes the client DCC-connect to everyone else in the room. The server's only role
+is handing out peers' DCC addresses via **222/223**.
+
+`CONFIRMED` — voice is handled **in the client binary**, as peer-to-peer implies:
+`KDXClient.lexe` references 1000 thirty-one times while `KDXServer.lexe` has no
+voice dispatch. Handlers (client): **1000 Start Voice → `0x8094074`**,
+**1002 Set Voice Format → `0x80943a0`**, **1003 Voice Data → `0x809455c`**,
+dispatched from `0x0808f290`.
+
+`CONFIRMED` — there is a **voice state machine** on the connection object, a byte
+at **`conn+0x1bd`**: Start Voice checks for state **2**, and Voice Data requires
+state **3** (plus a flag at `conn+0x22a`). Set Voice Format requires a payload of
+at least **24 bytes** (`cmp dword [ebp+0x18], 0x17`).
+
+`OPEN` — **the message formats are not recovered, and this environment cannot
+validate them.** Sending 1000/1002 over a live DCC link (which is otherwise fully
+working) produces no reply, and the reason is environmental rather than
+protocolar: the container has no audio hardware, the Linux client links **no audio
+library at all** (only libstdc++, libX11, libm, libc, libgcc — no ALSA, and no OSS
+device paths in the binary), and the client's own *Voice Settings* panel reports
+**"(no devices)"** for both input and output, greyed out. A client that cannot
+open an audio device appears never to enter voice state 2.
+
+Recovering voice therefore needs either an environment where the client has a
+working audio device, or a static reconstruction of the three message formats
+from `KDXClient.lexe` followed by replay against a peer that will accept them.
