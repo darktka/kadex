@@ -1876,3 +1876,48 @@ tracker opcodes) and is silent on the wire. 800 Open and 804 Terminate are real;
 - **422 Volume Info** — dispatched but silent on empty, a path and a base id.
   Note its catalog name lacks a `Get` prefix, so it may be a *response* the
   server pushes (perhaps after 423 Set Volume Info) rather than a request.
+
+## 8. Direct Client Connection (DCC)
+
+`CONFIRMED` — KDX clients can connect **directly to each other**, with no server
+involved; Haxial's own description is that clients "can connect to each other
+directly to communicate without requiring the use of a server". DCC is also the
+transport that **voice** rides on (§9).
+
+**Listening.** A client listens for DCC on **TCP 10600** by default. The setting
+is *Settings → More Settings → "Enable DCC On Port"*, and it is **ticked by
+default** — a freshly installed client is DCC-reachable. (Confirmed from
+`/proc/net/tcp` in the container: the client binds `0x2968` = 10600 once it is
+past its licence dialog.)
+
+**Connecting.** The client's Connect window has a **Type** selector offering
+*Auto-Detect, Server, Client/DCC, Tracker, GConsole*; choosing **Client/DCC**
+makes it dial another client.
+
+### 8.1 The DCC handshake
+
+The DCC handshake is the §4 handshake with two differences:
+
+1. **The opener is 36 bytes and carries no login field**, so its version is
+   `0x01100000` (zero low nibble — see §4.1a, where the version's low nibble
+   encodes the login-field size). Layout is otherwise identical: `%TXP`/`%KDX`
+   magics, `field20`, and three session words at +0x18.
+2. **The link is keyed with the guest master key** — the key an *empty* password
+   derives (§4.4). DCC has no account and no password, so both ends already know
+   the key.
+
+`CONFIRMED` by two independent experiments:
+
+- **As responder:** answering a real client's DCC opener with a challenge, its
+  token's `E_k` matched `master_key("")` exactly, and its story slice verified
+  against the position we chose.
+- **As initiator:** `Client.connect_dcc()` dials a real client on 10600, completes
+  the handshake and exchanges application messages — the peer answers
+  `Set Identity` with its own identity and sends `SKPK`.
+
+After the handshake the connection carries ordinary §3 frames, so the whole
+message layer works over DCC exactly as it does to a server.
+
+`CONFIRMED` — the accept token signs the **initiator's opener nonces** (verified
+offline against a real login capture: the server's token `E_k` matches
+`SHA1(master ⋈ client-opener nonces)`, not its own challenge nonces).
