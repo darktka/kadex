@@ -1,3 +1,6 @@
+> **New here?** Read [HANDOFF.md](HANDOFF.md) first — it gives the
+> reading order, current state, and the traps worth knowing.
+
 # CLAUDE.md — KDX Protocol Recovery Project
 
 ## What this project is
