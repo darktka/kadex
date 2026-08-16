@@ -1626,14 +1626,22 @@ file size independently: 32 KB in one frame succeeds, the same 32 KB split into
 two frames fails, and 8 KB split in two fails as well — so it is the frame
 **count**, not any byte limit.
 
-`GUESS` — what a second frame needs. The real client surely chunks large
-uploads, so something distinguishes a continuation frame: a resume offset
-(416 carries one), a per-frame sequence rule, or an ack the client waits for
-between frames. Unresolved. *Experiment:* capture the real client uploading a
-file larger than its own chunk size and compare consecutive 417 headers.
+`CONFIRMED` — **there is no continuation frame; one frame is the rule.** The
+first 417 data frame must carry the entire remaining file, and a **zero-length
+417 terminates** the upload (the server then answers 418). The server reads the
+data frame's payload as a **raw stream**, so a second non-empty 417 is parsed as
+a framed message over that stream and kills the connection — which is exactly
+what "the second frame is refused" was. Read off transfer handler `0x08051dec`
+and confirmed live (`impl/up417_probe.py`):
+
+| Case | Result |
+|---|---|
+| whole file in one 417, then zero-length 417 | 418, file lands |
+| whole file in one 417, terminator sent later | 418, file lands |
+| same file split across two 417 frames | connection killed, `.prt` partial left |
 
 `impl/` therefore sends each upload as one frame (`client.UPLOAD_CHUNK`), which
-works for every practical file size but is not what the original client does.
+is the protocol's own rule rather than a workaround.
 
 **Completion — 418 Upload File (C).** Server sends a length-0 418 to confirm.
 
@@ -2005,14 +2013,19 @@ and login responsible.
 new password's 32-byte master key, exactly as §4.4 derives it. Verified end to
 end: after the call the old password is rejected and the new one logs in.
 
-`OPEN` — **504 Set Account Class** does NOT take the 503 record verbatim,
-contrary to an earlier `CONFIRMED` claim that rested on a misread ack (see
-below): sending the 503 record back with a new name stored an **empty** name
-(the server read the length at +0x2c, which is 0 in a 503 record), and sending
-the 506-style record (503 minus the 8 bytes at +0x24..+0x2c) was refused with a
-24-byte type-1 frame. The request layout is still unknown; it needs a GUI
-capture of the real client's class editor (reachable only under a window
-manager). The Accounts window therefore displays classes read-only.
+`CONFIRMED` — **504 Set Account Class** takes the 503 record's `0x38`-byte
+header plus **the name and the second string only**, with the lengths at `+0x34`
+and `+0x35` restated for what is actually sent, padded to 4 bytes. The server
+appends the caller's login as the third string (length `+0x36`) when it stores
+the record, so that string must be dropped from the request.
+
+Echoing a 503 reply back unchanged is what fails: its `+0x34` length still
+describes a record whose trailing modifier login is present, so the server reads
+past the name and stores an **empty** one. That is the corruption an earlier
+session hit and recorded as `OPEN`; the layout was then read off handler
+`0x080553c8` and confirmed live — renaming class 5 to `Stewards` took effect and
+came back with `modified_by = admin`. Implemented as
+`messages.build_set_account_class`; probe `impl/class504_verify.py`.
 
 `CONFIRMED` — **type-1 frames are request acks**, not errors per se. The
 success form is exactly 8 bytes: six zero bytes then a `u16be` holding the
