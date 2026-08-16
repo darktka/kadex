@@ -1356,7 +1356,45 @@ All of the following answer a request with an **empty payload**:
 - **219 Chat Info** (request 218 with `u32` chat id) — chat record with name and
   description (`"Public Chat"` / `"For all users"`).
 - **410 File/Folder Info** (request 409) — item record ending in a name and a
-  type string (`"Default"`, `"folder"`).
+  type string. With an **empty** 409 payload the reply describes the *volume*
+  (`"Default"` / `"folder"`, 77 bytes); with a one-component path it describes
+  that item (82 bytes for `Uploads [UL]`).
+
+`CONFIRMED` (static, `fcn.0804ef00`) — **when 409 answers 422 Volume Info
+instead of 410.** Three conditions must hold together:
+
+1. the object the handler resolves at entry has **kind 5**, which
+   `fcn.0804d454` returns iff `byte[obj+0x46] & 0x02` — i.e. the object is a
+   **volume**;
+2. the payload length is **> 2** (`cmp dword [arg_14h], 2 ; jbe` falls back to
+   the 410 path);
+3. the payload's **first `u16be` is 1** — a one-component path
+   (`mov ax, word [edx] ; bswap ; dec ax ; jnz` back to the 410 path).
+
+The reply is then built as `0x54 + len1 + len2` bytes — a `0x54` header followed
+by three `u8`-length strings — and sent with opcode `0x1a6`.
+
+`OPEN` — how to satisfy all three at once **on a stock server**. Conditions 2
+and 3 are trivial, but the two reachable objects are mutually exclusive: an
+empty payload resolves to the volume yet fails (2), while any one-component path
+satisfies (2) and (3) and resolves to a folder, which is not kind 5. Live
+results, with the type-1 refusal subcodes:
+
+| 409 payload | Result |
+|---|---|
+| empty | 410, 77 bytes — the volume `Default` |
+| count 0 (2 bytes) | refused, subcode `0x000a` |
+| count 1, empty name | refused, subcode `0x000a` |
+| count 1, `"Default"` | refused, subcode `0x0066` (not found) |
+| count 1, `Uploads [UL]` | 410, 82 bytes — a folder |
+
+`LIKELY` — the missing ingredient is a server sharing **more than one volume**.
+A stock server shares a single folder, so the client's root listing *is* that
+volume's contents and no path component ever names a volume. With two or more
+shared folders the root would list volumes, and a one-component path naming one
+would resolve to a kind-5 object and satisfy all three conditions at once.
+*Experiment:* add a second shared folder through Server Settings (§7.10) or the
+settings file, then repeat the table above.
 
 ### 7.2 News subsystem
 
