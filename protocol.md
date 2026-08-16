@@ -1650,11 +1650,18 @@ works for every practical file size but is not what the original client does.
 
 `CONFIRMED` — **503 Account Class Info** is a single class record with its own
 layout, 8 bytes longer than a 506 list record: the 16-byte permission bitmap at
-+0x00, a timestamp at +0x10, a u8 class id at +0x30, a u8 name length at +0x34
-and the name at +0x38, padded to a 4-byte boundary (`captures/acct-503-*.bin`
-consume exactly; the name length is a u8 here, not the u32be a first reading
-suggests — the three bytes after it are per-class flags). The 506 list record
-keeps its u8 length at +0x2c and name at +0x30.
++0x00, a timestamp at +0x10, a u8 class id at +0x30, then **two** u8 string
+lengths — the name at +0x34 and a second string at +0x36 — with both bodies
+concatenated from +0x38 and the record padded to a 4-byte boundary, i.e.
+`round4(0x38 + name_len + second_len)`. The 506 list record keeps its u8 length
+at +0x2c and name at +0x30.
+
+`CONFIRMED` — **the second string is the login that last modified the class.**
+It is empty on every class of a fresh server, which is why a one-string reading
+fits four of the five captures and under-measures the fifth
+(`acct-503-renamed.bin`: 64 bytes, not the 56 a name-only record would be). It
+read `admin` after admin's edit, and repeating the same edit from a second
+account changed it to that account's login.
 
 `CONFIRMED` — the string lengths in the account records (507/510/511/513) are
 genuine **u8** fields, settled by pushing them past 255: a 300-char login sent
