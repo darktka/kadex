@@ -1594,6 +1594,23 @@ download header.
 **Data — 417 Upload File (D).** The client sends the file bytes as 417 frame
 payloads (block-cipher ECB); a 417 of length 0 ends the file.
 
+`CONFIRMED` — **one 417 data frame of any size is accepted; a second one is
+not.** The server takes a single frame carrying the whole file (verified at 1,
+4 and 16 MB, each listing back at its exact size) but closes the connection on
+the *second* 417 data frame, whatever its size. Tested by varying frame size and
+file size independently: 32 KB in one frame succeeds, the same 32 KB split into
+two frames fails, and 8 KB split in two fails as well — so it is the frame
+**count**, not any byte limit.
+
+`GUESS` — what a second frame needs. The real client surely chunks large
+uploads, so something distinguishes a continuation frame: a resume offset
+(416 carries one), a per-frame sequence rule, or an ack the client waits for
+between frames. Unresolved. *Experiment:* capture the real client uploading a
+file larger than its own chunk size and compare consecutive 417 headers.
+
+`impl/` therefore sends each upload as one frame (`client.UPLOAD_CHUNK`), which
+works for every practical file size but is not what the original client does.
+
 **Completion — 418 Upload File (C).** Server sends a length-0 418 to confirm.
 
 ### 7.5 Accounts
