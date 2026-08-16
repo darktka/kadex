@@ -1648,6 +1648,23 @@ works for every practical file size but is not what the original client does.
 | 505 Get Account Class List | empty | 506 Account Class List |
 | 502 Get Account Class | u8 class id | 503 Account Class Info |
 
+`CONFIRMED` — **503 Account Class Info** is a single class record with its own
+layout, 8 bytes longer than a 506 list record: the 16-byte permission bitmap at
++0x00, a timestamp at +0x10, a u8 class id at +0x30, a u8 name length at +0x34
+and the name at +0x38, padded to a 4-byte boundary (`captures/acct-503-*.bin`
+consume exactly; the name length is a u8 here, not the u32be a first reading
+suggests — the three bytes after it are per-class flags). The 506 list record
+keeps its u8 length at +0x2c and name at +0x30.
+
+`CONFIRMED` — the string lengths in the account records (507/510/511/513) are
+genuine **u8** fields, settled by pushing them past 255: a 300-char login sent
+as a u16be at +0x7a came back in the 513 list as login `"L"` plus real name
+`"xLx…"` (the server read two u8 lengths), and a 300-char login declared as u8
+(44 = 300 & 0xff) stored exactly 44 chars. The same holds for the 1100 Folder
+Access record: a size-consistent u16be description was refused while the u8
+form stored 44 chars. The **reply** side is wider: 1104/1107 carry the
+description length as u16be and round-trip a 255-char description exactly.
+
 Routing note: the account opcodes split across the main router (§7) and a second
 dispatcher at `0x08050540` (Create Account 507 → `0x8055928`, Get Account 509 →
 `0x8055e98`), the same pattern as file transfers.
@@ -1704,8 +1721,10 @@ bug, not a server one**: the clean-room login opener padded every name to a fixe
 (`impl/acct_crud.py` round-trips create → get → rename → delete):
 
 - **509 Get Account** — request is the **raw login name** (no length prefix; the
-  message length delimits it) → **510 Account Info**, the account record with the
-  master key at +0x20 zeroed (never disclosed to the client).
+  message length delimits it) → **510 Account Info**, the account record with
+  the master key at +0x20 masked out (the capture shows `01` + 31 zero bytes —
+  never the key) and, after the login and real name, a **third string** whose
+  length sits at **+0x7d**: the login of the account's creator.
 - **511 Set Account** — the same 0x80-byte record as Create Account, plus an
   **identifying-login** string: a `u8` length at **+0x7d** and the current login
   appended after name+real-name. The record's name (+0x7a) is the *new* login, so
@@ -1979,8 +1998,22 @@ and login responsible.
 new password's 32-byte master key, exactly as §4.4 derives it. Verified end to
 end: after the call the old password is rejected and the new one logs in.
 
-`CONFIRMED` — **504 Set Account Class** takes the class record exactly as 503
-returns it, so the edit pattern is fetch-modify-send.
+`OPEN` — **504 Set Account Class** does NOT take the 503 record verbatim,
+contrary to an earlier `CONFIRMED` claim that rested on a misread ack (see
+below): sending the 503 record back with a new name stored an **empty** name
+(the server read the length at +0x2c, which is 0 in a 503 record), and sending
+the 506-style record (503 minus the 8 bytes at +0x24..+0x2c) was refused with a
+24-byte type-1 frame. The request layout is still unknown; it needs a GUI
+capture of the real client's class editor (reachable only under a window
+manager). The Accounts window therefore displays classes read-only.
+
+`CONFIRMED` — **type-1 frames are request acks**, not errors per se. The
+success form is exactly 8 bytes: six zero bytes then a `u16be` holding the
+opcode answered (507, 1100, 1105, ...). A longer frame whose head word is
+non-zero is a refusal of that opcode. Earlier sessions read the ever-present
+8-byte ack as an error and concluded the opposite of the truth — this is what
+made the 504 claim above look confirmed while the rename corrupted the class.
+Captures: `captures/acct-error-*.bin`, `captures/fa-error-*.bin`.
 
 `CONFIRMED` — **1105 Set Folder Access** is the 0xb8 record plus **three**
 strings: the name, the description, and an **identifying name** naming the item
