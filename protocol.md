@@ -1265,8 +1265,16 @@ Captured with two clean-room clients (`impl/two_client.py`): one joins and
 listens while the other acts.
 
 - **Type 103 — User Joined** (server-level): when any user connects, all clients
-  receive a 556-byte record in the User List format (§6.1) with the new user's
-  icon and name. **Type 104 — User Departed** is the mirror on disconnect.
+  receive one record in the User List format (§6.1) with the new user's icon and
+  name (556 bytes for a 5-character name; the record length follows the §6.1
+  rule).
+- **Type 104 — User Departed** is **not** the mirror of 103. `CONFIRMED` — it is
+  an **8-byte** payload: `user_id` (`u32be`) then a constant word. Only the id is
+  sent, since the client already holds the record. The trailing word read
+  `07000000` for every departure kind tested — clean socket close, admin kick
+  (§7.10), and kick with the ban flag — so it is **not** a reason code. An
+  earlier draft called 104 a mirror of 103; that was an assumption, and a reader
+  that expects a record drops every departure on the floor.
 - **Type 205 — Chat User Joined** / **206 Chat User Departed** (12 bytes):
   `chat_id` (u32be) then `user_id` (u32be), sent to chat members when someone
   joins or leaves that chat. Confirmed 205 = `00000001 00000002 00000000`
