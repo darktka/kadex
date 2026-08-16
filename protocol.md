@@ -1371,25 +1371,57 @@ client (`impl/news*.py`):
 | 611 Post News Message | see below | 613 News Message Posted |
 
 **606 Newsgroup List** — `u32be` count, then per-group records; the group **id**
-is at record+0x08, a `u8` name length at record+0x16, then the name. A fresh
-server has one group, `"General News"`, id 1.
+is a `u32be` at record+0x08 (a `u64be` server timestamp precedes it), the name
+length is a `u8` at record+0x16 (one pad byte at +0x17) and the name follows at
++0x18, each record padded to a 4-byte boundary. A fresh server has one group,
+General News, id 1. (*Offsets re-confirmed against a live 606 capture:
+group id 1 at record+0x08, name length 0x0c at record+0x16, name at +0x18.*)
 
 **603 Newsgroup Info** — the group record. Notably it carries two 8-byte
 **access bitmaps**: read access at `+0x18` (`ff…ff` = all account classes) and
 post access at `+0x20` (`01 00 …` = class 0 only, i.e. Administrator).
 
-**608 News Messages** — a 0x28-byte header (`u32be` group id at 0, `u32be`
-message count at +4), then per message:
+**608 News Messages** — a 0x28-byte header, then per message a variable-length
+record.
+
+The **message count is at header `u32be` +0x0c** — not +4, which is a constant
+`7` in every capture. (`+0x04` was misidentified as the count in an earlier
+draft.) Header: `+0x00` u32be newsgroup id, `+0x04` u32be = 7, `+0x08` u32be 0,
+`+0x0c` u32be message count, `+0x10` u64be server time, then zeros.
+
+**User-posted messages** use a 0x20-byte header then the strings then the body
+(each record padded to a 4-byte boundary):
 
 ```
-u16be body_length        # length of the record from +4
-u8    pad
-u8    len_app, len_from, len_title
-      <app> <from> <title> <body>
++0x00  u64be  timestamp
++0x08  u32be  1
++0x0c  u32be  message id          (1, 2, 3, …)
++0x10  u32be  0      +0x14  u32be 0
++0x18  u8 0        +0x19  u8  body length
++0x1a  u8 0        +0x1b  u8 0
++0x1c  u8  app length   +0x1d  u8  from length
++0x1e  u8  title length        +0x1f  u8 0
++0x20  <app> <from> <title>, then `body length` bytes of body
 ```
 
-Confirmed by decoding the stock welcome post: app `"KDX"`, from `"KDX"`,
-title `"Welcome"`, body `"Welcome to KDX!…"`.
+Verified against clean-room posts: `Alpha One` (id 2) and `Beta Two` (id 3),
+both from `admin` app `NEWS2`, body lengths 19 and 10 at +0x19, string lengths
+at +0x1c/0x1d/0x1e.
+
+**The stock Welcome post** (installed on a fresh server) uses an older, laxer
+on-record shape that a user post never produces, so a parser must fall back to
+walking it by its own 16-bit length:
+
+```
+u16be  body length
+2 pad bytes
+u8 len_app, len_from, len_title        (at +4/+5/+6)
+u8 pad
+<app> <from> <title> <body>
+```
+
+Decoded from the stock post: app `"KDX"`, from `"KDX"`, title `"Welcome"`, body
+`"Welcome to KDX!…"`.
 
 **611 Post News Message** — request layout read from the handler
 (`0x0805d758`), which requires ≥16 bytes:
