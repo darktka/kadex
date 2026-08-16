@@ -990,15 +990,47 @@ both predicted exactly what the plaintext turned out to contain.
 
 | Offset | Bytes | Reading |
 |---|---|---|
-| `0x00` | `00000001` | `??` — count of users? one user was connected |
+| `0x00` | `00000001` | **user id** (`u32be`) — `CONFIRMED`, see below |
 | `0x04` | `00000000` | `??` |
-| `0x08` | `00002968` | `??` — plausibly a user id |
+| `0x08` | `00002968` | **10600 — the DCC listen port** (§8), not a user id |
 | `0x0c` | `020b0000 00ffcc00 ff000000` | `??` — colours (`ffcc00`, `ff0000`) suggest an icon palette |
 | `0x18` | `0008` | `??` — **candidate name length** (the name is 8 characters) |
 | `0x1a` | `0000 0102ffff ffffcc00 00000011` | `??` |
 | `0x28`–`0x226` | 511 bytes | **user icon bitmap** |
 | `0x227` | `54 45 53 54 55 53 45 52` | `"TESTUSER"` — the name typed into the client |
 | `0x22f` | `00` | NUL terminator (last byte of the payload) |
+
+`CONFIRMED` — **the payload is a concatenation of these records, one per user,
+with no outer count and no separator.** Each record is
+`round4(0x227 + name_len)` bytes, so a reader must take the name length from
+`0x18` before it knows where the record ends. Verified live with four clients
+whose name lengths were chosen to be different (2, 5, 9, 3 characters) so that a
+wrong stride would desynchronise the walk rather than accidentally work:
+
+| Users online | Payload | Records parsed |
+|---|---|---|
+| 1 (`Al`) | 556 | `Al` |
+| 2 (`+Bobby`) | 1112 | `Al`, `Bobby` |
+| 3 (`+Charlotte`) | 1672 | `Al`, `Bobby`, `Charlotte` |
+| 4 (`+Dan`) | 2228 | `Al`, `Bobby`, `Charlotte`, `Dan` |
+
+`CONFIRMED` — **`0x00` is the user id**, assigned sequentially from 1 per
+connection (the four clients above got 1, 2, 3, 4). An earlier draft guessed this
+field was a count of users; it is not — it stayed `00000001` in the first record
+while four users were online, because it belongs to that record. The id is the
+one accepted by Send Private Message (§7.7) and Disconnect User (§7.10).
+
+`CONFIRMED` — **`0x08` is not a user id.** It read `00002968` (10600) for every
+user on every connection; 10600 is the DCC listen port (§8), so this is where a
+client learns where to open a peer connection to that user. `LIKELY` that it is
+per-user rather than a server constant — all test clients ran with default
+settings, so a client with DCC on a custom port would settle it.
+
+`CONFIRMED` — **Type 103 User Joined carries exactly one record** in this format
+(not a fresh full list), and 104 User Departed mirrors it.
+
+Implemented as `messages.parse_user_list` / `parse_user_record`; probe
+`impl/userlist_probe.py`, harness `docker/userlist.sh`.
 
 `CONFIRMED` — the icon region is the origin of the ECB repetition in §3.2: it
 contains only **8 distinct 16-byte blocks**, which is exactly the 128-byte
