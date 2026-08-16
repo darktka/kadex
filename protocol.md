@@ -1381,47 +1381,39 @@ group id 1 at record+0x08, name length 0x0c at record+0x16, name at +0x18.*)
 **access bitmaps**: read access at `+0x18` (`ff…ff` = all account classes) and
 post access at `+0x20` (`01 00 …` = class 0 only, i.e. Administrator).
 
-**608 News Messages** — a 0x28-byte header, then per message a variable-length
-record.
-
-The **message count is at header `u32be` +0x0c** — not +4, which is a constant
-`7` in every capture. (`+0x04` was misidentified as the count in an earlier
-draft.) Header: `+0x00` u32be newsgroup id, `+0x04` u32be = 7, `+0x08` u32be 0,
-`+0x0c` u32be message count, `+0x10` u64be server time, then zeros.
-
-**User-posted messages** use a 0x20-byte header then the strings then the body
-(each record padded to a 4-byte boundary):
+**608 News Messages** — a **0x10-byte** payload header, then one **uniform**
+record per message. `CONFIRMED` against live captures
+(`captures/news-608.bin`, `news-608-long.bin`): the walk consumes each payload
+exactly.
 
 ```
-+0x00  u64be  timestamp
-+0x08  u32be  1
-+0x0c  u32be  message id          (1, 2, 3, …)
-+0x10  u32be  0      +0x14  u32be 0
-+0x18  u8 0        +0x19  u8  body length
-+0x1a  u8 0        +0x1b  u8 0
-+0x1c  u8  app length   +0x1d  u8  from length
-+0x1e  u8  title length        +0x1f  u8 0
-+0x20  <app> <from> <title>, then `body length` bytes of body
+header  +0x00  u32be  newsgroup id
+        +0x04  u32be  7 (constant in every capture)
+        +0x08  u32be  0
+        +0x0c  u32be  message count        <- the count
+record  +0x00  u64be  timestamp (ms since 1900, §6.3)
+        +0x08  u32be  1
+        +0x0c  u32be  message id           (Welcome = 1, then 2, 3, …)
+        +0x10  u32be  0     +0x14  u32be  0
+        +0x18  u16be  body length
+        +0x1c  u8 app len   +0x1d  u8 from len   +0x1e  u8 title len
+        +0x20  <app><from><title><body>, padded to a 4-byte boundary
 ```
 
-Verified against clean-room posts: `Alpha One` (id 2) and `Beta Two` (id 3),
-both from `admin` app `NEWS2`, body lengths 19 and 10 at +0x19, string lengths
-at +0x1c/0x1d/0x1e.
+`CONFIRMED` — **the body length is 16 bits.** A 408-byte post read as a `u8` at
+`+0x19` gives 152 (`408 & 0xff`), truncating the body and desynchronising the
+walk so that every later message is garbage. Both readings agree only while
+bodies stay under 256 bytes, which every early test post did.
 
-**The stock Welcome post** (installed on a fresh server) uses an older, laxer
-on-record shape that a user post never produces, so a parser must fall back to
-walking it by its own 16-bit length:
-
-```
-u16be  body length
-2 pad bytes
-u8 len_app, len_from, len_title        (at +4/+5/+6)
-u8 pad
-<app> <from> <title> <body>
-```
-
-Decoded from the stock post: app `"KDX"`, from `"KDX"`, title `"Welcome"`, body
-`"Welcome to KDX!…"`.
+`CONFIRMED` — **there is only one record shape**, and the stock Welcome post
+uses it (as message id 1) with a 2092-byte body. An earlier draft described a
+separate "laxer" Welcome layout requiring a content-sniffing fallback; that was
+an artifact of a **0x18-byte misalignment** — reading the payload header as
+0x28 bytes consumes the first record's timestamp, flag and id, which shifts
+every field of that record by exactly 0x18 (`+0x18`→`+0x00`, `+0x1c`→`+0x04`,
+`+0x20`→`+0x08`) and makes it look like a different structure. The header is
+0x10 bytes and the "`+0x10` u64be server time, `+0x18`/`+0x1c` = 1, 1" fields
+attributed to it are the Welcome record's own timestamp, flag and message id.
 
 **611 Post News Message** — request layout read from the handler
 (`0x0805d758`), which requires ≥16 bytes:
