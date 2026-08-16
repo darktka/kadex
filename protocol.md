@@ -1108,45 +1108,63 @@ why the wire encoding must be measured rather than assumed.
 
 ### 6.3 Type 401 — File List
 
-148-byte payload from opening the File Browser (`captures/session-tour.log`). A
-count followed by fixed-size records, each ending in a name — the grouped-length
-convention of §6.1 applied per record.
+`u32be` entry count at `0x00`, then one **variable-length** record per entry.
 
-| Offset | Bytes | Reading |
+Each record, offsets relative to the record start:
+
+| Rec off | Type | Reading |
 |---|---|---|
-| `0x00` | `00000002` | **entry count** (u32be) — here 2 |
-| `0x04`… | 72-byte records | one per file/folder |
+| `+0x00` | `u32be` | `??` — 0 in every capture |
+| `+0x04` | `u32be` | **size in bytes** (folders report `0x1000`) |
+| `+0x08` | `u64be` | **created** — ms since 1900-01-01 |
+| `+0x10` | `u64be` | **modified** — same encoding |
+| `+0x18`–`+0x1f` | | `??` — zeros |
+| `+0x20` | `u32be` | **kind: 1 = file, 2 = folder** |
+| `+0x24`–`+0x2b` | | `??` — zeros |
+| `+0x2c` | `u32be` | `0000ffff` on folders, 0 on files |
+| `+0x30` | `u16be` | `??` — `0x2b`/`0x2c` on the two root folders, 0 elsewhere |
+| `+0x34` | `u8` | folder subtype: `05` Uploads, `04` Drop Box, `03` plain; 0 on files |
+| `+0x35` | `u8` | **length of string 1** (the name) |
+| `+0x36` | `u8` | **length of string 2** (type tag) |
+| `+0x37` | `u8` | **length of string 3** (0 in all captures) |
+| `+0x38` | | the string bodies, in order, then padding to a 4-byte boundary |
 
-Each record (72 bytes incl. name), offsets relative to record start:
+`CONFIRMED` — **records are variable-length and carry a table of string
+lengths**, the §6.1 convention applied per record. Record length is
+`round4(0x38 + sum of the three lengths)`.
 
-| Rec off | Example (entry 1) | Reading |
-|---|---|---|
-| `+0x00` | `00000000` | `??` |
-| `+0x04` | `00001000` | `??` — `0x1000`; size or flags |
-| `+0x08` | `000003a2` | `??` |
-| `+0x0c` | `490b3ad0` | `??` — `GUESS` timestamp, but `0x490b3ad0` is 2008 as Unix seconds while the folders were created in the 2026 test, so it is either a non-Unix epoch or not a time at all |
-| `+0x10` | `000003a2` | `??` (repeat of +0x08) |
-| `+0x14` | `490b3ad0` | `??` — second copy of `+0x0c` |
-| `+0x18`–`+0x2f` | zeros / `01000002` | `??` flags |
-| `+0x30` | `002b0000` / `002c0000` | **per-entry id** — differs between the two entries (0x2b, 0x2c); `LIKELY` the handle used to reference the item in later requests |
-| `+0x34` | `05` / `04` | `??` — item type/icon |
-| `+0x35` | `0c` / `12` | **name length** (12, 18) — matches the two names |
-| `+0x38` | `"Uploads [UL]"` / `"Admin Dropbox [DB]"` | **name** (NUL-terminated) |
+An earlier draft described a fixed **72-byte** record with just a name. That
+works only for entries carrying a single string — folders — and desynchronises
+the walk on the first file, because files also carry a type tag. It was derived
+from a capture containing nothing but folders. Verified by uploading files of
+deliberately distinct sizes into a folder alongside a subfolder and walking the
+reply: the walk consumes the payload exactly (292 of 292 bytes) and the sizes
+come back as uploaded.
 
-`CONFIRMED` — the count and the two name lengths (12, 18) match the captured
-names exactly. The names carry `[UL]` and `[DB]` suffixes on the wire — the
-Uploads and Drop Box folder types named in the 1.520 manual.
+| Entry | kind | size | type tag | modified |
+|---|---|---|---|---|
+| `small.bin` | file | 3 | `exttype/bin` | 2026-08-16 07:36:56 |
+| `mid.bin` | file | 1234 | `exttype/bin` | 2026-08-16 07:36:57 |
+| `big.bin.prt` | file | 0 | | 2026-08-16 07:36:58 |
+| `ProbeFolder` | folder | 4096 | | 2026-08-16 07:36:55 |
 
-`GUESS` — the name-length width. Here it reads as a single byte at `+0x35` with a
-non-zero byte (`05`/`04`) just before it, so it is *not* the same u16be layout as
-the User List name field (§6.1). Either file records use a `u8` length with a
-preceding type byte, or `+0x34` is a separate field and the length is still a
-narrow int. Needs a >255-char filename to settle, which also settles §6.1's
-open width question. Two string conventions may genuinely coexist here.
+`CONFIRMED` — **timestamps are `u64be` milliseconds since 1900-01-01 UTC.**
+Successive entries differ by exactly `0x3e8` (1000) per second of wall clock, and
+the captured value resolves to the run's real date under a 1900 epoch and no
+other tried (1970 gives 2096, 1904 gives 2030). An earlier draft read the *low*
+dword alone as a Unix time, got 2008 for a 2026 capture, and recorded the
+mismatch as unexplained — the field is 64-bit, and the high dword (`0x3a2`) is
+not padding.
 
-`GUESS` — `+0x30` is the item handle. It increments across entries (0x2b→0x2c),
-which fits an id the client would send back to open or download the item.
-*Experiment:* open a subfolder and see whether the request carries `0x2b`/`0x2c`.
+`LIKELY` — string 2 is a derived type tag rather than the MIME type sent at
+upload: files uploaded as `application/octet-stream` came back as
+`exttype/bin`, following the extension.
+
+`GUESS` — `+0x30` as an item handle. It reads `0x2b`/`0x2c` on the two root
+folders but 0 on a folder created during the test, so it is not a general id.
+
+Implemented as `messages.parse_file_record` / `parse_file_list`; probe
+`impl/filelist_probe.py`, harness `docker/filelist.sh`.
 
 ### 6.4 Type 203 — Chat Window Info
 
