@@ -1095,6 +1095,30 @@ value indexes it directly.
 `CONFIRMED` — the icon is 32x32; the 1.520 manual states it outright and every
 captured bitmap is exactly 1024 pixels.
 
+### 6.1a Type 106 — Server Icon
+
+The banner a server shows its clients on connect. Haxial's feature list gives
+the size as 152x40; the payload states it itself.
+
+| Offset | Type | Field |
+|---|---|---|
+| `+0x00` | `u8` | version (1) |
+| `+0x01` | `u8` | width |
+| `+0x02` | `u8` | height |
+| `+0x03` | `u8` | bits per pixel |
+| `+0x04` | `u8` | `??` (0) |
+| `+0x05` | `u8` | palette entry count |
+| `+0x06` | | that many RGB triples, 3 pad bytes, then the bitmap |
+
+`CONFIRMED` — a public server's banner is 6188 bytes: a 108-byte header
+(6 + 3x33 + 3) and 6080 pixels, which is exactly 152x40 at 8bpp
+(`captures/public/server-106.bin`). Indices are **1-based**, as in the user icon
+block, so index 0 is transparent.
+
+Note this is *not* the same header as the user icon block (§6.1), which omits
+width, height and depth because a user icon is always 32x32 and its depth
+follows the palette size. A server banner is not a fixed size, so it says so.
+
 ### 6.2 Type 105 — Server Info
 
 86-byte payload:
@@ -1138,8 +1162,7 @@ Each record, offsets relative to the record start:
 
 | Rec off | Type | Reading |
 |---|---|---|
-| `+0x00` | `u32be` | `??` — 0 in every capture |
-| `+0x04` | `u32be` | **size in bytes** (folders report `0x1000`) |
+| `+0x00` | `u64be` | **size in bytes** — 64-bit (folders report `0x1000`) |
 | `+0x08` | `u64be` | **created** — ms since 1900-01-01 |
 | `+0x10` | `u64be` | **modified** — same encoding |
 | `+0x18`–`+0x1f` | | `??` — zeros |
@@ -1152,6 +1175,12 @@ Each record, offsets relative to the record start:
 | `+0x36` | `u8` | **length of string 2** (type tag) |
 | `+0x37` | `u8` | **length of string 3** (0 in all captures) |
 | `+0x38` | | the string bodies, in order, then padding to a 4-byte boundary |
+
+`CONFIRMED` — **the size is a `u64be` spanning `+0x00`–`+0x07`**, not a `u32` at
+`+0x04`. Every capture showed a zero at `+0x00` because every file observed was
+under 4 GiB, which makes the two readings identical; a 5 GiB sparse file
+separates them, and the old reading returns 1 GiB. Haxial's own feature page
+claims *"huge multi-terabyte sized files (64-bit)"*, which is consistent.
 
 `CONFIRMED` — **records are variable-length and carry a table of string
 lengths**, the §6.1 convention applied per record. Record length is
