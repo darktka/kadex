@@ -1702,8 +1702,25 @@ Two details distinguish the transfer connection's opener from a login opener:
 **Request — 412 Download File.** Read from handler `0x8050984`. Requires download
 permission (account flag `0x20` at `+0x45`) and a payload of **≥25 bytes**: a
 **24-byte fixed header** followed by the standard path encoding (§7.3) of the
-file to fetch. Byte `+0x17` of the header is a resume/options flag. Without the
-24-byte header the request is silently dropped.
+file to fetch. Without the 24-byte header the request is silently dropped, and a
+header *longer* than 24 bytes is rejected with a type-1 error, so the length is
+exact.
+
+`CONFIRMED` — **a download cannot be resumed.** No field of the 412 header makes
+the server start part-way through a file. Tested against a 4096-byte file whose
+every 16-byte window is unique, so the starting offset of the reply is
+identifiable: a candidate offset written as `u64be`/`u64le` at [8:16], `u32be`
+at [8:12] or [12:16], `u64be` at [0:8] or [16:24], each with the flag byte set
+and clear, always returns the whole file from offset 0. A client that has to
+continue an interrupted download must fetch it again.
+
+`OPEN` — byte `+0x17` is a flag byte and only **bit 0** does anything: with it
+set, the 414 frames carry the same number of bytes but different content —
+high-entropy, deterministic for the same file, not the file re-encrypted with
+the transfer key, the login master key, or the session nonce, and not zlib,
+raw-deflate or gzip. Bits 1–7 change nothing. Haxial advertised both compressed
+and encrypted transfers, so one of those is the likely meaning, but nothing
+tried so far recovers the file from it.
 
 **Reply — 413 Download File (R).** Captured in cleartext at the server frame
 builder. The frame's **field0 carries the transfer reference** (e.g.
@@ -1808,9 +1825,22 @@ destination folder path (§7.3):
 
 Needs upload permission (account flag `0x10` at `+0x45`; download uses `0x20`).
 
-**Reply — 416 Upload File (R).** 24 bytes; bytes [8:16] are the **resume point**
-(`0xFF..FF` = server has nothing, send from offset 0), same shape as the 412
-download header.
+**Reply — 416 Upload File (R).** 24 bytes. The **resume point is the `u32be` at
++0x04** — how many bytes of this file the server already holds. Send the 417
+data starting there.
+
+`CONFIRMED` — an earlier revision put the resume point at [8:16]. Those bytes
+are `0xFF..FF` *even when the server is holding a partial file*: they are the
+same "whole range" marker the 412 header carries, not a length. Interrupting a
+200000-byte upload mid-frame and asking again returns
+
+```
+00000000 00018000 ffffffff ffffffff 00000000 00000000
+         ^^^^^^^^ 98304 bytes already stored
+```
+
+and sending 417 from offset 98304 completes the file byte-for-byte (verified by
+downloading it back).
 
 **Data — 417 Upload File (D).** The client sends the file bytes as 417 frame
 payloads (block-cipher ECB); a 417 of length 0 ends the file.
