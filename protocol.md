@@ -1290,9 +1290,52 @@ client (`impl/catalog_probe.py`).
 settings blob** — the same format the server persists to disk (`KDXServer.stg`),
 opening with the magic `25 4b 44 58 53 53 54 47` (`%KDXSSTG`) and ending with the
 server name (`"New Server"`). So the on-wire settings message and the on-disk
-settings file share one serialisation. Field-level layout of the blob is not yet
-broken out; the magic, the port block near the head, and the trailing name string
-are identified.
+settings file share one serialisation.
+
+`CONFIRMED` — three fields are broken out (`captures/srv-171.bin`):
+
+| Offset | Type | Field |
+|---|---|---|
+| `+0x00` | 8 bytes | magic `%KDXSSTG` |
+| `+0x96` | `u16be` | **listen port** (`0x29cc` = 10700) |
+| `+0xc2` | `u8` | **server-name length** |
+| `+0xcc` | | **server name** (`"New Server"`), the blob's last field |
+
+`LIKELY` — the blob length is `round4(0xcc + name_len)`; it holds for the one
+capture (0xcc + 10 → 216) but a second name length has not been observed, since
+changing the name needs 172 Set Server Settings and the rest of the blob is
+undecoded. The remaining bytes — several `000000d8` words near the head that
+equal the payload length, and a flag run at `+0x60` — are not broken out.
+`impl/` therefore treats 171 as read-only and keeps the raw blob.
+
+### 6.7a Type 153 — User Info
+
+Response to Get User Info (152, `u32be` user id): everything the original
+client's *User Info* window shows about one connected user. A fixed header, then
+five `u8` string lengths at irregular offsets with the bodies concatenated from
+`+0x44`, the record padded to a 4-byte boundary.
+
+| Offset | Type | Field |
+|---|---|---|
+| `+0x00` | `u32be` | user id |
+| `+0x08` | `u64be` | connect time (ms since 1900, §6.3) |
+| `+0x10` | `u64be` | `??` timestamp |
+| `+0x18` | `u64be` | `??` timestamp — changes between reads, so `LIKELY` last activity |
+| `+0x3b` | `u8` | length of string 1 — **address** (`"127.0.0.1:47604"`) |
+| `+0x3d` | `u8` | length of string 2 — **nickname** (the Set Identity name) |
+| `+0x3f` | `u8` | length of string 3 — **account real name** |
+| `+0x40` | `u8` | length of string 4 — **login** |
+| `+0x41` | `u8` | length of string 5 — **account class name** |
+| `+0x44` | | the five bodies in order |
+
+`CONFIRMED` — record length is `round4(0x44 + sum of the five lengths)`, exact
+on four captures with nicknames of 2, 3, 8 and 19 characters.
+
+`CONFIRMED` — **the five strings were disambiguated by making each different.**
+On a stock server `admin`'s real name is `"Administrator"` and so is its class
+name, so strings 3 and 5 are identical and a swapped mapping would pass
+unnoticed; setting the account's real name to `"Zed Realname"` separates them
+(`captures/user-153-dave.bin`). Implemented as `messages.parse_user_info`.
 
 ### 6.8 Type 215 — Chat List
 
