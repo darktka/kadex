@@ -1126,7 +1126,7 @@ Each record, offsets relative to the record start:
 | `+0x08` | `u64be` | **created** — ms since 1900-01-01 |
 | `+0x10` | `u64be` | **modified** — same encoding |
 | `+0x18`–`+0x1f` | | `??` — zeros |
-| `+0x20` | `u32be` | **kind in the low byte: 1 = file, 2 = folder**; the server's own Uploads/Drop Box folders read `01000002`, so the upper bits are flags and the field must be masked |
+| `+0x20` | `u32be` | **kind: bit 0 set means a file**; anything else is a container |
 | `+0x24`–`+0x2b` | | `??` — zeros |
 | `+0x2c` | `u32be` | `0000ffff` on folders, 0 on files |
 | `+0x30` | `u16be` | `??` — `0x2b`/`0x2c` on the two root folders, 0 elsewhere |
@@ -1163,10 +1163,13 @@ dword alone as a Unix time, got 2008 for a 2026 capture, and recorded the
 mismatch as unexplained — the field is 64-bit, and the high dword (`0x3a2`) is
 not padding.
 
-`CONFIRMED` — the kind field **must be masked**. A folder created during the
-test reads `00000002`, but the server's own Uploads and Drop Box folders read
-`01000002`; comparing the whole word against 2 classifies both root folders as
-files, which is exactly what the File Browser showed before the mask went in.
+`CONFIRMED` — **test bit 0, not equality.** Files are `0x00000001`; containers
+appear as `0x00000002`, `0x01000002` and — on a public server's top-level share
+— `0x00000044`, which was displayed as an unopenable file until the test was
+widened. Requesting a listing for that entry returns 184 children, so it is
+certainly a folder. Treating an unknown kind as a container also fails safely:
+at worst the listing comes back empty, rather than a real folder being
+unreachable.
 
 `LIKELY` — string 2 is a derived type tag rather than the MIME type sent at
 upload: files uploaded as `application/octet-stream` came back as
@@ -1502,7 +1505,7 @@ record  +0x00  u64be  timestamp (ms since 1900, §6.3)
         +0x0c  u32be  message id           (Welcome = 1, then 2, 3, …)
         +0x10  u32be  0     +0x14  u32be  0
         +0x18  u16be  body length
-        +0x1c  u8 app len   +0x1d  u8 from len   +0x1e  u8 title len
+        +0x1c  u8 poster NAME len   +0x1d  u8 poster LOGIN len   +0x1e  u8 title len
         +0x20  <app><from><title><body>, padded to a 4-byte boundary
 ```
 
