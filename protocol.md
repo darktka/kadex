@@ -1791,6 +1791,15 @@ fits four of the five captures and under-measures the fifth
 read `admin` after admin's edit, and repeating the same edit from a second
 account changed it to that account's login.
 
+`CONFIRMED` — **510 Account Info carries three strings, not two**: the login
+(`u8` at +0x7a), the real name (+0x7b) and a third at **+0x7d**, bodies from
++0x80, record padded to 4. `round4(0x80 + login + real)` falls 4–8 bytes short of
+every captured record — exactly the length of the string that follows. `LIKELY`
+the account's creator: every capture shows the admin that made it, and whether
+it tracks later edits is untested (modifying an account from a *second* admin
+would settle it). The request side already used the same slot: `build_set_account`
+writes the identifying login there.
+
 `CONFIRMED` — the string lengths in the account records (507/510/511/513) are
 genuine **u8** fields, settled by pushing them past 255: a 300-char login sent
 as a u16be at +0x7a came back in the 513 list as login `"L"` plus real name
