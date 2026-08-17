@@ -1365,9 +1365,20 @@ text).
 
 ### 6.9 Type 216 — Create Private Chat (R)
 
-Response to Create Private Chat (200, empty request); 49 bytes. Carries the new
-chat's id, an 8-byte DCC-address/handle, and the chat name (`"Private 1"`) as a
-`u8`-length-prefixed string. The client then joins it with type 202.
+Response to Create Private Chat (200, empty request); 49 bytes for the stock
+name:
+
+| Offset | Type | Field |
+|---|---|---|
+| `+0x08` | 8 bytes | chat token; its **first `u32be` is the chat id** |
+| `+0x20` | `u8` | name length |
+| `+0x28` | | name (`"Private 1"`) |
+
+`CONFIRMED` — the token's first word is the id to join and address the chat, not
+just an invite reference: joining it with 202 and sending 207 to it delivered
+the text to a second client that had joined the same id. Like a 217-created
+room, the id is large and unrelated to the stock 1/2/3 (`0x3ebf02ac` in one
+capture). Implemented as `messages.parse_private_chat`.
 
 ### 6.10 Chat presence & broadcasts
 
@@ -2114,7 +2125,9 @@ run under Wine rather than the existing i386-Linux harness.
 | 108 Ping | empty | 109 Pong |
 | 113 Get Extra Server Info | empty | 114 Extra Server Info |
 | 115 Get My Address | empty | 116 Your Address |
-| 152 Get User Info | `u32be` user id | 153 User Info |
+| 152 Get User Info | `u32be` user id | 153 User Info (§6.7a) |
+| 140 / 141 Open / Close Connection Monitor | empty | subscribe / unsubscribe — **no reply** |
+| 142 Get Connection Monitor Info | empty | 143 Connection Monitor Info |
 | 170 Get Server Settings | empty | 171 Server Settings Info |
 | 180 Server History Join | empty | 181 (R), then 183 pushes |
 | 182 Server History Leave | empty | — |
