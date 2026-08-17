@@ -2211,12 +2211,30 @@ session hit and recorded as `OPEN`; the layout was then read off handler
 came back with `modified_by = admin`. Implemented as
 `messages.build_set_account_class`; probe `impl/class504_verify.py`.
 
-`CONFIRMED` — **type-1 frames are request acks**, not errors per se. The
-success form is exactly 8 bytes: six zero bytes then a `u16be` holding the
-opcode answered (507, 1100, 1105, ...). A longer frame whose head word is
-non-zero is a refusal of that opcode. Earlier sessions read the ever-present
-8-byte ack as an error and concluded the opposite of the truth — this is what
-made the 504 claim above look confirmed while the rename corrupted the class.
+`CONFIRMED` — **type 1 is `u16be` major, `u16be` minor, `u32be` opcode
+answered.** Haxial's own error page writes these as *"ID major/minor"* and names
+several: `1/4` *Operation is unimplemented*, `1/20` *Access Denied*, `2/101` out
+of memory, `4/106`–`4/109` network failures
+(`analysis/haxial-site/errors.txt`). `0/0` is the success ack that every request
+receives, so a type-1 frame arriving is not the same as a request failing.
+
+An earlier reading treated the first six bytes as padding and recovered only the
+opcode, which was enough to tell success from failure but not *why* — and before
+that, sessions read the ever-present ack as an error and concluded the opposite
+of the truth, which is what made the 504 claim above look confirmed while the
+rename was corrupting the class.
+
+Refusals observed, now named:
+
+| Frame | Meaning | Answering |
+|---|---|---|
+| `0001 0014` | **Access Denied** | 411 rename by a non-admin; 423 Set Volume Info even *as* admin |
+| `0001 000a` | 1/10, not on the errors page | 409 with a malformed path; 1100 with a bad record |
+| `0003 0076` | 3/118, class 3 is undocumented | 402 Create Folder at the volume root |
+
+That 423 returns **Access Denied** rather than a format complaint is worth
+noting for §7.3: Set Volume Info is refused on permission grounds even to the
+admin account, so the volume branch is gated, not merely unreachable.
 Captures: `captures/acct-error-*.bin`, `captures/fa-error-*.bin`.
 
 `CONFIRMED` — **1105 Set Folder Access** is the 0xb8 record plus **three**
