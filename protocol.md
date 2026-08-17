@@ -1033,7 +1033,7 @@ both predicted exactly what the plaintext turned out to contain.
 | `0x0c` | `020b0000 00ffcc00 ff000000` | `??` — colours (`ffcc00`, `ff0000`) suggest an icon palette |
 | `0x18` | `0008` | `??` — **candidate name length** (the name is 8 characters) |
 | `0x1a` | `0000 0102ffff ffffcc00 00000011` | `??` |
-| `0x28`–`0x226` | 511 bytes | **user icon bitmap** |
+| `0x27`–`0x226` | 512 bytes | **user icon bitmap** — 32x32 at 4 bits/pixel |
 | `0x227` | `54 45 53 54 55 53 45 52` | `"TESTUSER"` — the name typed into the client |
 | `0x22f` | `00` | NUL terminator (last byte of the payload) |
 
@@ -1068,6 +1068,25 @@ settings, so a client with DCC on a custom port would settle it.
 
 Implemented as `messages.parse_user_list` / `parse_user_record`; probe
 `impl/userlist_probe.py`, harness `docker/userlist.sh`.
+
+`CONFIRMED` — **the icon is 32x32 pixels at 4 bits per pixel, 512 bytes
+starting at `+0x27`.** Three independent things agree: the 1.520 manual states
+outright that *"KDX user icons are always exactly 32x32 pixels"*; 512 bytes is
+exactly 1024 pixels at 4bpp; and the stock icon's diagonal stripes only run at a
+true 45 degrees when the pixels are laid out 32 wide (at 16 wide the diagonal
+advances one pixel every two rows). An earlier draft put the bitmap at `+0x28`
+for 511 bytes, which drops the first two pixels and leaves the count two short
+of a square.
+
+Pixels are two per byte, **high nibble first** — the same packing the voice
+codec uses (§9.3). The stock icon uses only indices 1 and 2.
+
+`GUESS` — **the palette is not in the record.** The record's header carries
+colours (`ffcc00`, `ff0000`, white) but those are the class colour bar and the
+user's text colour, which the manual describes separately; the index-to-colour
+mapping is a client-side table. `impl/kdx/messages.py` ships `ICON_PALETTE` as a
+documented stand-in so icons render recognisably. Recovering the real palette
+means reading it out of the client binary.
 
 `CONFIRMED` — the icon region is the origin of the ECB repetition in §3.2: it
 contains only **8 distinct 16-byte blocks**, which is exactly the 128-byte
