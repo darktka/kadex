@@ -2401,6 +2401,14 @@ The DCC control link stays up alongside it.
 | opener | 36 bytes, version `0x01100000` | **44 bytes, version `0x01100005`**, field20 `0x00000201` |
 | challenge | version `0x01100000` | version `0x01100000`, field20 varies |
 
+`CONFIRMED` — **the voice link is keyed by the *peer's* SKPK.** Both sides send
+a 117 SKPK on the DCC control link; the voice connection decrypts under the one
+sent by the side being dialled, not the initiator's. Frames start at offset 88
+of the stream — a 44-byte opener followed by a 44-byte token. (Decoding the
+capture with the initiator's SKPK yields nothing, which is what made an earlier
+extraction attempt look like a dead end.) `impl/voice_extract.py` recovers the
+frames from a pcap.
+
 `CONFIRMED` — **the voice link is keyed by SKPK, not the guest key.** The 48-byte
 SKPK (117) exchanged on the DCC control connection carries a **32-byte master key**
 in its first 32 bytes, and the voice connection's frames decrypt under it exactly.
@@ -2457,6 +2465,24 @@ check on the decode.
 per latency period, and the payload is **pure 4-bit ADPCM with no header**: 2760
 bytes = **5520 samples**, which at 11025 Hz is 500.7 ms — the latency 1002
 announced. (5520 is 11025/2 rounded up to a multiple of 16.)
+
+`CONFIRMED` — **the codec is standard 4-bit IMA/DVI ADPCM, packed high nibble
+first.** Decoded with the stock IMA step and index tables and a zeroed predictor
+per frame, the captured frames reproduce the 440 Hz tone that was fed into the
+virtual microphone: 440–458 Hz by zero-crossing rate across the capture, with
+96–98 % of the spectral energy in the 440 Hz bin.
+
+The nibble order needed a careful test. On loud frames **both** orders decode to
+~440 Hz — the fundamental survives a mis-ordered decode — and both show a 440 Hz
+spectral peak, so neither a spectrum nor a mid-capture frame decides it. The
+**onset** frames do: there, high-first gives 439–456 Hz while low-first lands
+between 26 and 375 Hz. `impl/kdx/adpcm.py` implements it, and
+`impl/tests/test_adpcm.py` runs on the onset frames precisely so the wrong order
+fails; the test asserts that low-first does *not* pass, so it cannot silently
+stop discriminating.
+
+Re-encoding decoded audio reproduces it exactly and yields the same 2760-byte
+frame size, as IMA requires.
 
 `CONFIRMED` — **the ADPCM state resets at every frame.** An earlier reading of
 these bytes as a 4-byte header was wrong; the giveaway is statistical. Across 54
