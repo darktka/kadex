@@ -14,3 +14,6 @@ analysis/strings-*.txt
 .DS_Store
 __pycache__/
 *.pyc
+
+# Persistent state for the real client run under docker/client-mac.sh
+run/
