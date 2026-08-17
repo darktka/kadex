@@ -546,6 +546,43 @@ server**, then lists files and chats.
 (The trailing `0x88` noted on handshake messages is explained above as keystream
 convergence, not a trailer.)
 
+`CONFIRMED` — **a name whose length is an exact multiple of 4 carries no
+terminator.** The field holds the name padded to a 4-byte boundary, so the rule
+is `field = max(4, round4(len(name)))`, *not* `round4(len(name) + 1)`. Reserving
+a NUL for a 4-, 8- or 12-character name pushes it into the next field size and
+the server rejects the login (subtype 0x01). Verified live by fixing the field
+size and version independently of the name:
+
+| Login | field 4 | field 8 | field 12 |
+|---|---|---|---|
+| `abc` (3) | **accepted** | rejected | rejected |
+| `abcd` (4) | **accepted** | rejected | rejected |
+| `abcde` (5) | rejected | **accepted** | rejected |
+| `abcdefgh` (8) | rejected | **accepted** | rejected |
+
+So `"abcd"` occupies a 40-byte opener at version `0x01100003` with no NUL, and
+`"abcdefgh"` a 44-byte one at `0x01100005`. Before this correction, logins of
+length 4, 8 or 12 could never connect.
+
+`CONFIRMED` — **the version's low byte is a bit per size step, not a counter**:
+`1 | (1 << field/4)`, giving `0x03` for field 4, `0x05` for field 8 and `0x09`
+for field 12. The earlier reading `2 * (field/4) + 1` agrees at fields 4 and 8
+and diverges from field 12 on, where it predicts `0x07`; a 9-character login is
+accepted at `0x09` and rejected at `0x07`.
+
+`CONFIRMED` — **logins shorter than 3 characters cannot authenticate.** A 1- or
+2-character account is created and listed correctly but every login attempt is
+rejected, at any field size; 3 through 8 all connect. So the usable login length
+is **3 to 8 characters**, which is what `impl/` enforces.
+
+`OPEN` — **logins longer than 8 characters.** 9 characters authenticates at
+field 12 / `0x09` and 17 characters at field 20 / `0x11`, but 13 characters was
+rejected at every field size (8–20) and low byte (`0x03`–`0x21`) tried, so the
+rule above does not extend cleanly. `impl/` therefore refuses a login over 8
+characters with a clear error rather than truncating it, since a truncated name
+either fails confusingly or matches a different account. Settling this needs a
+capture of the real client logging in with a long login.
+
 ### 4.2 The session key varies only with the password
 
 `CONFIRMED` — **the cipher key is a deterministic function of the account
