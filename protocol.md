@@ -2224,13 +2224,113 @@ So a KDX *client* implementation would need them to browse tracker listings, but
 a KDX *server* implementation does not. (One byte sequence in the server matches
 the 720 immediate; it is not at a dispatch site and is treated as coincidence.)
 
-`OPEN` — **the tracker peer is available**: the Mac suite bundles
-`KDXTracker.exe` (PE32, 496 KB) inside its Wine prefix, and it does reference the
-tracker opcodes (700/701/703/711/713/721 each appear as immediates). The tracker
-protocol is therefore recoverable in principle — we hold both ends, client and
-tracker. What it needs is new tooling: the binary is **Windows-only** (no ELF
-build ships in the suite; the `.app` is a Wineskin launcher), so it would have to
-run under Wine rather than the existing i386-Linux harness.
+#### 7.9a KDX Tracker (700-703)
+
+A **tracker** is a third Haxial program, `KDXTrackerServ` (1.111), that keeps a
+directory of servers so clients can find them. Recovered by running a tracker,
+a server and the original client together and tapping the client
+(`docker/tracker-vnc.sh`, `captures/tracker-cli.log`).
+
+`CONFIRMED` — **the tracker listens on TCP 10800** and prints
+`KDX TrackerServ started on <addr>:10800`. Its console takes `exit`, `quit`,
+`about`, `info`; `info` reports connections, **Number of Servers** and a **UDP
+Packet Counter**, so the directory is fed over UDP while clients read it over
+TCP.
+
+`CONFIRMED` — **the tracker link is an ordinary KDX connection.** Same framing,
+same block cipher, same handshake. The client sends the **36-byte no-login
+opener at version `0x01100000`** (the shape §8 uses for DCC) and the link is
+keyed with the **guest master key**, `master_key("")` — the manual's instruction
+to leave login and password empty is literal. Everything below is a normal
+frame on that connection.
+
+**700 Group List** (client -> tracker). Empty payload.
+
+**701 Group List (R).** `u32be` group count, then one record per group:
+
+```
++0x00  u16be  number of servers in the group   (the "Count" column)
++0x02  u32    0
++0x06  u8     name length
++0x07  u8     description length
++0x08         name, then description
+```
+
+The count is **u16be**, not u32be: a group holding one server carries
+`00 01 00 00`, which read as a u32be is 65536. (Counts of 0 and 1 have been
+observed; a count above 255 would also separate this from a `u8` at +0x01.)
+
+Each record is padded to a **4-byte boundary**: `round4(8 + name + desc)`. A
+stock tracker ships eight groups — Business, Chat, Education, Games, General,
+Macintosh, Trackers, Windows — each with an empty description.
+
+**702 Server List** (client -> tracker). Names the group to list, in the same
+shape as a 701 record minus the count:
+
+```
++0x00  u16    0
++0x02  u8     name length
++0x03  u8     0
++0x04         group name
+```
+
+**703 Server List (R).** **Length 0 when the group is empty**, which is what the
+client shows as `(empty)`. Otherwise a `u32be` server count, then one record per
+server:
+
+```
++0x00  u32be  constant for a given server across every registration it sends;
+              not a timestamp in any epoch tried — see below
++0x10  u16be  users online
++0x19  u8     name length
++0x1a  u8     description length
++0x1c  u32be  IPv4 address                     (7f 00 00 01)
++0x20  u16be  port                             (0x29cc = 10700)
++0x22         name, then description
+```
+
+Length is `round4(0x22 + name + description)`. Verified against a server named
+"Recovery Test Server" with a 31-character description on 127.0.0.1:10700: the
+record measures 88 bytes and the payload is 4 + 88 = 92.
+
+`CONFIRMED` — **+0x10 is the user count.** It read `00 00 00 00` with nobody on
+the server, `00 01 00 00` after one user connected, and `00 03 00 00` with
+three — only that one byte moved. u16be, matching the group count; a value
+above 255 would separate it from a `u8` at +0x11.
+
+The count follows the server's **registration**, not the connection: it took
+about seven minutes to catch up after the third user joined, so a tracker
+listing is a recent snapshot rather than a live figure.
+
+`OPEN` — the client's **Date Online** column has no field in this record. Every
+byte from +0x08 to +0x0f and +0x12 to +0x18 is zero, and the only non-zero
+unexplained value is the u32be at +0x00, which stays constant for a server
+across registrations and decodes to nothing sensible as seconds or
+milliseconds from 1900, 1904 or 1970. `parse_server_record` carries it through
+as `field04` rather than naming it.
+
+`CONFIRMED` — **the frame's field0 correlates a reply with its request.** The
+client numbers its requests (`0c75bd81`, `82`, `83`) and each 701/703 comes back
+carrying the field0 of the 702 that asked for it. This matters because a client
+may have several group requests outstanding.
+
+**Registration (server -> tracker) is UDP.** A server with "Register with
+Trackers" ticked sends a **128-byte UDP datagram to the tracker's port**
+(10800), repeated every few minutes (about seven, measured between two
+registrations that differed only in the user count). Its Trackers settings panel supplies a name,
+comments, address, login, password and the groups to register in.
+
+`CONFIRMED` — the datagram is **ECB with the KDX block cipher**: two
+registrations differing only in content differ in exactly two of the eight
+16-byte blocks, and identical content produces identical bytes, which is the
+signature of ECB with no per-message nonce. `captures/tracker/udp-reg-*.bin`.
+
+`OPEN` — **the key is not one we hold.** `master_key("")` (the key the *client*
+uses for its TCP link to the same tracker), `master_key(<tracker password>)` and
+`master_key(<tracker login>)` all produce noise, as do the keyless handshake
+framing and the keyless header cipher. Registering a server therefore cannot be
+implemented yet; reading a tracker, which is what the manual describes and what
+a client needs, is complete.
 
 ### 7.10 Server administration and session extras
 
