@@ -1276,6 +1276,13 @@ chat, each ending in two adjacent length-prefixed strings:
 (id 1), `Voice Chat` / "Voice Chat with anyone who joins this chat" (id 2),
 `Admin Lounge` / "For the administrators only!" (id 3).
 
+`CONFIRMED` — **the three stock rooms have small sequential ids, but a chat
+created with 217 does not.** A room created live came back with id
+`1993642396`, so a client must take the id from the 215 record rather than
+assuming it continues 1, 2, 3. Joining that id with 202 and sending 207 to it
+works normally (verified: a second client joined the same id and received the
+text).
+
 ### 6.9 Type 216 — Create Private Chat (R)
 
 Response to Create Private Chat (200, empty request); 49 bytes. Carries the new
@@ -2032,9 +2039,16 @@ run under Wine rather than the existing i386-Linux harness.
 | 180 Server History Join | empty | 181 (R), then 183 pushes |
 | 182 Server History Leave | empty | — |
 | 154 Send Broadcast Message | 16-byte header, then the text | every user receives 155 |
-| 504 Set Account Class | the 503 record, echoed back | success |
+| 504 Set Account Class | the 503 header + name + second string (see §7.5) | success |
 | 550 Change Own Password | the new **master key** (§4.4) | 551 Done |
 | 1103 Get Folder Access | raw item name | 1104 Folder Access Info |
+
+`CONFIRMED` — **155 Rcv Broadcast Message** has a **28-byte** header, *not* the
+16 bytes the 154 request uses, followed by the message text as the remainder.
+The sender's user id is a `u32be` at `+0x00`; the rest of the header was zero in
+every capture. Verified live: broadcasting `"ABCDEFGH"` produced a 36-byte
+payload with the text at offset 28. Reading it with 154's 16-byte header leaves
+12 NUL bytes in front of the message. Implemented as `messages.parse_broadcast`.
 
 **116 Your Address** is a `u8`-length-prefixed string. **114 Extra Server Info**
 carries the server host's OS description — a `u8` length at +0x2c, three pad
