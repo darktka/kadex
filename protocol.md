@@ -1183,30 +1183,25 @@ Implemented as `messages.parse_file_record` / `parse_file_list`; probe
 
 ### 6.4 Type 203 — Chat Window Info
 
-51-byte payload, sent when a client joins a chat room
-(`captures/session-chat3.log`). Sending the room's identity, state, and name.
+Sent when a client joins a chat, describing the room it landed in.
 
-```
-0000  00 00 03 a2  49 15 3b 5f  00 00 00 01  00 00 00 00
-0010  00 00 00 00  00 00 00 01  00 00 00 00  00 00 00 00
-0020  0b 00 00 00  00 00 00 01  50 75 62 6c 69 63 20 43   "Public C
-0030  68 61 74                                            hat"
-```
-
-| Offset | Bytes | Reading |
+| Offset | Type | Field |
 |---|---|---|
-| `0x00` | `000003a2` | `??` — `0x3a2`; recurs in other messages (also in File List §6.3), so `LIKELY` a fixed server/session constant, not per-object |
-| `0x04` | `49153b5f` | `??` — a varying 32-bit handle/time (a File List record had a similar `0x49xxxxxx`); reads as ~2008 if Unix seconds, so epoch/units unknown |
-| `0x08` | `00000001` | **chat id** — `LIKELY`; 1 for the default public chat |
-| `0x0c`–`0x1f` | mostly zero, `00000001` at `0x18` | `??` flags/state |
-| `0x20` | `0b` | **room-name length** (11) — a header-table entry |
-| `0x24`–`0x27` | `00000001` | `??` |
-| `0x28` | `"Public Chat"` | **room name** (11 bytes) |
+| `+0x00` | `u64be` | timestamp (ms since 1900, §6.3) |
+| `+0x08` | `u32be` | chat id |
+| `+0x14` | `u32be` | **member count** |
+| `+0x20` | `u8` | name length |
+| `+0x24` | `u32be` × count | the members' **user ids** |
+| after | | the chat name |
 
-`CONFIRMED` — the room name "Public Chat" (11 bytes) with its length `0x0b` at
-offset `0x20`, body at `0x28` — again the grouped-length-table convention of
-§6.1, this time with an 8-byte gap between length and body. The default public
-chat has id 1.
+Length is `0x24 + 4*count + name_len`.
+
+`CONFIRMED` against two servers. An earlier draft recorded a **fixed 51 bytes**,
+which is that formula with one member and an 11-character name — the only case
+our test server ever produced, because nobody else was in the room. A public
+server's *Public Chat* with four people in it is **63 bytes**, and the four ids
+at `+0x24` match the four users its 101 User List reports
+(`captures/public/chat-203.bin`).
 
 ### 6.5 Type 208 — Receive Chat Text
 
