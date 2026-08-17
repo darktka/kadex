@@ -1751,33 +1751,38 @@ control-connection registration is needed: a real client opens the transfer
 socket cold, and the control link carries nothing between the file listing and
 the transfer (`captures/up4-cli.log`, decrypted).
 
-`CONFIRMED` — **bytes [40:44] carry the session's own user id, u32 little-endian**
-(the field the login opener uses for the name). Against the local server, a
-transfer opener bearing id 0, or the id of another session, is refused; only the
-connecting session's own id is accepted. The id is the u64be at Server Info
-(105) +0x20; on a public server carrying 950-odd past connections that value was
-checked against the connecting client's own record in the user list (101) and
-matched.
+`CONFIRMED` — **the 8-byte field carries the session's own user id as a u32
+big-endian at offset 37** — one zero byte, the id, then three bytes of padding:
+
+```
++36  u8    0
++37  u32be user id          <- unaligned; the id is not on a 4-byte boundary
++41  u8[3] 0
+```
+
+The id is the u64be at Server Info (105) +0x20, checked against the connecting
+client's own record in the user list (101). A transfer opener bearing id 0, or
+another session's id, is refused.
+
+**Every id below 256 hides this.** A one-byte id lands on offset 40 whether the
+field is read as a big-endian u32 at 37 or a little-endian u32 at 40, and a
+local server numbers its sessions 1, 2, 3…, so no local experiment can tell the
+two apart. This document previously said little-endian at [40:44] on exactly
+that evidence, and clients written to it failed against any server with more
+than 255 past connections while working perfectly against a fresh one. Settled
+by capturing the original client downloading from such a server
+(`captures/realclient-cli.log`): its session was user 975 and its transfer
+opener ends `00 00 00 03 cf 00 00 00`, where `0x3cf` = 975 straddles offsets
+39–40.
 
 `CONFIRMED` — **accept subtype `0x01` is a generic authentication failure.** The
 same value comes back for a wrong password, an unknown login, a wrong transfer
 key, and a wrong user id, so it identifies nothing beyond "refused".
 
-`OPEN` — **one public server refuses this handshake** (`kdx.preterhuman.net`,
-which reports the same version word 0x0654 as the local server, and where the
-original client downloads as a guest). Its control handshake is accepted and its
-file listings, news and user lists parse; only the transfer link is refused, with
-subtype `0x01`. Ruled out by experiment, each against that server: the key
-(105[0:32], and four other derivations from it); the user id (105-derived and
-user-list-derived, agreeing; u32le/u32be/u64le/u64be); field20 (ignored, above);
-the three session words (fully random, the real client's `xxxx03a2`+counter
-shape, and a verbatim replay of a real client's words); anonymous login with an
-empty login name (refused outright there); a per-IP connection limit (a second
-ordinary login is accepted while the first is open); and the story slice (the
-positions that server asks for are well inside the blob). What remains untested
-is the real client's transfer opener *against that server* — the local captures
-show only its shape against the local server, and the two are byte-identical in
-every field we can construct.
+`CONFIRMED` — with that encoding a clean-room client downloads from a public
+server (`kdx.preterhuman.net`, session id 977): the 1147-byte
+`server info/server_info.txt` arrives byte-for-byte identical to the copy the
+original client fetched from the same folder minutes earlier.
 
 #### Upload (415–418)
 
