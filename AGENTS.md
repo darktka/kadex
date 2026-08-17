@@ -30,9 +30,23 @@ Hard rules that keep it that way:
   writing in `impl/`, work from `protocol.md` alone.
 - Do not redistribute Haxial binaries in this repo. They are fetched by
   `scripts/fetch-binaries.sh` and live in `vendor/` (gitignored).
-- **Only ever point tooling at the local test server in `docker/`.** Public KDX
-  servers still exist and are run by hobbyists; do not connect experiments,
-  fuzzers, or malformed frames at anyone else's machine.
+- **Public servers are read-only, and never a test target.** Public KDX servers
+  still exist and are run by hobbyists. Experiments, fuzzers, opcode sweeps,
+  bulk or repeated requests and malformed frames go to the local server in
+  `docker/` — only ever there.
+
+  Against a public server, do only what an ordinary user does: connect, browse
+  the user, file and news lists, read chat, download a *small* file.
+
+  Never **write anything others can see** — no chat, private messages, news
+  posts, uploads, account or folder-access changes, kicks or broadcasts. Never
+  **probe**: send only well-formed requests the real client would send, at human
+  pace, one session at a time. Use an honest name; do not impersonate anyone.
+
+  The risk being managed is not embarrassment — it is taking down someone's
+  machine or polluting their community. Read access is worth having: three real
+  bugs came from values confirmed against a single 1.620 test server, and only a
+  second server exposed them.
 
 ## The core problem
 
