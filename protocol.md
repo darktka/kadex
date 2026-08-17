@@ -1751,6 +1751,22 @@ is the protocol's own rule rather than a workaround.
 
 **Completion — 418 Upload File (C).** Server sends a length-0 418 to confirm.
 
+`CONFIRMED` — **the transfer opener carries the client's own user id** as a
+`u32le` at bytes 40–43 (the field an earlier draft recorded as "byte 40 = 1").
+The id is the `u64be` at `+0x20` of Server Info (105), the same message that
+carries the transfer key.
+
+This was recorded as a constant because every transfer ever tested was made by
+the **first** session on a freshly started server, whose user id is 1. Any later
+session sends its own id — 3, 5, 7 — and a hard-coded 1 is refused at the
+transfer handshake with accept subtype `0x01`, which reads exactly like a wrong
+key. Symptom on a busy public server: downloads never work, because a guest is
+never user 1.
+
+Verified live: four concurrent sessions (ids 1, 3, 5, 7) each upload and
+download successfully; before the fix only the id-1 session could transfer at
+all, and closing it did not help the others.
+
 ### 7.5 Accounts
 
 `CONFIRMED` — read operations, verified live with the clean-room client
