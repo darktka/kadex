@@ -168,6 +168,23 @@ The single-byte count caps a literal at 255 bytes, which would be an odd limit
 for chat text or news post bodies. If the wire form is length-prefixed, it is
 probably a wider count.
 
+### String encoding
+
+`CONFIRMED` — **strings are UTF-8.** A public server's User List carries the
+name `BH@K§_ita™ [ø] - MBP`, whose bytes decode cleanly as UTF-8 and are
+mangled by latin-1; the same user's status line does too. Length fields count
+**bytes**, not characters, so parsing is unaffected — this matters for display
+and for encoding.
+
+Verified in both directions against a live server: an identity, a chat message
+and a newsgroup name containing `é`, `™` and `ø` all round-trip exactly.
+`impl/` decodes with `messages.text()` (UTF-8, falling back to latin-1 for
+8-bit text from older clients) and encodes with `messages.wire()`.
+
+Note that latin-1 is not merely wrong here but unusable on the send side: it
+raises for any character above U+00FF, so a chat message containing `™` would
+have thrown rather than sent.
+
 ## 3. Frame format
 
 Recovered by reading the server's outbound frame builder, `0x080863b4` — the
