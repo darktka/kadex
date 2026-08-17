@@ -2300,8 +2300,12 @@ at **`conn+0x1bd`**: Start Voice checks for state **2**, and Voice Data requires
 state **3** (plus a flag at `conn+0x22a`). Set Voice Format requires a payload of
 at least **24 bytes** (`cmp dword [ebp+0x18], 0x17`).
 
-`OPEN` — **the message formats are not recovered, and this environment cannot
-validate them.** Sending 1000/1002 over a live DCC link (which is otherwise fully
+`SUPERSEDED` (see §9.2, §9.3 — the formats were recovered from a two-client
+capture, and the codec is implemented in `impl/kdx/adpcm.py`). Kept because the
+reasoning below explains why the first attempts saw nothing.
+
+`OPEN at the time` — **the message formats are not recovered, and this
+environment cannot validate them.** Sending 1000/1002 over a live DCC link (which is otherwise fully
 working) produces no reply, and the reason is environmental rather than
 protocolar: the container has no audio hardware, the Linux client links **no audio
 library at all** (only libstdc++, libX11, libm, libc, libgcc — no ALSA, and no OSS
@@ -2363,8 +2367,11 @@ keyed with), the sender's **DCC port** as a `u16be` at +0x22 (observed `0x2968` 
 10600), a `1` at +0x24 and `0x0640` at +0x28 (version 1600). Its name suggests a
 session/public key exchange.
 
-`OPEN` — the precondition for voice is not yet met. Sending a structurally
-similar SKPK back does **not** satisfy it. The likeliest candidates are that SKPK
+`SUPERSEDED` (see §9.3 — the precondition is that the **peer's Voice Controls
+window is open**; the client says so in as many words when it refuses).
+
+`OPEN at the time` — the precondition for voice is not yet met. Sending a
+structurally similar SKPK back does **not** satisfy it. The likeliest candidates are that SKPK
 carries a real key the peer must answer correctly, or that Set Identity must
 advertise a voice capability our server-shaped identity omits. Recovering voice
 needs that precondition identified — most cheaply by diffing what two *real*
