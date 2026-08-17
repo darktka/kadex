@@ -420,6 +420,17 @@ with hashed/encrypted token material rather than a key on the wire.
 `CONFIRMED` — **the opener length and version track the login-name length.** The login name sits at offset 36 as `name + NUL`, padded to a 4-byte boundary; the message is `36 + field` bytes and the version's low nibble is `2·(field/4)+1`. A 1–4-char name → 4-byte field → **40-byte opener, version 0x01100003**; a 5–8-char name → 8-byte field → **44-byte opener, version 0x01100005**. The server derives the name length from the message length, so a short name padded to a fixed 8 bytes fails to match its account (it falls back to another account and rejects the token). Implemented in `kdx.handshake.build_opener`.
 
 
+`CONFIRMED` — **the word at opener +0x14 (`field20`) is not a constant.** Ninety
+openers recovered from real-client captures carry ninety different values,
+scattered over `0x000`–`0x6a0` with no relation to the login, the connection
+type, or the message length (`captures/*-cli.log`; login openers and transfer
+openers draw from the same range). Replaying a transfer opener against the
+server with `0x332`, `0x31b` and `0x000` is accepted in all three cases, so the
+server does not read it. Earlier revisions of this document gave `0x00000205`
+for login and `0x00000332` for transfers; those were single observed values, not
+requirements. Any value in the range works; an implementation may send a
+constant.
+
 `CONFIRMED` — the two server→client handshake messages were captured
 pre-encryption (`tools/frida/hs-plaintext.gdb`, `captures/hsplain-p*.log`):
 
@@ -1732,10 +1743,41 @@ verified round-trip).
 data bytes in separate writes, but they form one frame on the stream. Verified:
 the 40-byte `hello.txt` decrypts to `HELLO KDX DOWNLOAD TEST 1234567890ABCDEF`.
 
-**Transfer opener specifics.** field20 = `0x00000332` (vs `0x00000205` for login),
+**Transfer opener specifics.** field20 is ignored by the server (see §4.1a; the
+value `0x00000332` below is simply one that was observed),
 an empty login name, and byte 40 = `0x01`. The download request header (§ above)
-carries `0xFF*8` at bytes [8:16] to mean "whole file". The connection is matched
-to the login session by its key alone — no prior control-connection registration.
+carries `0xFF*8` at bytes [8:16] to mean "whole file". No prior
+control-connection registration is needed: a real client opens the transfer
+socket cold, and the control link carries nothing between the file listing and
+the transfer (`captures/up4-cli.log`, decrypted).
+
+`CONFIRMED` — **bytes [40:44] carry the session's own user id, u32 little-endian**
+(the field the login opener uses for the name). Against the local server, a
+transfer opener bearing id 0, or the id of another session, is refused; only the
+connecting session's own id is accepted. The id is the u64be at Server Info
+(105) +0x20; on a public server carrying 950-odd past connections that value was
+checked against the connecting client's own record in the user list (101) and
+matched.
+
+`CONFIRMED` — **accept subtype `0x01` is a generic authentication failure.** The
+same value comes back for a wrong password, an unknown login, a wrong transfer
+key, and a wrong user id, so it identifies nothing beyond "refused".
+
+`OPEN` — **one public server refuses this handshake** (`kdx.preterhuman.net`,
+which reports the same version word 0x0654 as the local server, and where the
+original client downloads as a guest). Its control handshake is accepted and its
+file listings, news and user lists parse; only the transfer link is refused, with
+subtype `0x01`. Ruled out by experiment, each against that server: the key
+(105[0:32], and four other derivations from it); the user id (105-derived and
+user-list-derived, agreeing; u32le/u32be/u64le/u64be); field20 (ignored, above);
+the three session words (fully random, the real client's `xxxx03a2`+counter
+shape, and a verbatim replay of a real client's words); anonymous login with an
+empty login name (refused outright there); a per-IP connection limit (a second
+ordinary login is accepted while the first is open); and the story slice (the
+positions that server asks for are well inside the blob). What remains untested
+is the real client's transfer opener *against that server* — the local captures
+show only its shape against the local server, and the two are byte-identical in
+every field we can construct.
 
 #### Upload (415–418)
 
