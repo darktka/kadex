@@ -1023,109 +1023,60 @@ both predicted exactly what the plaintext turned out to contain.
 
 ### 6.1 Type 101 — User List
 
-560-byte payload, emitted on login. Layout partially recovered:
+A bare concatenation of user records — no outer count, no separator — walked by
+each record's own length. Also the payload of 103 User Joined (one record).
 
-| Offset | Bytes | Reading |
+| Offset | Type | Field |
 |---|---|---|
-| `0x00` | `00000001` | **user id** (`u32be`) — `CONFIRMED`, see below |
-| `0x04` | `00000000` | `??` |
-| `0x08` | `00002968` | **10600 — the DCC listen port** (§8), not a user id |
-| `0x0c` | `020b0000 00ffcc00 ff000000` | `??` — colours (`ffcc00`, `ff0000`) suggest an icon palette |
-| `0x18` | `0008` | `??` — **candidate name length** (the name is 8 characters) |
-| `0x1a` | `0000 0102ffff ffffcc00 00000011` | `??` |
-| `0x27`–`0x226` | 512 bytes | **user icon bitmap** — 32x32 at 4 bits/pixel |
-| `0x227` | `54 45 53 54 55 53 45 52` | `"TESTUSER"` — the name typed into the client |
-| `0x22f` | `00` | NUL terminator (last byte of the payload) |
+| `+0x00` | `u32be` | **user id** (assigned from 1 per connection) |
+| `+0x04` | `u32be` | `??` |
+| `+0x08` | `u32be` | **DCC listen port** (10600 by default, §8) |
+| `+0x0c` | `u16be` | **icon block length**, 0 when the user has no icon |
+| `+0x18` | `u16be` | **name length** |
+| `+0x1a` | `u8` | length of a second string — a status line |
+| `+0x1b` | `u8` | length of a third string |
+| `+0x1c` | | the **icon block**, then the three strings in order |
 
-`CONFIRMED` — **the payload is a concatenation of these records, one per user,
-with no outer count and no separator.** Each record is
-`round4(0x227 + name_len)` bytes, so a reader must take the name length from
-`0x18` before it knows where the record ends. Verified live with four clients
-whose name lengths were chosen to be different (2, 5, 9, 3 characters) so that a
-wrong stride would desynchronise the walk rather than accidentally work:
+Record length is `round4(0x1c + icon_len + name_len + len2 + len3)`.
 
-| Users online | Payload | Records parsed |
+`CONFIRMED` against two different servers — our 1.620 test server and a public
+1.6xx server whose 101 carries five users, two of them without icons and two at
+different colour depths (`captures/preterhuman/user-101.bin`). The walk consumes
+that payload exactly.
+
+An earlier draft placed the icon at a fixed `+0x27` for 512 bytes with the name
+at `+0x227`. That is a **coincidence of one icon size**: every user on our test
+server carried the same 523-byte default icon, and `0x1c + 523 = 0x227`. Against
+a server where icons vary — or where a user has none — the walk desynchronises
+on the first record and every later name is garbage. The `+0x0c` length is what
+makes the field variable.
+
+**The icon block**, when present:
+
+| Offset | Type | Field |
 |---|---|---|
-| 1 (`Al`) | 556 | `Al` |
-| 2 (`+Bobby`) | 1112 | `Al`, `Bobby` |
-| 3 (`+Charlotte`) | 1672 | `Al`, `Bobby`, `Charlotte` |
-| 4 (`+Dan`) | 2228 | `Al`, `Bobby`, `Charlotte`, `Dan` |
+| `+0x00` | `u8` | version (1 seen with 4bpp, 3 with 8bpp) |
+| `+0x01` | `u8` | **palette entry count** |
+| `+0x02` | | that many **RGB triples** |
+| | 3 bytes | padding |
+| | | the 32x32 bitmap |
 
-`CONFIRMED` — **`0x00` is the user id**, assigned sequentially from 1 per
-connection (the four clients above got 1, 2, 3, 4). An earlier draft guessed this
-field was a count of users; it is not — it stayed `00000001` in the first record
-while four users were online, because it belongs to that record. The id is the
-one accepted by Send Private Message (§7.7) and Disconnect User (§7.10).
+`CONFIRMED` — **the palette travels with the icon**; it is not a client-side
+table, as an earlier note guessed. Captured palettes: 2 entries
+(`#ffffff`, `#ffcc00`) for the stock icon, 8 for one user, 255 for another.
 
-`CONFIRMED` — **`0x08` is not a user id.** It read `00002968` (10600) for every
-user on every connection; 10600 is the DCC listen port (§8), so this is where a
-client learns where to open a peer connection to that user. `LIKELY` that it is
-per-user rather than a server constant — all test clients ran with default
-settings, so a client with DCC on a custom port would settle it.
+`CONFIRMED` — **the depth follows the palette size.** Up to 16 colours are
+packed two pixels per byte (512 bytes, high nibble first); more take a byte each
+(1024). Block length is `2 + 3*count + 3 + bitmap`, which reproduces all three
+captured sizes exactly (523, 541, 1794).
 
-`CONFIRMED` — **Type 103 User Joined carries exactly one record** in this format
-(not a fresh full list), and 104 User Departed mirrors it.
+`CONFIRMED` — **pixel indices are 1-based**: every captured icon's highest index
+equals its palette count exactly, so index 0 is unused and treated as
+transparent. `impl/` returns the palette with a `None` at index 0 so a pixel
+value indexes it directly.
 
-Implemented as `messages.parse_user_list` / `parse_user_record`; probe
-`impl/userlist_probe.py`, harness `docker/userlist.sh`.
-
-`CONFIRMED` — **the icon is 32x32 pixels at 4 bits per pixel, 512 bytes
-starting at `+0x27`.** Three independent things agree: the 1.520 manual states
-outright that *"KDX user icons are always exactly 32x32 pixels"*; 512 bytes is
-exactly 1024 pixels at 4bpp; and the stock icon's diagonal stripes only run at a
-true 45 degrees when the pixels are laid out 32 wide (at 16 wide the diagonal
-advances one pixel every two rows). An earlier draft put the bitmap at `+0x28`
-for 511 bytes, which drops the first two pixels and leaves the count two short
-of a square.
-
-Pixels are two per byte, **high nibble first** — the same packing the voice
-codec uses (§9.3). The stock icon uses only indices 1 and 2.
-
-`GUESS` — **the palette is not in the record.** The record's header carries
-colours (`ffcc00`, `ff0000`, white) but those are the class colour bar and the
-user's text colour, which the manual describes separately; the index-to-colour
-mapping is a client-side table. `impl/kdx/messages.py` ships `ICON_PALETTE` as a
-documented stand-in so icons render recognisably. Recovering the real palette
-means reading it out of the client binary.
-
-`CONFIRMED` — the icon region is the origin of the ECB repetition in §3.2: it
-contains only **8 distinct 16-byte blocks**, which is exactly the 128-byte
-ciphertext period observed on the wire. Ciphertext structure and plaintext
-structure match block for block. This is the cleanest possible demonstration
-that the mode is ECB.
-
-`CONFIRMED` — the name here is **NUL-terminated with no adjacent length prefix**:
-the icon bytes run without a break to `0x226` and the name begins at `0x227`.
-(An earlier draft of this table reported an unexplained 8-byte gap before the
-name. There is none — it was an artifact of an arbitrary slice in the analysis
-script, not a feature of the data.)
-
-`CONFIRMED` — **the name length is a field at fixed offset `0x18`, separate from
-the body at the end.** Differential capture with three name lengths:
-
-| User name | length @ `0x18` | payload len | name body offset |
-|---|---|---|---|
-| `A` (1) | `0001` | 552 | (end) |
-| `TESTUSER` (8) | `0008` | 560 | 0x227 |
-| `ABAB…` (40) | `0028` | 592 | 0x227 |
-
-The value at `0x18` tracks the name length exactly, the payload grows by that
-length, and the body stays at the tail (0x227) while its length lives up in the
-header region — 0x20e bytes apart. So the string is **not** length-prefixed
-inline; the length is carried in a table near the head and the body at the end.
-
-This unifies §6.1 and §6.2 into **one rule**: KDX payloads carry string lengths
-in a header table, with the string bodies grouped at the end — the same
-convention as the settings file (`%KDXSSTG`). `Server Info`'s length only *looked*
-adjacent to its body because that payload has one short string; it is the same
-structure. The trailing NUL on the `User List` name is incidental — the length
-is authoritative.
-
-`LIKELY` — the length field is a **big-endian u16** (`00 28` for 40 matches the
-BE header convention; the high byte is present and zero). Not yet pushed past 255
-— the name-entry dialog appears to cap length — so u16-vs-wider is not fully
-nailed. *Experiment:* reach a >255-byte string through a field without an input
-cap (e.g. a news post body or chat text) to confirm the width.
+`CONFIRMED` — the icon is 32x32; the 1.520 manual states it outright and every
+captured bitmap is exactly 1024 pixels.
 
 ### 6.2 Type 105 — Server Info
 
