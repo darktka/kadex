@@ -1099,10 +1099,20 @@ picked.
 | Offset | Type | Field |
 |---|---|---|
 | `+0x00` | `u8` | version (1 seen with 4bpp, 3 with 8bpp) |
-| `+0x01` | `u8` | **palette entry count** |
-| `+0x02` | | that many **RGB triples** |
-| | 3 bytes | padding |
-| | | the 32x32 bitmap |
+| `+0x01` | `u8` | **palette entries minus one** |
+| `+0x02` | | that many + 1 **RGB triples** |
+| | | the 32x32 bitmap, **0-based** indices into that palette |
+
+`CONFIRMED` — the count byte is one less than the number of entries and there is
+no padding. An earlier revision read it as the entry count, skipped three pad
+bytes, and treated index 0 as transparent. Those two mistakes cancel exactly in
+the header size — `2 + 3n + 3` and `2 + 3(n+1)` are the same number — so every
+icon decoded to the right *shape* with every colour off by one entry. A 4-colour
+icon survives that almost unharmed; a 256-colour one comes out as confetti,
+which is what made it visible. Rendering the icons to images settled it: under
+the corrected rule `xen`'s icon is a clean Rubik's cube and the 106 banner reads
+"higher intellect @ altexxanetworks". 106 Server Icon (§6.1a) carries the same
+convention and had the same bug.
 
 `CONFIRMED` — **the palette travels with the icon**; it is not a client-side
 table, as an earlier note guessed. Captured palettes: 2 entries
