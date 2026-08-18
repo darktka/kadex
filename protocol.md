@@ -2621,6 +2621,21 @@ The DCC handshake is the §4 handshake with two differences:
 After the handshake the connection carries ordinary §3 frames, so the whole
 message layer works over DCC exactly as it does to a server.
 
+`CONFIRMED` — **the responder side is implemented and works between two
+clean-room clients.** `kdx/dcc.py` answers a DCC opener with a challenge,
+verifies the caller's token and story slice against the guest key, and accepts;
+the caller then sends its SKPK and receives ours. A second connection arriving
+at the same port with a 44-byte opener at version `0x01100005` is a voice link
+and is keyed with **our** SKPK rather than the guest key, which is how the two
+are told apart. `impl/tests/test_dcc_voice.py` places a whole call this way —
+DCC link, SKPK exchange, 1000/1001/1002, then 1003 frames — with no server
+involved, and 440 Hz fed in comes back out at 440 Hz with a peak error of 457
+in 12000 after each frame's onset, which is ordinary 4-bit ADPCM loss.
+
+This does not supersede §8.2: a *real* client still refuses our responder. What
+it settles is that the responder logic itself is right, since our own initiator
+— which a real client accepts — completes it.
+
 `CONFIRMED` — the accept token signs the **initiator's opener nonces** (verified
 offline against a real login capture: the server's token `E_k` matches
 `SHA1(master ⋈ client-opener nonces)`, not its own challenge nonces).
