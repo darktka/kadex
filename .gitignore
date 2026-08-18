@@ -17,3 +17,6 @@ __pycache__/
 
 # Persistent state for the real client run under docker/client-mac.sh
 run/
+
+# editor swap files
+*.swp
