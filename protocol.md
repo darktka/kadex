@@ -1766,13 +1766,28 @@ at [8:12] or [12:16], `u64be` at [0:8] or [16:24], each with the flag byte set
 and clear, always returns the whole file from offset 0. A client that has to
 continue an interrupted download must fetch it again.
 
-`OPEN` — byte `+0x17` is a flag byte and only **bit 0** does anything: with it
-set, the 414 frames carry the same number of bytes but different content —
-high-entropy, deterministic for the same file, not the file re-encrypted with
-the transfer key, the login master key, or the session nonce, and not zlib,
-raw-deflate or gzip. Bits 1–7 change nothing. Haxial advertised both compressed
-and encrypted transfers, so one of those is the likely meaning, but nothing
-tried so far recovers the file from it.
+`CONFIRMED` — byte `+0x17` is a flag byte and only **bit 0** does anything:
+with it set the server sends the file through a **second layer of the block
+cipher**, inside the frame encryption it already has. The layer is applied in
+the cipher's *decrypt* direction under the **transfer key**, so a client
+recovers the file by ECB-*encrypting* what arrives:
+
+```
+wire     = frame_encrypt( D_transfer_key(file) )
+recovered = E_transfer_key( frame_decrypt(wire) )
+```
+
+Found with chosen plaintext: a file of 256 zero bytes comes back as one
+16-byte block repeated, which is ECB with a constant input, and that block
+equals `D_k(0…0)` for the transfer key. It differs between sessions because the
+transfer key does. Verified by fetching a 4096-byte file both ways: re-encrypting
+the flagged copy reproduces the plain one byte-for-byte. Bits 1–7 change
+nothing.
+
+There is no resume flag here — `impl/` names the parameter `double_encrypt`.
+Since the client chooses it, the option costs a server nothing to ignore and a
+client nothing to leave off; it is presumably the "encrypted file transfer"
+Haxial advertised, doubled up over the encryption every frame already carries.
 
 **Reply — 413 Download File (R).** Captured in cleartext at the server frame
 builder. The frame's **field0 carries the transfer reference** (e.g.
