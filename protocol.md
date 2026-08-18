@@ -2500,8 +2500,26 @@ short, which is why the first probe was silent. Verified two-client: the target
 receives **151 Disconnect Message** carrying the text and the admin's name, and
 the server broadcasts *User Departed*.
 
-`OPEN` — **422 Volume Info** is dispatched but silent on empty, a path and a base
-id.
+`OPEN` — **422 Volume Info** is dispatched but silent on an empty payload, a
+path, and a base id. **The original client never sends it** in anything we have
+been able to make it do. Ruled out by driving the real client and reading the
+wire (`captures/volume-cli.log`):
+
+- **Get Info on a base folder** — the obvious candidate, since a base folder is
+  the nearest thing KDX has to a volume. It sends **409**, exactly as Get Info
+  on an ordinary file does, and the Folder Info window it opens has no capacity
+  or free-space field at all.
+- The **Location** popup in that window, and the **path** popup in the File
+  Browser toolbar: both are local, no traffic.
+- The **server node's context menu** in the folder tree: that is the server
+  command menu (Accounts, Folder Access, Server Settings…), with no volume
+  entry.
+- **Uploading**: 415/416/417 only, with no free-space check
+  (`captures/up4-cli.log`).
+
+So whatever reaches 422 is not in the file-browsing UI. Two possibilities left:
+a server configured with more than one base *volume* rather than more than one
+base folder, or a client build newer than the 1.620 pair we hold.
 
 ### 7.11 Remaining chat and file operations
 
