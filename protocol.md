@@ -1092,7 +1092,10 @@ the amber the Settings window shows by default.
 
 The same two fields travel outbound in **100 Set Identity**, whose payload is a
 user record in this shape — which is how a client tells the server what it
-picked.
+picked. `CONFIRMED` — **the icon travels the same way**: replacing the icon
+block in a 100 payload (and its length at +0x0c) changes the icon everyone
+sees. Sending a 32x32 three-colour icon and reading our own record back off the
+server returns the same pixels and the same palette.
 
 **The icon block**, when present:
 
