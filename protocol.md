@@ -1317,23 +1317,60 @@ opening with the magic `25 4b 44 58 53 53 54 47` (`%KDXSSTG`) and ending with th
 server name (`"New Server"`). So the on-wire settings message and the on-disk
 settings file share one serialisation.
 
-`CONFIRMED` — three fields are broken out (`captures/srv-171.bin`):
+`CONFIRMED` — the fields broken out (`captures/srv-171.bin`,
+`captures/settings-rx-171.bin`):
 
 | Offset | Type | Field |
 |---|---|---|
 | `+0x00` | 8 bytes | magic `%KDXSSTG` |
+| `+0x0c` | `u32be` | header size, always `0x70` = 112 |
+| `+0x10` | `u32be` | body size — `strings_end - 112` |
+| `+0x14`, `+0x1c`, `+0x24` | `u32be` | `strings_end` |
 | `+0x96` | `u16be` | **listen port** (`0x29cc` = 10700) |
-| `+0xc2` | `u8` | **server-name length** |
-| `+0xcc` | | **server name** (`"New Server"`), the blob's last field |
+| `+0xc0` | `u8[12]` | **string-length table**; `+0xc2` is the server name and `+0xc3` the description |
+| `+0xcc` | | the strings, in table order |
 
-`LIKELY` — the blob length is `round4(0xcc + name_len)`; it holds for the one
-capture (0xcc + 10 → 216) but a second name length has not been observed, since
-changing the name needs 172 Set Server Settings and the rest of the blob is
-undecoded. The remaining bytes — several `000000d8` words near the head that
-equal the payload length, and a flag run at `+0x60` — are not broken out.
-`impl/` therefore treats 171 as read-only and keeps the raw blob.
+`strings_end` is `round4(0xcc + Σ lengths)` and is the blob's length. Confirmed
+across three blobs whose strings differ in length: name 10/description 0 → 216
+bytes, and name 20/description 32 → 256.
 
-### 6.7a Type 153 — User Info
+### 6.7a Type 172 — Set Server Settings
+
+`CONFIRMED` — settings are written **whole**: the client sends the entire
+`%KDXSSTG` blob back as a 172 and the server replies with an empty **173**.
+There is no per-field update message. A client must therefore read 171 first
+and edit the blob it was given, which is also what keeps the parts nobody has
+decoded — greeting, allow/deny lists, trackers, history — intact.
+
+The write blob differs from the read blob in a fixed, content-independent way.
+Saving *unchanged* settings from the original client produced a 172 that
+differs from the 171 it had just received in exactly five bytes plus a
+four-byte tail:
+
+| Offset | in 171 | in 172 |
+|---|---|---|
+| `+0x28` | 0 | 4 |
+| `+0x34` | `strings_end` | `strings_end + 4` |
+| `+0x44` | `strings_end` | 0 |
+| `+0x68` | a status word the server fills in | 0 |
+| tail | — | four zero bytes appended |
+
+`impl/kdx/messages.py:build_server_settings` applies exactly that
+transformation and **reproduces the original client's Save byte-for-byte** from
+the server's own 171 (`tests/test_settings.py`).
+
+`CONFIRMED` — writing works end to end against a real server: renaming through
+172 and re-reading through 170 returns the new name and description, and
+changing `+0x96` to 10777 makes the server bind **10777** after a restart, so
+the blob is persisted and acted on rather than merely echoed.
+
+The builder **refuses** a blob carrying bytes after the string area rather than
+rewriting the length words and dropping them. No such blob has been seen — a
+stock server's section offsets all point at the end — but a server with a
+greeting or an address list would produce one, and losing it silently would
+corrupt that server's settings.
+
+### 6.7b Type 153 — User Info
 
 Response to Get User Info (152, `u32be` user id): everything the original
 client's *User Info* window shows about one connected user. A fixed header, then
@@ -2341,7 +2378,7 @@ a client needs, is complete.
 | 108 Ping | empty | 109 Pong |
 | 113 Get Extra Server Info | empty | 114 Extra Server Info |
 | 115 Get My Address | empty | 116 Your Address |
-| 152 Get User Info | `u32be` user id | 153 User Info (§6.7a) |
+| 152 Get User Info | `u32be` user id | 153 User Info (§6.7b) |
 | 140 / 141 Open / Close Connection Monitor | empty | subscribe / unsubscribe — **no reply** |
 | 142 Get Connection Monitor Info | empty | 143 Connection Monitor Info |
 | 170 Get Server Settings | empty | 171 Server Settings Info |
