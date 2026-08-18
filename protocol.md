@@ -1060,6 +1060,8 @@ each record's own length. Also the payload of 103 User Joined (one record).
 | `+0x04` | `u32be` | `??` |
 | `+0x08` | `u32be` | **DCC listen port** (10600 by default, §8) |
 | `+0x0c` | `u16be` | **icon block length**, 0 when the user has no icon |
+| `+0x0e` | `u8[3]` | **foreground colour** — the user's own name colour, RGB |
+| `+0x11` | `u8[3]` | **background colour** — RGB |
 | `+0x18` | `u16be` | **name length** |
 | `+0x1a` | `u8` | length of a second string — a status line |
 | `+0x1b` | `u8` | length of a third string |
@@ -1078,6 +1080,19 @@ server carried the same 523-byte default icon, and `0x1c + 523 = 0x227`. Against
 a server where icons vary — or where a user has none — the walk desynchronises
 on the first record and every later name is garbage. The `+0x0c` length is what
 makes the field variable.
+
+`CONFIRMED` — **the two colours.** The original client's Settings window has
+"Foreground Color" and "Background Color" beside the name and icon, each with a
+hex field. Setting foreground `00FF00` and background `0000FF` and reading the
+resulting record back gives `+0x0e = 00 ff 00` and `+0x11 = 00 00 ff`
+(`captures/user-101-colors.bin`). The values on a public server agree with what
+its client draws: `xen` is `#ff0000` on `#ffffff` and appears in red, and a
+client that has never been given colours sends `#000000` on `#ffcc00`, which is
+the amber the Settings window shows by default.
+
+The same two fields travel outbound in **100 Set Identity**, whose payload is a
+user record in this shape — which is how a client tells the server what it
+picked.
 
 **The icon block**, when present:
 
