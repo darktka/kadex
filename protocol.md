@@ -1982,6 +1982,18 @@ same "whole range" marker the 412 header carries, not a length. Interrupting a
 and sending 417 from offset 98304 completes the file byte-for-byte (verified by
 downloading it back).
 
+`CONFIRMED` — **serving uploads: what a server must actually do.** Verified by
+having the original client upload a 1.4 MB file to `impl/kdxsrv`, which arrived
+md5-identical. The 415 arrives on the transfer connection (§7.4), and the server
+answers 416 with the resume point, reads 417 data frames until a **zero-length
+417**, then answers **418**. The "one data frame" rule in the next paragraph is
+a limit of the *original server's* reader, not of the protocol: the original
+*client* sends many 417 frames for a large file, so a server must loop.
+
+Keeping the partial file under a distinct name (`name.part`) until the
+terminator arrives is what makes the resume point answerable on a later 415, and
+keeps half-received files out of listings.
+
 **Data — 417 Upload File (D).** The client sends the file bytes as 417 frame
 payloads (block-cipher ECB); a 417 of length 0 ends the file.
 
@@ -2038,6 +2050,53 @@ all, and closing it did not help the others.
 | 512 Get Account List | empty | 513 Account List |
 | 505 Get Account Class List | empty | 506 Account Class List |
 | 502 Get Account Class | u8 class id | 503 Account Class Info |
+
+`CONFIRMED` — **the account-class privilege bitmap is 16 bytes, and its bits are
+mapped.** Recovered by pointing the original client at our own server, opening
+its class editor, ticking one box, saving, and reading the 504 it sent — the only
+authoritative source, since the client is what writes them.
+
+| privilege (as the editor labels it) | byte | bit |
+|---|---|---|
+| Can Download Files/Folders | 1 | `0x20` |
+| Can Upload Files/Folders | 1 | `0x10` |
+| Can Create Aliases | 1 | `0x01` |
+| Can Empty Trash | 1 | `0x04` |
+| Can Move Files/Folders | 2 | `0x80` |
+| Can Rename Files/Folders | 2 | `0x40` |
+| Can Delete Files/Folders | 2 | `0x20` |
+| Can Send Messages | 4 | `0x08` |
+| Can Broadcast Messages | 4 | `0x80` |
+
+**The bits are not in the order the editor lists them.** Download, Upload and
+Create Aliases are three bits of byte 1, then Move/Rename/Delete jump to byte 2,
+then Empty Trash comes back to byte 1 — so assigning bits down the visible list,
+which is how the folder-access masks (§7.8) genuinely do work, would have been
+wrong in a way that looked right on the first two entries.
+
+This also settles the account-flag offsets quoted from the server binary
+elsewhere in this document: the checks at `+0x45` and `+0x48` are **this bitmap
+at bytes 1 and 4**, so the in-memory account struct holds the bitmap at `+0x44`.
+`0x20 at +0x45` = download and `0x10 at +0x45` = upload agree exactly with the
+captures.
+
+`OPEN` — the editor has further sections (Accounts, News, Server, and the rest
+of Users) whose bits are not mapped; each costs one capture of the same kind.
+`impl/kdxsrv/privileges.py` treats an unmapped privilege as "no opinion" rather
+than as a denial.
+
+`CONFIRMED` — **a real server's stock class bitmaps** (`captures/real-506.bin`),
+worth copying so an operator's first edit starts where it would on a real server:
+
+```
+Administrator  28 31 e8 5b f4 d0 3c 0d c3 e0 80 00 00 00 00 00
+User           28 30 00 03 f0 c0 04 08 03 20 00 00 00 00 00 00
+Guest          28 30 00 03 80 00 00 08 02 00 00 00 00 00 00 00
+```
+
+Note byte 0 is `0x28` in all three and byte 1's low nibble is `0` or `1`, so not
+every bit is a privilege the editor exposes. Guest can download and upload by
+default (`0x30` = both bits).
 
 `CONFIRMED` — **503 Account Class Info** is a single class record with its own
 layout, 8 bytes longer than a 506 list record: the 16-byte permission bitmap at
