@@ -445,6 +445,24 @@ pre-encryption (`tools/frida/hs-plaintext.gdb`, `captures/hsplain-p*.log`):
   offsets 4/16/28 — the §4.3 construction — and SHA-1'd at `0x0807bbfc`. Sent via
   send_B, ending in `0x88` like the wire capture.
 
+`CONFIRMED` — **the three "session words" are not three random words.** Across
+98 captured handshakes (`captures/*-cli.log`), read as wire bytes:
+
+* **word 0 always ends with the bytes `03 a2`** — in openers *and* challenges,
+  from clients, servers, transfer links and voice links alike. It is a protocol
+  tag, not entropy. (95 of the 98; the exceptions are the no-login openers.)
+* **word 1 tracks the peer's word 1**, read big-endian: a client sending
+  `52 7f 93 24` gets `52 7f 90 f2` back, `53 d1 1f 0d` gets `53 d1 1d ef`. The
+  top two bytes always agree and the difference is a few hundred, so both ends
+  are sampling one shared clock a moment apart. The unit is not settled — the
+  values do not line up with seconds or milliseconds from any epoch tried, and
+  they move far more between captures days apart than a wall clock would.
+* **word 2 is unrelated between the two ends**, so it carries no constraint.
+
+This matters for anything answering a handshake rather than starting one, and
+it is invisible from the initiator's side, which is why the client library
+never needed it.
+
 `CONFIRMED` — the nonces are **per-connection**: two logins hashed different nonce
 triples (`b7ec03a2/48f65821/68966df5` vs `6e8a03a2/48f65978/4c4501ca`). This is a
 genuine challenge-response and is why same-password sessions differ on the wire.
@@ -2635,6 +2653,32 @@ in 12000 after each frame's onset, which is ordinary 4-bit ADPCM loss.
 This does not supersede §8.2: a *real* client still refuses our responder. What
 it settles is that the responder logic itself is right, since our own initiator
 — which a real client accepts — completes it.
+
+`OPEN` — **a real client still refuses our server's handshake**, and the
+refusal is at the accept: with the server sending nothing at all afterwards,
+the client closes six milliseconds after reading it, reporting *"Received data
+that was invalid according to the protocol (ID 4/116 @ TRN1071)"*. What has
+been ruled out, each by experiment:
+
+- the accept's construction — computed from a real session's opener, our code
+  reproduces a real server's accept **byte for byte** (`[0:16]` = `E_k(SHA1(key
+  ⋈ the client's opener nonces))`, `[16:20]` the digest tail, then a story
+  slice and subtype `0x10`);
+- the story slice's position, which a real server picks freely (504 where it
+  had asked for 1429), and which the receiver therefore finds by searching;
+- the nonce shape described above, both the `03 a2` tag and the shared-clock
+  word;
+- anything the server sends *after* the accept — the client refuses with the
+  connection otherwise silent;
+- the framing: our accept deframes to exactly the bytes intended, and the
+  sequence words are unrelated between messages in real captures too.
+
+Our own client completes this handshake and uses the server fully
+(`impl/tests/test_server.py`), so what remains is a check the original client
+makes and we have not identified. The cheapest next step is the one that
+settled the transfer opener: put the original client and the original server
+side by side and diff a login byte for byte, rather than reason from a single
+side.
 
 `CONFIRMED` — the accept token signs the **initiator's opener nonces** (verified
 offline against a real login capture: the server's token `E_k` matches
