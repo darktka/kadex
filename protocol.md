@@ -2065,39 +2065,69 @@ all, and closing it did not help the others.
 | 505 Get Account Class List | empty | 506 Account Class List |
 | 502 Get Account Class | u8 class id | 503 Account Class Info |
 
-`CONFIRMED` — **the account-class privilege bitmap is 16 bytes, and its bits are
-mapped.** Recovered by pointing the original client at our own server, opening
-its class editor, ticking one box, saving, and reading the 504 it sent — the only
-authoritative source, since the client is what writes them.
+`CONFIRMED` — **the account-class privilege bitmap is 16 bytes, and 24 of its
+bits are mapped.** Read out of the original client twice over, in opposite
+directions: ticking one box and reading the bit from the 504 it sends, and
+setting a known bitmap server-side and photographing which boxes the client
+ticks. The second direction is what validates the first.
 
-| privilege (as the editor labels it) | byte | bit |
-|---|---|---|
-| Can Download Files/Folders | 1 | `0x20` |
-| Can Upload Files/Folders | 1 | `0x10` |
-| Can Create Aliases | 1 | `0x01` |
-| Can Empty Trash | 1 | `0x04` |
-| Can Move Files/Folders | 2 | `0x80` |
-| Can Rename Files/Folders | 2 | `0x40` |
-| Can Delete Files/Folders | 2 | `0x20` |
-| Can Send Messages | 4 | `0x08` |
-| Can Broadcast Messages | 4 | `0x80` |
+| privilege (as the editor labels it) | byte | bit | |
+|---|---|---|---|
+| Can Download Files/Folders | 1 | `0x20` | C |
+| Can Upload Files/Folders | 1 | `0x10` | C |
+| Can Create Aliases | 1 | `0x01` | C |
+| Can Empty Trash | 1 | `0x04` | C |
+| Can Move Files/Folders | 2 | `0x80` | C |
+| Can Rename Files/Folders | 2 | `0x40` | C |
+| Can Delete Files/Folders | 2 | `0x20` | C |
+| Can Join Chat | 3 | `0x02` | C |
+| Can Send Chat | 3 | `0x01` | C |
+| Can Send Messages | 4 | `0x80` | C |
+| Can Create Private Chat | 4 | `0x20` | L |
+| Can Set Chat Topic | 4 | `0x10` | L |
+| Join Chat On Connect | 4 | `0x08` | L |
+| Can View News | 8 | `0x02` | C |
+| Can Post News | 8 | `0x01` | L |
+| Can Delete News Messages | 9 | `0x80` | L |
+| Can Login | 0 | `0x08` | C |
+| Can Use Any Name | 7 | `0x08` | C |
+| Color Overrides Class | 0 | `0x10` | L |
+| Can Modify Server Settings | 7 | `0x04` | L |
+| Don't Show Greeting | 7 | `0x02` | L |
+| Can View Server History | 7 | `0x01` | L |
+| Can Shutdown Server | 8 | `0x80` | L |
+| Can Disable Encryption | 8 | `0x40` | L |
 
-**The bits are not in the order the editor lists them.** Download, Upload and
-Create Aliases are three bits of byte 1, then Move/Rename/Delete jump to byte 2,
-then Empty Trash comes back to byte 1 — so assigning bits down the visible list,
-which is how the folder-access masks (§7.8) genuinely do work, would have been
-wrong in a way that looked right on the first two entries.
+`C` = corroborated both ways. `L` = the bit is certain, the label follows from
+the section's row order.
 
-This also settles the account-flag offsets quoted from the server binary
-elsewhere in this document: the checks at `+0x45` and `+0x48` are **this bitmap
-at bytes 1 and 4**, so the in-memory account struct holds the bitmap at `+0x44`.
-`0x20 at +0x45` = download and `0x10 at +0x45` = upload agree exactly with the
-captures.
+**Two earlier entries here were wrong and are corrected.** Byte 4 bit `0x08` is
+*Join Chat On Connect*, not "Can Send Messages"; byte 4 bit `0x80` is *Can Send
+Messages*, not "Can Broadcast Messages". The first pass scrolled the list and
+counted rows against a screenshot taken in a *different* scroll state — and the
+editor's list **keeps its scroll position between opens**, so "scroll down N"
+is not a fixed place. The stock Guest class settles it independently: its
+bitmap has byte 4 bit `0x80` set and the editor ticks *Can Send Messages*.
 
-`OPEN` — the editor has further sections (Accounts, News, Server, and the rest
-of Users) whose bits are not mapped; each costs one capture of the same kind.
-`impl/kdxsrv/privileges.py` treats an unmapped privilege as "no opinion" rather
-than as a denial.
+`CONFIRMED` — the check that caught it, and the one to repeat: the stock Guest
+bitmap `28 30 00 03 80 00 00 08 02 …` must tick exactly eight boxes — Download,
+Upload, Join Chat, Send Chat, Send Messages, View News, Login, Use Any Name —
+and it does (`captures/class-editor-top.png`, `class-editor-bottom.png`).
+`impl/tests/test_privileges.py` asserts it, and that Guest ⊂ User ⊂
+Administrator.
+
+**Method that works**, since two others did not: enlarge the editor with
+`xdotool windowsize` until the whole list is visible and do not scroll at all.
+Relative scrolling is unreliable (retained position), and `windowkill` on an
+editor destroys its parent window and eventually leaves the client running with
+no windows at all.
+
+`OPEN` — four sections remain unmapped: **Users** (Get User Info, Disconnect
+Users, Cannot Be Disconnected, Ban Users), **Accounts** (View/Create/Modify
+Accounts, Change Own Password, Protected Account), **Processes** (View,
+Terminate, Launch) and **View Display** (View, Control). The full editor order
+is recorded in `impl/kdxsrv/privileges.py` as `EDITOR_ORDER`, so a further pass
+only has to attach bits to labels already in hand.
 
 `CONFIRMED` — **a real server's stock class bitmaps** (`captures/real-506.bin`),
 worth copying so an operator's first edit starts where it would on a real server:
