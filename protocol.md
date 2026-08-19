@@ -420,16 +420,29 @@ with hashed/encrypted token material rather than a key on the wire.
 `CONFIRMED` — **the opener length and version track the login-name length.** The login name sits at offset 36 as `name + NUL`, padded to a 4-byte boundary; the message is `36 + field` bytes and the version's low nibble is `2·(field/4)+1`. A 1–4-char name → 4-byte field → **40-byte opener, version 0x01100003**; a 5–8-char name → 8-byte field → **44-byte opener, version 0x01100005**. The server derives the name length from the message length, so a short name padded to a fixed 8 bytes fails to match its account (it falls back to another account and rejects the token). Implemented in `kdx.handshake.build_opener`.
 
 
-`CONFIRMED` — **the word at opener +0x14 (`field20`) is not a constant.** Ninety
-openers recovered from real-client captures carry ninety different values,
-scattered over `0x000`–`0x6a0` with no relation to the login, the connection
-type, or the message length (`captures/*-cli.log`; login openers and transfer
-openers draw from the same range). Replaying a transfer opener against the
-server with `0x332`, `0x31b` and `0x000` is accepted in all three cases, so the
-server does not read it. Earlier revisions of this document gave `0x00000205`
-for login and `0x00000332` for transfers; those were single observed values, not
-requirements. Any value in the range works; an implementation may send a
-constant.
+`CONFIRMED` — **the word at opener +0x14 (`field20`) is the caller's own story
+challenge: the position at which it demands the accept prove it holds the story
+blob.** The handshake challenges *both* ways. The server names a position in its
+challenge (§4.2) and the client answers it in the token; the client names one
+here, in the very first message, and the server must answer it in the accept.
+The two are independent and normally differ.
+
+That is why the field looked like noise: ninety openers from real-client
+captures carry ninety different values scattered over `0x000`–`0x6a0`, with no
+relation to the login, the connection type or the message length — the same
+range, and for the same reason, as the accept slice positions. Over 98 captured
+logins the accept's 20 bytes equal `story[field20 : field20+20]` in **95**; the
+handful of misses are capture logs that interleave a second connection on one
+descriptor, so the frame pairing picks up the wrong accept.
+
+A server that ignores this and picks its own position is **refused by the
+original client** — see §10, where it cost a long hunt. Earlier revisions of this
+document said "the server does not read it", generalising from transfer openers,
+where it genuinely is ignored (§7.4: replays with `0x332`, `0x31b` and `0x000`
+are all accepted, because a transfer connection's accept carries no proof).
+Implementations must read it on a **login** connection. Sending a constant is
+fine on the calling side — ours sends `0x205` — since the position is the
+caller's free choice.
 
 `CONFIRMED` — the two server→client handshake messages were captured
 pre-encryption (`tools/frida/hs-plaintext.gdb`, `captures/hsplain-p*.log`):
@@ -2654,59 +2667,35 @@ This does not supersede §8.2: a *real* client still refuses our responder. What
 it settles is that the responder logic itself is right, since our own initiator
 — which a real client accepts — completes it.
 
-`OPEN` — **a real client still refuses our server's handshake**, with *"Received
-data that was invalid according to the protocol (ID 4/116 @ TRN1071)"*. The
-fault is inside the handshake, not in what follows it.
+`CONFIRMED` — **the original client logs into our clean-room server.** The last
+obstacle was the accept's story slice: it must be taken at the position the
+client demanded in its opener at +0x14 (§4.1a), not at one the server picks. Our
+server chose randomly, and the client hung up on the accept every time with
+*"Received data that was invalid according to the protocol (ID 4/116 @
+TRN1071)"*.
 
-The evidence comes from a **differential harness** (`tools/mitm/`) that sits
-between the original client and the original server and swaps one part of the
-handshake for ours. Both links share a key that depends only on the password, so
-any single message can be substituted and the rest relayed verbatim. The verdict
-is read **off the wire** — a client that is satisfied sends 576 bytes of
-application traffic within milliseconds of the accept, a client that refuses
-sends none and closes. An earlier version of the harness judged by counting
-error dialogs on screen and produced *inverted* results once a stale dialog
-lingered; every finding below was re-taken after that was fixed, and anything
-resting on the screen judge should be discarded.
+Finding it needed a **differential harness** (`tools/mitm/`): the original client
+and the original server either side of a proxy that swaps exactly one message
+for ours. Both links share a key that depends only on the password, so a single
+message can be substituted and the rest relayed verbatim. That narrowed the
+fault to twenty bytes — our accept was byte-identical to the real server's in
+`[0:16]`, `[16:20]`, `[40]` and the padding, and differed only in `[20:40]` —
+after which the rule fell out of the captures.
 
-Accepted — so these are **not** the cause:
+Read the verdict **off the wire**, not off the screen: a satisfied client sends
+576 bytes of application traffic within milliseconds of the accept, a refusing
+one sends none and closes. An earlier harness counted error dialogs on the
+virtual display, silently inverted once a stale dialog outlived a run, and sent
+this investigation after the wrong field for a day. Findings from it were
+withdrawn; two are worth keeping as negatives, since both looked compelling: the
+**challenge's** story position may be set to anything, and the `03 a2` tag in
+nonce word 0 is **not checked** despite appearing in every capture.
 
-- the whole challenge replaced by ours;
-- any single nonce word of the challenge replaced by a random one;
-- **the `03 a2` tag in nonce word 0 zeroed** — so the tag, though present in
-  every capture, is not checked;
-- **the challenge's story position replaced**, whether by a random value or by
-  one a real server has used. This contradicts an earlier entry here that named
-  the story position as the discriminator; that entry came from the screen judge
-  and was wrong.
-
-Refused:
-
-- our server's whole handshake;
-- **our accept, when its story slice is taken at a position of our choosing** —
-  and this is the isolated cause. Substituted live, our accept is otherwise
-  **byte-identical** to the real server's: `[0:16]`, `[16:20]`, `[40]` and the
-  padding all match, and only `[20:40]` differs. Reusing the real accept's own
-  slice makes the message identical and the client logs in.
-
-So the client checks *where* the accept's slice comes from, and accepts only the
-position the real server chose — 0, 504 and 885 were each refused although real
-servers had used them in other sessions, so it is not a fixed allowed set.
-
-What that position is derived from is **not yet known**, and the obvious sources
-are eliminated over 98 captured logins:
-
-- not the challenge's position (equal in 1 of 98);
-- not the client's token position, which is always the challenge's;
-- no word of either opener or challenge nonce, in either byte order, reduces to
-  it modulo the blob length;
-- not the SHA1 digest the accept already signs — no slice of it, at any offset,
-  length or byte order, gives the position (88 sessions where the key is known).
-
-Real positions span 0…1696 with 94 distinct values in 98 sessions, so the server
-picks freely and the client still knows what to expect. That means the position
-is carried or derived through a channel the harness has not varied yet — the
-frame sequence words and the cipher state are the remaining candidates.
+Verified end to end: the original 1.620 client completes the handshake against
+`impl/kdxsrv`, logs in as an ordinary account, lists the server in its Chat List
+and opens its User List, and the session stays up.
+`impl/tests/test_accept_position.py` pins the rule against captured bytes and
+against our own server's accept.
 
 `CONFIRMED` — the accept token signs the **initiator's opener nonces** (verified
 offline against a real login capture: the server's token `E_k` matches
@@ -2763,10 +2752,12 @@ in its low 16 bits, so the position read as a `u16be` at +0x16 and the `u32be` a
 `CONFIRMED` — the responder's **accept token signs the initiator's opener
 nonces** (checked directly: `E_k` equals `SHA1(guest key ⋈ our opener nonces)`).
 
-`CONFIRMED` — the accept's 20-byte story slice is taken at a position **unrelated
-to the one in the challenge** (observed: challenge said 1478, the accept's slice
-sat at 517). So the slice is a "prove you hold the story blob" check that the
-receiver locates by search, not by an agreed offset.
+`CONFIRMED` — the accept's 20-byte story slice is taken at the position the
+**caller demanded in its opener** at +0x14, which is unrelated to the one in the
+challenge. The observation that first showed this was here and was misread at
+the time: the challenge said 1478 and the accept's slice sat at **517**, which
+looked arbitrary but is `0x205` — the constant field20 our own client sends. It
+was answering us.
 
 `CONFIRMED` — **the accept must be a proof, and ours was empty.** Building a
 server (§10) showed that a real server's accept signs the *caller's* opener
