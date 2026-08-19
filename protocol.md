@@ -1574,7 +1574,13 @@ All of the following answer a request with an **empty payload**:
   Note this exposes the host's running processes to any client permitted to ask.
 - **219 Chat Info** (request 218 with `u32` chat id) — chat record with name and
   description (`"Public Chat"` / `"For all users"`).
-- **410 File/Folder Info** (request 409) — item record ending in a name and a
+- `CONFIRMED` — **a real server sends Server Info (105) only after the client
+sends 100 Set Identity.** A client that logs in and waits gets 101 and nothing
+else, so its transfer key - which arrives in 105 (§7.4) - never turns up and no
+download can start. Ours sends 105 unprompted, which the original client
+accepts; a *client* must not assume the order.
+
+**410 File/Folder Info** (request 409) — item record ending in a name and a
   type string. With an **empty** 409 payload the reply describes the *volume*
   (`"Default"` / `"folder"`, 77 bytes); with a one-component path it describes
   that item (82 bytes for `Uploads [UL]`).
@@ -1760,11 +1766,25 @@ in the listing and on the server's disk.
 | 400 Get File List | path (empty = root) | 401 File List |
 | 409 Get File/Folder Info | path | 410 File/Folder Info |
 
-**401 File List** — `u32be` count then 72-byte records; per record an **item id**
-at +0x30 (observed `0x2b`, `0x2c` — increments per item), a `u8` name length at
-+0x35, and the name at +0x38. A fresh server root holds `Uploads [UL]` and
-`Admin Dropbox [DB]`; the `[UL]`/`[DB]` suffixes are the upload/drop-box folder
-types named in the 1.520 manual.
+**401 File List** — `u32be` count then variable-length records (§6.3). Recovered
+completely by diffing our bytes against a live 1.620 server's listing of the
+same items (`captures/real-401.bin`, `real-401-with-file.bin`):
+
+| offset | field | folder | file |
+|---|---|---|---|
+| `+0x00` | `u64be` size | **4096**, not 0 | the real size |
+| `+0x08`, `+0x10` | `u64be` created, modified | | |
+| `+0x20` | `u32be` kind | `2`; the server's own share folders send `0x01000002` | `1` |
+| `+0x2c` | `u32be` | `0x0000ffff` | `0` |
+| `+0x30` | `u16be` item id | `0x2b`/`0x2c` on the server's own folders, else 0 | 0 |
+| `+0x34` | `u8` subtype | `3` plain, `4` drop box, `5` uploads | `0x10` |
+| `+0x35`–`+0x37` | three `u8` string lengths | | |
+| `+0x38` | the strings, record padded to 4 | | |
+
+A **listing carries no type string** — all three lengths after the name are
+zero, on files as well as folders. The type only appears in 410 Info. A fresh
+server root holds `Uploads [UL]` and `Admin Dropbox [DB]`; the `[UL]`/`[DB]`
+suffixes are the upload/drop-box folder types named in the 1.520 manual.
 
 **410 File/Folder Info** — item record ending in the item name and a type string
 (`"folder"`). Confirmed for both the root (`"Default"`) and a named folder
@@ -1833,18 +1853,27 @@ Since the client chooses it, the option costs a server nothing to ignore and a
 client nothing to leave off; it is presumably the "encrypted file transfer"
 Haxial advertised, doubled up over the encryption every frame already carries.
 
-**Reply — 413 Download File (R).** Captured in cleartext at the server frame
-builder. The frame's **field0 carries the transfer reference** (e.g.
-`0xf1435282`). Payload layout (verified against a 40-byte file `hello.txt`):
+**Reply — 413 Download File (R).** The frame's **field0 carries the transfer
+reference**, which is the 412's (see the reply rule in §4). The payload is a
+`0x4c`-byte header and two strings — 95 bytes for `hello.txt`, dumped whole from
+a live server (`captures/real-413.bin`):
 
 ```
-+0x04  u32be  file size in bytes           (0x28 = 40)
++0x00  u64be  file size in bytes           (0x28 = 40)
 +0x18  u64be  created timestamp
 +0x20  u64be  modified timestamp
- ...          (mostly zero metadata)
- near end: u8 name_len, u8 mime_len, u16 pad,
-           <name>, <mime>                   ("hello.txt", "text/plain")
++0x30  u32be  1                            (the "is a file" word, as in a listing)
++0x48  u8     name length
++0x49  u8     mime length, then two pad bytes
++0x4c  <name><mime>                        ("hello.txt", "text/plain")
 ```
+
+The payload ends there and is **not** padded. The size is a full `u64be` at
++0x00; reading a `u32be` at +0x04 gives the same answer only while files stay
+under 4 GiB. Earlier revisions put the string block "near the end" because our
+own client finds it by scanning backwards from the last printable byte — a
+heuristic that accepts almost any layout. The original client does not: it
+hangs up mid-transfer on a reply of the wrong shape.
 
 **Data — 414 Download File (D).** The file bytes are sent by a **separate bulk
 sender** (`0x80868b4`, distinct from the normal frame builder `0x80863b4`), which
@@ -2696,6 +2725,20 @@ Verified end to end: the original 1.620 client completes the handshake against
 and opens its User List, and the session stays up.
 `impl/tests/test_accept_position.py` pins the rule against captured bytes and
 against our own server's accept.
+
+`CONFIRMED` — **a reply echoes its request's frame reference, and sets the
+header counter to 1.** The frame's `field0` is a request/response tag, not a
+sequence number: a real server answers a 400 whose `field0` is `0x30951825`
+with a 401 carrying `0x30951825`, and its header counter is **1** where an
+unsolicited push leaves it **0**. Uniform across 401, 503, 506, 513 and 606.
+
+Both halves matter, and neither is optional. A clean-room server that returned
+a byte-perfect 401 with its own reference - or with the right reference and a
+zero counter - left the original client's File Browser sitting on *"Waiting for
+list…"* forever, with the correct listing already delivered and decrypted. Our
+own client never noticed, because it reads replies in order and ignores the
+tag; only the original client is strict. Pushes (user lists, chat, broadcasts)
+keep their own reference and counter 0.
 
 `CONFIRMED` — the accept token signs the **initiator's opener nonces** (verified
 offline against a real login capture: the server's token `E_k` matches
