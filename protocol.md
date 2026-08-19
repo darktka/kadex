@@ -2878,11 +2878,22 @@ client dialled at *Connect → Type: Client/DCC* completes the handshake and sen
 640 bytes of application traffic straight after the accept. Its own Connecting
 window says it outright: **"Logged in. Waiting for info…"**.
 
-`OPEN` (small, and precisely bounded) — a responder must then send what a real
-peer sends next, which our bare test responder does not: the client sits at
-"Waiting for info…" until it gives up. `kdx.dcc` already sends SKPK and Set
-Identity when it is the *caller*; the responder side needs the same, and the
-session then has no further unknowns.
+`CONFIRMED` — **the full responder works.** `kdx.dcc.DCCServer` — the listener
+the GUI uses — completes the link and sends the SKPK and Set Identity a real
+peer sends afterwards; the client then establishes the DCC connection rather
+than sitting at "Waiting for info…". A bare responder that answers the
+handshake and says nothing more leaves it waiting, which is what the first test
+showed.
+
+Note there are **two** responder paths in `kdx/dcc.py` — `answer_handshake` and
+the listener's own — and both build an accept. Fixing one and testing through
+the other is how the demanded-position rule appeared to still be broken after it
+had been found; both now answer at the caller's position.
+
+`OPEN` (cosmetic) — the client greets our responder with *"The other person is
+running an older version of KDX Client. Some functions may not work."* The link
+works regardless. Nothing in the user record (§6.1) carries a client version, so
+whatever it compares is elsewhere — the SKPK, or a field we leave zero.
 
 The session confirms the rule holds for DCC and not just for a server login: the
 caller's opener asked for position `0xf4`, and answering *there* is what it
