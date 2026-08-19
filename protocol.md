@@ -1599,8 +1599,15 @@ instead of 410.** Three conditions must hold together:
 The reply is then built as `0x54 + len1 + len2` bytes — a `0x54` header followed
 by three `u8`-length strings — and sent with opcode `0x1a6`.
 
-`OPEN` — how to satisfy all three at once **on a stock server**. Conditions 2
-and 3 are trivial, but the two reachable objects are mutually exclusive: an
+`SUPERSEDED` — this puzzle is moot: **422 is not a request at all.** The server
+binary only ever *pushes* 422, never compares against it (see the negative
+confirmation in §7.11), so no payload can satisfy these conditions because
+nothing is meant to. Kept because the handler analysis below is still the
+evidence for what 422 *is*.
+
+The original question was how to satisfy all three at once **on a stock server**.
+Conditions 2 and 3 are trivial, but the two reachable objects are mutually
+exclusive: an
 empty payload resolves to the volume yet fails (2), while any one-component path
 satisfies (2) and (3) and resolves to a folder, which is not kind 5. Live
 results, with the type-1 refusal subcodes:
@@ -2632,8 +2639,10 @@ short, which is why the first probe was silent. Verified two-client: the target
 receives **151 Disconnect Message** carrying the text and the admin's name, and
 the server broadcasts *User Departed*.
 
-`OPEN` — **422 Volume Info** is dispatched but silent on an empty payload, a
-path, and a base id. **The original client never sends it** in anything we have
+`SUPERSEDED` by the negative confirmation below — 422 is a message the server
+*sends*, not one it answers. Recorded as it stood: **422 Volume Info** is
+dispatched but silent on an empty payload, a path, and a base id. **The original
+client never sends it** in anything we have
 been able to make it do. Ruled out by driving the real client and reading the
 wire (`captures/volume-cli.log`):
 
@@ -2673,7 +2682,14 @@ no dispatch reference in the server (the same test that cleared 404/406 and the
 tracker opcodes) and is silent on the wire. 800 Open and 804 Terminate are real;
 801 is a catalog name only.
 
-`OPEN` — still unresolved, all dispatched but refusing the payloads tried:
+`RESOLVED` — the three entries below were grouped as "still unresolved"; all
+three now have answers, two of them negative. Kept as a group because the
+reasoning that separated them is worth reading.
+
+Only one is still worth work: **222/223 Get Chat DCC Addresses**, which needed
+two clients connecting directly and could not be exercised. That is no longer
+true — the clean-room DCC responder is accepted by a real client (§8.2), so the
+harness for it now exists.
 
 - ~~420 Launch File~~ — `CONFIRMED`: an 8-byte zero header then the **full item
   path** (§7.3); my earlier probe wrongly used the parent+names shape. This is
