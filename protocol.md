@@ -2870,13 +2870,30 @@ sends a real proof. Whether that alone satisfies a real client is untested —
 the server's identical accept is still refused (§10), so at least one further
 condition remains.
 
-`OPEN` — **a clean-room responder is not yet accepted.** With the correct
-challenge version, an accept whose `E_k` verifies against the initiator's nonces,
-a valid story slice and subtype `0x10`, and an immediately following SKPK plus
-Set Identity (mirroring what a real peer sends), the real client still hangs up
-right after the accept. Something in the responder's reply is still not what the
-initiator wants. This only blocks acting **as** a DCC peer — dialling out
-(§8.1) works fully.
+`CONFIRMED` — **a real client accepts our DCC responder.** The missing piece was
+the same one that gated the server (§10): the accept's story slice must sit at
+the position the **caller** demanded in its opener at +0x14, not at one the
+responder picks. `kdx.dcc.answer_handshake` now answers there, and a real 1.620
+client dialled at *Connect → Type: Client/DCC* completes the handshake and sends
+640 bytes of application traffic straight after the accept. Its own Connecting
+window says it outright: **"Logged in. Waiting for info…"**.
+
+`OPEN` (small, and precisely bounded) — a responder must then send what a real
+peer sends next, which our bare test responder does not: the client sits at
+"Waiting for info…" until it gives up. `kdx.dcc` already sends SKPK and Set
+Identity when it is the *caller*; the responder side needs the same, and the
+session then has no further unknowns.
+
+The session confirms the rule holds for DCC and not just for a server login: the
+caller's opener asked for position `0xf4`, and answering *there* is what it
+accepted. Reading this off one protocol layer and finding it true on the other is
+the strongest evidence yet that the demanded-position handshake is one mechanism,
+not two coincidences.
+
+Outbound DCC in this build is reached through **Connect… → Type**, whose choices
+are Auto-Detect, Server, **Client/DCC**, Tracker and GConsole. It is *not* in the
+user-list context menu (Send Message, Get Info, Copy Description, Ignore,
+Disconnect), which is where this was looked for and not found for some time.
 
 ### 9.1 Voice over DCC — how far the live path gets
 
