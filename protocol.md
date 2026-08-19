@@ -2943,10 +2943,13 @@ the listener's own — and both build an accept. Fixing one and testing through
 the other is how the demanded-position rule appeared to still be broken after it
 had been found; both now answer at the caller's position.
 
-`OPEN` (cosmetic) — the client greets our responder with *"The other person is
-running an older version of KDX Client. Some functions may not work."* The link
-works regardless. Nothing in the user record (§6.1) carries a client version, so
-whatever it compares is elsewhere — the SKPK, or a field we leave zero.
+`CONFIRMED` — **the client version a peer compares lives in the SKPK (117), as a
+`u16be` at +0x28.** KDX writes it the way it writes the server's: `0x0654` =
+1620 = 1.620, the last release. Ours said `0x0640` (1.600), so a real client
+greeted our responder with *"The other person is running an older version of KDX
+Client. Some functions may not work."* — the link worked regardless; the warning
+was the only symptom. Advertising `0x0654` removes it, verified against a real
+client. `kdx.dcc.CLIENT_VERSION`.
 
 The session confirms the rule holds for DCC and not just for a server login: the
 caller's opener asked for position `0xf4`, and answering *there* is what it
