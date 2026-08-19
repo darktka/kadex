@@ -2545,12 +2545,29 @@ The count follows the server's **registration**, not the connection: it took
 about seven minutes to catch up after the third user joined, so a tracker
 listing is a recent snapshot rather than a live figure.
 
-`OPEN` — the client's **Date Online** column has no field in this record. Every
-byte from +0x08 to +0x0f and +0x12 to +0x18 is zero, and the only non-zero
-unexplained value is the u32be at +0x00, which stays constant for a server
-across registrations and decodes to nothing sensible as seconds or
-milliseconds from 1900, 1904 or 1970. `parse_server_record` carries it through
-as `field04` rather than naming it.
+`OPEN` (reframed, and the old framing was wrong) — there is **no "Date Online"
+column**. Driving the real client's Connection Monitor against our own server
+(`captures/connection-monitor.png`) shows what it actually has: columns **User
+Name, Task, File Name, Size, Progress**, and a detail pane below reading
+**User, Acct Class, Address, Login time, Idle since, Task, File Name**. So the
+two timestamps to account for are *Login time* and *Idle since*.
+
+Two further facts, both from that session:
+
+- the pane is fed **entirely from 143**. The client polls 142 while the window
+  is open and issues no other request when a row is clicked, so nothing arrives
+  from 152 Get User Info to fill it.
+- our record renders the **User Name** column but the client reports *"0
+  downloads, 0 uploads, 0 users, 1 connection"* and will not let the row be
+  selected, leaving the pane blank. Something in the header marks a connection
+  as belonging to a *user*, and we do not send it.
+
+That is the question to chase, not the timestamp offsets: with the row
+unselectable the pane never renders, so no amount of stamping candidate offsets
+can be read back. A probe that stamps a distinct year at ten candidate `u64`
+offsets is in `run/exp/serve.py` and is ready to read the moment a row can be
+selected — it already shows the Size column picking up one of them (rendered as
+"7.6E"), which is how several unexplained header bytes will fall out.
 
 `CONFIRMED` — **the frame's field0 correlates a reply with its request.** The
 client numbers its requests (`0c75bd81`, `82`, `83`) and each 701/703 comes back
