@@ -2740,6 +2740,15 @@ to the one in the challenge** (observed: challenge said 1478, the accept's slice
 sat at 517). So the slice is a "prove you hold the story blob" check that the
 receiver locates by search, not by an agreed offset.
 
+`CONFIRMED` — **the accept must be a proof, and ours was empty.** Building a
+server (§10) showed that a real server's accept signs the *caller's* opener
+nonces and carries its own story slice; our DCC responder sent 44 bytes with
+nothing in them but subtype `0x10`. Our own client only checks that byte, so
+peers of ours accepted each other and the fault stayed hidden. `kdx/dcc.py` now
+sends a real proof. Whether that alone satisfies a real client is untested —
+the server's identical accept is still refused (§10), so at least one further
+condition remains.
+
 `OPEN` — **a clean-room responder is not yet accepted.** With the correct
 challenge version, an accept whose `E_k` verifies against the initiator's nonces,
 a valid story slice and subtype `0x10`, and an immediately following SKPK plus
