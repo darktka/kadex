@@ -634,13 +634,20 @@ accepted at `0x09` and rejected at `0x07`.
 rejected, at any field size; 3 through 8 all connect. So the usable login length
 is **3 to 8 characters**, which is what `impl/` enforces.
 
-`OPEN` — **logins longer than 8 characters.** 9 characters authenticates at
-field 12 / `0x09` and 17 characters at field 20 / `0x11`, but 13 characters was
-rejected at every field size (8–20) and low byte (`0x03`–`0x21`) tried, so the
-rule above does not extend cleanly. `impl/` therefore refuses a login over 8
-characters with a clear error rather than truncating it, since a truncated name
-either fails confusingly or matches a different account. Settling this needs a
-capture of the real client logging in with a long login.
+`CONFIRMED` — **login names of 3 to 31 characters authenticate; 32 and longer
+are refused.** Swept end to end against a real 1.620 server: an account was
+created at each length and then logged into with it (`run/exp/loginsweep.py`).
+Every length from 3 to 31 succeeded. 32, 33, 40 and 48 were created but refused
+the handshake with subtype `0x01`, and 64 could not be created at all — the
+ceiling is what a 32-byte field with a NUL terminator gives.
+
+This **withdraws** the previous entry here, which reported that 9 and 17
+characters worked while 13 "was rejected at every field size and low byte
+tried". 13 works. That sweep predates the correction that the opener version's
+low byte is simply the name length (§4.1a) and its field is `round4(len)`; with
+the wrong formula the search ranged over combinations that could not succeed,
+and one length happening to fail looked like a property of the protocol rather
+than of the prober.
 
 ### 4.2 The session key varies only with the password
 
