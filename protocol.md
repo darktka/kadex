@@ -2654,31 +2654,47 @@ This does not supersede §8.2: a *real* client still refuses our responder. What
 it settles is that the responder logic itself is right, since our own initiator
 — which a real client accepts — completes it.
 
-`OPEN` — **a real client still refuses our server's handshake**, and the
-refusal is at the accept: with the server sending nothing at all afterwards,
-the client closes six milliseconds after reading it, reporting *"Received data
-that was invalid according to the protocol (ID 4/116 @ TRN1071)"*. What has
-been ruled out, each by experiment:
+`OPEN` — **a real client still refuses our server's handshake**, with *"Received
+data that was invalid according to the protocol (ID 4/116 @ TRN1071)"*. The
+fault is inside the handshake and not in what follows it: our server, run
+against the real client and then relayed to a real server, reproduces the error
+exactly while the same relay with the real handshake logs in.
 
-- the accept's construction — computed from a real session's opener, our code
-  reproduces a real server's accept **byte for byte** (`[0:16]` = `E_k(SHA1(key
-  ⋈ the client's opener nonces))`, `[16:20]` the digest tail, then a story
-  slice and subtype `0x10`);
-- the story slice's position, which a real server picks freely (504 where it
-  had asked for 1429), and which the receiver therefore finds by searching;
-- the nonce shape described above, both the `03 a2` tag and the shared-clock
-  word;
-- anything the server sends *after* the accept — the client refuses with the
-  connection otherwise silent;
-- the framing: our accept deframes to exactly the bytes intended, and the
-  sequence words are unrelated between messages in real captures too.
+The evidence now comes from a **differential harness** (`tools/mitm/`) that sits
+between the original client and the original server and swaps one part of the
+handshake for ours. Both links share a key that depends only on the password, so
+any single message can be substituted and the rest relayed verbatim. Every
+result below is bracketed by an unmodified control on either side of it, because
+the client is driven by xdotool and a missed click looks like a refusal.
 
-Our own client completes this handshake and uses the server fully
-(`impl/tests/test_server.py`), so what remains is a check the original client
-makes and we have not identified. The cheapest next step is the one that
-settled the transfer opener: put the original client and the original server
-side by side and diff a login byte for byte, rather than reason from a single
-side.
+Accepted — so these are *not* the cause:
+
+- **our accept**, which is not merely valid but **byte-identical** to the real
+  server's for the same session: substituted live, the client cannot tell;
+- our accept with a story slice at **our own** choice of position;
+- **our whole challenge**, and the real challenge with any single nonce word
+  replaced by ours.
+
+Refused:
+
+- our server's **whole handshake** — the client's own reply then relays to the
+  real server unchanged and logs in, so the client is answering us correctly and
+  rejecting what we send;
+- the real challenge with **only the story position changed**, everything else
+  byte-for-byte the original.
+
+That last pair is the lead, and the obvious readings of it are already
+disproved. The position is not derived from the nonces — no word of either
+opener or challenge, in either byte order, reduces to it modulo the blob length.
+It is not a fixed range: real servers span 21…1718 across 98 sessions. The
+accept does not have to reuse it — the accept's slice sits at an unrelated
+position in **97 of those 98** sessions. And the client demonstrably *holds* the
+same story bytes at the position we pick, since our server verifies the slice in
+the token it sends back before it refuses us.
+
+So the client accepts an arbitrary position from a real server and rejects one
+from us, while validating everything we can see about it. Whatever separates the
+two is carried somewhere the harness has not yet varied.
 
 `CONFIRMED` — the accept token signs the **initiator's opener nonces** (verified
 offline against a real login capture: the server's token `E_k` matches
