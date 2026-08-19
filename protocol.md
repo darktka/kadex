@@ -2585,12 +2585,28 @@ registrations differing only in content differ in exactly two of the eight
 16-byte blocks, and identical content produces identical bytes, which is the
 signature of ECB with no per-message nonce. `captures/tracker/udp-reg-*.bin`.
 
-`OPEN` — **the key is not one we hold.** `master_key("")` (the key the *client*
-uses for its TCP link to the same tracker), `master_key(<tracker password>)` and
-`master_key(<tracker login>)` all produce noise, as do the keyless handshake
-framing and the keyless header cipher. Registering a server therefore cannot be
-implemented yet; reading a tracker, which is what the manual describes and what
-a client needs, is complete.
+`OPEN` — **the key is not one we hold, and it is not a cheap derivation.**
+`tools/tracker/keysearch.py` tries 56 candidates against a captured datagram in
+both cipher directions — the guest key (which the *client* uses for its TCP link
+to the same tracker), `master_key` of the tracker login, password, program
+names, "Haxial", "KDX", the server name, the story blob and its digest, all
+zeros, all ones — and scores each decryption for looking like a registration
+record. Nothing rises above noise: the best candidate scores 62 where a random
+wrong key scores about 47, and no decryption contains readable text. Rerun it
+with new guesses before reaching for a debugger; it costs seconds.
+
+**The route that will settle it**, when someone picks this up: the server
+encrypts through the same block cipher as everything else, and
+`tools/frida/cipherpair.gdb` already captures a `(ctx, plaintext, ciphertext)`
+triple from it *and* dumps the expanded key. Run a server with **no clients
+connected** and the registration is the only cipher traffic there is, so the
+triple is unambiguous. That yields three things at once: the datagram's
+plaintext layout (the actual prize — the format is what registration needs), a
+definitive oracle for testing key derivations offline, and the expanded key
+schedule itself.
+
+Reading a tracker, which is what the manual describes and what a client needs,
+is complete; only *registering* a server is blocked.
 
 ### 7.10 Server administration and session extras
 
