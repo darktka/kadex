@@ -2656,45 +2656,57 @@ it settles is that the responder logic itself is right, since our own initiator
 
 `OPEN` — **a real client still refuses our server's handshake**, with *"Received
 data that was invalid according to the protocol (ID 4/116 @ TRN1071)"*. The
-fault is inside the handshake and not in what follows it: our server, run
-against the real client and then relayed to a real server, reproduces the error
-exactly while the same relay with the real handshake logs in.
+fault is inside the handshake, not in what follows it.
 
-The evidence now comes from a **differential harness** (`tools/mitm/`) that sits
+The evidence comes from a **differential harness** (`tools/mitm/`) that sits
 between the original client and the original server and swaps one part of the
 handshake for ours. Both links share a key that depends only on the password, so
-any single message can be substituted and the rest relayed verbatim. Every
-result below is bracketed by an unmodified control on either side of it, because
-the client is driven by xdotool and a missed click looks like a refusal.
+any single message can be substituted and the rest relayed verbatim. The verdict
+is read **off the wire** — a client that is satisfied sends 576 bytes of
+application traffic within milliseconds of the accept, a client that refuses
+sends none and closes. An earlier version of the harness judged by counting
+error dialogs on screen and produced *inverted* results once a stale dialog
+lingered; every finding below was re-taken after that was fixed, and anything
+resting on the screen judge should be discarded.
 
-Accepted — so these are *not* the cause:
+Accepted — so these are **not** the cause:
 
-- **our accept**, which is not merely valid but **byte-identical** to the real
-  server's for the same session: substituted live, the client cannot tell;
-- our accept with a story slice at **our own** choice of position;
-- **our whole challenge**, and the real challenge with any single nonce word
-  replaced by ours.
+- the whole challenge replaced by ours;
+- any single nonce word of the challenge replaced by a random one;
+- **the `03 a2` tag in nonce word 0 zeroed** — so the tag, though present in
+  every capture, is not checked;
+- **the challenge's story position replaced**, whether by a random value or by
+  one a real server has used. This contradicts an earlier entry here that named
+  the story position as the discriminator; that entry came from the screen judge
+  and was wrong.
 
 Refused:
 
-- our server's **whole handshake** — the client's own reply then relays to the
-  real server unchanged and logs in, so the client is answering us correctly and
-  rejecting what we send;
-- the real challenge with **only the story position changed**, everything else
-  byte-for-byte the original.
+- our server's whole handshake;
+- **our accept, when its story slice is taken at a position of our choosing** —
+  and this is the isolated cause. Substituted live, our accept is otherwise
+  **byte-identical** to the real server's: `[0:16]`, `[16:20]`, `[40]` and the
+  padding all match, and only `[20:40]` differs. Reusing the real accept's own
+  slice makes the message identical and the client logs in.
 
-That last pair is the lead, and the obvious readings of it are already
-disproved. The position is not derived from the nonces — no word of either
-opener or challenge, in either byte order, reduces to it modulo the blob length.
-It is not a fixed range: real servers span 21…1718 across 98 sessions. The
-accept does not have to reuse it — the accept's slice sits at an unrelated
-position in **97 of those 98** sessions. And the client demonstrably *holds* the
-same story bytes at the position we pick, since our server verifies the slice in
-the token it sends back before it refuses us.
+So the client checks *where* the accept's slice comes from, and accepts only the
+position the real server chose — 0, 504 and 885 were each refused although real
+servers had used them in other sessions, so it is not a fixed allowed set.
 
-So the client accepts an arbitrary position from a real server and rejects one
-from us, while validating everything we can see about it. Whatever separates the
-two is carried somewhere the harness has not yet varied.
+What that position is derived from is **not yet known**, and the obvious sources
+are eliminated over 98 captured logins:
+
+- not the challenge's position (equal in 1 of 98);
+- not the client's token position, which is always the challenge's;
+- no word of either opener or challenge nonce, in either byte order, reduces to
+  it modulo the blob length;
+- not the SHA1 digest the accept already signs — no slice of it, at any offset,
+  length or byte order, gives the position (88 sessions where the key is known).
+
+Real positions span 0…1696 with 94 distinct values in 98 sessions, so the server
+picks freely and the client still knows what to expect. That means the position
+is carried or derived through a channel the harness has not varied yet — the
+frame sequence words and the cipher state are the remaining candidates.
 
 `CONFIRMED` — the accept token signs the **initiator's opener nonces** (verified
 offline against a real login capture: the server's token `E_k` matches
