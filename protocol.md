@@ -2504,6 +2504,16 @@ class_privileges={class_id: mask}, owner_privileges=mask)`.
 | 802 Get Process List | empty | 803 Process List |
 | 142 Get Connection Monitor Info | empty (send 140 Open first) | 143 Connection Monitor Info |
 
+`CONFIRMED` — **451 Generate Catalog is 8 bytes: a `u32be` state and a `u32be`
+count of items catalogued so far.** A real 1.620 server sends `(0, 2)` as it
+starts and `(1, 11)` when it finishes; adding four files to the share and asking
+again made the second number 15, which is what identifies it as a count and not
+a percentage.
+
+There is therefore **no total to divide by**, so a client cannot honestly draw a
+proportional progress bar - only the running count and whether it has finished.
+`captures/` has both frames.
+
 **File search** requires a catalog: the server refuses 452 unless a catalog has
 been generated (450), and the request needs the *file search* privilege
 (bit `0x04` at `conn+0x4b`) and a payload of at least 88 bytes.
