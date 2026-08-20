@@ -2608,6 +2608,37 @@ schedule itself.
 Reading a tracker, which is what the manual describes and what a client needs,
 is complete; only *registering* a server is blocked.
 
+`CONFIRMED` — **the greeting (message of the day) is the section after the
+strings**, and it is what §6.7a's writer used to refuse to touch. Recovered by
+setting one through the original client's *Server Settings → Greeting* panel on
+a real 1.620 server and reading the blob back (`captures/settings-171-greeting.bin`,
+`settings-171-nogreet.bin`):
+
+```
+strings_end = round4(end of the four strings)
++strings_end      u32    0
++strings_end+4    the greeting text, NUL-terminated   (absent when there is none)
++0x28             u32    4 + len(text)   - the section size, NOT counting the NUL
++0x34             u32    the whole message length
++0x93             u8     2 = show the greeting, 0 = do not
+```
+
+Three details that each cost an experiment:
+
+- **`+0x93` is the switch, not the text.** Toggling *Enable Greeting* off and
+  saving changes exactly one byte of a 240-byte blob: `0x93`, from `02` to `00`.
+  The text stays, so a host can silence the greeting without losing it.
+- **`+0x34` is the total length, not `strings_end + 4`.** The old writer
+  hardcoded the latter, which is the same number only when there is no
+  greeting. With one, a real server accepted the message, applied the flag, and
+  stored an **empty** string - it had read only as far as the length said.
+- **`+0x28` excludes the terminator**: 4 with no greeting, 23 for a
+  19-character one.
+
+Verified end to end against a real server: writing a two-line greeting through
+172 and reading 171 back returns it exactly, newline included, with the name
+untouched. `impl/tests/test_settings_greeting.py`.
+
 ### 7.10 Server administration and session extras
 
 `CONFIRMED` — verified live (`impl/adm_test.py` exercises all of these in one run):
