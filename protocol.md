@@ -2103,6 +2103,7 @@ ticks. The second direction is what validates the first.
 | Can View Display | 8 | `0x20` | C |
 | Can Control Display | 8 | `0x10` | C |
 | Can Get User Info | 5 | `0x80` | **B** |
+| Can Disconnect Users | 5 | `0x40` | **B** |
 | Can View Accounts | 6 | `0x20` | **B** |
 | Can Create Accounts | 6 | `0x10` | **B** |
 | Can Modify Accounts | 6 | `0x08` | **B** |
@@ -2168,13 +2169,21 @@ Tick the rows top to bottom, then photograph — the boxes ticked, in order, pai
 with the bits that appeared, in order, which is what makes the pairing safe
 rather than assumed.
 
-`OPEN` — four labels remain: **Can Disconnect Users**, **Cannot Be
-Disconnected**, **Can Ban Users** and **Protected Account**. The first is
-probe-able the same way — have the subject disconnect a victim and watch the
-victim drop (`run/exp/disconnprobe.py`, written but not yet run to completion).
-The other three are **passive**: they describe what may be done *to* an account,
-so they need a second actor doing it. The full editor order is in
-`impl/kdxsrv/privileges.py` as `EDITOR_ORDER`.
+**A control saved this from being nonsense.** The first disconnect sweep judged
+success by pumping the victim's socket and watching it raise, and reported
+"refused" for *every* bit — including, when checked, for an administrator, who
+may certainly disconnect anyone. Pumping a cut connection simply returns
+nothing. The signal that works is the **104 User Departed** the *observer*
+receives. Run a known-permitted actor through any such harness before believing
+a negative result from it.
+
+`OPEN` — three labels remain: **Cannot Be Disconnected**, **Can Ban Users** and
+**Protected Account**. All three are **passive** — they describe what may be
+done *to* an account rather than what it may do — so a probe needs a second
+actor. Banning is a further unknown of its own: with the ban flag set on 150 the
+victim was kicked but always reconnected, in every combination tried, so
+whatever makes a ban stick is not the flag as we write it. The full editor order
+is in `impl/kdxsrv/privileges.py` as `EDITOR_ORDER`.
 
 `CONFIRMED` — **a real server's stock class bitmaps** (`captures/real-506.bin`),
 worth copying so an operator's first edit starts where it would on a real server:
