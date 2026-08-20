@@ -2104,6 +2104,8 @@ ticks. The second direction is what validates the first.
 | Can Control Display | 8 | `0x10` | C |
 | Can Get User Info | 5 | `0x80` | **B** |
 | Can Disconnect Users | 5 | `0x40` | **B** |
+| Cannot Be Disconnected | 5 | `0x20` | **B** |
+| Protected Account | 0 | `0x80` | **B** |
 | Can View Accounts | 6 | `0x20` | **B** |
 | Can Create Accounts | 6 | `0x10` | **B** |
 | Can Modify Accounts | 6 | `0x08` | **B** |
@@ -2177,13 +2179,28 @@ nothing. The signal that works is the **104 User Departed** the *observer*
 receives. Run a known-permitted actor through any such harness before believing
 a negative result from it.
 
-`OPEN` — three labels remain: **Cannot Be Disconnected**, **Can Ban Users** and
-**Protected Account**. All three are **passive** — they describe what may be
-done *to* an account rather than what it may do — so a probe needs a second
-actor. Banning is a further unknown of its own: with the ban flag set on 150 the
-victim was kicked but always reconnected, in every combination tried, so
-whatever makes a ban stick is not the flag as we write it. The full editor order
-is in `impl/kdxsrv/privileges.py` as `EDITOR_ORDER`.
+`CONFIRMED` — the **passive** privileges, which describe what may be done *to*
+an account, were found by having a second actor try it:
+
+- **Cannot Be Disconnected** (byte 5 `0x20`) resists a kick from an ordinary
+  administrator holding *Can Disconnect Users* — but **not** from the built-in
+  owner account, which is why a sweep using the owner as the actor found nothing
+  in any of the sixteen bytes.
+- **Protected Account** (byte 0 `0x80`) cannot be deleted **even by the owner**,
+  and also resists a kick from anyone else.
+
+`OPEN` — **Can Ban Users**, and with it the ban mechanism itself. No actor has
+ever been observed to make a ban stick: the target is kicked and reconnects.
+Every byte of the 150 payload from +0x04 to +0x13 was tried as the flag, and
+every account bit was tried as the privilege.
+
+**Two results in this area were false positives, and both looked convincing.**
+Setting +0x11 appeared to ban once; giving the actor all of byte 9 appeared to
+ban once. Neither survived repetition — three or four repeats each, all
+negative. The check was "can the target reconnect 1.2 s after being kicked", and
+a server briefly refusing while it tears the old connection down reads exactly
+like a ban. **Repeat any positive here before believing it**; the builder in
+`impl/` was changed on the strength of one of these and had to be changed back.
 
 `CONFIRMED` — **a real server's stock class bitmaps** (`captures/real-506.bin`),
 worth copying so an operator's first edit starts where it would on a real server:
