@@ -2097,6 +2097,11 @@ ticks. The second direction is what validates the first.
 | Can View Server History | 7 | `0x01` | L |
 | Can Shutdown Server | 8 | `0x80` | L |
 | Can Disable Encryption | 8 | `0x40` | L |
+| Can View Processes | 10 | `0x80` | C |
+| Can Terminate Processes | 10 | `0x40` | C |
+| Can Launch Programs | 10 | `0x20` | C |
+| Can View Display | 8 | `0x20` | C |
+| Can Control Display | 8 | `0x10` | C |
 
 `C` = corroborated both ways. `L` = the bit is certain, the label follows from
 the section's row order.
@@ -2122,11 +2127,18 @@ Relative scrolling is unreliable (retained position), and `windowkill` on an
 editor destroys its parent window and eventually leaves the client running with
 no windows at all.
 
-`OPEN` — four sections remain unmapped: **Users** (Get User Info, Disconnect
-Users, Cannot Be Disconnected, Ban Users), **Accounts** (View/Create/Modify
-Accounts, Change Own Password, Protected Account), **Processes** (View,
-Terminate, Launch) and **View Display** (View, Control). The full editor order
-is recorded in `impl/kdxsrv/privileges.py` as `EDITOR_ORDER`, so a further pass
+**The way to position the list**, after three attempts that were not
+reproducible: scroll **hard to the bottom** and then up by N notches. The list
+keeps its scroll position between opens, so "scroll down by N" lands somewhere
+different every time; the bottom is an anchor, and up-from-the-anchor repeats.
+Tick the rows top to bottom, then photograph — the boxes ticked, in order, pair
+with the bits that appeared, in order, which is what makes the pairing safe
+rather than assumed.
+
+`OPEN` — two sections remain unmapped: **Users** (Get User Info, Disconnect
+Users, Cannot Be Disconnected, Ban Users) and **Accounts** (View/Create/Modify
+Accounts, Change Own Password, Protected Account). The full editor order is
+recorded in `impl/kdxsrv/privileges.py` as `EDITOR_ORDER`, so a further pass
 only has to attach bits to labels already in hand.
 
 `CONFIRMED` — **a real server's stock class bitmaps** (`captures/real-506.bin`),
