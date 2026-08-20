@@ -1702,6 +1702,18 @@ attributed to it are the Welcome record's own timestamp, flag and message id.
 +0x10  title bytes, then body bytes
 ```
 
+`CONFIRMED` — **there is no threading on the wire.** 611 carries a newsgroup,
+a title and a body and nothing else: no parent id, no thread id, no reference
+to the message being answered. A newsgroup is therefore a flat list, and a
+reply is an ordinary post whose title says what it answers - the `Re:` prefix
+is a client convention, not a protocol field. Checked rather than assumed:
+posting a message and then a `Re:` answer to it through the real server and
+reading the group back gives two records that differ only in their title,
+timestamp and body (`captures/news-reply-608.bin`, made by
+`impl/news_reply_probe.py`). The `u32be` at record `+0x08` is 1 and the two at
+`+0x10`/`+0x14` are 0 for the answer exactly as for the original, so none of
+them is a parent id.
+
 `CONFIRMED` — a well-formed post is **acknowledged with 613 but silently
 discarded** unless the account's class bit is set in the group's post bitmap
 (`0x0805d81e` tests `bit[class]` of the per-group ACL). This is an
