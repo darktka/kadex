@@ -2102,9 +2102,42 @@ ticks. The second direction is what validates the first.
 | Can Launch Programs | 10 | `0x20` | C |
 | Can View Display | 8 | `0x20` | C |
 | Can Control Display | 8 | `0x10` | C |
+| Can Get User Info | 5 | `0x80` | **B** |
+| Can View Accounts | 6 | `0x20` | **B** |
+| Can Create Accounts | 6 | `0x10` | **B** |
+| Can Modify Accounts | 6 | `0x08` | **B** |
+| Can Change Own Password | 6 | `0x04` | L |
 
-`C` = corroborated both ways. `L` = the bit is certain, the label follows from
-the section's row order.
+`C` = corroborated both ways in the editor. `B` = **confirmed by behaviour**:
+see below. `L` = the bit is certain, the label follows from the section's row
+order.
+
+`CONFIRMED` — **a bit can be identified without the editor at all, by what a
+real server then permits.** An account carries its own 16-byte bitmap (§7.5), so
+creating one with a single bit set (plus *Can Login*, or it cannot connect),
+logging in as it and asking the server to do things names the bit by the
+operation it gates. That is a better oracle for an implementation than reading
+labels: it says what to enforce, not what to call it. `run/exp/bitprobe.py`.
+
+The two methods **agree where they overlap**, which is the useful part. A GUI
+pass had produced byte 6 `0x10`/`0x08`/`0x04` for Create Accounts / Modify
+Accounts / Change Own Password but could not be photographed before the harness
+died, so it was not recorded. The behavioural sweep then confirmed the first two
+independently — which is what makes the third credible.
+
+Two cautions from doing it:
+
+- **The vendor server degrades under account churn.** After a few dozen
+  create/delete/modify cycles it stops accepting logins entirely — the TCP
+  connection is accepted and closed before the challenge. Rebuild it between
+  sweeps; do not read "could not log in" as a result.
+- A round in which the subject changes its **own** password locks every later
+  round out, and one left-over created account reads as "this bit allows
+  creating accounts" for every bit after it. Both produced convincing nonsense
+  before they were noticed.
+
+`OPEN` — byte 9 bit `0x40` permits reading the account-class list (505) and
+nothing else tried. No editor row obviously corresponds to it.
 
 **Two earlier entries here were wrong and are corrected.** Byte 4 bit `0x08` is
 *Join Chat On Connect*, not "Can Send Messages"; byte 4 bit `0x80` is *Can Send
@@ -2135,11 +2168,13 @@ Tick the rows top to bottom, then photograph — the boxes ticked, in order, pai
 with the bits that appeared, in order, which is what makes the pairing safe
 rather than assumed.
 
-`OPEN` — two sections remain unmapped: **Users** (Get User Info, Disconnect
-Users, Cannot Be Disconnected, Ban Users) and **Accounts** (View/Create/Modify
-Accounts, Change Own Password, Protected Account). The full editor order is
-recorded in `impl/kdxsrv/privileges.py` as `EDITOR_ORDER`, so a further pass
-only has to attach bits to labels already in hand.
+`OPEN` — four labels remain: **Can Disconnect Users**, **Cannot Be
+Disconnected**, **Can Ban Users** and **Protected Account**. The first is
+probe-able the same way — have the subject disconnect a victim and watch the
+victim drop (`run/exp/disconnprobe.py`, written but not yet run to completion).
+The other three are **passive**: they describe what may be done *to* an account,
+so they need a second actor doing it. The full editor order is in
+`impl/kdxsrv/privileges.py` as `EDITOR_ORDER`.
 
 `CONFIRMED` — **a real server's stock class bitmaps** (`captures/real-506.bin`),
 worth copying so an operator's first edit starts where it would on a real server:
