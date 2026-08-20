@@ -2201,18 +2201,24 @@ an account, were found by having a second actor try it:
 - **Protected Account** (byte 0 `0x80`) cannot be deleted **even by the owner**,
   and also resists a kick from anyone else.
 
-`OPEN` — **Can Ban Users**, and with it the ban mechanism itself. No actor has
-ever been observed to make a ban stick: the target is kicked and reconnects.
-Every byte of the 150 payload from +0x04 to +0x13 was tried as the flag, and
-every account bit was tried as the privilege.
+`RESOLVED` — **the ban mechanism**, in §7.10 with 150 Disconnect User. It is a
+duration in seconds at payload +0x08, it bans the target's **IP address**, and
+`127.0.0.1` is exempt in the server by a hard-coded comparison — which is why
+every earlier attempt, all of them over loopback, saw the target kicked and
+straight back in. **Can Ban Users itself is still `OPEN`**: the bit that looks
+like it (byte 5, `0x10`) turns out not to gate anything, and an account holding
+every other bit bans regardless.
 
 **Two results in this area were false positives, and both looked convincing.**
 Setting +0x11 appeared to ban once; giving the actor all of byte 9 appeared to
 ban once. Neither survived repetition — three or four repeats each, all
 negative. The check was "can the target reconnect 1.2 s after being kicked", and
 a server briefly refusing while it tears the old connection down reads exactly
-like a ban. **Repeat any positive here before believing it**; the builder in
-`impl/` was changed on the strength of one of these and had to be changed back.
+like a ban. Both were the wrong *shape* of evidence, and the fix was not more
+repetition but a better claim: a five-second ban must refuse at +2 s and admit
+at +8 s, which no teardown delay imitates. **Repeat any positive here before
+believing it**; the builder in `impl/` was changed on the strength of one of
+these and had to be changed back.
 
 `CONFIRMED` — **a real server's stock class bitmaps** (`captures/real-506.bin`),
 worth copying so an operator's first edit starts where it would on a real server:
@@ -2828,12 +2834,90 @@ editing `UL`'s description takes effect and the privilege masks are preserved.
 the strings from +0xb8. (The 1107 *List* is the more compact per-item format
 described above.)
 
-`CONFIRMED` — **150 Disconnect User**: the target `u32be` user id at +0x00, a
-ban/option field in the zeroed area that follows, the message length at **+0x14**
-(then three pad bytes) and the message from **+0x18**. A bare user id is too
-short, which is why the first probe was silent. Verified two-client: the target
-receives **151 Disconnect Message** carrying the text and the admin's name, and
-the server broadcasts *User Departed*.
+`CONFIRMED` — **150 Disconnect User**: the target `u32be` user id at +0x00, the
+message length at **+0x14** (then three pad bytes) and the message from
+**+0x18**. A bare user id is too short, which is why the first probe was
+silent. Verified two-client: the target receives **151 Disconnect Message**
+carrying the text and the admin's name, and the server broadcasts *User
+Departed*.
+
+`CONFIRMED` — **the field in the zeroed area is a ban duration in seconds, and
+it is not a flag.** Read from the server's own 150 handler (`0x0804c42c`) - no
+sweep of the payload could have untangled it - and then tested against the real
+server (`impl/ban_probe.py`, `captures/ban-probe.log`):
+
+```
++0x00  u32be  target user id
++0x08  u32be  BAN SECONDS   0 = disconnect only; anything else bans the
+                            target's address until now + n seconds, clamped
+                            to 0x80000 (524288 s, a little over six days)
++0x11  u8     bit 0x01 suppresses the 151 to the target - it is cut off
+              without being told why
++0x14  u8     message length     (+0x15..+0x17 pad)
++0x18         message bytes
+```
+
+Tested: a duration of 5 refuses the target's next login at +2 s and +3 s and
+lets it in at +8 s, three runs out of three, while the same kick with a
+duration of 0 lets it straight back in every time. **An expiry is the one
+shape a connection teardown cannot imitate**, which is what makes this
+different from the two false positives above - both of those rested on a
+single failed reconnect a second after a kick. Five *milliseconds* could not
+have blocked a login two seconds later, so the unit is the second.
+
+The handler requires the payload to be at least `0x18 + message length` bytes,
+byte-swaps the id at +0x00 and walks the session list for it, then byte-swaps
+the `u32be` at +0x08. Zero takes the plain-disconnect path. Non-zero is
+multiplied by 1000 and added to the current time to make an expiry in
+milliseconds (§6.3's epoch), and the target's address string
+- truncated at the `:` before the port, so a ban is **by IP address, not by
+account** - is recorded against it. The disconnect message the target receives
+gets `"\nBanned by <name> (<...>)."` appended, which is the string constant
+that identifies the branch.
+
+`CONFIRMED` — **a ban does not apply to `127.0.0.1`, and the exemption is
+hard-coded.** The matcher that decides whether a connecting address is banned
+strips the port, and *before consulting the list at all* compares a 9-character
+host against the literal string `"127.0.0.1"`; on a match it returns "not
+banned" and never walks the list. Anyone testing a ban over loopback therefore
+sees the feature do nothing - which is exactly what the first three runs of
+`impl/ban_probe.py` reported, over 127.0.0.1, with every control passing. The
+same probe over the host's own address bans on the first try. A reimplemented
+server should keep the exemption: it is what stops an operator locking
+themselves out of their own machine.
+
+`OPEN` — **which bit is Can Ban Users, if any.** The handler tests four bits in
+the actor's session record. Those offsets land on the account bitmap of §7.5
+with **byte 0 at +0x44**, and three independent agreements fix that base rather
+than assuming it:
+
+| Handler test | Byte, bit | Already known to be |
+|---|---|---|
+| `actor+0x49 & 0x40` gates the whole request | 5, `0x40` | Can Disconnect Users |
+| `target+0x49 & 0x20` blocks it | 5, `0x20` | Cannot Be Disconnected |
+| `actor+0x44 & 0x80` overrides that block | 0, `0x80` | Protected Account |
+
+All three were established behaviourally *before* the handler was read, and all
+three fall out of the same base. The third row also explains an observation
+that previously had none: the built-in owner can kick a *Cannot Be
+Disconnected* account and an ordinary administrator cannot, because the owner's
+account carries Protected Account.
+
+The fourth test, `actor+0x49 & 0x10` - byte 5 bit `0x10` - sits immediately
+before the ban branch and looks like the privilege. **It is not one.** Both
+sides of that test reach the same code: when the bit is absent the handler
+makes one extra call and jumps straight back into the ban path. Checked rather
+than inferred, because reading a jump target is easy to get wrong: an account
+given *every* bit except `0x10` bans anyway (`impl/ban_probe.py` phase 3). So
+on this build banning is gated only by *Can Disconnect Users*, and the editor's
+**Can Ban Users** box - whichever bit it sets - does not stop anyone. That is
+a hole in the vendor server, not a privilege; a reimplementation should gate
+the duration on its own bit rather than copy this.
+
+This also explains the sweeps that found nothing. Setting the payload **byte**
+at +0x08 to 1 makes the `u32be` 0x01000000, which clamps to the maximum and
+bans for six days - the sweep did hit the right field. Every one of those runs
+was over loopback, where the exemption above discards the ban unread.
 
 `SUPERSEDED` by the negative confirmation below — 422 is a message the server
 *sends*, not one it answers. Recorded as it stood: **422 Volume Info** is
