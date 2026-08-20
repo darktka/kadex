@@ -2370,14 +2370,36 @@ Newsgroup*), captured from the real client:
 +0x00  u32be   group id (0 when creating)
 +0x18  8 bytes read-access bitmap (per account class)
 +0x20  8 bytes post-access bitmap
-+0x30  u32be   archive size in KB (default 50)
++0x30  u16be   unknown; a server's own stock group holds 1 here and a value
+                written by a client is not kept (it reads back as 0)
++0x32  u16be   archive size in KB (default 50, capped at 1024)
 +0x3c  u8      name length
 +0x3d  u8      description length
 +0x40  <name> <description>
 ```
 
-Verified live: creating a group with a description and renaming an existing one
-both take effect in the 606 list.
+The access bitmaps are indexed by **account class id**: bit `1 << (id % 8)` of
+byte `id // 8`, so class 0 is byte 0 bit `0x01`. A stock server has read =
+`ff…ff` (everyone) and post = `01 00…` (Administrator only).
+
+`CONFIRMED` — **the archive size is 16 bits at +0x32, not 32 at +0x30.** Both
+readings agree on anything a client is likely to write, because the high half
+is then zero, which is how the wider one went unnoticed. They disagree on the
+pattern a real server's own stock group carries, `00 01 00 32`: read as a
+`u32be` that is 65586, read as a `u16be` at +0x32 it is 50 - the documented
+default. Writing exactly those four bytes settles it, and the server stores
+**50** (`impl/newsgroup_probe.py`, phase 6). A `u32be` reading would have had
+to clamp 65586 to the cap instead. The cap is 1024: a write of 4464 comes back
+as 1024.
+
+Verified live: creating a group with a description and renaming an existing
+one both take effect in the 606 list; archive size and both access bitmaps
+round-trip through 604 and come back in 603.
+
+`CONFIRMED` — **603 Newsgroup Info is this same record**, not a variant: id at
++0x00, the two bitmaps, the archive size and the two lengths all sit where 600
+and 604 put them, with the name and description following at +0x40. Checked
+by writing distinctive values and reading them back (`captures/newsgroup-probe.log`).
 
 Newsgroup records (606) carry the group **id at record+0x08** and the name
 (u8 length at +0x16, name at +0x18), 4-byte-padded — the id is what 601/602/609
