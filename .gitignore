@@ -20,3 +20,9 @@ run/
 
 # editor swap files
 *.swp
+
+# Vendor bytes must not be redistributed, which is why captures/ is ignored -
+# and this file is extracted from it for the Rust tests, so it goes too. The
+# test skips when it is absent; `python3 rust/gen_vectors.py` recreates it.
+rust/kdx-proto/tests/capture.txt
+rust/target/

@@ -1,0 +1,12 @@
+[package]
+name = "kdx-proto"
+version = "0.1.0"
+description = "The KDX wire protocol: cipher, key schedule and framing"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# No dependencies, deliberately. The point of the port is a binary you can
+# download and run, and everything here - including SHA-1 - is small enough to
+# carry. See rust/README.md.
+[dependencies]
