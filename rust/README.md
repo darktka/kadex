@@ -9,14 +9,25 @@ runtime is that. Decided in `IDEAS.md` §8; started 2026-08-21.
 ```
 rust/
   kdx-proto/   cipher, key schedule, framing        <- done
-  kdx-net/     handshake, sessions, messages        <- next
-  kdx-cli/     a scriptable client
+  kdx-net/     handshake, connections, messages     <- done (client path)
+  kdx-cli/     a scriptable client                  <- next
   kdx-server/  the daemon
   kdx-gui/     winit + softbuffer + a port of kdxui
 ```
 
-Only `kdx-proto` exists so far. It is the bottom of the stack, everything
-stands on it, and it is the part with byte-exact vectors to check against.
+`kdx-net` logs in to the vendor's own 2004 server: `cargo test -p kdx-net
+--test live -- --ignored` does it against a real `KDXServer.lexe`, and the
+file says how to start one. What is proven is the **client** path. Voice
+(§9.2) and tracker (§7.9a) links are written but have never been exercised,
+the transfer path is covered only by loopback tests plus the transfer key
+arriving correctly in 105, and the DCC *peer* direction is unproven - it is
+the one place the story-position correction changes observable behaviour,
+since a spec-following peer may demand a position our Python would never have
+picked.
+
+One weakness worth stating because a green test run hides it: the client
+checks the accept **one byte deep**. A peer holding no key at all completes
+our handshake and fails only on the first real frame.
 
 ## No dependencies, on purpose
 
@@ -35,7 +46,8 @@ Three layers, weakest to strongest:
    against the vendor binaries in *both* directions - our client drives their
    server, their client drives our server - so agreeing with it is not
    agreeing with ourselves. Regenerate with `python3 rust/gen_vectors.py`.
-3. **A real captured session** (`tests/capture.txt`). A session context and
+3. **A real captured session** (`tests/capture.txt`), and for `kdx-net` a
+   **live login** to the vendor's server. A session context and
    the frames that went with it, produced by the vendor's own binaries. The
    Rust decodes the 576-byte user-list frame and finds inside it the exact
    payload the vendor client logged building.
