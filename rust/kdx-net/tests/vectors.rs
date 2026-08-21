@@ -1,0 +1,734 @@
+//! `kdx-net` checked against the Python it came from, byte for byte.
+//!
+//! `vectors.txt` is produced by `rust/gen_net_vectors.py` from `impl/kdx/` and
+//! `impl/kdxsrv/`, which are themselves checked against the vendor binaries in
+//! both directions — our client drives their server, their client drives our
+//! server. So agreeing with the file is not agreeing with ourselves, which is
+//! the whole reason the expectations live here and not hand-typed in the
+//! modules.
+//!
+//! Every line is `kind` then whitespace-separated fields, so the parser is a
+//! `split_whitespace` and the file stays readable by anything. Bytes are hex,
+//! an empty byte string is `-`, and text — a name, a colour string, a
+//! diagnostic — is the hex of its UTF-8 so that no field can contain a space.
+//!
+//! [`every_vector_is_covered`] is the load-bearing test: it fails both when the
+//! generator grows a kind nothing here reads and when a kind nothing produces
+//! is still listed. A whole section of `kdx-proto`'s file went missing once and
+//! that is what caught it.
+
+use kdx_net::handshake as hs;
+use kdx_net::messages as msg;
+use kdx_proto::keysched;
+use std::collections::BTreeMap;
+
+/// Hex to bytes; `-` is how the generator writes an empty byte string, since
+/// an empty field cannot survive `split_whitespace`.
+fn unhex(s: &str) -> Vec<u8> {
+    if s == "-" {
+        return Vec::new();
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+        .collect()
+}
+
+/// Bytes back to the form the generator writes: hex, and `-` for an empty
+/// byte string. The inverse of [`unhex`], so a comparison against a field is a
+/// string comparison and an empty result is not silently equal to a missing
+/// one.
+fn hex(b: &[u8]) -> String {
+    if b.is_empty() {
+        return "-".to_string();
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// A text field: the generator writes the hex of the UTF-8, so a name with a
+/// space or a `™` in it survives the round trip through a whitespace-split
+/// file.
+fn utext(s: &str) -> String {
+    String::from_utf8(unhex(s)).expect("a text field is UTF-8")
+}
+
+fn vectors() -> Vec<Vec<String>> {
+    let text = include_str!("vectors.txt");
+    text.lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| l.split_whitespace().map(str::to_string).collect())
+        .collect()
+}
+
+fn of(kind: &str) -> Vec<Vec<String>> {
+    vectors().into_iter().filter(|r| r[0] == kind).collect()
+}
+
+fn field(rec: &[String], i: usize) -> String {
+    rec.get(i).cloned().unwrap_or_default()
+}
+
+fn num<T: std::str::FromStr>(rec: &[String], i: usize) -> T
+where
+    T::Err: std::fmt::Debug,
+{
+    field(rec, i).parse().expect("a number")
+}
+
+/// A `-`-or-comma-separated id list, the form the generator writes chat
+/// membership and user-list indices in.
+fn csv(s: &str) -> Vec<u32> {
+    if s == "-" {
+        return Vec::new();
+    }
+    s.split(',').map(|v| v.parse().expect("an id")).collect()
+}
+
+fn master32(s: &str) -> [u8; 32] {
+    unhex(s).try_into().expect("a 32-byte master key")
+}
+
+fn rgb(s: &str) -> [u8; 3] {
+    unhex(s).try_into().expect("an RGB triple")
+}
+
+/// The three session words an opener or a token carries. Each record states
+/// its own rather than sharing a constant, so a vector is readable on its own
+/// line and nothing here has to agree with a number typed in two files.
+fn words(rec: &[String], i: usize) -> [u32; 3] {
+    [num(rec, i), num(rec, i + 1), num(rec, i + 2)]
+}
+
+#[test]
+fn every_vector_is_covered() {
+    let mut seen = BTreeMap::new();
+    for rec in vectors() {
+        *seen.entry(rec[0].clone()).or_insert(0usize) += 1;
+    }
+    // If the generator grows a kind that nothing here checks, say so rather
+    // than passing quietly on the ones we happen to know about — and if a kind
+    // listed here stops being produced, say that too. A whole section going
+    // missing is invisible otherwise.
+    let known = [
+        "challenge", "chattext207", "chattext208", "chattextparse",
+        "chatuserparse", "chatwindow", "chatwindowparse", "deframe", "departed",
+        "departedparse", "error", "errorname", "errorparse", "frame",
+        "frame_refused", "frametoken", "greeting", "hexrgb", "icon", "iconbad",
+        "iconbuild_refused", "icondec", "iconenc", "joinchat", "kdxtime",
+        "kdxtime_decode", "leavechat", "opener", "opener_refused", "openerkind",
+        "rgbhex", "round4", "serverinfo", "serverinfoparse", "setident", "story",
+        "storylen", "storysha", "textdec", "token", "tokinput", "typename",
+        "typename_none", "userlist", "userlistparse", "userparse", "userrec",
+        "wire",
+    ];
+    for kind in seen.keys() {
+        assert!(
+            known.contains(&kind.as_str()),
+            "no test for vectors of kind {kind}"
+        );
+    }
+    for kind in known {
+        assert!(
+            seen.contains_key(kind),
+            "no vectors of kind {kind} in the file"
+        );
+    }
+}
+
+// === handshake — protocol.md §4 ============================================
+
+#[test]
+fn handshake_framing_matches() {
+    for rec in of("frame") {
+        let plain = unhex(&field(&rec, 1));
+        let seq: u32 = num(&rec, 2);
+        let framed = hs::frame(&plain, seq).expect("a framable length");
+        assert_eq!(hex(&framed), field(&rec, 3), "frame of {} bytes", plain.len());
+    }
+    for rec in of("frametoken") {
+        let plain = unhex(&field(&rec, 1));
+        let framed = hs::frame_token(&plain).expect("a framable length");
+        assert_eq!(hex(&framed), field(&rec, 2), "frame_token");
+        // Dword 0 is the ciphertext and must survive: overwrite it and the
+        // peer's twenty-byte comparison fails with no diagnostic (§4.1a).
+        assert_eq!(framed[..4], plain[..4], "frame_token keeps dword 0");
+    }
+}
+
+#[test]
+fn handshake_deframing_matches() {
+    for rec in of("deframe") {
+        let framed = unhex(&field(&rec, 1));
+        let (back, seq) = hs::deframe(&framed).expect("a framable length");
+        assert_eq!(hex(&back), field(&rec, 2), "deframe");
+        assert_eq!(seq, num::<u32>(&rec, 3), "the sequence word");
+    }
+}
+
+#[test]
+fn framing_refuses_what_it_cannot_carry() {
+    for rec in of("frame_refused") {
+        let plain = unhex(&field(&rec, 1));
+        assert!(hs::frame(&plain, 1).is_none(), "{} bytes", plain.len());
+        assert!(hs::frame_token(&plain).is_none(), "{} bytes", plain.len());
+    }
+}
+
+#[test]
+fn openers_match() {
+    for rec in of("opener") {
+        let login = unhex(&field(&rec, 1));
+        let version: u32 = num(&rec, 2);
+        let field20: u32 = num(&rec, 3);
+        let field_len: usize = num(&rec, 4);
+        let marker: u32 = num(&rec, 5);
+        let dcc: u32 = num(&rec, 6);
+        // The 36-byte no-login shape is a zero-length login field, not a flag.
+        assert_eq!(dcc == 1, field_len == 0, "dcc is field_len 0");
+        let user_id = if marker == 0 { None } else { Some(marker) };
+        let got = hs::build_opener_raw(&login, words(&rec, 7), version, field20, field_len, user_id)
+            .expect("a shape the Python built");
+        assert_eq!(hex(&got), field(&rec, 10), "opener {version:#x} field {field_len}");
+    }
+}
+
+#[test]
+fn typed_openers_match() {
+    for rec in of("openerkind") {
+        let arg = field(&rec, 2);
+        let w = words(&rec, 3);
+        let name;
+        let kind = match field(&rec, 1).as_str() {
+            "login" => {
+                name = utext(&arg);
+                hs::OpenerKind::Login(&name)
+            }
+            "dcc" => hs::OpenerKind::NoLogin,
+            "transfer" => hs::OpenerKind::Transfer {
+                user_id: arg.parse().expect("a user id"),
+            },
+            "voice" => hs::OpenerKind::Voice,
+            other => panic!("no opener kind {other}"),
+        };
+        let got = hs::build_opener(kind, w).expect("a shape the Python built");
+        assert_eq!(hex(&got), field(&rec, 6), "{kind:?}");
+    }
+}
+
+#[test]
+fn logins_that_cannot_authenticate_are_refused() {
+    for rec in of("opener_refused") {
+        let name = utext(&field(&rec, 1));
+        let w = [1u32, 2, 3];
+        assert!(
+            matches!(
+                hs::build_opener(hs::OpenerKind::Login(&name), w),
+                Err(hs::HandshakeError::LoginTooShort(_))
+            ),
+            "{name:?} must not be sendable"
+        );
+    }
+}
+
+#[test]
+fn challenges_parse() {
+    for rec in of("challenge") {
+        let plain = unhex(&field(&rec, 1));
+        let ch = hs::parse_challenge(&plain).expect("36 bytes");
+        assert_eq!(hex(&ch.magic1), field(&rec, 2));
+        assert_eq!(hex(&ch.magic2), field(&rec, 3));
+        assert_eq!(ch.version, num::<u32>(&rec, 4), "version");
+        assert_eq!(ch.field20, num::<u32>(&rec, 5), "field20");
+        assert_eq!(ch.words, words(&rec, 6), "session words");
+        assert_eq!(ch.story_pos, num::<u16>(&rec, 9), "story position");
+        // Nothing short of 36 bytes is a challenge; the length is the peer's.
+        assert!(hs::parse_challenge(&plain[..35]).is_none());
+    }
+}
+
+#[test]
+fn the_story_blob_is_the_vendors() {
+    let len: usize = num(&of("storylen")[0], 1);
+    assert_eq!(hs::STORY.len(), len);
+    assert_eq!(hex(&kdx_proto::sha1::sha1(hs::STORY)), field(&of("storysha")[0], 1));
+    for rec in of("story") {
+        let pos: usize = num(&rec, 1);
+        assert_eq!(hex(&hs::story_slice(pos)), field(&rec, 2), "story at {pos}");
+    }
+}
+
+#[test]
+fn the_token_hash_input_matches() {
+    for rec in of("tokinput") {
+        let master = master32(&field(&rec, 1));
+        let got = hs::token_hash_input(&master, words(&rec, 2));
+        assert_eq!(hex(&got), field(&rec, 5), "the §4.3 interleave");
+    }
+}
+
+#[test]
+fn whole_tokens_match() {
+    for rec in of("token") {
+        let master = master32(&field(&rec, 1));
+        let ek = keysched::expand(&master);
+        let story_pos: usize = num(&rec, 5);
+        let got = hs::token_for(&master, &ek, words(&rec, 2), story_pos);
+        assert_eq!(hex(&got), field(&rec, 6), "token at story {story_pos}");
+    }
+}
+
+// === strings, numbers and colours — §2, §6.1, §6.3 =========================
+
+#[test]
+fn wire_strings_match() {
+    for rec in of("wire") {
+        let s = utext(&field(&rec, 1));
+        let limit = field(&rec, 2);
+        // `-` is the uncapped form; the Python spells both as one function
+        // with `limit=None`, and a cap of 0 is not a case either side sends.
+        let got = if limit == "-" {
+            msg::wire(&s)
+        } else {
+            msg::wire_capped(&s, limit.parse().expect("a byte cap"))
+        };
+        assert_eq!(hex(&got), field(&rec, 3), "wire({s:?}, {limit})");
+    }
+}
+
+#[test]
+fn wire_strings_decode() {
+    for rec in of("textdec") {
+        let raw = unhex(&field(&rec, 1));
+        assert_eq!(
+            hex(msg::text(&raw).as_bytes()),
+            field(&rec, 2),
+            "decoding {raw:02x?}"
+        );
+    }
+}
+
+#[test]
+fn record_alignment_matches() {
+    for rec in of("round4") {
+        let n: usize = num(&rec, 1);
+        assert_eq!(msg::round4(n), num::<usize>(&rec, 2), "round4({n})");
+        assert_eq!(msg::pad4(n), num::<usize>(&rec, 3), "pad4({n})");
+    }
+}
+
+#[test]
+fn colours_match() {
+    for rec in of("rgbhex") {
+        assert_eq!(msg::rgb_to_hex(rgb(&field(&rec, 1))), utext(&field(&rec, 2)));
+    }
+    for rec in of("hexrgb") {
+        let s = utext(&field(&rec, 1));
+        assert_eq!(msg::hex_to_rgb(&s), rgb(&field(&rec, 2)), "hex_to_rgb({s:?})");
+    }
+}
+
+#[test]
+fn timestamps_match_in_both_directions() {
+    for rec in of("kdxtime") {
+        let secs: i64 = num(&rec, 1);
+        let got = msg::unix_ms_to_kdx(secs * 1000);
+        assert_eq!(hex(&got.to_be_bytes()), field(&rec, 2), "unix {secs}s");
+    }
+    for rec in of("kdxtime_decode") {
+        let kdx = u64::from_be_bytes(unhex(&field(&rec, 1)).try_into().expect("8 bytes"));
+        let want = field(&rec, 2);
+        match msg::kdx_to_unix_ms(kdx) {
+            // 0 is the protocol's "no timestamp", and callers rely on it.
+            None => assert_eq!(want, "-", "{kdx} decoded to nothing"),
+            Some(ms) => assert_eq!(ms.to_string(), want, "kdx {kdx}"),
+        }
+    }
+}
+
+// === the §1 catalog and the §7.10 ack ======================================
+
+#[test]
+fn the_message_catalog_matches() {
+    for rec in of("typename") {
+        let code: u32 = num(&rec, 1);
+        assert_eq!(msg::type_name(code), Some(utext(&field(&rec, 2)).as_str()), "type {code}");
+    }
+    for rec in of("typename_none") {
+        let code: u32 = num(&rec, 1);
+        assert_eq!(msg::type_name(code), None, "type {code} is unassigned");
+    }
+}
+
+#[test]
+fn error_codes_match() {
+    // Only the Python's table is a vector. The Rust names three more codes
+    // Haxial's own error page carries — 4/103, 5/101, 5/102 — which is the one
+    // place it says something the Python does not; `messages.rs` tests those.
+    for rec in of("errorname") {
+        let (major, minor): (u16, u16) = (num(&rec, 1), num(&rec, 2));
+        assert_eq!(
+            msg::error_name(major, minor),
+            Some(utext(&field(&rec, 3)).as_str()),
+            "error {major}/{minor}"
+        );
+    }
+    for rec in of("error") {
+        let got = msg::build_error(num(&rec, 1), num(&rec, 2), num(&rec, 3));
+        assert_eq!(hex(&got), field(&rec, 4), "type 1 payload");
+    }
+    for rec in of("errorparse") {
+        let payload = unhex(&field(&rec, 1));
+        let got = msg::parse_error(&payload).expect("8 bytes");
+        assert_eq!(got.major, num::<u16>(&rec, 2));
+        assert_eq!(got.minor, num::<u16>(&rec, 3));
+        assert_eq!(got.opcode, num::<u32>(&rec, 4));
+        assert_eq!(got.ok(), num::<u8>(&rec, 5) == 1, "0/0 is the ack, not a failure");
+        assert_eq!(got.message(), utext(&field(&rec, 6)));
+    }
+}
+
+// === icons — §6.1 ==========================================================
+
+/// The icons the file defines, by the id the records that carry one refer to.
+///
+/// `version` and `bpp` are filled in from the palette size because that is what
+/// [`msg::build_icon_block`] derives them from; an icon definition states
+/// neither, and nothing reads these two on the encode side.
+fn icons() -> BTreeMap<String, msg::Icon> {
+    of("icon")
+        .into_iter()
+        .map(|rec| {
+            let palette: Vec<[u8; 3]> = unhex(&field(&rec, 2))
+                .chunks_exact(3)
+                .map(|c| [c[0], c[1], c[2]])
+                .collect();
+            let rows: Vec<Vec<u8>> = unhex(&field(&rec, 3))
+                .chunks(msg::ICON_W)
+                .map(<[u8]>::to_vec)
+                .collect();
+            let four = palette.len() <= 16;
+            let icon = msg::Icon {
+                version: if four { 1 } else { 3 },
+                bpp: if four { 4 } else { 8 },
+                palette,
+                rows,
+            };
+            (field(&rec, 1), icon)
+        })
+        .collect()
+}
+
+#[test]
+fn icon_definitions_are_well_formed() {
+    for (id, icon) in icons() {
+        assert_eq!(icon.rows.len(), msg::ICON_H, "icon {id} height");
+        assert!(icon.rows.iter().all(|r| r.len() == msg::ICON_W), "icon {id} width");
+        assert!(!icon.palette.is_empty() && icon.palette.len() <= 256, "icon {id} palette");
+        // The definitions are what the encode vectors below are built from, so
+        // an icon that will not survive its own round trip would make every
+        // record carrying it meaningless.
+        let block = msg::build_icon_block(&icon).expect("a legal icon");
+        let back = msg::parse_icon_block(&block).expect("what we just built");
+        assert_eq!(back.palette, icon.palette, "icon {id} palette round trip");
+        assert_eq!(back.rows, icon.rows, "icon {id} bitmap round trip");
+    }
+}
+
+#[test]
+fn icon_blocks_encode_and_decode() {
+    let table = icons();
+    for rec in of("iconenc") {
+        let id = field(&rec, 1);
+        let icon = table.get(&id).unwrap_or_else(|| panic!("no icon {id}"));
+        let got = msg::build_icon_block(icon).expect("a legal icon");
+        assert_eq!(hex(&got), field(&rec, 2), "icon {id} block");
+    }
+    for rec in of("icondec") {
+        let block = unhex(&field(&rec, 1));
+        let got = msg::parse_icon_block(&block).expect("a decodable block");
+        assert_eq!(got.version, num::<u8>(&rec, 2), "version");
+        // The depth follows from the bitmap's length; the block never says it.
+        assert_eq!(got.bpp, num::<u8>(&rec, 3), "bits per pixel");
+        let pal: Vec<u8> = got.palette.iter().flatten().copied().collect();
+        assert_eq!(hex(&pal), field(&rec, 4), "palette");
+        let flat: Vec<u8> = got.rows.iter().flatten().copied().collect();
+        assert_eq!(hex(&flat), field(&rec, 5), "bitmap");
+    }
+    for rec in of("iconbad") {
+        let block = unhex(&field(&rec, 1));
+        assert!(
+            msg::parse_icon_block(&block).is_none(),
+            "{} bytes must not decode to an icon",
+            block.len()
+        );
+    }
+}
+
+#[test]
+fn icon_blocks_refuse_what_they_cannot_encode() {
+    let grey = [0x80u8, 0x80, 0x80];
+    for rec in of("iconbuild_refused") {
+        let what = field(&rec, 1);
+        let (rows, palette): (Vec<Vec<u8>>, Vec<[u8; 3]>) = match what.as_str() {
+            "wrongsize" => (vec![vec![0; 32]; 31], vec![grey]),
+            "wrongwidth" => (vec![vec![0; 31]; 32], vec![grey]),
+            "palette_empty" => (vec![vec![0; 32]; 32], Vec::new()),
+            "palette_257" => (vec![vec![0; 32]; 32], vec![grey; 257]),
+            "index_past_palette" => (vec![vec![1; 32]; 32], vec![grey]),
+            other => panic!("no refusal case {other}"),
+        };
+        let icon = msg::Icon {
+            version: 1,
+            bpp: 4,
+            palette,
+            rows,
+        };
+        assert!(msg::build_icon_block(&icon).is_err(), "{what} must be refused");
+    }
+}
+
+// === 100 Set Identity and the §6.1 user record =============================
+
+fn opt_rgb(s: &str) -> Option<[u8; 3]> {
+    if s == "-" {
+        None
+    } else {
+        Some(rgb(s))
+    }
+}
+
+#[test]
+fn set_identity_matches() {
+    let table = icons();
+    for rec in of("setident") {
+        let name = utext(&field(&rec, 1));
+        let id = field(&rec, 5);
+        let icon = if id == "-" {
+            None
+        } else {
+            Some(table.get(&id).unwrap_or_else(|| panic!("no icon {id}")))
+        };
+        let got = msg::build_set_identity(
+            &name,
+            opt_rgb(&field(&rec, 2)),
+            opt_rgb(&field(&rec, 3)),
+            icon,
+            num(&rec, 4),
+        );
+        assert_eq!(hex(&got), field(&rec, 6), "100 for {name:?}");
+    }
+}
+
+/// The users the file defines, in the order `userrec` states them — which is
+/// the order the `userlist` records index into.
+fn user_records() -> Vec<msg::UserRecord> {
+    let table = icons();
+    of("userrec")
+        .into_iter()
+        .map(|rec| {
+            let id = field(&rec, 8);
+            msg::UserRecord {
+                user_id: num(&rec, 1),
+                dcc_port: num(&rec, 2),
+                foreground: rgb(&field(&rec, 3)),
+                background: rgb(&field(&rec, 4)),
+                name: utext(&field(&rec, 5)),
+                status: utext(&field(&rec, 6)),
+                extra: utext(&field(&rec, 7)),
+                icon: if id == "-" {
+                    None
+                } else {
+                    Some(table.get(&id).unwrap_or_else(|| panic!("no icon {id}")).clone())
+                },
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn user_records_build() {
+    for (rec, user) in of("userrec").iter().zip(user_records()) {
+        let got = msg::build_user_record(&user);
+        assert_eq!(hex(&got), field(rec, 9), "record for {:?}", user.name);
+        // §6.1 records sit on a 4-byte boundary; the stride depends on it.
+        assert_eq!(got.len() % 4, 0, "a record is padded to 4");
+    }
+}
+
+#[test]
+fn user_lists_build() {
+    let users = user_records();
+    for rec in of("userlist") {
+        let picked: Vec<msg::UserRecord> = csv(&field(&rec, 1))
+            .iter()
+            .map(|&i| users[i as usize].clone())
+            .collect();
+        assert_eq!(hex(&msg::build_user_list(&picked)), field(&rec, 2));
+    }
+}
+
+#[test]
+fn user_records_parse() {
+    for rec in of("userparse") {
+        let payload = unhex(&field(&rec, 1));
+        let off: usize = num(&rec, 2);
+        let (got, size) = msg::parse_user_record(&payload, off).expect("a whole record");
+        assert_eq!(got.user_id, num::<u32>(&rec, 3));
+        assert_eq!(got.dcc_port, num::<u32>(&rec, 4));
+        assert_eq!(got.foreground, rgb(&field(&rec, 5)));
+        assert_eq!(got.background, rgb(&field(&rec, 6)));
+        assert_eq!(got.name, utext(&field(&rec, 7)));
+        assert_eq!(got.status, utext(&field(&rec, 8)));
+        assert_eq!(got.extra, utext(&field(&rec, 9)));
+        // The **padded** length: the walk advances by this, and a stride that
+        // ignores the padding desynchronises on the first unaligned record.
+        assert_eq!(size, num::<usize>(&rec, 10), "record stride");
+        assert_eq!(got.icon.is_some(), num::<u8>(&rec, 11) == 1, "icon");
+    }
+}
+
+#[test]
+fn user_lists_parse() {
+    for rec in of("userlistparse") {
+        let payload = unhex(&field(&rec, 1));
+        let got = msg::parse_user_list(&payload);
+        assert_eq!(got.users.len(), num::<usize>(&rec, 2), "user count");
+        let want = field(&rec, 3);
+        match got.desync {
+            // The walk's one objective check: did it land on the end?
+            None => assert_eq!(want, "-", "unexpected desync"),
+            Some(text) => assert_eq!(hex(text.as_bytes()), want, "the diagnostic itself"),
+        }
+    }
+}
+
+// === 104 User Departed — §6.10 =============================================
+
+#[test]
+fn user_departed_matches() {
+    for rec in of("departed") {
+        // Eight bytes, not the four `impl/kdxsrv` sends: §6.10 is CONFIRMED
+        // that a real server sends the id then a constant word, and the spec
+        // wins over the Python. The generator says so at the same place.
+        let got = msg::build_user_departed(num(&rec, 1));
+        assert_eq!(hex(&got), field(&rec, 2), "104 payload");
+    }
+    for rec in of("departedparse") {
+        let payload = unhex(&field(&rec, 1));
+        let got = msg::parse_user_departed(&payload).expect("at least an id");
+        assert_eq!(got.user_id, num::<u32>(&rec, 2));
+        // Absent on the four-byte form the Python sends, and read as 0 there.
+        assert_eq!(got.flags, num::<u32>(&rec, 3), "the trailing word");
+    }
+}
+
+// === 105 Server Info — §6.2, §7.4 ==========================================
+
+#[test]
+fn server_info_matches() {
+    for rec in of("serverinfo") {
+        let got = msg::build_server_info(
+            &master32(&field(&rec, 1)),
+            num(&rec, 2),
+            num(&rec, 3),
+            &utext(&field(&rec, 4)),
+            &utext(&field(&rec, 5)),
+            &utext(&field(&rec, 6)),
+        );
+        assert_eq!(hex(&got), field(&rec, 7), "105 payload");
+    }
+    for rec in of("serverinfoparse") {
+        let payload = unhex(&field(&rec, 1));
+        let got = msg::parse_server_info(&payload).expect("a whole 105");
+        assert_eq!(hex(&got.transfer_key), field(&rec, 2), "the transfer key");
+        assert_eq!(got.user_id, num::<u64>(&rec, 3), "our own id");
+        assert_eq!(got.version, num::<u16>(&rec, 4));
+        assert_eq!(got.name, utext(&field(&rec, 5)));
+        assert_eq!(got.description, utext(&field(&rec, 6)));
+        assert_eq!(got.hostname, utext(&field(&rec, 7)));
+        // The same 32 bytes a connection steals out of a 105 before anything
+        // else parses it (§7.4).
+        assert_eq!(msg::server_info_transfer_key(&payload), Some(got.transfer_key));
+    }
+}
+
+// === chat — §6.4, §6.5, §6.8, §6.10 ========================================
+
+#[test]
+fn joining_and_leaving_match() {
+    for rec in of("joinchat") {
+        assert_eq!(hex(&msg::build_join_chat(num(&rec, 1))), field(&rec, 2));
+    }
+    for rec in of("leavechat") {
+        assert_eq!(hex(&msg::build_leave_chat(num(&rec, 1))), field(&rec, 2));
+    }
+}
+
+#[test]
+fn chat_window_info_matches() {
+    for rec in of("chatwindow") {
+        let got = msg::build_chat_window_info(
+            num(&rec, 1),
+            &utext(&field(&rec, 2)),
+            &csv(&field(&rec, 3)),
+            num(&rec, 4),
+        );
+        assert_eq!(hex(&got), field(&rec, 5), "203 payload");
+    }
+    for rec in of("chatwindowparse") {
+        let payload = unhex(&field(&rec, 1));
+        let got = msg::parse_chat_window_info(&payload).expect("a whole 203");
+        assert_eq!(got.chat_id, num::<u32>(&rec, 2));
+        assert_eq!(got.timestamp, num::<u64>(&rec, 3));
+        assert_eq!(got.members, csv(&field(&rec, 4)), "the room's members");
+        assert_eq!(got.name, utext(&field(&rec, 5)));
+        // `0x24 + 4*count + name_len`, and not the fixed 51 an earlier draft
+        // recorded from the one room that only ever held one person.
+        assert_eq!(got.record_len, num::<usize>(&rec, 6), "record length");
+    }
+}
+
+#[test]
+fn chat_membership_parses() {
+    for rec in of("chatuserparse") {
+        let payload = unhex(&field(&rec, 1));
+        let got = msg::parse_chat_user(&payload).expect("8 bytes");
+        assert_eq!(got.chat_id, num::<u32>(&rec, 2));
+        assert_eq!(got.user_id, num::<u32>(&rec, 3));
+    }
+}
+
+#[test]
+fn chat_text_matches() {
+    for rec in of("chattext207") {
+        let got = msg::build_chat_text(num(&rec, 1), &utext(&field(&rec, 2)));
+        assert_eq!(hex(&got), field(&rec, 3), "207 payload");
+    }
+    for rec in of("chattext208") {
+        let got = msg::build_chat_text_push(
+            num(&rec, 1),
+            num(&rec, 2),
+            &utext(&field(&rec, 3)),
+        );
+        assert_eq!(hex(&got), field(&rec, 4), "208 payload");
+    }
+    for rec in of("chattextparse") {
+        let payload = unhex(&field(&rec, 1));
+        let got = msg::parse_chat_text(&payload).expect("a 12-byte header and a tail");
+        assert_eq!(got.chat_id, num::<u32>(&rec, 2));
+        assert_eq!(got.sender_id, num::<u32>(&rec, 3));
+        assert_eq!(got.flags, num::<u32>(&rec, 4));
+        // A tail string: no length prefix, no terminator, no 255-byte ceiling.
+        assert_eq!(got.text, utext(&field(&rec, 5)));
+    }
+}
+
+// === 107 Server Greeting ===================================================
+
+#[test]
+fn greetings_match() {
+    for rec in of("greeting") {
+        let got = msg::build_greeting(&utext(&field(&rec, 1)));
+        assert_eq!(hex(&got), field(&rec, 2), "107 payload");
+    }
+}

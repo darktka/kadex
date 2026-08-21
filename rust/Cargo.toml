@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["kdx-proto"]
+members = ["kdx-proto", "kdx-net"]
 
 [workspace.package]
 edition = "2021"

@@ -1,0 +1,11 @@
+[package]
+name = "kdx-net"
+version = "0.1.0"
+description = "KDX handshake, connections and message codecs"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# Still no third-party crates: std sockets are enough for this protocol.
+[dependencies]
+kdx-proto = { path = "../kdx-proto" }
