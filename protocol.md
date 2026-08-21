@@ -594,6 +594,17 @@ challenge at byte offset 22 as a big-endian u16**. The client reads it and place
 `story[pos:pos+20]` in its token at bytes [20:40]. Verified end to end — with the
 correct slice the server's story comparison matches and login proceeds.
 
+The modulus is worth spelling out because it is easy to write down wrong. A
+20-byte slice at position `p` needs `p + 20` bytes to exist, so the last legal
+position is `len − 20` = 1719 and there are **1720** of them — which is what
+`len − 19` means. Our own Python said `len − 20` in five places, giving 1719
+positions and never demanding the last one. That is harmless in a client (a
+position it never asks for is one it never has to prove) but wrong in a
+responder, which would refuse a legitimate challenge from a client that does
+follow the spec. Fixed in `impl/kdx/handshake.py:story_positions()`, which the
+five sites now share; the Rust port carries it as `STORY_POS_MAX`, the largest
+legal position **inclusive**.
+
 `CONFIRMED` — **token framing differs from other handshake messages.** Ordinary
 handshake messages replace dword 0 with the obfuscated sequence word; a *token*
 message keeps its own dword 0 (the first word of `E_k`), and the LCG keystream is
