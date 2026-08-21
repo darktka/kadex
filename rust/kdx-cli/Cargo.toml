@@ -1,0 +1,17 @@
+[package]
+name = "kdx-cli"
+version = "0.1.0"
+description = "A scriptable KDX client"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kdx"
+path = "src/main.rs"
+
+# Still nothing third-party, argument parsing included: a KDX binary you can
+# download and run is the whole point, and the surface here is small enough.
+[dependencies]
+kdx-net = { path = "../kdx-net" }
+kdx-proto = { path = "../kdx-proto" }

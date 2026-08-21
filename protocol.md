@@ -1660,10 +1660,20 @@ client (`impl/news*.py`):
 
 **606 Newsgroup List** — `u32be` count, then per-group records; the group **id**
 is a `u32be` at record+0x08 (a `u64be` server timestamp precedes it), the name
-length is a `u8` at record+0x16 (one pad byte at +0x17) and the name follows at
-+0x18, each record padded to a 4-byte boundary. A fresh server has one group,
-General News, id 1. (*Offsets re-confirmed against a live 606 capture:
-group id 1 at record+0x08, name length 0x0c at record+0x16, name at +0x18.*)
+length is a `u8` at record+0x16, the **description length a `u8` at record+0x17**,
+and the two strings follow at +0x18, each record padded to a 4-byte boundary. A
+fresh server has one group, General News, id 1. (*Offsets re-confirmed against a
+live 606 capture: group id 1 at record+0x08, name length 0x0c at record+0x16,
+name at +0x18.*)
+
+`CONFIRMED` — **+0x17 is the description length and not a pad byte.** An earlier
+draft called it padding, which survives only because a fresh server's one group
+has no description and a zero there reads like a pad. A public server's list
+settles it: `captures/preterhuman/news-606.bin` holds four groups whose
+descriptions are real text ("Post servers and sites with related content.") and
+the walk consumes exactly 272 of 272 bytes with the description-aware stride.
+Read as padding it desynchronises on the second record — which is the whole
+newsgroup list lost, for a server that bothered to describe its groups.
 
 **603 Newsgroup Info** — the group record. Notably it carries two 8-byte
 **access bitmaps**: read access at `+0x18` (`ff…ff` = all account classes) and
@@ -2656,8 +2666,7 @@ client shows as `(empty)`. Otherwise a `u32be` server count, then one record per
 server:
 
 ```
-+0x00  u32be  constant for a given server across every registration it sends;
-              not a timestamp in any epoch tried — see below
++0x00  u64be  KDX timestamp (§6.3) — when the server last registered
 +0x10  u16be  users online
 +0x19  u8     name length
 +0x1a  u8     description length
@@ -2669,6 +2678,16 @@ server:
 Length is `round4(0x22 + name + description)`. Verified against a server named
 "Recovery Test Server" with a 31-character description on 127.0.0.1:10700: the
 record measures 88 bytes and the payload is 4 + 88 = 92.
+
+`CONFIRMED` — **+0x00 is a `u64be` timestamp, and an earlier draft tested only
+half of it.** The table used to call +0x00 a `u32be` "constant for a given
+server across every registration it sends; not a timestamp in any epoch tried".
+Those first four bytes are `00 00 03 a2` — which is not a timestamp because it
+is the *high dword* of one. Read as the full eight bytes,
+`captures/tracker/trk-703-oneserver.bin` gives 3,995,993,697,030 ms since
+1900-01-01, or 2026-08-17 22:14:57 UTC: about twenty-eight minutes before that
+capture was taken. Its apparent constancy across registrations is just how
+slowly the high dword of a date moves.
 
 `CONFIRMED` — **+0x10 is the user count.** It read `00 00 00 00` with nobody on
 the server, `00 01 00 00` after one user connected, and `00 03 00 00` with
@@ -2836,6 +2855,24 @@ of memory, `4/106`–`4/109` network failures
 (`analysis/haxial-site/errors.txt`). `0/0` is the success ack that every request
 receives, so a type-1 frame arriving is not the same as a request failing.
 
+`CONFIRMED` — **three more codes, seen live** while driving the Rust CLI against
+the vendor server (2026-08-21):
+
+| Code | Meaning | Seen answering |
+|---|---|---|
+| `3/104` | no such folder | 400 Get File List on a path that does not exist |
+| `3/103` | no such file | 412 Download File on a path that does not exist |
+| `4/119` | **Banned for flooding** | named by the server itself in its own `Error Journal.txt` |
+
+Class 3 was previously "undocumented entirely" and now has two observed
+contexts; both are *this thing is not there*, which is what a reader of a bare
+`3/1xx` most needs to know. `4/119` is the **automatic** ban — the server
+imposes it on a source address that connects too fast, which is a different
+mechanism from the administrator's ban of §7.10 and needs no privilege at all.
+It was found the way such things usually are: a session opening connections
+quickly enough to trip it, after which every login from that address failed at
+`0/36 bytes` while logins from elsewhere still worked.
+
 An earlier reading treated the first six bytes as padding and recovered only the
 opcode, which was enough to tell success from failure but not *why* — and before
 that, sessions read the ever-present ack as an error and concluded the opposite
@@ -2866,6 +2903,13 @@ editing `UL`'s description takes effect and the privilege masks are preserved.
 +0x08, privilege masks from +0x0c, name/description lengths at +0xad/+0xaf and
 the strings from +0xb8. (The 1107 *List* is the more compact per-item format
 described above.)
+
+`CONFIRMED` — **414 echoes the transfer reference too.** §8's reply rule was
+confirmed for 413 and left open for the bulk sender that follows it, since 414
+comes from a different builder (`0x80868b4`). Four downloads from the vendor's
+own server, 29 bytes to 200 KB and byte-exact by md5, went through a client that
+**refuses** a 414 whose `field0` is not the 412's reference — so the vendor's
+bulk sender echoes it as the ordinary builder does.
 
 `CONFIRMED` — **150 Disconnect User**: the target `u32be` user id at +0x00, the
 message length at **+0x14** (then three pad bytes) and the message from

@@ -3,6 +3,14 @@
 version = 3
 
 [[package]]
+name = "kdx-cli"
+version = "0.1.0"
+dependencies = [
+ "kdx-net",
+ "kdx-proto",
+]
+
+[[package]]
 name = "kdx-net"
 version = "0.1.0"
 dependencies = [

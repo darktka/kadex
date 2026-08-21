@@ -5,5 +5,8 @@
 //! rules the port follows.
 
 pub mod conn;
+pub mod files;
 pub mod handshake;
 pub mod messages;
+pub mod news;
+pub mod tracker;

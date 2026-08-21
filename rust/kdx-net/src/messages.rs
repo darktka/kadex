@@ -1234,14 +1234,17 @@ impl ErrorMsg {
 
 impl fmt::Display for ErrorMsg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} ({}/{}) answering {}",
-            self.message(),
-            self.major,
-            self.minor,
-            self.opcode
-        )
+        // An unnamed code has nothing to say but its numbers, and `message()`
+        // has already said them - printing "error 3/104 (3/104)" makes the
+        // reader look for two different codes.
+        match error_name(self.major, self.minor) {
+            Some(name) => write!(
+                f,
+                "{} ({}/{}) answering {}",
+                name, self.major, self.minor, self.opcode
+            ),
+            None => write!(f, "error {}/{} answering {}", self.major, self.minor, self.opcode),
+        }
     }
 }
 
@@ -1264,6 +1267,13 @@ pub fn error_name(major: u16, minor: u16) -> Option<&'static str> {
         (1, 4) => "Operation is unimplemented",
         (1, 20) => "Access Denied",
         (2, 101) => "Not enough memory",
+        // Seen live against the vendor server (§7.10): class 3 is "it is not
+        // there", and 4/119 is the server's own automatic flood ban - a
+        // different mechanism from the administrator's ban of §7.10, and one
+        // that needs no privilege at all.
+        (3, 103) => "No such file",
+        (3, 104) => "No such folder",
+        (4, 119) => "Banned for flooding",
         (4, 103) => "Invalid network address",
         (4, 106) => "Remote host terminated connection",
         (4, 107) => "Remote host refused connection",

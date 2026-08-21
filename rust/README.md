@@ -10,20 +10,26 @@ runtime is that. Decided in `IDEAS.md` §8; started 2026-08-21.
 rust/
   kdx-proto/   cipher, key schedule, framing        <- done
   kdx-net/     handshake, connections, messages     <- done (client path)
-  kdx-cli/     a scriptable client                  <- next
+  kdx-cli/     a scriptable client                  <- done
+  kdx-server/  the daemon                           <- next
   kdx-server/  the daemon
   kdx-gui/     winit + softbuffer + a port of kdxui
 ```
 
 `kdx-net` logs in to the vendor's own 2004 server: `cargo test -p kdx-net
 --test live -- --ignored` does it against a real `KDXServer.lexe`, and the
-file says how to start one. What is proven is the **client** path. Voice
-(§9.2) and tracker (§7.9a) links are written but have never been exercised,
-the transfer path is covered only by loopback tests plus the transfer key
-arriving correctly in 105, and the DCC *peer* direction is unproven - it is
-the one place the story-position correction changes observable behaviour,
-since a spec-following peer may demand a position our Python would never have
-picked.
+file says how to start one. What is proven is the **client** path, and `kdx-cli` proves most of it against
+the vendor's own server: users, server info, chat both ways, the news board
+including a post that survives a round trip, file listings, and **downloads
+that are byte-exact by md5** - including a name with spaces, accents and `№`.
+So the transfer path (§7.4) is no longer just loopback-tested.
+
+Still unproven: the **voice** link (§9.2) and the **tracker** link (§7.9a) -
+`kdx tracker` fails cleanly against a server because a server is not a tracker,
+and no tracker has been available to point it at. The DCC *peer* direction is
+also unproven, and it is the one place the story-position correction changes
+observable behaviour, since a spec-following peer may demand a position our
+Python would never have picked.
 
 One weakness worth stating because a green test run hides it: the client
 checks the accept **one byte deep**. A peer holding no key at all completes
