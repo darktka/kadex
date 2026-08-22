@@ -14,22 +14,53 @@
 //! record `+0x10` and `+0x14` are 0 for the answer exactly as for the original.
 //! `Re:` is a client convention. Do not add a parent field to [`NewsMessage`].
 //!
+//! **A 613 push does not carry a post; it causes the client to ask for one.**
+//! The vendor 1.620 client answers every 613 News Message Posted with a 609
+//! Get News Message for the `(group, message)` the push names and renders the
+//! 610 that comes back — `captures/rust5/tapA-full.txt` shows
+//! `613 (12 bytes) -> 609 (8 bytes) -> 610` on both of the links it tapped. A
+//! server whose 610 the client cannot read therefore has a News window that
+//! never changes, however correct its 613 is, and the group is re-read with a
+//! 607 only when the user reconnects. 614 is the opposite case and is why
+//! deleting a post worked while posting one only looked as though it did: a
+//! 614 carries everything a client needs to drop a row, so no 609 follows it.
+//!
 //! Both directions live here, as in [`crate::messages`]: the layouts are the
 //! same whichever way a record travels — 603 Newsgroup Info *is* the record
 //! 600 and 604 send — so the builders a server needs sit next to the parsers a
 //! client needs, which is the only thing that keeps the two from drifting.
 //!
 //! **Everything here is big-endian, without exception**: `u64be` timestamps,
-//! `u32be` ids and counts, `u16be` body length, archive size and message
-//! count. The little-endian parts of KDX — the §3.2 frame padding's LCG and
-//! the key schedule — are inside `kdx-proto` and never reach this module. The
-//! two 8-byte access bitmaps are **not** integers: they are byte arrays
-//! indexed `byte[id/8] bit (1 << (id%8))`, copied verbatim and never loaded as
-//! a `u64`.
+//! `u32be` ids, counts and the two access masks, `u16be` body length, archive
+//! size and message count. The little-endian parts of KDX — the §3.2 frame
+//! padding's LCG and the key schedule — are inside `kdx-proto` and never reach
+//! this module.
+//!
+//! **A newsgroup's access masks are two `u32be` words, read at `+0x18` and
+//! post at `+0x1c`, with bit 31 = class 0** (§7.6) — the same convention 217
+//! Create Chat uses for its three masks. A newsgroup simply has two where a
+//! chat has three, so [`class_mask`] here and `state::class_allowed` in
+//! `kdx-server` speak about the same bits.
+//!
+//! This module used to read `+0x18` and `+0x20` as two 8-byte per-class
+//! bitmaps indexed `byte[id/8] bit (1 << (id%8))`. That was wrong, and it was
+//! not a cosmetic kind of wrong: the vendor client's own *Administrator: Read,
+//! Post* record, `80000000` at `+0x18` and `80000000` at `+0x1c`, decodes
+//! under the old rule as "classes 7 and 39 may read, nobody may post", which
+//! locked the creator out of the group he had just made. The eight bytes at
+//! `+0x20` are `OPEN` and are not decoded at all; see
+//! [`parse_newsgroup_info`].
 //!
 //! Timestamps are carried raw, as the `u64be` milliseconds since 1900 the wire
 //! holds (§6.3); convert at the display edge with
 //! [`crate::messages::kdx_to_unix_ms`].
+//!
+//! **A newsgroup's timestamp is its newest post's, not its own age** — 606
+//! `+0x00` and 603 `+0x10` are one number in two records, and both are 0 until
+//! somebody posts. A server that stamps `now` when a group is created or
+//! edited therefore diverges from the vendor in eight bytes of every 606 and
+//! every 603 it sends, on the field a reader is most likely to believe. See
+//! [`NewsgroupInfo::timestamp`] for what a stock vendor server does.
 //!
 //! One inherent cost worth stating, since no single field looks oversized: a
 //! 64 MiB 608 payload made of minimum-length records is about two million
@@ -67,16 +98,17 @@ pub mod op {
     pub const NEWS_MESSAGES: u32 = 608;
     /// 609 Get News Message — group id and 1-based message id.
     pub const GET_NEWS_MESSAGE: u32 = 609;
-    /// 610 News Message — one post; shape unverified, see [`super::parse_news_message`].
+    /// 610 News Message — one post as a **bare record**, carrying none of
+    /// 608's header; see [`super::parse_news_message`].
     pub const NEWS_MESSAGE: u32 = 610;
     /// 611 Post News Message.
     pub const POST_NEWS_MESSAGE: u32 = 611;
     /// 612 Delete News Message.
     pub const DELETE_NEWS_MESSAGE: u32 = 612;
-    /// 613 News Message Posted — an acknowledgement, **not** proof the post
-    /// landed; see [`super::post_news_message`].
+    /// 613 News Message Posted — a **push to every connected client**, not a
+    /// reply to the 611 that caused it; see [`super::parse_news_notice`].
     pub const NEWS_MESSAGE_POSTED: u32 = 613;
-    /// 614 News Message Deleted.
+    /// 614 News Message Deleted — pushed the same way, same twelve bytes.
     pub const NEWS_MESSAGE_DELETED: u32 = 614;
 }
 
@@ -127,21 +159,29 @@ pub const POST_REQUEST_HEAD: usize = 0x10;
 /// than a count — see [`parse_news_messages`].
 pub const MESSAGES_HEADER_WORD: u32 = 7;
 
-/// The word at 608 record `+0x08`: 1 in all nine captured records.
-pub const MESSAGE_FLAG: u32 = 1;
-
-/// An access bitmap is 8 bytes, one bit per account class (§7.6).
-pub const ACCESS_MASK_LEN: usize = 8;
-
-/// The stock read bitmap: every account class may read (§7.6).
-pub const READ_ALL: [u8; ACCESS_MASK_LEN] = [0xff; ACCESS_MASK_LEN];
-
-/// The stock post bitmap: class 0 — Administrator — only (§7.6).
+/// How many account classes an access mask can name: one per bit of the
+/// `u32be`, so 32 (§7.6).
 ///
-/// Byte 0 bit `0x01` is class 0. This is why a well-formed post to a fresh
-/// server's `General News` from any other class is acknowledged and dropped;
-/// see [`post_news_message`].
-pub const POST_ADMIN_ONLY: [u8; ACCESS_MASK_LEN] = [0x01, 0, 0, 0, 0, 0, 0, 0];
+/// Class 0 is bit 31 and class 31 is bit 0; a class id of 32 or more has no
+/// slot on the wire at all. The superseded 8-byte reading appeared to have
+/// room for 64, which is how [`class_mask`] came to accept ids the record
+/// cannot carry.
+pub const ACCESS_CLASSES: u8 = 32;
+
+/// Read access for every account class (§7.6).
+///
+/// This is what a stock server's `General News` holds at `+0x18` — and, since
+/// its `+0x1c` is the second half of the same `ff ff ff ff ff ff ff ff`, at
+/// `+0x1c` too: every class may read *and* post there.
+pub const READ_ALL: u32 = 0xffff_ffff;
+
+/// Post access for class 0 — Administrator — only (§7.6).
+///
+/// **Bit 31 is class 0**, so this is `0x8000_0000`: the value the vendor
+/// client's *New Newsgroup* dialog writes at `+0x1c` when it is set to
+/// *Administrator: Post* and nothing else. A post from a class the mask does
+/// not name is acknowledged with 613 and dropped; see [`post_news_message`].
+pub const POST_ADMIN_ONLY: u32 = 1 << 31;
 
 /// The one group a fresh server has, `General News` (§7.2).
 ///
@@ -158,7 +198,14 @@ pub struct Newsgroup {
     /// Record `+0x08`. **Not** the record's index: a group keeps its id across
     /// creates and deletes.
     pub group_id: u32,
-    /// Record `+0x00`, milliseconds since 1900 (§6.3).
+    /// Record `+0x00`, milliseconds since 1900 (§6.3): the **newest post's**
+    /// timestamp, and 0 for a group nobody has posted to.
+    ///
+    /// Not the group's creation time. A group created on a stock vendor server
+    /// and left alone carries zeros here; the value that appears with the
+    /// first post is that post's own 608 `+0x00`, byte for byte. 603 repeats
+    /// the same number at its `+0x10` — see [`NewsgroupInfo::timestamp`], which
+    /// carries the evidence for both.
     pub timestamp: u64,
     /// Record `+0x10`, the server's own post count for the group.
     ///
@@ -166,6 +213,9 @@ pub struct Newsgroup {
     /// `u32be` at the unaligned `+0x0e` fits every capture equally well — the
     /// two readings only diverge above 65535 posts in one group. The
     /// authoritative count is 608's.
+    ///
+    /// It is what the vendor client's News window shows in its *Count* column,
+    /// and 603 repeats it at `+0x30`; see [`NewsgroupInfo::unknown_30`].
     pub messages: u16,
     /// Record `+0x18`, `u8` length at `+0x16`.
     pub name: String,
@@ -192,26 +242,77 @@ pub struct NewsgroupList {
 
 /// The 0x40-byte newsgroup record: 603 Newsgroup Info inbound, 600 Create and
 /// 604 Set outbound (§7.6, `CONFIRMED`).
+///
+/// The eight bytes at `+0x20` deliberately have no field here. Nothing is
+/// known about them beyond that a stock vendor server holds
+/// `01 00 00 00 00 00 00 00`, the vendor client writes zeros, and the server
+/// keeps whichever it is given (§7.6, `OPEN`). Naming them would be claiming
+/// to know what they mean, and the last thing this record was given a
+/// confident name for was the post mask.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NewsgroupInfo {
     /// `+0x00`; 0 in a 600 Create.
     pub group_id: u32,
-    /// `+0x10`, `u64be` milliseconds since 1900 (§6.3).
+    /// `+0x10`, `u64be` milliseconds since 1900 (§6.3): **the newest post's
+    /// timestamp, and 0 until the group has one.**
     ///
-    /// Undocumented in protocol.md and not exposed by the Python either, but a
-    /// real 603 carries it: a server's stock group reads
-    /// `00 00 03 a2 72 a9 1f 92`, the same magnitude as the 606 timestamps. It
-    /// is zero on a group created by this client because we send zeros there
-    /// and the server keeps them. Read-only, therefore: see
-    /// [`build_newsgroup`].
+    /// One number in two records — the group's 606 record carries the same
+    /// eight bytes at `+0x00` ([`Newsgroup::timestamp`]) — and a server-owned
+    /// field: what a client writes here is discarded.
+    ///
+    /// Undocumented in §7.6, and this doc comment used to guess: *"a server's
+    /// stock group reads `00 00 03 a2 72 a9 1f 92` … it is zero on a group
+    /// created by this client because we send zeros there and the server keeps
+    /// them."* Both halves were wrong, and the second half is the expensive
+    /// one — "the server keeps what it is given" reads as "so a server may put
+    /// what it likes there", which is how ours came to send a group's creation
+    /// time. Four questions to a stock vendor server settle it, each of them a
+    /// dump of its 603 beside its 606 for the same group:
+    ///
+    /// 1. A group **just created** reads `00`×8 here — and `00`×8 at its 606
+    ///    `+0x00` as well, so this is not a creation time the server knows and
+    ///    withholds. It knows none.
+    /// 2. **One 611 later** both fields read the same value byte for byte, and
+    ///    that value is the new post's own 608 `+0x00`. A second and a third
+    ///    post move both again, each time to the newest post's stamp.
+    /// 3. **A 604 does not move it**, and neither does deleting the newest
+    ///    post: it is written when a post is accepted and never recomputed.
+    /// 4. **A 600 carrying `00 00 00 00 11 22 33 44`** here creates a group
+    ///    whose 603 reads `00`×8. The server does not keep what it is given.
+    ///
+    /// `captures/newsgroup-probe.log` already holds half of question 1 (its
+    /// phase 1 stock group is non-zero, its phase 3 created group is zero);
+    /// the posts and the echo test come from a live run against a stock vendor
+    /// server, and questions 2 and 4 are what make the difference between "the
+    /// server stores our eight bytes" and "the server owns them".
+    ///
+    /// Read-only for a client, therefore, which is why [`NewsgroupSpec`] has
+    /// no field that could fill it; see [`build_newsgroup`].
     pub timestamp: u64,
-    /// `+0x18`, per account class; see [`mask_classes`].
-    pub read_mask: [u8; ACCESS_MASK_LEN],
-    /// `+0x20`, per account class.
-    pub post_mask: [u8; ACCESS_MASK_LEN],
-    /// `+0x30`. A stock group holds 1; a value a client writes is discarded
-    /// and reads back as 0. Exposed rather than enforced — a peer that
-    /// disagrees should be visible.
+    /// `+0x18`, `u32be`: the classes that may read, **bit 31 = class 0**
+    /// (§7.6). See [`mask_classes`].
+    pub read_mask: u32,
+    /// `+0x1c`, `u32be`: the classes that may post, same convention.
+    ///
+    /// `+0x1c` and not `+0x20`: see [`parse_newsgroup_info`] for the three
+    /// vendor observations that settle it.
+    pub post_mask: u32,
+    /// `+0x30`, `u16be`: **the number of posts in the group**, on the evidence
+    /// of one experiment — the same count the group's 606 record carries at
+    /// `+0x10` and the vendor client's News window shows in its *Count*
+    /// column.
+    ///
+    /// The name stays `unknown_30` because §7.6 still calls it unknown and
+    /// renaming a public field is not this change's business. The run that
+    /// pinned [`NewsgroupInfo::timestamp`] read this in the same dumps: 0 on a
+    /// fresh group, then 1, 2, 3 as three posts arrived and 2, 1 as two were
+    /// deleted, equal to 606's count at every step. That also explains §7.6's
+    /// *"a value a client writes is discarded and reads back as 0"* — the
+    /// group it was tried on was empty — and the stock `General News`'s 1,
+    /// which is its one Welcome post.
+    ///
+    /// Still carried raw and exposed rather than enforced: a peer that
+    /// disagrees should be visible, and one experiment is not a name.
     pub unknown_30: u16,
     /// `+0x32`, in KB, raw as received. May exceed [`ARCHIVE_MAX_KB`]: the
     /// clamp belongs on the way out, not on the way in.
@@ -238,16 +339,31 @@ pub struct NewsgroupSpec {
     /// `u16` field would make a caller's cast produce 4464 instead and quietly
     /// change what is sent.
     pub archive_kb: u32,
-    pub read_mask: [u8; ACCESS_MASK_LEN],
-    pub post_mask: [u8; ACCESS_MASK_LEN],
-    /// Always 0 from us. The server clears it anyway.
+    /// `+0x18`, bit 31 = class 0 (§7.6). Build one with [`class_mask`].
+    pub read_mask: u32,
+    /// `+0x1c`, same convention.
+    pub post_mask: u32,
+    /// Always 0 from us. Nothing is lost by that: the server ignores what it
+    /// is given here and reports its own post count (see
+    /// [`NewsgroupInfo::unknown_30`]).
     pub unknown_30: u16,
 }
 
-/// **Not derived.** A derived `Default` gives an archive of 0 and two empty
-/// bitmaps, which is a group nobody may read and that keeps nothing — the
-/// Python's defaults are the stock ones and so are these: 50 KB, everyone
-/// reads, class 0 posts.
+/// **Not derived.** A derived `Default` gives an archive of 0 and two zero
+/// masks, which is a group nobody may read and that keeps nothing. These are
+/// the useful defaults instead: 50 KB archived, every class reads, class 0
+/// posts.
+///
+/// That *intent* is the Python's; the bytes are no longer identical to it, and
+/// the difference is the point of the §7.6 correction.
+/// `impl/kdx/messages.py` defaults to `read_mask=b"\xff" * 8` and
+/// `post_mask=b"\x01" + b"\x00" * 7` and writes them at `+0x18` and `+0x20`.
+/// Read correctly those bytes are read `ffffffff`, post `ffffffff` and
+/// `01 00 …` in the unknown eight — that is a group *everyone* may post to,
+/// and it is the stock `General News` record byte for byte, which is exactly
+/// why the wrong reading looked right for so long. This sends `ffffffff` at
+/// `+0x18`, `80000000` at `+0x1c` and zeros at `+0x20`, which is the shape the
+/// vendor client's own dialog writes.
 impl Default for NewsgroupSpec {
     fn default() -> Self {
         Self {
@@ -273,9 +389,27 @@ pub struct NewsMessage {
     pub id: u32,
     /// `+0x00`, milliseconds since 1900 (§6.3).
     pub timestamp: u64,
-    /// `+0x08`, 1 in every capture. Kept so that a peer which disagrees is
-    /// visible rather than silently ignored.
-    pub flag: u32,
+    /// `+0x08`: **the group the post belongs to**, and never a constant.
+    ///
+    /// This field was called `flag`, and a `MESSAGE_FLAG` constant of 1 was
+    /// written here by both builders, on the strength of a comment that read
+    /// *"the word at 608 record `+0x08`: 1 in all nine captured records"*. All
+    /// nine of those records came from group id 1, where a constant 1 and the
+    /// group id are the same four bytes — the claim was settled by which
+    /// captures happened to exist and not by anything on the wire. Three fresh
+    /// groups on a stock vendor server, ids 3, 4 and 5 with one post each,
+    /// read 3, 4 and 5 here (`captures/rust5/plus08-is-groupid.txt`), and the
+    /// vendor's 608 and 610 for its group 2 both read 2 (`probe608.txt`,
+    /// `probe610.txt`).
+    ///
+    /// A parser fills this from the record. **A builder does not read it**:
+    /// [`build_news_messages`] and [`build_news_message`] write their own
+    /// `group_id` argument at `+0x08`, because a 608's header and every record
+    /// under it name one group in every capture and a 610 has no header that
+    /// could disagree. Those four bytes are the *only* place a 610 names its
+    /// group, which is what a client answering a 613 with a 609 needs in order
+    /// to know which window the reply belongs in.
+    pub group_id: u32,
     /// The poster's **display name**, `u8` length at `+0x1c`.
     ///
     /// Not an application name. `impl/news_reply_probe.py` set the identity
@@ -320,26 +454,31 @@ pub struct PostRequest {
 
 // --- access masks (§7.6) ---------------------------------------------------
 
-/// An 8-byte access bitmap from account class ids: byte `id / 8`, bit
-/// `1 << (id % 8)`, so class 0 — Administrator — is byte 0 bit `0x01`.
+/// A `u32be` access mask from account class ids: **class 0 is bit 31**, class
+/// 1 bit 30, and so on (§7.6).
 ///
-/// Ids of 64 and up are ignored rather than refused, as in the Python: the
-/// bitmap has nowhere to put them and a class list is not a place to fail.
-pub fn class_mask(class_ids: &[u8]) -> [u8; ACCESS_MASK_LEN] {
-    let mut mask = [0u8; ACCESS_MASK_LEN];
+/// The same convention as 217 Create Chat's three masks, and the one
+/// `kdx-server`'s `state::class_allowed` tests a class against — a newsgroup
+/// mask and a chat mask are interchangeable bit for bit.
+///
+/// Ids of 32 and up are ignored rather than refused: the mask has nowhere to
+/// put them and a class list is not a place to fail. The bound is not
+/// decorative — `1 << (31 - 32)` would panic in debug and name the wrong class
+/// in release.
+pub fn class_mask(class_ids: &[u8]) -> u32 {
+    let mut mask = 0u32;
     for &cid in class_ids {
-        let cid = cid as usize;
-        if cid < 8 * ACCESS_MASK_LEN {
-            mask[cid / 8] |= 1 << (cid % 8);
+        if cid < ACCESS_CLASSES {
+            mask |= 1u32 << (31 - u32::from(cid));
         }
     }
     mask
 }
 
-/// The class ids an 8-byte bitmap allows — the inverse of [`class_mask`].
-pub fn mask_classes(mask: &[u8; ACCESS_MASK_LEN]) -> Vec<u8> {
-    (0u8..(8 * ACCESS_MASK_LEN) as u8)
-        .filter(|&cid| mask[(cid / 8) as usize] & (1 << (cid % 8)) != 0)
+/// The class ids a mask allows — the inverse of [`class_mask`].
+pub fn mask_classes(mask: u32) -> Vec<u8> {
+    (0..ACCESS_CLASSES)
+        .filter(|&cid| mask & (1u32 << (31 - u32::from(cid))) != 0)
         .collect()
 }
 
@@ -347,7 +486,7 @@ pub fn mask_classes(mask: &[u8; ACCESS_MASK_LEN]) -> Vec<u8> {
 
 /// One 606 record at `off`, with the padded stride the walk advances by.
 ///
-/// | `+0x00` | `u64be` | timestamp, ms since 1900 (§6.3) |
+/// | `+0x00` | `u64be` | newest post's timestamp, 0 if none (§6.3) |
 /// | `+0x08` | `u32be` | group id — what 601/602/607/611 take |
 /// | `+0x0c` | `u32be` | 0 in every captured record |
 /// | `+0x10` | `u16be` | messages in the group |
@@ -508,14 +647,38 @@ pub fn build_newsgroup_list(groups: &[Newsgroup]) -> Vec<u8> {
 /// (§7.6, `CONFIRMED`).
 ///
 /// | `+0x00` | `u32be` | group id (0 when creating) |
-/// | `+0x10` | `u64be` | timestamp, undocumented; see [`NewsgroupInfo::timestamp`] |
-/// | `+0x18` | 8 | read-access bitmap |
-/// | `+0x20` | 8 | post-access bitmap |
+/// | `+0x10` | `u64be` | newest post's timestamp, 0 if none; undocumented in §7.6 |
+/// | `+0x18` | `u32be` | read access mask, bit 31 = class 0 |
+/// | `+0x1c` | `u32be` | post access mask, bit 31 = class 0 |
+/// | `+0x20` | 8 | unknown; not decoded |
 /// | `+0x30` | `u16be` | unknown; write-discarded |
 /// | `+0x32` | `u16be` | archive size in KB |
 /// | `+0x3c` | `u8` | name length |
 /// | `+0x3d` | `u8` | description length |
 /// | `+0x40` | | name, then description |
+///
+/// **The two access masks are `u32be` words at `+0x18` and `+0x1c`** — not
+/// two 8-byte per-class bitmaps at `+0x18` and `+0x20`, which is what this
+/// parser used to believe. Three observations settle it (§7.6), each of them a
+/// vendor client driving a stock vendor server, and each reproducible:
+///
+/// 1. The vendor client's *New Newsgroup* dialog, asked for *Administrator:
+///    Read, Post*, sends `80000000` at `+0x18`, `80000000` at `+0x1c` and
+///    zeros at `+0x20`.
+/// 2. A stock vendor server stores those bytes verbatim and then lets
+///    Administrator both read and post — the vendor's own writer and its own
+///    reader agreeing on one round trip.
+/// 3. The stock `General News` holds `ff ff ff ff ff ff ff ff` at `+0x18` and
+///    `01 00 00 00 …` at `+0x20`, and the vendor client's Edit dialog shows
+///    **every** class as *Read, Post*. That needs `ffffffff`/`ffffffff` to be
+///    the two masks, and it rules `+0x20` out as the post mask: `01 00 00 00`
+///    would grant post to one class where the dialog grants it to all.
+///
+/// Under the old reading the client's own `80000000`/`80000000` decoded as
+/// "classes 7 and 39 may read, nobody may post", so a client was denied access
+/// to the group it had just created. The eight bytes at `+0x20` are `OPEN`;
+/// they are stepped over here rather than decoded, and [`NewsgroupInfo`] has
+/// no field for them.
 ///
 /// **The archive size is 16 bits at `+0x32`, not 32 at `+0x30`.** Both
 /// readings agree on anything a client writes, because the high half is then
@@ -543,18 +706,13 @@ pub fn parse_newsgroup_info(payload: &[u8]) -> Option<NewsgroupInfo> {
     }
     let name_end = NEWSGROUP_RECORD_LEN + name_len;
 
-    let mut read_mask = [0u8; ACCESS_MASK_LEN];
-    let mut post_mask = [0u8; ACCESS_MASK_LEN];
-    // Copied verbatim: these are bit arrays, not integers, and loading either
-    // as a u64 would make class 0 depend on the host's byte order.
-    read_mask.copy_from_slice(payload.get(0x18..0x18 + ACCESS_MASK_LEN)?);
-    post_mask.copy_from_slice(payload.get(0x20..0x20 + ACCESS_MASK_LEN)?);
-
     Some(NewsgroupInfo {
         group_id: be32(payload, 0x00)?,
         timestamp: be64(payload, 0x10)?,
-        read_mask,
-        post_mask,
+        // Two adjacent u32be words, not one 8-byte bitmap: the read mask ends
+        // at +0x1c, where the post mask begins.
+        read_mask: be32(payload, 0x18)?,
+        post_mask: be32(payload, 0x1c)?,
         unknown_30: be16(payload, 0x30)?,
         archive_kb: be16(payload, 0x32)?,
         name: text(payload.get(NEWSGROUP_RECORD_LEN..name_end)?),
@@ -571,9 +729,18 @@ pub fn parse_newsgroup_info(payload: &[u8]) -> Option<NewsgroupInfo> {
 /// opposite of 1100 Create Folder Access (§7.8), which requires an exactly
 /// `round4` length. Do not "helpfully" pad here.
 ///
-/// `+0x10` is left zero. A real 603 carries a timestamp there, but the Python
-/// sends zeros and the server keeps them, so a client has nothing to say in
-/// that field and sending a guess would be a change no capture supports.
+/// The two masks go out as `u32be` at `+0x18` and `+0x1c` and `+0x20..+0x28`
+/// is left zero, exactly as the vendor client writes them; see
+/// [`parse_newsgroup_info`] for why that is where they live.
+///
+/// `+0x10` is left zero, and [`NewsgroupSpec`] has no field that could fill
+/// it. A real 603 carries the group's newest-post timestamp there
+/// ([`NewsgroupInfo::timestamp`]), but those eight bytes are the server's: a
+/// 600 whose `+0x10` reads `00 00 00 00 11 22 33 44` creates a group whose 603
+/// reads `00`×8 on a stock vendor server, so what a client sends is discarded
+/// rather than stored. The absent field is the point — a caller that builds a
+/// [`NewsgroupSpec`] out of a group's own 603, which is exactly what
+/// [`build_set_newsgroup`] tells it to do, cannot hand the timestamp back.
 ///
 /// The archive size is clamped to [`ARCHIVE_MAX_KB`] **before** it reaches the
 /// wire, as the Python's `max(0, min(int(archive_kb), 1024))` does: 70000 has
@@ -583,8 +750,12 @@ pub fn build_newsgroup(spec: &NewsgroupSpec) -> Vec<u8> {
     let desc = wire_capped(&spec.description, 255);
     let mut body = vec![0u8; NEWSGROUP_RECORD_LEN];
     body[0x00..0x04].copy_from_slice(&spec.group_id.to_be_bytes());
-    body[0x18..0x20].copy_from_slice(&spec.read_mask);
-    body[0x20..0x28].copy_from_slice(&spec.post_mask);
+    body[0x18..0x1c].copy_from_slice(&spec.read_mask.to_be_bytes());
+    body[0x1c..0x20].copy_from_slice(&spec.post_mask.to_be_bytes());
+    // +0x20..+0x28 stays zero. Those eight bytes are `OPEN` (§7.6): a stock
+    // server holds 01 00 00 00 00 00 00 00 there, the vendor client writes
+    // zeros, and the server keeps whichever it is given. Writing the vendor
+    // client's zeros is the one choice that claims nothing.
     body[0x30..0x32].copy_from_slice(&spec.unknown_30.to_be_bytes());
     let archive = spec.archive_kb.min(ARCHIVE_MAX_KB as u32) as u16;
     body[0x32..0x34].copy_from_slice(&archive.to_be_bytes());
@@ -609,7 +780,7 @@ pub fn build_create_newsgroup(name: &str, description: &str) -> Vec<u8> {
 /// and the group id filled in.
 ///
 /// A 604 replaces the whole record, so this resets the archive size and both
-/// bitmaps to the stock defaults. A caller editing a group that has been
+/// access masks to the defaults. A caller editing a group that has been
 /// configured should build a [`NewsgroupSpec`] from the group's own 603
 /// instead.
 pub fn build_set_newsgroup(group_id: u32, name: &str, description: &str) -> Vec<u8> {
@@ -636,14 +807,26 @@ pub fn build_set_newsgroup(group_id: u32, name: &str, description: &str) -> Vec<
 /// value it stored should report what it stored, and a server that will not
 /// keep an absurd archive size should refuse it at storage time rather than
 /// silently describe itself inaccurately.
+///
+/// `+0x10` likewise goes out as it is held — which means a server holding the
+/// wrong thing sends the wrong thing, and this is the one field where that has
+/// already happened. It is the group's **newest post's** timestamp, 0 before
+/// the first post, the same number that group's 606 record carries at `+0x00`,
+/// and never the time the group was created or last edited
+/// ([`NewsgroupInfo::timestamp`]). It is deliberately *not* forced to zero
+/// here: a stock `General News` sends a real timestamp, so zeroing it would
+/// trade our divergence for the opposite one.
 pub fn build_newsgroup_info(info: &NewsgroupInfo) -> Vec<u8> {
     let name = wire_capped(&info.name, 255);
     let desc = wire_capped(&info.description, 255);
     let mut body = vec![0u8; NEWSGROUP_RECORD_LEN];
     body[0x00..0x04].copy_from_slice(&info.group_id.to_be_bytes());
     body[0x10..0x18].copy_from_slice(&info.timestamp.to_be_bytes());
-    body[0x18..0x20].copy_from_slice(&info.read_mask);
-    body[0x20..0x28].copy_from_slice(&info.post_mask);
+    body[0x18..0x1c].copy_from_slice(&info.read_mask.to_be_bytes());
+    body[0x1c..0x20].copy_from_slice(&info.post_mask.to_be_bytes());
+    // As in build_newsgroup: +0x20..+0x28 is unknown and goes out zero. A
+    // server that stored a group created through this crate has nothing else
+    // to put there - it never received anything for those bytes.
     body[0x30..0x32].copy_from_slice(&info.unknown_30.to_be_bytes());
     body[0x32..0x34].copy_from_slice(&info.archive_kb.to_be_bytes());
     body[0x3c] = name.len() as u8;
@@ -658,7 +841,7 @@ pub fn build_newsgroup_info(info: &NewsgroupInfo) -> Vec<u8> {
 /// One 608 record at `off`, with the padded stride.
 ///
 /// | `+0x00` | `u64be` | timestamp (§6.3) |
-/// | `+0x08` | `u32be` | 1 in every capture |
+/// | `+0x08` | `u32be` | **group id** — not a constant, see [`NewsMessage::group_id`] |
 /// | `+0x0c` | `u32be` | message id, 1-based within the group |
 /// | `+0x10` | `u32be` | 0 — proven **not** a parent id |
 /// | `+0x14` | `u32be` | 0 — ditto |
@@ -670,7 +853,17 @@ pub fn build_newsgroup_info(info: &NewsgroupInfo) -> Vec<u8> {
 ///
 /// Stride `round4(0x20 + name + login + title + body)`. Verified against three
 /// captures with per-record pads of 3, 3, 1 / 3, 2, 3 / 3, 3, **0** — the last
-/// shows the pad is `round4` and not "at least one byte".
+/// shows the pad is `round4` and not "at least one byte". The pad bytes
+/// themselves are **not** zero on a vendor server: the group-2 608 in
+/// `captures/rust5/probe608.txt` pads one record with `72 20` ("r ") and the
+/// next with `bb ec`, leftover buffer. Nothing reads them, and no reading of
+/// this record may depend on them.
+///
+/// **`+0x08` is the group id.** It was read as a constant 1 until three vendor
+/// groups with ids 3, 4 and 5 were made and posted into; see
+/// [`NewsMessage::group_id`] for the measurement and for what the old claim
+/// rested on. The same four bytes are the whole of a 610's group field, so
+/// this is not a diagnostic-only field there.
 ///
 /// **The body length is a `u16be` at `+0x18` and never a `u8` at `+0x19`.**
 /// A 408-byte post read as a `u8` gives 152 (`408 & 0xff`), so the body is
@@ -711,7 +904,7 @@ pub fn parse_news_message_record(payload: &[u8], off: usize) -> Option<(NewsMess
     let message = NewsMessage {
         id: be32(payload, off + 0x0c)?,
         timestamp: be64(payload, off)?,
-        flag: be32(payload, off + 0x08)?,
+        group_id: be32(payload, off + 0x08)?,
         from,
         login,
         title,
@@ -730,7 +923,7 @@ pub fn parse_news_message_record(payload: &[u8], off: usize) -> Option<(NewsMess
 ///
 /// **The header is 0x10 bytes and there is exactly one record shape.** An
 /// earlier draft read it as 0x28, which consumes the first record's timestamp,
-/// flag and id and shifts every remaining field of that record by exactly 0x18
+/// group id and message id and shifts every remaining field of it by 0x18
 /// (`+0x18`→`+0x00`, `+0x1c`→`+0x04`, `+0x20`→`+0x08`) — which is what made
 /// the stock Welcome post look like a second, "laxer" structure needing a
 /// content-sniffing plausibility fallback. It is an ordinary record: message
@@ -807,62 +1000,140 @@ pub fn parse_news_messages(payload: &[u8]) -> NewsMessages {
     }
 }
 
-/// 610 News Message: the 608 shape carrying one record; returns that record.
+/// 610 News Message: **one bare record and nothing else** — the record of
+/// [`parse_news_message_record`] with no 608 header in front of it (§7.6,
+/// `CONFIRMED`, where the byte table below is also written down).
 ///
-/// **Unverified against the vendor.** No 610 from a real server appears in any
-/// capture in this repository, and §7.6 documents only the request. This is
-/// what `impl/kdx/events.py` assumes (it parses 610 with the 608 parser) and
-/// what `impl/kdxsrv/records.py` builds (a one-record 608), and it is the only
-/// evidence there is. A peer that sends something else will produce a desync
-/// here rather than a plausible-looking record — a headerless variant is not
-/// guessed at, because guessing is how the 0x28-header reading above happened.
+/// | `+0x00` | `u64be` | timestamp (§6.3) |
+/// | `+0x08` | `u32be` | **group id** |
+/// | `+0x0c` | `u32be` | message id |
+/// | `+0x10` | `u32be` | 0 |
+/// | `+0x14` | `u32be` | 0 |
+/// | `+0x18` | `u16be` | body length |
+/// | `+0x1c` | `u8` | poster display-name length |
+/// | `+0x1d` | `u8` | poster login length |
+/// | `+0x1e` | `u8` | title length |
+/// | `+0x20` | | display name, login, title, then the body, padded to 4 |
 ///
-/// `None` if the payload does not hold a whole record. A caller that wants to
-/// see *why* should call [`parse_news_messages`] and read its `desync`.
+/// **This used to read a 610 as a one-record 608, and the comment that said so
+/// claimed the shape had never been captured.** It had not been looked for.
+/// One probe against a stock `KDXServer.lexe` and one against ours, on the
+/// same post in the same group, recovered it (`captures/rust5/probe610.txt`):
+///
+/// ```text
+///                 vendor            ours
+/// length          76                92
+/// payload         the bare record   that record behind the 608's 0x10 header
+/// record +0x08    the group id      the constant 1
+/// ```
+///
+/// Both differences are load-bearing, which is the part no reasoning would
+/// have produced. `captures/rust5/fix610_proxy.py` forwards a vendor client's
+/// session byte for byte and rewrites nothing but the 610; against the same
+/// server, in the same session, in the same client process:
+///
+/// * strip the header **and** write the group id → the post appears;
+/// * strip the header only → the window stays frozen;
+/// * write the group id only → the window stays frozen.
+///
+/// The client reaches this parser because it answers a 613 push with a 609 and
+/// draws what the 610 replies (see the module header), so an unreadable 610 is
+/// a News board that never changes rather than a cosmetic defect.
+///
+/// **A payload holding anything after the record is refused.** The record
+/// parser has already checked that the payload holds all of *this* record, so
+/// what is left to reject is a tail — and the tail case is exactly our own old
+/// bytes: a 0x10-byte 608 header followed by a record parses at offset 0 as a
+/// record with no strings and an empty body, because the header's zeros sit
+/// where the three length bytes belong. "Read the first record and ignore the
+/// rest" would turn the shape this function was written to stop sending into a
+/// plausible-looking empty post. A caller that wants a run of records wants
+/// [`parse_news_messages`], which reports *why* a walk failed through its
+/// `desync`.
 pub fn parse_news_message(payload: &[u8]) -> Option<NewsMessage> {
-    parse_news_messages(payload).messages.into_iter().next()
+    let (message, stride) = parse_news_message_record(payload, 0)?;
+    if payload.len() > stride {
+        return None;
+    }
+    Some(message)
+}
+
+/// One padded 608/610 record — **the same bytes in both**, which is why both
+/// builders go through here and neither writes a record of its own.
+///
+/// 610 is this record alone and 608 is a header followed by a run of them, so
+/// any difference between the two can only be a bug. It was two bugs:
+/// [`build_news_message`] delegated to [`build_news_messages`] and so shipped
+/// a header no 610 carries, and both wrote a constant 1 at `+0x08` where the
+/// group id belongs. Sharing the writer makes the first impossible to
+/// reintroduce and the second impossible to fix in only one of the two places.
+///
+/// `group_id` is written at `+0x08` and `m.group_id` is not read: see
+/// [`NewsMessage::group_id`]. The body length goes out as a `u16be`; writing
+/// only its low byte truncates any post over 255 bytes and desynchronises the
+/// reader, which is the same trap [`parse_news_message_record`] carries from
+/// the other side.
+///
+/// The pad is zeros. A vendor server's is leftover buffer — `72 20`, `bb ec`
+/// in `captures/rust5/probe608.txt` — so a test that pins vendor bytes must
+/// not treat the pad as part of what is being matched.
+fn build_news_message_record(group_id: u32, m: &NewsMessage) -> Vec<u8> {
+    let from = wire_capped(&m.from, 255);
+    let login = wire_capped(&m.login, 255);
+    let title = wire_capped(&m.title, 255);
+    // The length field is 16 bits, so this is the largest body that can be
+    // described; the vendor's own cap on a post is BODY_MAX, enforced by the
+    // poster rather than here.
+    let body = wire_capped(&m.body, 0xffff);
+    let mut rec = vec![0u8; MESSAGE_RECORD_HEAD];
+    rec[0x00..0x08].copy_from_slice(&m.timestamp.to_be_bytes());
+    // The group id, from the argument. Four bytes, and both of the things that
+    // kept a vendor client's News window frozen were here or in front of it.
+    rec[0x08..0x0c].copy_from_slice(&group_id.to_be_bytes());
+    rec[0x0c..0x10].copy_from_slice(&m.id.to_be_bytes());
+    rec[0x18..0x1a].copy_from_slice(&(body.len() as u16).to_be_bytes());
+    rec[0x1c] = from.len() as u8;
+    rec[0x1d] = login.len() as u8;
+    rec[0x1e] = title.len() as u8;
+    rec.extend_from_slice(&from);
+    rec.extend_from_slice(&login);
+    rec.extend_from_slice(&title);
+    rec.extend_from_slice(&body);
+    rec.resize(round4(rec.len()), 0);
+    rec
 }
 
 /// 608, for a server: the header, then one padded record per message.
 ///
-/// The body length goes out as a `u16be`; writing only its low byte truncates
-/// any post over 255 bytes and desynchronises the reader, which is the same
-/// trap [`parse_news_message_record`] carries from the other side.
+/// Every record's `+0x08` carries `group_id`, the same value the header opens
+/// with. That is what a stock server sends — its 608 for group 2 reads
+/// `00 00 00 02` in the header and in all five records
+/// (`captures/rust5/probe608.txt`) — and it is a change from the constant 1
+/// this builder used to write, which was indistinguishable from the group id
+/// as long as every capture came from group 1.
 pub fn build_news_messages(group_id: u32, msgs: &[NewsMessage]) -> Vec<u8> {
     let mut out = vec![0u8; MESSAGES_HEADER_LEN];
     out[0x00..0x04].copy_from_slice(&group_id.to_be_bytes());
     out[0x04..0x08].copy_from_slice(&MESSAGES_HEADER_WORD.to_be_bytes());
     out[0x0c..0x10].copy_from_slice(&(msgs.len() as u32).to_be_bytes());
     for m in msgs {
-        let from = wire_capped(&m.from, 255);
-        let login = wire_capped(&m.login, 255);
-        let title = wire_capped(&m.title, 255);
-        // The length field is 16 bits, so this is the largest body that can be
-        // described; the vendor's own cap on a post is BODY_MAX, enforced by
-        // the poster rather than here.
-        let body = wire_capped(&m.body, 0xffff);
-        let mut rec = vec![0u8; MESSAGE_RECORD_HEAD];
-        rec[0x00..0x08].copy_from_slice(&m.timestamp.to_be_bytes());
-        rec[0x08..0x0c].copy_from_slice(&MESSAGE_FLAG.to_be_bytes());
-        rec[0x0c..0x10].copy_from_slice(&m.id.to_be_bytes());
-        rec[0x18..0x1a].copy_from_slice(&(body.len() as u16).to_be_bytes());
-        rec[0x1c] = from.len() as u8;
-        rec[0x1d] = login.len() as u8;
-        rec[0x1e] = title.len() as u8;
-        rec.extend_from_slice(&from);
-        rec.extend_from_slice(&login);
-        rec.extend_from_slice(&title);
-        rec.extend_from_slice(&body);
-        rec.resize(round4(rec.len()), 0);
-        out.extend_from_slice(&rec);
+        out.extend_from_slice(&build_news_message_record(group_id, m));
     }
     out
 }
 
-/// 610, for a server: one message in the 608 shape. See
-/// [`parse_news_message`] for how firm that shape is.
+/// 610, for a server: **the bare record**, no header (§7.6).
+///
+/// Not a one-record 608, which is what this used to build: the vendor's 610
+/// for a given post is 76 bytes where ours was 92, and the vendor client
+/// cannot read the longer one — see [`parse_news_message`] for the capture and
+/// for the proxy run that showed the header and the `+0x08` group id are each
+/// necessary and only jointly sufficient.
+///
+/// The signature keeps the group id because the record needs it and a 610 has
+/// nowhere else to put it: `group_id` here is the group the 609 asked about.
 pub fn build_news_message(group_id: u32, msg: &NewsMessage) -> Vec<u8> {
-    build_news_messages(group_id, std::slice::from_ref(msg))
+    build_news_message_record(group_id, msg)
 }
 
 // --- 611 Post News Message (§7.2) ------------------------------------------
@@ -960,30 +1231,156 @@ pub fn build_delete_news_message(group_id: u32, message_id: u32) -> [u8; 8] {
     two_ids(group_id, message_id)
 }
 
-/// 613 News Message Posted: the group id `impl/kdxsrv` sends.
+// --- 613 and 614, the news notifications (§7.2) -----------------------------
+
+/// The payload 613 News Message Posted and 614 News Message Deleted share, in
+/// bytes (§7.2, `CONFIRMED`).
+pub const NEWS_NOTICE_LEN: usize = 12;
+
+/// What a 613 or a 614 carries (§7.2, `CONFIRMED`).
 ///
-/// **The vendor's payload is unrecovered** — no 613 from a real server has
-/// been captured, so this shape comes from our own Python server alone.
-/// Callers must not require it: treat 613 as a bare acknowledgement and read
-/// the id only if it is there.
+/// | `+0x00` | `u32be` | newsgroup id |
+/// | `+0x04` | `u32be` | the message that appeared or disappeared |
+/// | `+0x08` | `u32be` | messages in the group **after** the change |
+///
+/// One shape for both types: 613 names the post that was just made, 614 the
+/// post that was just removed, and the third word is the new count either way.
+/// Twelve bytes exactly — see [`parse_news_notice`] for why the length is
+/// checked rather than trusted.
+///
+/// Recovered by driving a stock `KDXServer.lexe` with two logged-in clients
+/// and dumping both links frame by frame, header included
+/// (`impl` has no probe for this; the run is described in
+/// [`parse_news_notice`]). It replaces a doc comment that said the vendor's
+/// payload had never been captured, which was true of the archive and not of
+/// the server sitting in `vendor/`.
+///
+/// **`message_id` is an id and not a second count**, and the two are easy to
+/// confuse because on a stock `General News` they agree for every post anyone
+/// tries first: its Welcome post is id 1, so post two is id 2 in a group of 2
+/// and post three is id 3 in a group of 3. They come apart the moment the
+/// group is not `General News`. Measured on a brand-new group: the first post
+/// is **id 2** in a group of 1, the next two are ids 3 and 4, and after
+/// deleting id 3 the next post is id 5 in a group of 3. Sending the count here
+/// would name a message that exists on a fresh group and the wrong one
+/// everywhere else.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NewsNotice {
+    /// The group the change happened in — `+0x00`.
+    pub group_id: u32,
+    /// The post that was made (613) or removed (614) — `+0x04`. Ids are the
+    /// server's to assign, are 1-based within their group, are never reused,
+    /// and do not start at 1 on a group the server did not create itself.
+    pub message_id: u32,
+    /// How many messages the group holds **after** the change — `+0x08`. The
+    /// same number that group's 606 record then carries at `+0x10` and its 608
+    /// header at `+0x0c`, so a client can update its Count column from this
+    /// alone without re-issuing 605 or 607.
+    pub count: u32,
+}
+
+/// 613 or 614 — the twelve bytes of [`NewsNotice`] (§7.2, `CONFIRMED`).
+///
+/// **These arrive as pushes, not as replies.** Counter 0 and the server's own
+/// per-connection reference, so a client waiting for a reply-framed 613
+/// correlated on its 611's reference waits forever; `kdx-cli`'s `news post`
+/// already learned that the expensive way. They go to **every** connected
+/// client, the poster included and clients that have never sent a news request
+/// at all — an observer that had issued neither 605 nor 607 received them.
+///
+/// The recovering run, against a stock `KDXServer.lexe` in the container
+/// `docker/vendor_server.sh` builds: two clean-room `impl/kdx` clients log in,
+/// one posts and deletes while the other only listens, and every inbound frame
+/// on both links is printed with its full header. A 611 from the poster
+/// produced a 12-byte 613 on both links — `00000001 00000002 00000002` for the
+/// second post into `General News` — and a 612 produced a 12-byte 614,
+/// `00000001 00000001 00000002`, group 1, the message just deleted, two left.
+/// The frames are in `captures/vendor-613-614-notify.log`, which also carries
+/// the negative result [`create_newsgroup`], [`set_newsgroup`] and
+/// [`delete_newsgroup`] cite: 600, 604 and 601 push nothing at all.
+///
+/// **The length is checked exactly.** A shorter payload cannot be a 613 and a
+/// longer one is not the message this parser claims to read; both are refused
+/// rather than read from the first twelve bytes and hoped for. The shape this
+/// replaced accepted any payload of four bytes or more, which is how a 4-byte
+/// 613 of our own went unnoticed for as long as it did.
+pub fn parse_news_notice(payload: &[u8]) -> Option<NewsNotice> {
+    if payload.len() != NEWS_NOTICE_LEN {
+        return None;
+    }
+    Some(NewsNotice {
+        group_id: be32(payload, 0x00)?,
+        message_id: be32(payload, 0x04)?,
+        count: be32(payload, 0x08)?,
+    })
+}
+
+/// 613 or 614, for a server: the twelve bytes of a [`NewsNotice`].
+pub fn build_news_notice(notice: &NewsNotice) -> [u8; NEWS_NOTICE_LEN] {
+    let mut out = [0u8; NEWS_NOTICE_LEN];
+    out[0x00..0x04].copy_from_slice(&notice.group_id.to_be_bytes());
+    out[0x04..0x08].copy_from_slice(&notice.message_id.to_be_bytes());
+    out[0x08..0x0c].copy_from_slice(&notice.count.to_be_bytes());
+    out
+}
+
+/// 613 News Message Posted, for a server: the group, the id the new post was
+/// given, and the group's count including it.
+///
+/// **Push this to every connected session, the poster's included**, with
+/// counter 0 and the sender's own reference — not as a reply to the 611. A
+/// server that answers 611 with a reply-framed 613 leaves the Count at 0 and
+/// the message pane empty until the user reconnects, which is the bug this
+/// shape was recovered to fix.
+///
+/// **It is necessary and not sufficient.** The comment this replaces said the
+/// vendor client redraws its News window "from this and from nothing else",
+/// which was inference from a fixed defect rather than an observation: the
+/// client answers the 613 with a 609 for the `(group, message)` it names and
+/// draws the **610** that comes back (`captures/rust5/tapA-full.txt`). Our 613
+/// is byte-identical to the vendor's and the window still never moved, because
+/// our 610 was the wrong shape — six posts, count frozen, in the same client
+/// process where the same client updated fine against a stock server. See
+/// [`parse_news_message`]. A server that sends this must be able to answer the
+/// 609 that follows it.
+pub fn build_news_posted(group_id: u32, message_id: u32, count: u32) -> [u8; NEWS_NOTICE_LEN] {
+    build_news_notice(&NewsNotice {
+        group_id,
+        message_id,
+        count,
+    })
+}
+
+/// 614 News Message Deleted, for a server: the group, the post that went, and
+/// the count left behind. Pushed exactly as [`build_news_posted`] is.
+///
+/// A stock server sends **nothing at all** — no 614, no type-1, no error — for
+/// a 612 it cannot carry out, so a server that has nothing to delete should
+/// stay silent rather than invent a notification. Measured three ways against
+/// `KDXServer.lexe`: a message id the group does not hold, the message id 0,
+/// and a group id no server ever issued. All three drew silence, watched six
+/// seconds each (`captures/vendor-613-614-notify.log`).
+pub fn build_news_deleted(group_id: u32, message_id: u32, count: u32) -> [u8; NEWS_NOTICE_LEN] {
+    build_news_notice(&NewsNotice {
+        group_id,
+        message_id,
+        count,
+    })
+}
+
+/// The newsgroup id out of a 613, for a caller that wants only that.
+///
+/// A narrow view onto [`parse_news_notice`] and bound by the same exact length
+/// check; [`NewsNotice`] is what a client that means to update a window wants.
 pub fn parse_news_posted(payload: &[u8]) -> Option<u32> {
-    be32(payload, 0)
+    Some(parse_news_notice(payload)?.group_id)
 }
 
-/// 614 News Message Deleted: `(group id, message id)`. Unrecovered from the
-/// vendor in the same way as [`parse_news_posted`].
+/// `(group id, message id)` out of a 614 — the same narrow view as
+/// [`parse_news_posted`], dropping the count.
 pub fn parse_news_deleted(payload: &[u8]) -> Option<(u32, u32)> {
-    Some((be32(payload, 0)?, be32(payload, 4)?))
-}
-
-/// 613, for a server.
-pub fn build_news_posted(group_id: u32) -> [u8; 4] {
-    group_id.to_be_bytes()
-}
-
-/// 614, for a server.
-pub fn build_news_deleted(group_id: u32, message_id: u32) -> [u8; 8] {
-    two_ids(group_id, message_id)
+    let n = parse_news_notice(payload)?;
+    Some((n.group_id, n.message_id))
 }
 
 // --- requests (the port of client.py's news methods) -----------------------
@@ -1003,7 +1400,17 @@ pub fn get_newsgroup(conn: &mut Conn, group_id: u32) -> Result<(), ConnError> {
     conn.send_message(op::GET_NEWSGROUP, &build_get_newsgroup(group_id))
 }
 
-/// 600 Create Newsgroup -> a 606 refresh pushed to every connected client.
+/// 600 Create Newsgroup -> a type-1 `0/0` naming 600, and **nothing else**
+/// (§7.2, `CONFIRMED`).
+///
+/// No 606 refresh follows, to the requester or to anybody: a stock
+/// `KDXServer.lexe` answers the create with `00000000 00000258` and stops
+/// there, and an observer watched for eight seconds after the create received
+/// no frame at all. A client that wants the new group in its list re-issues
+/// 605 itself. See [`parse_news_notice`] for the run and the artifact.
+///
+/// This replaces a comment that promised "a 606 refresh pushed to every
+/// connected client", which no server has ever sent.
 ///
 /// The id in `spec` is forced to 0: 0 is what makes the record a create, and
 /// sending a create with an id set is how a caller reusing a 603 accidentally
@@ -1014,7 +1421,19 @@ pub fn create_newsgroup(conn: &mut Conn, spec: &NewsgroupSpec) -> Result<(), Con
     conn.send_message(op::CREATE_NEWSGROUP, &build_newsgroup(&spec))
 }
 
-/// 604 Set Newsgroup -> a 606 refresh.
+/// 604 Set Newsgroup -> a type-1 `0/0` naming 604, and **nothing else**
+/// (§7.6, `CONFIRMED`).
+///
+/// The ack is the whole answer: `00000000 0000025c` and no 606, not to the
+/// editor and not to anyone watching. Measured on a stock `KDXServer.lexe`
+/// with a second client idle on the same server; see [`parse_news_notice`].
+///
+/// The editor's own window is therefore *not* redrawn by the server. That
+/// looks like a gap and is not one — it is what the vendor does, and the
+/// vendor client re-reads the list on its own. The comment this replaces
+/// reasoned from "the ack carries no list, so a server has to push it to
+/// somebody" to a pushed 606; the reasoning was sound and the conclusion was
+/// wrong, which is why it is measured now rather than argued.
 ///
 /// Refuses a zero id rather than sending it: a 604 with id 0 is a 600 Create
 /// wearing the wrong opcode, and the server would answer it with a bare type-1
@@ -1028,7 +1447,13 @@ pub fn set_newsgroup(conn: &mut Conn, spec: &NewsgroupSpec) -> Result<(), ConnEr
     conn.send_message(op::SET_NEWSGROUP, &build_newsgroup(spec))
 }
 
-/// 601 Delete Newsgroup -> a 606 refresh.
+/// 601 Delete Newsgroup -> a type-1 `0/0` naming 601, and **nothing else**
+/// (§7.2, `CONFIRMED`).
+///
+/// `00000000 00000259` on the requester's link and silence on the observer's.
+/// The settling run this comment used to ask for has been run — the one in
+/// [`parse_news_notice`] — and it answered no 606 for 601, exactly as for 600
+/// and 604.
 pub fn delete_newsgroup(conn: &mut Conn, group_id: u32) -> Result<(), ConnError> {
     conn.send_message(op::DELETE_NEWSGROUP, &build_delete_newsgroup(group_id))
 }
@@ -1040,6 +1465,11 @@ pub fn get_news_messages(conn: &mut Conn, group_id: u32) -> Result<(), ConnError
 
 /// 609 -> 610 News Message. Message ids are 1-based within their group and are
 /// never reused, so take one from a 608 record rather than counting.
+///
+/// **This is what a client sends when a 613 arrives**, and the 610 that comes
+/// back is a bare record (module header, [`parse_news_message`]) — a client
+/// that treats 613 as the whole notification shows a post only after the next
+/// 607.
 pub fn get_news_message(conn: &mut Conn, group_id: u32, message_id: u32) -> Result<(), ConnError> {
     conn.send_message(
         op::GET_NEWS_MESSAGE,
@@ -1047,7 +1477,11 @@ pub fn get_news_message(conn: &mut Conn, group_id: u32, message_id: u32) -> Resu
     )
 }
 
-/// 612 -> 614 News Message Deleted.
+/// 612 -> a pushed 614 News Message Deleted, and no reply.
+///
+/// Framed exactly as the 613 in [`post_news_message`] is: counter 0, the
+/// server's own reference, every connected client, and no type-1 alongside it.
+/// A 612 naming a message the group does not hold draws **nothing at all**.
 pub fn delete_news_message(
     conn: &mut Conn,
     group_id: u32,
@@ -1059,19 +1493,48 @@ pub fn delete_news_message(
     )
 }
 
-/// 611 Post News Message -> 613 News Message Posted.
+/// 611 Post News Message -> a pushed 613 News Message Posted, and no reply.
 ///
-/// **613 is not proof the post landed.** A well-formed post is acknowledged
-/// with 613 and then *silently discarded* unless the account's class bit is
-/// set in the group's post bitmap (`0x0805d81e` tests `bit[class]` of the
-/// per-group ACL). A stock `General News` grants post rights to class 0 only,
-/// so a non-admin gets 613 and no message. This is an authorisation outcome,
-/// not a format error, and nothing on the wire distinguishes the two.
+/// **There is no type-1 for a 611.** A stock `KDXServer.lexe` answers the post
+/// with the 613 alone — no `0/0` ack, no 606 — so a caller that waits for a
+/// type-1 before believing the post went out waits forever.
 ///
-/// The server also never pushes a new post: after 613 a client has to re-issue
-/// 607 to see its own message. `impl/kdx_gui.py` does it on an 0.8-second
-/// timer. 600, 601 and 604 *do* trigger a 606 refresh push, so groups and
-/// posts behave differently here.
+/// **613 is not framed as a reply either**, so it cannot be correlated with
+/// the 611's reference; see [`parse_news_notice`] for the framing and for the
+/// run that recovered it.
+///
+/// **A 613 alone is not proof the post landed.** A well-formed post may be
+/// acknowledged with 613 and then *silently discarded* unless the account's
+/// class bit is set in the group's post mask — the `u32be` at record `+0x1c`,
+/// bit 31 = class 0 (§7.6; `0x0805d81e` tests `bit[class]` of the per-group
+/// ACL). This is an authorisation outcome, not a format error, and nothing on
+/// the wire distinguishes the two.
+///
+/// The explanation that used to sit here — *"a stock `General News` grants
+/// post rights to class 0 only, so a non-admin gets 613 and no message"* — is
+/// `OPEN` and no longer supported: it came from reading `+0x20` as the post
+/// mask. The stock group's post mask at `+0x1c` is `ffffffff`, every class,
+/// and the vendor client's Edit dialog agrees. The 613-without-a-message
+/// behaviour was observed and the handler's `bit[class]` test is read from the
+/// binary; only the class-0 story died with the old reading, so a client must
+/// still expect 613 without the message appearing and must not conclude from a
+/// silent drop that it knows which mask refused it.
+///
+/// What *is* now measurable is the 613's third word. It carries the group's
+/// message count after the change, so a client that keeps the count it last
+/// saw can tell a stored post from a dropped one: the count advances for a
+/// post that landed and would not for one that did not. On this run it
+/// advanced every time, including into a group whose post mask was all zeros
+/// — a class-0 account is not refused by an empty mask, so the run did not
+/// reproduce a drop and does not contradict the observation of one either.
+///
+/// The paragraph this replaces said *"the server also never pushes a new
+/// post: after 613 a client has to re-issue 607 to see its own message"*, and
+/// that 600, 601 and 604 *do* push a 606. **Both halves were exactly backwards
+/// and both are now measured.** The server pushes 613 to every client for
+/// every post, and pushes nothing whatsoever for 600, 601 or 604. The polling
+/// `impl/kdx_gui.py` does on an 0.8-second timer is a workaround for a push
+/// this project was not listening for, not for one the vendor omits.
 pub fn post_news_message(
     conn: &mut Conn,
     group_id: u32,
@@ -1089,7 +1552,13 @@ pub fn post_news_message(
 // The golden byte strings are the Python's output, generated from
 // `impl/kdx/messages.py` and `client.py`. `impl/kdx` is checked against the
 // vendor's own 2004 binaries in both directions, so agreeing with it is not
-// agreeing with ourselves. The capture-backed tests read the vendor's own
+// agreeing with ourselves.
+//
+// **With one exception: the two access masks (§7.6).** There the Python is
+// wrong, so the goldens below differ from it at `+0x18..+0x28` and nowhere
+// else, and the authority for those sixteen bytes is the vendor client's own
+// record rather than `impl/kdx`. See
+// `the_vendor_clients_own_record_lets_the_administrator_read_and_post`. The capture-backed tests read the vendor's own
 // bytes, which this repository does not redistribute: they print SKIP and pass
 // when the file is absent, as `kdx-proto/tests/capture.rs` does.
 //
@@ -1105,6 +1574,24 @@ mod tests {
 
     fn hexs(b: &[u8]) -> String {
         b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// The inverse of [`hexs`], so a capture's bytes can be pasted as the
+    /// hexdump they were printed as rather than hand-transcribed into a byte
+    /// array. Whitespace is ignored; anything else panics the test.
+    fn unhex(s: &str) -> Vec<u8> {
+        let digits: Vec<u8> = s
+            .bytes()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect::<Vec<u8>>();
+        assert_eq!(digits.len() % 2, 0, "an even number of hex digits");
+        digits
+            .chunks(2)
+            .map(|pair| {
+                let t = std::str::from_utf8(pair).expect("ascii hex");
+                u8::from_str_radix(t, 16).unwrap_or_else(|_| panic!("{t:?} is not hex"))
+            })
+            .collect()
     }
 
     fn capture(rel: &str) -> Option<Vec<u8>> {
@@ -1131,10 +1618,19 @@ mod tests {
         rec
     }
 
-    /// One 608 record, likewise.
-    fn synth_message(id: u32, from: &str, login: &str, title: &str, body: &str) -> Vec<u8> {
+    /// One 608 record, likewise. `gid` goes to `+0x08`, which is the group id
+    /// and was long written here as a literal 1 - a helper that hard-codes the
+    /// value under test cannot fail when the value is wrong.
+    fn synth_message(
+        gid: u32,
+        id: u32,
+        from: &str,
+        login: &str,
+        title: &str,
+        body: &str,
+    ) -> Vec<u8> {
         let mut rec = vec![0u8; 0x20];
-        rec[0x08..0x0c].copy_from_slice(&1u32.to_be_bytes());
+        rec[0x08..0x0c].copy_from_slice(&gid.to_be_bytes());
         rec[0x0c..0x10].copy_from_slice(&id.to_be_bytes());
         rec[0x18..0x1a].copy_from_slice(&(body.len() as u16).to_be_bytes());
         rec[0x1c] = from.len() as u8;
@@ -1145,6 +1641,31 @@ mod tests {
         rec.extend_from_slice(title.as_bytes());
         rec.extend_from_slice(body.as_bytes());
         rec.resize((rec.len() + 3) & !3, 0);
+        rec
+    }
+
+    /// The stock `General News` 603 record a fresh vendor server sends
+    /// (§7.6), offsets spelled out.
+    ///
+    /// The sixteen bytes from `+0x18` are written as *bytes* and never through
+    /// [`NewsgroupSpec`]'s mask fields: what they mean is the thing under
+    /// test, so building them out of the reading being tested would prove
+    /// nothing.
+    ///
+    /// `+0x10` is the stock group's real timestamp from
+    /// `captures/newsgroup-probe.log`. It used to be left zero here, which
+    /// made the helper agree with the wrong story about that field — the one
+    /// record in the repository that disproves "the vendor sends zeros at
+    /// `+0x10`" was the one the tests had quietly zeroed.
+    fn stock_general_news() -> Vec<u8> {
+        let mut rec = vec![0u8; NEWSGROUP_RECORD_LEN];
+        rec[0x00..0x04].copy_from_slice(&STOCK_GROUP_ID.to_be_bytes());
+        rec[0x10..0x18].copy_from_slice(&[0x00, 0x00, 0x03, 0xa2, 0x72, 0xa9, 0x1f, 0x92]);
+        rec[0x18..0x20].copy_from_slice(&[0xff; 8]);
+        rec[0x20..0x28].copy_from_slice(&[0x01, 0, 0, 0, 0, 0, 0, 0]);
+        rec[0x30..0x34].copy_from_slice(&[0x00, 0x01, 0x00, 0x32]);
+        rec[0x3c] = 12;
+        rec.extend_from_slice(b"General News");
         rec
     }
 
@@ -1162,7 +1683,7 @@ mod tests {
     // -- golden bytes from the Python ---------------------------------------
 
     #[test]
-    fn newsgroup_records_match_the_python() {
+    fn newsgroup_records_are_pinned_byte_for_byte() {
         let a = build_create_newsgroup("General News", "");
         assert_eq!(a.len(), 76);
         assert_eq!(
@@ -1170,8 +1691,9 @@ mod tests {
             concat!(
                 "00000000",                                 // +0x00 id 0 - this is a create
                 "0000000000000000000000000000000000000000", // +0x04..+0x18, timestamp included
-                "ffffffffffffffff",                         // read: every class
-                "0100000000000000",                         // post: class 0 only
+                "ffffffff",                                 // +0x18 read: every class
+                "80000000",                                 // +0x1c post: class 0, bit 31
+                "0000000000000000",                         // +0x20 unknown, written zero
                 "0000000000000000",                         // +0x28, zero
                 "00000032",                                 // +0x30 unknown 0, +0x32 archive 50
                 "0000000000000000",                         // +0x34, zero
@@ -1180,16 +1702,25 @@ mod tests {
             )
         );
 
-        // Identical to the live 603 read back in captures/newsgroup-probe.log
-        // phase 3, which is what makes 603 and the 600/604 record the same
-        // record.
+        // The record `impl/newsgroup_probe.py` phase 3 sent and
+        // captures/newsgroup-probe.log shows read back - which is what makes
+        // 603 and the 600/604 record the same record - with the two masks
+        // written the way §7.6 now says. The probe's own mask bytes are not
+        // reused here: it sent 05 00 00 00 00 00 00 00 at +0x18 and
+        // 04 00 00 00 00 00 00 00 at +0x20, which read correctly is read
+        // 0x05000000, post 0x00000000, and a "post bitmap" that landed
+        // entirely in the unknown eight bytes where it decided nothing.
+        //
+        // Read and post are given different values on purpose: a builder that
+        // wrote one word twice, or wrote the two in the wrong order, would
+        // still pass a test in which they are equal.
         let b = build_newsgroup(&NewsgroupSpec {
             group_id: 2,
             name: "Probe Group".into(),
             description: "made by the probe".into(),
             archive_kb: 123,
-            read_mask: [0x05, 0, 0, 0, 0, 0, 0, 0],
-            post_mask: [0x04, 0, 0, 0, 0, 0, 0, 0],
+            read_mask: class_mask(&[0, 2]),
+            post_mask: POST_ADMIN_ONLY,
             unknown_30: 0,
         });
         assert_eq!(b.len(), 92);
@@ -1198,8 +1729,9 @@ mod tests {
             concat!(
                 "00000002",                                 // +0x00 group 2 - an edit
                 "0000000000000000000000000000000000000000", // +0x04..+0x18
-                "0500000000000000",                         // read: classes 0 and 2
-                "0400000000000000",                         // post: class 2
+                "a0000000",                                 // +0x18 read: classes 0 and 2
+                "80000000",                                 // +0x1c post: class 0
+                "0000000000000000",                         // +0x20 unknown, written zero
                 "0000000000000000",
                 "0000007b", // +0x30 unknown 0, +0x32 archive 123
                 "0000000000000000",
@@ -1238,8 +1770,9 @@ mod tests {
             concat!(
                 "00000000",
                 "0000000000000000000000000000000000000000",
-                "ffffffffffffffff",
-                "0100000000000000",
+                "ffffffff", // +0x18 read
+                "80000000", // +0x1c post
+                "0000000000000000",
                 "0000000000000000",
                 "00000400", // +0x32 reads 1024, not 4464
                 "0000000000000000",
@@ -1293,30 +1826,128 @@ mod tests {
     }
 
     #[test]
-    fn access_masks_index_by_class_id() {
-        assert_eq!(hexs(&class_mask(&[0])), "0100000000000000");
-        assert_eq!(hexs(&class_mask(&[])), "0000000000000000");
-        assert_eq!(hexs(&READ_ALL), "ffffffffffffffff");
-        assert_eq!(hexs(&POST_ADMIN_ONLY), "0100000000000000");
-        // byte id/8, bit 1 << (id%8): class 7 is byte 0 bit 0x80 and class 8
-        // is byte 1 bit 0x01. Ids of 64 and up have nowhere to go and are
-        // dropped rather than refused, as in the Python.
+    fn access_masks_count_down_from_bit_31() {
+        assert_eq!(class_mask(&[0]), 0x8000_0000);
+        assert_eq!(class_mask(&[]), 0);
+        assert_eq!(READ_ALL, 0xffff_ffff);
+        assert_eq!(POST_ADMIN_ONLY, 0x8000_0000);
+        // Class 0 is bit 31 and class 31 is bit 0, so an id of 32 or more has
+        // no slot at all and is dropped rather than refused. The superseded
+        // reading accepted ids up to 63 and put class 7 where the vendor puts
+        // class 0 - which is the whole bug, visible in one line:
+        assert_eq!(class_mask(&[7]), 0x0100_0000);
+        assert_eq!(mask_classes(0x8000_0000), vec![0]);
+
+        assert_eq!(class_mask(&[0, 1, 31]), 0xc000_0001);
+        assert_eq!(class_mask(&[32, 63, 64, 200]), 0);
         assert_eq!(
-            hexs(&class_mask(&[0, 7, 8, 63, 64, 200])),
-            "8101000000000080"
+            mask_classes(READ_ALL),
+            (0u8..ACCESS_CLASSES).collect::<Vec<u8>>()
         );
-        assert_eq!(mask_classes(&READ_ALL), (0u8..64).collect::<Vec<u8>>());
-        assert_eq!(mask_classes(&POST_ADMIN_ONLY), vec![0]);
-        assert_eq!(mask_classes(&class_mask(&[3, 40])), vec![3, 40]);
+        assert_eq!(mask_classes(POST_ADMIN_ONLY), vec![0]);
+        assert_eq!(mask_classes(class_mask(&[3, 30])), vec![3, 30]);
+        assert_eq!(mask_classes(0), Vec::<u8>::new());
     }
 
     #[test]
-    fn the_defaults_are_the_stock_ones_and_not_a_derived_zero() {
+    fn the_vendor_clients_own_record_lets_the_administrator_read_and_post() {
+        // The 600 the vendor client's New Newsgroup dialog sends when it is
+        // asked for "Administrator: Read, Post" and nothing else (§7.6): the
+        // read mask at +0x18 and the post mask at +0x1c are both 80000000 and
+        // the eight unknown bytes at +0x20 are zero. A stock vendor server
+        // stores it verbatim and then lets Administrator read AND post.
+        //
+        // Written at literal offsets and not through build_newsgroup, for the
+        // reason this module's test banner gives: a record built with the same
+        // layout the parser assumes proves only that the two agree.
+        let mut vendor = vec![0u8; NEWSGROUP_RECORD_LEN];
+        vendor[0x18..0x1c].copy_from_slice(&[0x80, 0x00, 0x00, 0x00]);
+        vendor[0x1c..0x20].copy_from_slice(&[0x80, 0x00, 0x00, 0x00]);
+        vendor[0x32..0x34].copy_from_slice(&ARCHIVE_DEFAULT_KB.to_be_bytes());
+        vendor[0x3c] = 10;
+        vendor.extend_from_slice(b"Admin Only");
+        assert_eq!(vendor.len(), NEWSGROUP_RECORD_LEN + 10);
+
+        let info = parse_newsgroup_info(&vendor).expect("the vendor client's own record");
+        assert_eq!(info.read_mask, 0x8000_0000);
+        assert_eq!(info.post_mask, 0x8000_0000);
+        assert_eq!(mask_classes(info.read_mask), vec![0]);
+        assert_eq!(mask_classes(info.post_mask), vec![0]);
+
+        // The same test kdx-server's state::class_allowed applies, spelled out
+        // here rather than imported: this crate owns the wire convention and
+        // has to pin it on its own bytes.
+        let allows = |mask: u32, class_id: u8| {
+            class_id < ACCESS_CLASSES && mask & (1u32 << (31 - u32::from(class_id))) != 0
+        };
+        assert!(
+            allows(info.read_mask, 0),
+            "Administrator must be able to read"
+        );
+        assert!(
+            allows(info.post_mask, 0),
+            "Administrator must be able to post"
+        );
+        assert!(
+            !allows(info.read_mask, 1),
+            "no other class was granted read"
+        );
+        assert!(
+            !allows(info.post_mask, 1),
+            "no other class was granted post"
+        );
+
+        // The bug, pinned. Under the superseded reading these same bytes were
+        // two 8-byte bitmaps at +0x18 and +0x20 indexed byte[id/8], bit
+        // 1 << (id%8): the 80 in byte 0 of +0x18 is class 7, the 80 in its
+        // byte 4 is class 39, and +0x20 - all zeros - meant nobody may post.
+        // "Classes 7 and 39 may read, nobody may post" is how the creator got
+        // locked out of the group he had just made.
+        assert_ne!(info.post_mask, 0, "the old reading read the post mask as 0");
+        assert!(!mask_classes(info.read_mask).contains(&7));
+
+        // And the other direction: asking this crate for the same group gives
+        // the vendor client's bytes back, in a 600 and in a 603 alike.
+        let built = build_newsgroup(&NewsgroupSpec {
+            name: "Admin Only".into(),
+            read_mask: class_mask(&[0]),
+            post_mask: class_mask(&[0]),
+            ..Default::default()
+        });
+        assert_eq!(hexs(&built), hexs(&vendor));
+        assert_eq!(
+            hexs(&built),
+            concat!(
+                "00000000",                                 // +0x00 id 0 - a create
+                "0000000000000000000000000000000000000000", // +0x04..+0x18
+                "80000000",                                 // +0x18 read: class 0
+                "80000000",                                 // +0x1c post: class 0
+                "0000000000000000",                         // +0x20 unknown, written zero
+                "0000000000000000",                         // +0x28
+                "00000032",                                 // +0x30 unknown 0, +0x32 archive 50
+                "0000000000000000",                         // +0x34
+                "0a000000",                                 // name 10, description 0
+                "41646d696e204f6e6c79",                     // "Admin Only"
+            )
+        );
+        let echoed = build_newsgroup_info(&info);
+        assert_eq!(hexs(&echoed), hexs(&vendor));
+        assert_eq!(&echoed[0x20..0x28], &[0u8; 8]);
+        assert_eq!(parse_newsgroup_info(&echoed), Some(info));
+    }
+
+    #[test]
+    fn the_defaults_are_read_all_and_admin_post_and_not_a_derived_zero() {
         let d = NewsgroupSpec::default();
         assert_eq!(d.archive_kb, ARCHIVE_DEFAULT_KB as u32);
         assert_eq!(d.read_mask, READ_ALL);
         assert_eq!(d.post_mask, POST_ADMIN_ONLY);
         assert_eq!(d.group_id, 0);
+        // These are *not* the stock group's masks - General News lets every
+        // class post. They are what the old defaults meant to say, written in
+        // the bits that say it: everyone reads, Administrator posts.
+        assert_eq!(mask_classes(d.read_mask).len(), ACCESS_CLASSES as usize);
+        assert_eq!(mask_classes(d.post_mask), vec![0]);
     }
 
     // -- the 603 record ------------------------------------------------------
@@ -1326,21 +1957,135 @@ mod tests {
         // protocol.md §7.6 quotes the stock group's four bytes at +0x30 as
         // 00 01 00 32. As a u32be at +0x30 that is 65586; as a u16be at +0x32
         // it is 50, the documented default, and the server stores 50.
-        let mut rec = vec![0u8; NEWSGROUP_RECORD_LEN];
-        rec[0x30..0x34].copy_from_slice(&[0x00, 0x01, 0x00, 0x32]);
-        rec[0x18..0x20].copy_from_slice(&READ_ALL);
-        rec[0x20..0x28].copy_from_slice(&POST_ADMIN_ONLY);
-        rec[0x00..0x04].copy_from_slice(&STOCK_GROUP_ID.to_be_bytes());
-        rec[0x3c] = 12;
-        rec.extend_from_slice(b"General News");
-        let info = parse_newsgroup_info(&rec).expect("a whole 0x40 record");
+        let info = parse_newsgroup_info(&stock_general_news()).expect("a whole 0x40 record");
         assert_eq!(info.archive_kb, ARCHIVE_DEFAULT_KB);
         assert_eq!(info.unknown_30, 1);
         assert_eq!(info.group_id, STOCK_GROUP_ID);
         assert_eq!(info.name, "General News");
         assert_eq!(info.description, "");
-        assert_eq!(mask_classes(&info.read_mask).len(), 64);
-        assert_eq!(mask_classes(&info.post_mask), vec![0]);
+    }
+
+    #[test]
+    fn the_stock_groups_masks_are_both_every_class_and_0x20_is_not_one() {
+        // General News holds ff ff ff ff ff ff ff ff from +0x18 and
+        // 01 00 00 00 00 00 00 00 from +0x20, and the vendor client's own Edit
+        // dialog shows EVERY class as "Read, Post". That is only possible if
+        // the eight ff bytes are the two masks - ffffffff read, ffffffff post
+        // - and it is impossible if +0x20 is the post mask, since 01 00 00 00
+        // grants post to one class where the dialog grants it to all of them.
+        let info = parse_newsgroup_info(&stock_general_news()).expect("a whole 0x40 record");
+        assert_eq!(info.read_mask, READ_ALL);
+        assert_eq!(info.post_mask, READ_ALL);
+        assert_eq!(mask_classes(info.read_mask).len(), ACCESS_CLASSES as usize);
+        assert_eq!(mask_classes(info.post_mask).len(), ACCESS_CLASSES as usize);
+
+        // The 01 at +0x20 is carried nowhere: it is not a mask, it has no
+        // field, and moving it must not move any decision. Under the old
+        // reading this byte alone decided who could post.
+        let mut without = stock_general_news();
+        without[0x20..0x28].copy_from_slice(&[0u8; 8]);
+        assert_eq!(
+            parse_newsgroup_info(&without),
+            parse_newsgroup_info(&stock_general_news())
+        );
+    }
+
+    #[test]
+    fn the_603_timestamp_is_the_newest_posts_and_not_the_groups_age() {
+        // Two 603 records a stock vendor server sent for the SAME newsgroup,
+        // before and after a single 611, written at literal offsets rather
+        // than through the builders - the builders are what they check. The
+        // group was made with the vendor client's own defaults (Administrator
+        // reads and posts, 50 KB archived).
+        //
+        // Exactly two fields move between the two records: +0x10 and +0x30.
+        let vendor = |stamp: [u8; 8], posts: u16| {
+            let mut r = vec![0u8; NEWSGROUP_RECORD_LEN];
+            r[0x00..0x04].copy_from_slice(&2u32.to_be_bytes());
+            r[0x10..0x18].copy_from_slice(&stamp);
+            r[0x18..0x1c].copy_from_slice(&[0x80, 0x00, 0x00, 0x00]);
+            r[0x1c..0x20].copy_from_slice(&[0x80, 0x00, 0x00, 0x00]);
+            r[0x30..0x32].copy_from_slice(&posts.to_be_bytes());
+            r[0x32..0x34].copy_from_slice(&ARCHIVE_DEFAULT_KB.to_be_bytes());
+            r[0x3c] = 8;
+            r[0x3d] = 15;
+            r.extend_from_slice(b"TS Probetimestamp probe");
+            r
+        };
+        // The eight bytes the post's own 608 record carried at its +0x00.
+        const AFTER_THE_POST: [u8; 8] = [0x00, 0x00, 0x03, 0xa2, 0x7a, 0xc9, 0x2d, 0xf2];
+
+        let fresh = parse_newsgroup_info(&vendor([0u8; 8], 0)).expect("a whole 0x40 record");
+        assert_eq!(
+            fresh.timestamp, 0,
+            "a group nobody has posted to has no timestamp - not a creation time"
+        );
+        assert_eq!(fresh.unknown_30, 0);
+
+        let posted = parse_newsgroup_info(&vendor(AFTER_THE_POST, 1)).expect("a whole record");
+        assert_eq!(
+            posted.timestamp,
+            u64::from_be_bytes(AFTER_THE_POST),
+            "one 611 later, +0x10 is that post's own stamp"
+        );
+        assert_eq!(posted.unknown_30, 1, "and +0x30 has counted it");
+        // The post moved two fields, not the record.
+        assert_eq!(posted.name, fresh.name);
+        assert_eq!(posted.description, fresh.description);
+        assert_eq!(posted.read_mask, fresh.read_mask);
+        assert_eq!(posted.post_mask, fresh.post_mask);
+        assert_eq!(posted.archive_kb, fresh.archive_kb);
+
+        // Both records rebuilt byte for byte, which is the whole claim: a
+        // server that holds the right number sends the vendor's bytes.
+        assert_eq!(
+            hexs(&build_newsgroup_info(&fresh)),
+            hexs(&vendor([0u8; 8], 0))
+        );
+        assert_eq!(
+            hexs(&build_newsgroup_info(&posted)),
+            hexs(&vendor(AFTER_THE_POST, 1))
+        );
+
+        // Why +0x10 is not simply forced to zero here. "The vendor sends
+        // zeros" is true only of a group with no posts; the stock General News
+        // has its Welcome post, so its own 603 carries that post's stamp, and
+        // a builder that zeroed the field would trade our divergence for the
+        // opposite one.
+        let stock = parse_newsgroup_info(&stock_general_news()).expect("a whole record");
+        assert_ne!(stock.timestamp, 0);
+        assert_eq!(
+            &build_newsgroup_info(&stock)[0x10..0x18],
+            &stock_general_news()[0x10..0x18]
+        );
+
+        // One number, two records: what a server puts at 603 +0x10 is what it
+        // must put at that group's 606 +0x00 (the record starts at +0x04, past
+        // the count).
+        let list = build_newsgroup_list(&[Newsgroup {
+            group_id: posted.group_id,
+            timestamp: posted.timestamp,
+            messages: posted.unknown_30,
+            name: posted.name.clone(),
+            description: posted.description.clone(),
+        }]);
+        assert_eq!(&list[0x04..0x0c], &AFTER_THE_POST);
+
+        // And a client cannot hand the timestamp back even holding the record
+        // it came in: NewsgroupSpec has no field for it, so a 600 or 604 built
+        // from this 603 leaves +0x10 zero. (A stock vendor server discards a
+        // non-zero +0x10 in a create in any case - one carrying
+        // 00 00 00 00 11 22 33 44 makes a group whose 603 reads zeros.)
+        let echo = build_newsgroup(&NewsgroupSpec {
+            group_id: posted.group_id,
+            name: posted.name.clone(),
+            description: posted.description.clone(),
+            archive_kb: u32::from(posted.archive_kb),
+            read_mask: posted.read_mask,
+            post_mask: posted.post_mask,
+            ..Default::default()
+        });
+        assert_eq!(&echo[0x10..0x18], &[0u8; 8]);
     }
 
     #[test]
@@ -1367,6 +2112,11 @@ mod tests {
         let built = build_newsgroup_info(&info);
         assert_eq!(built.len(), NEWSGROUP_RECORD_LEN + 11 + 17);
         assert_eq!(be32(&built, 0x00), Some(2));
+        // The two masks are two words, and the unknown eight bytes after them
+        // go out zero.
+        assert_eq!(be32(&built, 0x18), Some(class_mask(&[0, 1])));
+        assert_eq!(be32(&built, 0x1c), Some(POST_ADMIN_ONLY));
+        assert_eq!(&built[0x20..0x28], &[0u8; 8]);
         assert_eq!(built[0x3c], 11);
         assert_eq!(built[0x3d], 17);
         assert_eq!(parse_newsgroup_info(&built), Some(info));
@@ -1380,8 +2130,11 @@ mod tests {
         assert_eq!(info.name, "Chat Quotes");
         assert_eq!(info.description, "Chat logs.");
         assert_eq!(info.archive_kb, ARCHIVE_DEFAULT_KB);
-        // Zero at +0x10 because that is what we send and what the server keeps
-        // for a group we created; a stock group's own 603 has a real one.
+        assert_eq!(info.read_mask, READ_ALL);
+        assert_eq!(info.post_mask, POST_ADMIN_ONLY);
+        // Zero at +0x10 because a client never fills it: those eight bytes
+        // are the group's newest-post timestamp and the server owns them. A
+        // stock group's own 603 carries a real one.
         assert_eq!(info.timestamp, 0);
         assert_eq!(info.unknown_30, 0);
     }
@@ -1430,8 +2183,8 @@ mod tests {
             9,
             2,
             &[
-                synth_message(1, "probe", "admin", "long", &body),
-                synth_message(2, "probe", "admin", "after", "short"),
+                synth_message(9, 1, "probe", "admin", "long", &body),
+                synth_message(9, 2, "probe", "admin", "after", "short"),
             ],
         );
         let got = parse_news_messages(&payload);
@@ -1451,8 +2204,11 @@ mod tests {
 
     #[test]
     fn the_608_count_is_at_0x0c_and_the_header_is_0x10() {
-        let payload =
-            synth_messages_payload(1, 1, &[synth_message(1, "KDX", "KDX", "Welcome", "hello")]);
+        let payload = synth_messages_payload(
+            1,
+            1,
+            &[synth_message(1, 1, "KDX", "KDX", "Welcome", "hello")],
+        );
         // +0x04 is the constant 7 and not the count: reading it there would
         // ask for seven messages from a payload holding one.
         assert_eq!(be32(&payload, 0x04), Some(7));
@@ -1461,19 +2217,22 @@ mod tests {
         assert_eq!(got.count, 1);
         assert_eq!(got.messages.len(), 1);
         assert_eq!(got.desync, None);
-        // The first record starts at 0x10, so its own timestamp, flag and id
-        // are its own - not header fields. A 0x28 header would shift every
-        // remaining field of this record by exactly 0x18 and make the stock
-        // Welcome post look like a different structure.
+        // The first record starts at 0x10, so its own timestamp, group id and
+        // message id are its own - not header fields. A 0x28 header would
+        // shift every remaining field of this record by exactly 0x18 and make
+        // the stock Welcome post look like a different structure.
         assert_eq!(got.messages[0].id, 1);
-        assert_eq!(got.messages[0].flag, MESSAGE_FLAG);
+        assert_eq!(got.messages[0].group_id, 1);
         assert_eq!(got.messages[0].from, "KDX");
         assert_eq!(got.messages[0].login, "KDX");
         assert_eq!(got.messages[0].title, "Welcome");
-        // 610 is the same shape carrying one record.
-        assert_eq!(parse_news_message(&payload).as_ref(), got.messages.first());
+        // 610 is NOT this shape: it is the record alone. A one-record 608 is
+        // refused rather than read for its first record, because these very
+        // bytes are what a 610 of ours used to be.
+        assert_eq!(parse_news_message(&payload), None);
         let one = build_news_message(1, &got.messages[0]);
-        assert_eq!(hexs(&one), hexs(&payload));
+        assert_eq!(hexs(&one), hexs(&payload[MESSAGES_HEADER_LEN..]));
+        assert_eq!(parse_news_message(&one).as_ref(), got.messages.first());
     }
 
     #[test]
@@ -1516,7 +2275,7 @@ mod tests {
         assert!(got.desync.unwrap().contains("declares more than"));
 
         // The same in a 608 record: a body length past the end of the payload.
-        let mut rec = synth_message(1, "a", "b", "c", "d");
+        let mut rec = synth_message(1, 1, "a", "b", "c", "d");
         rec[0x18..0x1a].copy_from_slice(&60000u16.to_be_bytes());
         let payload = synth_messages_payload(1, 1, &[rec]);
         let got = parse_news_messages(&payload);
@@ -1555,11 +2314,13 @@ mod tests {
         for n in 0..POST_REQUEST_HEAD {
             assert_eq!(parse_post_news(&vec![0u8; n]), None, "{n} bytes");
         }
-        for n in 0..4usize {
-            assert_eq!(parse_news_posted(&vec![0u8; n]), None);
-        }
-        for n in 0..8usize {
-            assert_eq!(parse_news_deleted(&vec![0u8; n]), None);
+        // §7.6: a 613/614 payload is exactly NEWS_NOTICE_LEN. Anything
+        // shorter is refused rather than read for the fields that happen to
+        // fit -- the old 4- and 8-byte readings were this project's own
+        // invention and both were wrong.
+        for n in 0..NEWS_NOTICE_LEN {
+            assert_eq!(parse_news_posted(&vec![0u8; n]), None, "{n} bytes");
+            assert_eq!(parse_news_deleted(&vec![0u8; n]), None, "{n} bytes");
         }
     }
 
@@ -1589,10 +2350,86 @@ mod tests {
         assert_eq!(hexs(&build_get_news_messages(3)), "00000003");
         assert_eq!(hexs(&build_get_news_message(1, 2)), "0000000100000002");
         assert_eq!(hexs(&build_delete_news_message(1, 2)), "0000000100000002");
-        assert_eq!(hexs(&build_news_posted(7)), "00000007");
-        assert_eq!(hexs(&build_news_deleted(7, 8)), "0000000700000008");
-        assert_eq!(parse_news_posted(&build_news_posted(7)), Some(7));
-        assert_eq!(parse_news_deleted(&build_news_deleted(7, 8)), Some((7, 8)));
+        // The 12-byte notice: group id, the message the change is about, and
+        // the group's count afterwards.
+        assert_eq!(
+            hexs(&build_news_posted(7, 8, 3)),
+            "000000070000000800000003"
+        );
+        assert_eq!(
+            hexs(&build_news_deleted(7, 8, 2)),
+            "000000070000000800000002"
+        );
+        assert_eq!(parse_news_posted(&build_news_posted(7, 8, 3)), Some(7));
+        assert_eq!(
+            parse_news_deleted(&build_news_deleted(7, 8, 2)),
+            Some((7, 8))
+        );
+    }
+
+    #[test]
+    fn a_613_round_trips_all_three_words() {
+        // The three fields are distinct numbers on the wire, so the test uses
+        // three distinct values: a builder that swapped two of them would
+        // still pass if id and count agreed, and on a stock `General News`
+        // they DO agree for every post anyone tries first (§7.2).
+        let notice = NewsNotice {
+            group_id: 0x0102_0304,
+            message_id: 0x0506_0708,
+            count: 0x090a_0b0c,
+        };
+        let wire = build_news_notice(&notice);
+        assert_eq!(wire.len(), NEWS_NOTICE_LEN);
+        assert_eq!(hexs(&wire), "0102030405060708090a0b0c");
+        assert_eq!(parse_news_notice(&wire), Some(notice));
+
+        // The vendor's own bytes, from `captures/vendor-613-614-notify.log`:
+        // a fresh group 5, its third post given id 4, three messages after.
+        let vendor = [
+            0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x03,
+        ];
+        assert_eq!(
+            parse_news_notice(&vendor),
+            Some(NewsNotice {
+                group_id: 5,
+                message_id: 4,
+                count: 3,
+            })
+        );
+        assert_eq!(build_news_posted(5, 4, 3), vendor);
+        // The 614 for deleting id 3 out of that same group.
+        let vendor_del = [
+            0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x02,
+        ];
+        assert_eq!(build_news_deleted(5, 3, 2), vendor_del);
+        assert_eq!(parse_news_deleted(&vendor_del), Some((5, 3)));
+        assert_eq!(parse_news_posted(&vendor_del), Some(5));
+    }
+
+    #[test]
+    fn a_613_of_the_wrong_length_is_refused_at_either_end() {
+        // Short AND long. The short half was already covered by the bounds
+        // test; the long half is the one that matters for a parser that used
+        // to read the first four bytes of whatever arrived, because a longer
+        // payload is not the message this parser claims to read and reading
+        // its head silently turns a protocol change into wrong numbers on a
+        // user's screen.
+        for n in 0..NEWS_NOTICE_LEN {
+            assert_eq!(parse_news_notice(&vec![0u8; n]), None, "{n} bytes");
+        }
+        for n in NEWS_NOTICE_LEN + 1..NEWS_NOTICE_LEN + 40 {
+            assert_eq!(parse_news_notice(&vec![0u8; n]), None, "{n} bytes");
+            assert_eq!(parse_news_posted(&vec![0u8; n]), None, "{n} bytes");
+            assert_eq!(parse_news_deleted(&vec![0u8; n]), None, "{n} bytes");
+        }
+        // Exactly 12 is the only accepted length.
+        assert!(parse_news_notice(&[0u8; NEWS_NOTICE_LEN]).is_some());
+
+        // The two shapes this project used to send are both refused now: the
+        // 4-byte "613" and the 8-byte "614" were our own invention and are
+        // what left the vendor client's News window empty (§7.2).
+        assert_eq!(parse_news_notice(&[0, 0, 0, 1]), None);
+        assert_eq!(parse_news_notice(&[0, 0, 0, 1, 0, 0, 0, 2]), None);
     }
 
     #[test]
@@ -1616,6 +2453,126 @@ mod tests {
     }
 
     // -- the vendor's own bytes ---------------------------------------------
+
+    /// A stock `KDXServer.lexe`'s own 610 and its own 608 record for a group
+    /// that is **not** group 1 — the two things this file had wrong, pinned
+    /// against bytes that neither builder nor parser here produced.
+    ///
+    /// Both dumps are of one post made through the vendor server into its
+    /// group id 2 and read back two ways: `captures/rust5/probe610.txt` (a 609
+    /// answered) and `probe608.txt` (a 607 answered). The hex is transcribed
+    /// into the source rather than read through [`capture`] at run time
+    /// because `captures/` is gitignored — vendor bytes are not redistributed
+    /// — and a test that skips is no defence against the failure this pins.
+    /// **Every other 608 record in this repository comes from group id 1**,
+    /// where the group id and a constant 1 are the same four bytes, so a
+    /// round trip through our own builder and our own parser agreed with
+    /// itself for as long as the shape was wrong. These 172 bytes are the only
+    /// thing in the file that can tell the two apart.
+    #[test]
+    fn the_vendors_610_is_a_bare_record_carrying_its_group_id() {
+        // captures/rust5/probe610.txt, the vendor half: 76 bytes, where ours
+        // was 92 for the same post.
+        let vendor_610 = unhex(concat!(
+            "000003a27be29845", // +0x00 timestamp
+            "00000002",         // +0x08 GROUP ID - 2, not 1
+            "00000006",         // +0x0c message id
+            "0000000000000000", // +0x10, +0x14: zero
+            "000d",             // +0x18 body length, 13
+            "0000",             // +0x1a
+            "08",               // +0x1c "from" length
+            "05",               // +0x1d login length
+            "10",               // +0x1e title length
+            "00",               // +0x1f
+            "70726f6265363130", // "probe610"
+            "61646d696e",       // "admin"
+            "70726f6265363130207375626a656374", // "probe610 subject"
+            "70726f626536313020626f6479",       // "probe610 body"
+            "0000",             // pad to round4(74)
+        ));
+        assert_eq!(vendor_610.len(), 76);
+
+        // The parser reads the whole thing with no header to step over, and
+        // +0x08 is the group, not a flag: `assert_ne` against 1 is the point
+        // of choosing a capture from group 2.
+        let got = parse_news_message(&vendor_610).expect("a bare 610 record");
+        assert_ne!(got.group_id, 1);
+        assert_eq!(
+            got,
+            NewsMessage {
+                id: 6,
+                timestamp: 0x0000_03a2_7be2_9845,
+                group_id: 2,
+                from: "probe610".into(),
+                login: "admin".into(),
+                title: "probe610 subject".into(),
+                body: "probe610 body".into(),
+            }
+        );
+
+        // And the builder writes those bytes back. The two pad bytes happen to
+        // be zero in this capture, which is luck rather than a rule - see
+        // `build_news_message_record` - so the load-bearing part is the 74
+        // bytes before them and the round4 length.
+        let built = build_news_message(2, &got);
+        assert_eq!(built.len(), 76);
+        assert_eq!(hexs(&built[..74]), hexs(&vendor_610[..74]));
+        assert_eq!(hexs(&built), hexs(&vendor_610));
+
+        // The shape this replaced, exactly as it went out: the same record
+        // behind a 0x10-byte 608 header, 92 bytes. The vendor client could not
+        // read it, and neither will this parser - which is what stops a
+        // self-consistent wrong shape from passing again.
+        let wrapped = build_news_messages(2, std::slice::from_ref(&got));
+        assert_eq!(wrapped.len(), 92);
+        assert_eq!(parse_news_message(&wrapped), None);
+        // One record, two carriers: 610 is the tail of the 608 byte for byte.
+        assert_eq!(hexs(&wrapped[MESSAGES_HEADER_LEN..]), hexs(&vendor_610));
+
+        // captures/rust5/probe608.txt, the vendor's first record for the same
+        // group: +0x08 is 2 here too, so this is not a 610-only field.
+        let vendor_608_rec = unhex(concat!(
+            "000003a27bd82e8a", // +0x00 timestamp
+            "00000002",         // +0x08 GROUP ID
+            "00000002",         // +0x0c message id
+            "0000000000000000", // +0x10, +0x14
+            "002c",             // +0x18 body length, 44
+            "0000",             // +0x1a
+            "06",               // +0x1c
+            "05",               // +0x1d
+            "07",               // +0x1e
+            "00",               // +0x1f
+            "736565646572",     // "seeder"
+            "61646d696e",       // "admin"
+            "57656c636f6d65",   // "Welcome"
+            // "This board is watched by two vendor clients."
+            "5468697320626f61726420697320776174636865642062792074776f2076",
+            "656e646f7220636c69656e74732e",
+            "7220", // the vendor's pad: "r ", leftover buffer and not zeros
+        ));
+        assert_eq!(vendor_608_rec.len(), 96);
+        let (rec, stride) =
+            parse_news_message_record(&vendor_608_rec, 0).expect("the vendor's 608 record");
+        assert_eq!(stride, 96);
+        assert_eq!(rec.group_id, 2);
+        assert_eq!(rec.id, 2);
+        assert_eq!(rec.from, "seeder");
+        assert_eq!(rec.body.len(), 44);
+
+        // A server rebuilding it writes the group id at +0x08 in the 608 too,
+        // and the 0x10 header repeats it. Only the pad differs, because ours
+        // is zeros and the vendor's is whatever was in its buffer.
+        let ours = build_news_messages(2, &[rec]);
+        assert_eq!(be32(&ours, 0x00), Some(2));
+        assert_eq!(be32(&ours, 0x04), Some(MESSAGES_HEADER_WORD));
+        assert_eq!(be32(&ours, 0x0c), Some(1));
+        let body_end = MESSAGES_HEADER_LEN + 94;
+        assert_eq!(
+            hexs(&ours[MESSAGES_HEADER_LEN..body_end]),
+            hexs(&vendor_608_rec[..94])
+        );
+        assert_eq!(hexs(&ours[body_end..]), "0000");
+    }
 
     #[test]
     fn real_606_captures_walk_exactly() {
@@ -1681,7 +2638,14 @@ mod tests {
             assert_eq!(got.messages[0].from, "KDX");
             assert_eq!(got.messages[0].login, "KDX");
             assert_eq!(got.messages[0].body.len(), 2092);
-            assert!(got.messages.iter().all(|m| m.flag == MESSAGE_FLAG));
+            // Record +0x08 is the group id, and this capture is group 1 -
+            // which is precisely why it could be read as a constant 1 for so
+            // long. It is pinned against a group whose id is NOT 1 in
+            // `the_vendors_610_is_a_bare_record_carrying_its_group_id`.
+            assert!(got
+                .messages
+                .iter()
+                .all(|m| m.group_id == STOCK_GROUP_ID));
             assert_eq!(got.messages[1].body, "BODY text alpha one");
             // The bytes client.py would have sent to make record 2.
             let post = build_post_news(STOCK_GROUP_ID, "Alpha One", "BODY text alpha one");

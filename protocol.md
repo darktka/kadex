@@ -12,6 +12,46 @@ captures of a real client talking to a real server (§6). Static analysis is
 authoritative about *what the code does* and silent about *what the bytes on the
 wire look like* — where a claim rests on one and not the other, the tag says so.
 
+### How a tag is earned — vary the condition before writing `CONFIRMED`
+
+Four entries in this document have been falsified by a single probe, and three
+of the four failed in exactly the same way: **a value was read from captures
+that all shared one condition, and written down as a constant.**
+
+- §7.4's *64 KiB block size*. Every file this project had ever downloaded was
+  64 KiB or smaller, so the one-frame rule and a chunking rule produced the
+  same bytes. The condition never varied was **the file size**; every download
+  over 64 KiB failed against the real client.
+- §7.6's newsgroup access masks, tagged `CONFIRMED` from how the field *looked*
+  in one stock server's record — the one record where the right reading and the
+  wrong one agree. The condition never varied was **the writer**: no vendor
+  client had ever been watched writing one. It locked a newsgroup's own creator
+  out of it.
+- §7.2's 608/610 record `+0x08`, written down as *"1 in all nine captured
+  records"*. All nine came from **group id 1**, where a constant 1 and the group
+  id are the same four bytes. It froze the News window of every client a post
+  was pushed to, for the life of the connection (§7.6).
+- The fourth is a different animal, and §7.6 names it: a bare *"unrecovered — no
+  613 from a real server has been captured"*, under no tag, with no experiment
+  beside it, recovered by one probe in under a minute.
+
+The rule this document holds itself to, alongside §7.6's **no bare "unknown"**:
+
+**Before a reading is tagged, name the condition that could make it a
+coincidence, and vary that condition.** A field that reads as a small constant
+is the dangerous case, because a small constant looks like an id, a count, a
+version and a flag all at once: `1` is also group 1's id, `0` is also an empty
+group's post count, `0x10000` is a socket write as well as a frame that never
+got bigger. Vary the group, the size, the account, the class, the number of
+records — whichever would move the field if the reading is wrong — and **say in
+the entry which conditions were varied**, as §7.2's `+0x08` entry now does with
+three groups of three different ids. Where only one condition has been sampled
+the tag is `LIKELY` at best, and the entry carries the run that would settle it.
+
+A round-trip test cannot stand in for this. Our own writer and our own reader
+agree on any shape at all, including a wrong one; the 610 of §7.6 round-tripped
+green through this tree's tests for as long as it was broken on the wire.
+
 ## 0. Subject binaries
 
 | File | Version string | Notes |
@@ -136,8 +176,16 @@ python3 tools/harness/decode_opcode_table.py \
   `GUESS` — expands to something like *Session Key / Public Key*. This is the
   highest-value single lead for Phase 4. *Experiment:* find its handler and
   check whether it runs before the encryption layer engages.
-- **112** is unassigned, a hole in an otherwise contiguous 100–117 run.
-  Consistent with a message retired between versions.
+- **112** has no name in either binary's name table — a real hole in an
+  otherwise contiguous 100–117 run — and this entry read that as a message
+  retired between versions. **It is not retired.** 112 is in the server's
+  *request router* (`analysis/router-map.json`) and a stock server answers it,
+  with a pushed 107 Server Greeting (§7.10): it is **Get Server Greeting**, sent
+  by the vendor client's *Commands → server → Show Greeting*. The name table and
+  the router are different tables and only the name one has the gap, which is
+  presumably also why the client's complaint about an unanswered 112 reads
+  `Operation: Unknown!` — `Unknown!` is that table's default string. A missing
+  *name* is evidence about naming and not about whether an opcode is live.
 - `Download File` / `(R)` / `(D)` and `Upload File` / `(R)` / `(D)` / `(C)`
   suffixes imply a multi-stage transfer handshake with distinct sub-messages.
 - Codes exist for remote screen view, keyboard and mouse injection (900–905) and
@@ -1309,8 +1357,30 @@ unreachable.
 upload: files uploaded as `application/octet-stream` came back as
 `exttype/bin`, following the extension.
 
-`GUESS` — `+0x30` as an item handle. It reads `0x2b`/`0x2c` on the two root
-folders but 0 on a folder created during the test, so it is not a general id.
+`CONFIRMED` — `+0x30` **is a folder-access item handle**, and 0 means "this
+folder has no §7.8 item". The earlier reading saw `0x2b`/`0x2c` on the two root
+folders and 0 on a folder made during the test and concluded it was "not a
+general id" — the pattern was right and the conclusion one step short. The
+vendor's own **1107** returns `DB → 0x2c` and `UL → 0x2b`, exactly the values in
+its 401, so §7.8's claim that the two share ids is confirmed against the vendor
+rather than inferred.
+
+It matters more than a spare field looks: **the client draws the folder's icon
+from it**. Our Rust server invented ids and the client rendered ordinary
+folders as **warning triangles**, `Uploads` as a **stop sign** and `Admin
+Dropbox` as a **speech bubble**; a subfolder from the same server, which
+correctly sent 0, drew as a folder.
+
+It is a **direct selector, not a handle the client resolves**. An earlier
+draft of this paragraph said the client looks the id up in the folder-access
+list — it does not. Across two sessions the client never sent a 1106, yet drew
+three distinct pictures for the three ids 0, 1 and 2, and the vendor's own
+`0x2b`/`0x2c` draw as an uploads folder and a drop box. So the value carries
+the meaning by itself, and an invented id is never harmless.
+
+The values to send are the vendor's: a folder with a §7.8 item sends **that
+item's linked folder id** — its own 1107 gives `UL → 0x2b` and `DB → 0x2c`,
+matching its 401 exactly — and everything else sends 0.
 
 Implemented as `messages.parse_file_record` / `parse_file_list`; probe
 `impl/filelist_probe.py`, harness `docker/filelist.sh`.
@@ -1656,7 +1726,7 @@ client (`impl/news*.py`):
 | 605 Get Newsgroup List | empty | 606 Newsgroup List |
 | 602 Get Newsgroup | `u32be` group id | 603 Newsgroup Info |
 | 607 Get News Messages | `u32be` group id | 608 News Messages |
-| 611 Post News Message | see below | 613 News Message Posted |
+| 611 Post News Message | see below | 613 News Message Posted — **pushed**, to every client and the poster alike, not a reply (§7.6) |
 
 **606 Newsgroup List** — `u32be` count, then per-group records; the group **id**
 is a `u32be` at record+0x08 (a `u64be` server timestamp precedes it), the name
@@ -1675,9 +1745,13 @@ the walk consumes exactly 272 of 272 bytes with the description-aware stride.
 Read as padding it desynchronises on the second record — which is the whole
 newsgroup list lost, for a server that bothered to describe its groups.
 
-**603 Newsgroup Info** — the group record. Notably it carries two 8-byte
-**access bitmaps**: read access at `+0x18` (`ff…ff` = all account classes) and
-post access at `+0x20` (`01 00 …` = class 0 only, i.e. Administrator).
+**603 Newsgroup Info** — the group record of §7.6. It carries two `u32be`
+**access masks** — read at `+0x18`, post at `+0x1c`, bit 31 = class 0 — the
+newest post's timestamp at `+0x10` (the same `u64be` the 606 record carries at
+`+0x00`, zero until the group has a post), the post count at `+0x30`, and eight
+bytes at `+0x20` whose meaning is `OPEN`. An earlier draft read `+0x18`
+and `+0x20` as two 8-byte per-class bitmaps; §7.6 records why that was wrong and
+what believing it cost.
 
 **608 News Messages** — a **0x10-byte** payload header, then one **uniform**
 record per message. `CONFIRMED` against live captures
@@ -1686,17 +1760,80 @@ exactly.
 
 ```
 header  +0x00  u32be  newsgroup id
-        +0x04  u32be  7 (constant in every capture)
+        +0x04  u32be  7  <- constant so far; conditions varied below
         +0x08  u32be  0
         +0x0c  u32be  message count        <- the count
 record  +0x00  u64be  timestamp (ms since 1900, §6.3)
-        +0x08  u32be  1
-        +0x0c  u32be  message id           (Welcome = 1, then 2, 3, …)
+        +0x08  u32be  newsgroup id         <- the group, NOT a constant 1
+        +0x0c  u32be  message id           (1-based; a fresh vendor group's
+                                            first post is 2, below)
         +0x10  u32be  0     +0x14  u32be  0
         +0x18  u16be  body length
         +0x1c  u8 poster NAME len   +0x1d  u8 poster LOGIN len   +0x1e  u8 title len
-        +0x20  <app><from><title><body>, padded to a 4-byte boundary
+        +0x20  <name><login><title><body>, padded to a 4-byte boundary
 ```
+
+`CONFIRMED` — **record `+0x08` is the newsgroup id, and not a constant 1.**
+Three newsgroups created fresh on a stock vendor server, one post each, ids
+chosen so that no reading can coincide (`captures/rust5/plus08-is-groupid.txt`):
+
+| group | id | 608 header `+0x00` | record `+0x08` | record `+0x0c` (message id) |
+|---|---|---|---|---|
+| `P08-a` | 3 | 3 | `00000003` | `00000002` |
+| `P08-b` | 4 | 4 | `00000004` | `00000002` |
+| `P08-c` | 5 | 5 | `00000005` | `00000002` |
+
+and a fourth group, id 2, every one of whose five records carries `00000002`
+(`captures/rust5/probe608.txt`). The word tracks the group and nothing else: it
+does not move between records of one group, it does not move when a post is a
+reply, and it is not the message's id, which sits at `+0x0c` beside it.
+
+**What the wrong reading rested on**, because this is the failure the front
+matter now has a rule about. Every 608 this project had ever captured —
+`captures/news-608.bin`, `news-608-long.bin`, `news-reply-608.bin`, nine records
+between them — came from **group id 1**, the stock *General News*, where the
+group id and a constant 1 are the same four bytes. The observation was written
+into `rust/kdx-net/src/news.rs` as `MESSAGE_FLAG: u32 = 1` under the comment
+*"1 in all nine captured records"* — a true sentence about the sample and a
+false one about the protocol, and one that no round-trip test could contradict,
+because the same constant was written and then read back. What it cost is in
+§7.6: a client told that a post belongs to group 1 cannot file it under group 2,
+and the News window never moves.
+
+`LIKELY` — **a fresh vendor group numbers its first post 2, and both servers in
+this tree now do too.** Four vendor groups have been created and posted to *under observation*
+and every one of those first posts is id **2** —
+`captures/rust5/plus08-is-groupid.txt`'s groups 3, 4 and 5, one post each, and
+`captures/rust5/news-vendor.txt`'s group 2, whose three posts arrive as 613
+pushes numbered 2, 3, 4 with counts 1, 2, 3 — while this tree's server numbers
+the same three posts 1, 2, 3 at the time (`captures/rust5/news-ours.txt` records the state before this was matched; the
+Rust server took `FIRST_MESSAGE_ID = 2` and `impl/kdxsrv` followed, so the
+divergence in that capture is historical). A fifth group's
+five surviving records also start at 2 (`captures/rust5/probe608.txt`), which
+agrees without excluding a deleted id 1. The stock *General News*'s Welcome is
+id 1, so 1 is a legal id and nothing global reserves it; the plausible reading
+is a per-group counter incremented before it is used, with the Welcome post
+planted in the store rather than posted through the counter. `LIKELY` because
+those four observations fix the vendor's *behaviour* and not its mechanism. Nothing measured so far depends on the difference — a client
+never invents a message id, it echoes the one a 613 push or a 608 record handed
+it — which is why this is recorded and not copied. *Experiment before copying
+it:* post, delete that post, post again, on both servers, and compare; if the
+vendor's second post is 3 the counter never reuses an id, and a server that
+renumbers from 1 after a delete will hand a client an id it already holds.
+
+`LIKELY` — **the 7 at header `+0x04` is a constant and not a second count**, and
+the entry says exactly which conditions have been varied, because `+0x08` two
+paragraphs up is what happens when one does not. It is 7 in every vendor 608
+whose header this project has actually printed: group id 1 with three messages
+(`captures/news-608.bin`) and group id 2 with three and with five
+(`captures/rust5/news-vendor.txt`, `probe608.txt`). So the group and the count
+both move and the word does not. It stays `LIKELY` because that is two group ids
+and two counts, the three fresh groups of `plus08-is-groupid.txt` were not
+dumped with their header word, and a small number in a record header is exactly
+the shape of a **record-format version** — which would move only with a *server*
+version, and every capture here is of a 1.620 server. *Experiment:* a 608 out of
+the Windows 1.600 server under Wine (§0 wants that run for the handshake anyway)
+and a comparison of this word.
 
 `CONFIRMED` — **the body length is 16 bits.** A 408-byte post read as a `u8` at
 `+0x19` gives 152 (`408 & 0xff`), truncating the body and desynchronising the
@@ -1723,6 +1860,15 @@ attributed to it are the Welcome record's own timestamp, flag and message id.
 +0x10  title bytes, then body bytes
 ```
 
+The 613 a post draws, and the 614 a 612 draws, are **pushes** and share one
+12-byte payload — group id, message id, message count after the change. Both are
+documented with the rest of the news notifications in **§7.6**, which is where an
+implementation of 611/612 should read before it answers either. A 613 is also
+not the end of the exchange: the vendor client answers it with a **609 Get News
+Message** and renders the 610 that comes back, so a server that pushes a perfect
+613 and then gets the 610 wrong is a server whose News windows never update.
+§7.6 carries that sequence and the 610's byte table.
+
 `CONFIRMED` — **there is no threading on the wire.** 611 carries a newsgroup,
 a title and a body and nothing else: no parent id, no thread id, no reference
 to the message being answered. A newsgroup is therefore a flat list, and a
@@ -1731,16 +1877,49 @@ is a client convention, not a protocol field. Checked rather than assumed:
 posting a message and then a `Re:` answer to it through the real server and
 reading the group back gives two records that differ only in their title,
 timestamp and body (`captures/news-reply-608.bin`, made by
-`impl/news_reply_probe.py`). The `u32be` at record `+0x08` is 1 and the two at
-`+0x10`/`+0x14` are 0 for the answer exactly as for the original, so none of
-them is a parent id.
+`impl/news_reply_probe.py`). The `u32be` at record `+0x08` is 1 in that capture
+— which is the id of the group those two posts are in, not a flag (above) — and
+the two at `+0x10`/`+0x14` are 0 for the answer exactly as for the original, so
+none of them is a parent id. The conclusion survives the correction to `+0x08`:
+a parent id would have to *differ* between an original and its answer, and every
+one of those three words is identical in the two records.
 
-`CONFIRMED` — a well-formed post is **acknowledged with 613 but silently
-discarded** unless the account's class bit is set in the group's post bitmap
-(`0x0805d81e` tests `bit[class]` of the per-group ACL). This is an
-authorisation outcome, not a format error: the stock `General News` group grants
-post rights to class 0 only. A client must therefore expect 613 without the
-message appearing.
+`CONFIRMED` — a refused post is answered `1/20` and **nothing is pushed to
+anybody**. Measured on a stock `KDXServer.lexe` with a watcher on a second
+session (`captures/rust6/V-refused-611.txt`): the poster gets a reply-framed
+type-1 naming 611, `00 01 00 14 00 00 02 63` followed by sixteen zero bytes; the
+watcher hears no 613 and no 614; and the group's count is the same before and
+after.
+
+Two independent gates, not one (`captures/rust6/V-postmask-vendor.txt`):
+
+| account | post mask `00000000` | post mask `ffffffff` |
+| --- | --- | --- |
+| administrator | 613 (accepted) | 613 (accepted) |
+| holds *Can Post News* | `1/20` | 613 (accepted) |
+| guest | `1/20` | `1/20` |
+
+So the group's mask and the account's own *Can Post News* bit are checked
+separately: satisfying either one alone is not enough.
+
+**This paragraph previously read, under a `CONFIRMED` tag, that a well-formed
+post "draws a 613 and is silently discarded" unless the class bit is set** — and
+went on to say that what such a 613 carried was "not recovered", naming an
+experiment to recover it. There is no such 613. The tag was inherited from a run
+that never watched a second session, so it could not have distinguished "the
+poster is told nothing" from "everyone is told". Read as written it had this
+server tell a refused client exactly what it tells a successful one. It is the
+fourth entry in this document falsified by varying a condition the original run
+held fixed; see the methodology note in §1 on values recorded as constants from
+captures that shared one condition.
+
+`OPEN` — **why the post behind that observation was discarded.** The explanation
+recorded with it, *"the stock `General News` group grants post rights to class 0
+only"*, came from the superseded reading of `+0x20` as the post bitmap (§7.6).
+Under the corrected reading the stock group's post mask at `+0x1c` is
+`ffffffff` — every class — and the vendor client's own Edit dialog agrees. The
+613-without-a-message behaviour was observed and the handler's `bit[class]` test
+is read from the binary; it is only the class-0 story that does not survive.
 
 ### 7.3 File subsystem
 
@@ -1895,6 +2074,82 @@ transfer key does. Verified by fetching a 4096-byte file both ways: re-encryptin
 the flagged copy reproduces the plain one byte-for-byte. Bits 1–7 change
 nothing.
 
+`CONFIRMED` — **under the double-encryption flag the 414's declared length is
+the file's TRUE size, not the padded one.** There is no exception to §3.1 here:
+the header field at `+0x0c` is the payload length *before* padding, and the flag
+does not change what that field means. What the flag changes is who does the
+padding — the file's own cipher layer has already rounded the payload up to a
+multiple of 16 before the frame layer ever sees it — so **the padding is on the
+wire either way and only the number in the header differs.** Measured with the
+same file served by a stock vendor server and by this project's, one flagged
+fetch each (`captures/rust4/frame_dump.py --double`; summary in
+`captures/rust4/EVIDENCE.txt`, defect B):
+
+| File size | vendor's 414 length | `round16`, which ours declared |
+|---|---|---|
+| 200,003 | 200,003 (`0x30d43`) | 200,016 (`0x30d50`) |
+| 34 | 34 (`0x22`) | 48 (`0x30`) |
+
+**The byte count on the wire is identical either way, which is exactly why this
+survived every passing transfer test.** `round16` is idempotent: a payload
+declared as 200,003 is padded to 200,016 by §3.2, and a payload declared as
+200,016 is already a multiple of 16, so both lay down the same 200,016
+ciphertext bytes after the header and the stream stays in sync. Two
+implementations that make the same mistake round-trip perfectly, and an md5
+check passes as long as the receiving side truncates to the size its *413*
+reported. The only reader that can see the difference is one that sizes the
+file from the 414 — and it sees it as 13 (or 14) trailing bytes of cipher
+padding written into the file.
+
+The rule for both ends: a server declares `len` and writes `round16(len)`; a
+client ECB-**encrypts** all `round16(len)` payload bytes (the paragraph above)
+and then truncates to `len`. Since a client that truncates never looks past
+`len`, what the final short block holds under this flag is **no longer open**.
+The experiment this paragraph asked for — one flagged fetch of a file whose size
+is not a multiple of 16 from a stock vendor server, re-encrypted, tail read past
+`len` — has been run (`captures/414-double-truesize-probe.log`): a 34-byte file's
+414 declares 34, carries 48 bytes, and encrypting **all 48** under the transfer
+key gives the file followed by fourteen **zero** bytes. The file's own cipher
+layer is applied by the sender over the *padded* chunk, so it covers the fill and
+its final block straddles the declared length.
+
+That makes it a **reader rule, not a curiosity**: under this flag a client must
+ECB-encrypt `round16(len)` bytes — the payload *and* the §3.2 padding region —
+and trim to the 413's size only afterwards. Trimming first loses the last
+`size % 16` bytes of the file irrecoverably, because they live in a cipher block
+the reader has thrown away. A reader that drops the padding, as §3.1 says every
+reader on a message link must, therefore cannot finish an encrypted download of
+any file whose size is not a whole number of blocks.
+
+`CONFIRMED` — **the vendor client refuses a 414 that declares the padded
+length.** This was `OPEN`, on the grounds that *Encrypt File Transfers* is an
+**Address Book entry** option rather than a Connect-dialog one
+(`captures/rust4/enc-04-new-entry-dialog.png`) and the Address Book path had not
+been driven. It is reachable: **a new Address Book entry has the box ticked by
+default**, so the ordinary connect path through the Address Book *is* the
+encrypted path. Driven against this project's server serving the same 34-byte
+file, changing only the 414's length field:
+
+| The 414 declared | The vendor 1.620 client did |
+|---|---|
+| 34, the true size | *"Finished. 34/sec, 34, 0:01"*; 34 bytes written, md5 identical to the source |
+| 48, `round16(34)` | *"Error. 0/34"*, **no file written at all**, and a Local Error dialog: *"Received data that was invalid according to the protocol. (ID 4/116)"*, Operation *Download File (PFT)* |
+
+So the padded declaration was never cosmetic: it **failed every
+double-encrypted download of a file whose size is not a multiple of 16**, with
+nothing written and a protocol complaint. Evidence:
+`captures/filesrv-414/vendor-client-true-size-finished.png` and
+`vendor-client-padded-declaration-4-116.png`, with the two text outcomes beside
+them.
+
+One warning about those text artifacts, because it is the sort of thing that
+misleads a later reader: `vendor-client-true-size-ok.txt` ends with a hard-coded
+line from its own drive script — *"the client sizes the file from the 413, so our
+round16() frame length does not corrupt the download"*. That sentence is
+**false**, and the run recorded in `vendor-client-padded-declaration.txt`
+(*"nothing arrived"*) is the one that refutes it. The script printed its
+conclusion rather than deriving it; only the two runs together say anything.
+
 There is no resume flag here — `impl/` names the parameter `double_encrypt`.
 Since the client chooses it, the option costs a server nothing to ignore and a
 client nothing to leave off; it is presumably the "encrypted file transfer"
@@ -1915,6 +2170,41 @@ a live server (`captures/real-413.bin`):
 +0x4c  <name><mime>                        ("hello.txt", "text/plain")
 ```
 
+The **mime string is not always a media type.** The table a vendor server keeps
+falls through to the extension-derived tag: `hello.txt` answers `text/plain`
+(byte for byte, `captures/real-413.bin`), while a file whose extension the table
+does not know answers **`exttype/<ext>`** — a `.bin` file downloads with
+`exttype/bin`, not `application/octet-stream`. It is one table with a derived
+fallback; the §7 F-2 split between the two is in what the table holds, not in
+what happens when it holds nothing.
+
+`LIKELY` — **the table lives in `KDXServer.lexe` and it has two derived
+prefixes, not one.** The binary carries some fifty fixed type strings
+(`text/plain`, `image/png`, `archive/zip`, `font/ttf`, `folder/dropbox`, …)
+beside **two** prefixes, `exttype/` and `mactype/` — the second a Mac
+four-character file type, the same Mac pair a 415 upload carries at
+`+0x4a`/`+0x4b`. So the fallback is plausibly ordered *table by extension, then
+the Mac type code, then* `exttype/<ext>`, and on a Linux server, where no file
+has a type code, only the first and last can ever fire. That ordering is a
+`GUESS` read off a string table and fixes no offset; what it does settle is that
+`exttype/` is not the only fallback and that a name with neither an extension
+nor a type code has somewhere else to fall.
+
+**What a name with no extension answers is still unobserved, and it is one run
+away, not one experiment.** *Experiment:*
+`captures/rust4/frame_dump.py` already prints the 413's mime line — fetch an
+extensionless file from a stock vendor server and read it.
+
+**A 413's mime and a 401's string 2 are not always the same string**, which an
+earlier revision of this paragraph asserted in passing. Same vendor server, same
+file, same run (`captures/rust3/EVIDENCE.txt` (1)): `readme.txt` answers
+`text/plain` in its 413 and an **empty** string 2 in the 401, while
+`mystery.qqq` answers `exttype/qqq` in both. The vendor client still shows
+*text/plain* in its Type column for that empty listing entry, so it is deriving
+the display itself rather than being told. They agree only on the derived
+fallback, which is the case §6.3 was measured on; the empty-when-known case
+belongs to §6.3 and is left there.
+
 The payload ends there and is **not** padded. The size is a full `u64be` at
 +0x00; reading a `u32be` at +0x04 gives the same answer only while files stay
 under 4 GiB. Earlier revisions put the string block "near the end" because our
@@ -1925,7 +2215,9 @@ hangs up mid-transfer on a reply of the wrong shape.
 **Data — 414 Download File (D).** The file bytes are sent by a **separate bulk
 sender** (`0x80868b4`, distinct from the normal frame builder `0x80863b4`), which
 encrypts through the block cipher (`0x806565c`). The transfer state stored on the
-connection sets a **64 KiB block size** (`[conn+0x1a0] = 0x10000`).
+connection holds `[conn+0x1a0] = 0x10000`, 64 KiB. That number is a **socket
+write size** and not a frame size; it was read as a frame size for a long time,
+and the correction is below.
 
 `CONFIRMED` — **the transfer connection's key is handed to the client in Server
 Info.** The transfer connection does NOT use the login password key. Instead, the
@@ -1941,16 +2233,157 @@ logs in, reads Server Info, and keys transfer connections with those 32 bytes
 downloads files correctly against the live server (`impl/download_test.py`,
 verified round-trip).
 
-**Data channel — 414 (D).** After the 413 reply, the file arrives as a run of
-414 frames whose **payload is the raw file bytes** (block-cipher ECB, padded to
-16); a 414 of length 0 terminates. The server emits the frame header and the
-data bytes in separate writes, but they form one frame on the stream. Verified:
-the 40-byte `hello.txt` decrypts to `HELLO KDX DOWNLOAD TEST 1234567890ABCDEF`.
+**Data channel — 414 (D).** After the 413 reply the file arrives as a 414 whose
+**payload is the raw file bytes** (block-cipher ECB, padded to 16). The server
+emits the frame header and the data bytes in separate writes, but they form one
+frame on the stream. Verified: the 40-byte `hello.txt` decrypts to
+`HELLO KDX DOWNLOAD TEST 1234567890ABCDEF`.
+
+`CONFIRMED` — **a 414 carries the whole remaining file in a single frame,
+however large. Any chunking happens at the socket and never at the frame.**
+This is the rule this section already states as `CONFIRMED` for 417 in the
+other direction, and it holds for the same reason: the receiver reads a data
+frame's payload as a **raw stream** of the length the metadata reply already
+announced, so a second data frame's header lands inside what the receiver is
+treating as file bytes. The vendor server never chunks — its 414 run for a
+200,003-byte file is **one frame of 200,003**, and for a 5,000,003-byte file
+one frame of 5,000,003.
+
+Measured against the **vendor client**, same client, same session and same file
+in every row, with only the number of frames changed:
+
+| File size | 414 data frames sent | Vendor client's verdict |
+|---|---|---|
+| 4,096 | 1 | *Finished*, md5 matches the source |
+| 65,536 | 1 | *Finished*, md5 matches the source |
+| 65,537 | 2 | **"Error. 0/64.0K"** |
+| 200,003 | 4 | **"Error. 0/195.3K"**, then *"Received data that was invalid according to the protocol. (ID 4/116)"* |
+
+Sending those same 200,003 bytes as one frame finishes: md5
+`c1c720552b83d0728dcaa564c7986a2b`, matching the source. `4/116` is the client's
+generic *received data that is not a protocol* complaint — the same code §8.1
+records for a malformed accept — and it is what a desynchronised stream looks
+like from the far end: the second frame's 16-byte header is swallowed as file
+data, and nothing after it lands where the reader expects.
+
+**The failure is size-dependent, and that is what made it invisible for so long:
+every test file this project ever downloaded was 64 KiB or smaller, so it fitted
+in a single chunk and the wrong rule and the right one produced the same bytes.
+A passing download test proved nothing about the rule unless the file was larger
+than the chunk.** Anyone testing this direction must fetch a file larger than
+64 KiB: the fixtures this section names — the 40-byte `hello.txt`, the
+1147-byte `server info/server_info.txt` — cannot exercise it at all.
+
+**What the wrong rule rested on.** The bulk sender's transfer state holds
+`[conn+0x1a0] = 0x10000` and earlier revisions of this section called that a
+"64 KiB **block size**", inside a paragraph of otherwise `CONFIRMED` material,
+and implementations read it as the size of a 414. It is the size of one *socket
+write* — what the sender at `0x80868b4` loops over on its way to the socket
+wrapper — and nothing ever observed tied it to a frame boundary. It agreed with
+every experiment only because no experiment ever exceeded one write. Where this
+document or a note under `analysis/` still carries 0x10000 as a frame or block
+size under a confidence tag, **that tag is wrong**: it was a static reading of a
+buffer size, never a measurement of a frame.
+
+`CONFIRMED` — **a zero-length 414 ends the run, and the vendor server sends one
+too.** Both passing rows above sent the one data frame and then an empty 414 and
+the vendor client reported *Finished*; the 417 direction terminates the same way.
+The half this section listed as unread — whether the vendor server emits one of
+its own — has now been read off the socket, and it does: after the round16
+padding of the data frame comes one more 16-byte header, a 414 of length 0, from
+a stock `KDXServer.lexe` and from this tree's server alike, for a 34-byte file
+and for a 200,003-byte one, plain and double-enciphered. Eight runs, four each
+(`captures/rust5/wire-414.txt`, the `TRAILER` blocks).
+
+`LIKELY` — **the vendor's trailer is a push and ours is a reply.** The two
+servers frame that empty 414 differently:
+
+| | field0 | counter |
+|---|---|---|
+| ours | the data frame's own reference, repeated | 1 |
+| vendor | a **fresh server reference**, never the requester's | 0 |
+
+So the vendor ends a transfer the way §7.6's 613 announces a post — an
+unsolicited frame on the server's own numbering — where this tree ends it with a
+third frame still claiming to be the same reply. The counter is `CONFIRMED`:
+counter 0 in four vendor runs, two file sizes and both cipher modes. The *fresh
+reference* half is `LIKELY` and deliberately no more, under the front matter's
+rule: `field0` was printed in exactly two of those runs and both were the
+34-byte file (`captures/rust5/wire-414-field0.txt`), which is one condition, not
+two. *Experiment:* re-run `captures/rust5/wire_414.py` against the vendor on the
+200,003-byte fixture — it prints `field0` for all three frames now — and while
+there, check whether the reference advances between two transfers on one
+session, which would show it is drawn from the same push counter as a 613.
+
+Nothing measured depends on the difference: a reader stops at the byte count the
+413 gave it and never looks at the trailer. The vendor **client** finished a
+200,003-byte download from this tree's server byte for byte against our framing
+of the trailer (`captures/rust5/oracle/`, verdict pass), and this tree's own
+client took six sizes up to 104 MB from both servers with every md5 exact
+(`captures/rust5/downloads.txt`). `OPEN` rather than repaired, for the same
+reason as the type-1 length in §7.10: a wire change needs a better reason than
+symmetry. One warning about the evidence — `captures/rust5/trailing-414.txt` is
+an **empty artifact**, a header row and no data, left by a probe that did not
+run. The measurement is in `wire-414.txt` and `wire-414-field0.txt`; the empty
+file is named here so that nobody reads it as a negative result.
+
+**Writing one huge frame without buffering it.** The frame length is known before
+a byte of the file is read — it is the size the 413 has already reported — so a
+sender builds the header from that size and then streams the body to the socket
+in writes of whatever size suits it (0x10000 is the vendor's own choice). A 3 GB
+file is one 3 GB frame on the wire and must not be one 3 GB buffer in memory. The
+417 side records the same split under `impl/kdx/client.py`'s `SLICE`.
+
+`CONFIRMED` — **what happens at 4 GiB: the vendor truncates the length field and
+streams the file anyway.** A §3.1 frame length is a `u32be`, so a file of 4 GiB
+or more has no single 414 that can describe it, and the one-frame rule leaves no
+second frame to put the rest in. This paragraph used to say nothing was
+recovered about how the vendor handles that and that a fragmentation rule nobody
+had seen was still possible. It has now been run — a sparse 4,294,967,297-byte
+file in a stock `KDXServer.lexe`'s own share, in a local container
+(`captures/414-over-4gib-vendor-probe.log`):
+
+```
+413 payload +0x00   00000001 00000001   = 4,294,967,297, the TRUE size, u64be
+414 header  LENGTH  1                   = size mod 2**32
++0x08 (the fragment counter)            unmoved: still the reply counter
+then                                    65,536 further bytes off the socket,
+                                        every cipher block identical, all zeros
+                                        — the sparse file's own content
+```
+
+So there is **no fragmentation rule**: the length field is simply truncated into
+its `u32be` and the run becomes a raw stream that only the 413's `u64be` size can
+delimit. This is also the strongest evidence available on the question two
+paragraphs up — whether the vendor *client* sizes a transfer from the 413 or from
+the 414 — because a client sizing it from the 414 would stop after one byte, and
+no download above 4 GiB could ever have completed. That is evidence, not a
+measurement of the client.
+
+Both of this project's servers **deliberately keep refusing** a file at or above
+4 GiB, with a type-1 `1/20` before the 413 — the last frame that can still be
+turned into a refusal — rather than copying the truncation. A length that
+disagrees with the 413 by exactly 4 GiB is unreadable to any reader that believes
+frame lengths, this project's own included, and a refusal is legible where a
+silent 4 GiB disagreement is not.
+
+Note in passing, measured off the same bytes: `impl/kdx/messages.py` reads the
+413's size as a `u32be` at `+0x04` and so reads **1** from
+`00000001 00000001`. The field is a `u64be` at `+0x00`. Every file this project
+has fetched is under 4 GiB, where the two readings agree.
+
+**The payload cap does not apply here.** A single 414 of 5,000,003 bytes is
+larger than any cap sized for control messages (1 MiB in this project's own
+reader). A transfer link is not a message link: in the data direction its frames
+are bounded by the size the 413 announced and by nothing else, so both ends must
+size their limit from that and not from the message default.
 
 **Transfer opener specifics.** field20 is ignored by the server (see §4.1a; the
-value `0x00000332` below is simply one that was observed),
-an empty login name, and byte 40 = `0x01`. The download request header (§ above)
-carries `0xFF*8` at bytes [8:16] to mean "whole file". No prior
+value `0x00000332` below is simply one that was observed), an empty login name,
+and the session's own user id in the 8-byte field at 36 (the entry below).
+Earlier revisions wrote *"byte 40 = `0x01`"* here, which is what that field
+looks like for user 1 and for no other user. The download request header
+(§ above) carries `0xFF*8` at bytes [8:16] to mean "whole file". No prior
 control-connection registration is needed: a real client opens the transfer
 socket cold, and the control link carries nothing between the file listing and
 the transfer (`captures/up4-cli.log`, decrypted).
@@ -2071,12 +2504,13 @@ is the protocol's own rule rather than a workaround.
 
 **Completion — 418 Upload File (C).** Server sends a length-0 418 to confirm.
 
-`CONFIRMED` — **the transfer opener carries the client's own user id** as a
-`u32le` at bytes 40–43 (the field an earlier draft recorded as "byte 40 = 1").
-The id is the `u64be` at `+0x20` of Server Info (105), the same message that
-carries the transfer key.
+`CONFIRMED` — **the transfer opener carries the client's own user id and not a
+constant**, on the upload side exactly as on the download side. The id is the
+`u64be` at `+0x20` of Server Info (105), the same message that carries the
+transfer key; the field it goes in is the one settled above — a `u32be` at
+offset **37**.
 
-This was recorded as a constant because every transfer ever tested was made by
+It was recorded as a constant because every transfer ever tested was made by
 the **first** session on a freshly started server, whose user id is 1. Any later
 session sends its own id — 3, 5, 7 — and a hard-coded 1 is refused at the
 transfer handshake with accept subtype `0x01`, which reads exactly like a wrong
@@ -2086,6 +2520,20 @@ never user 1.
 Verified live: four concurrent sessions (ids 1, 3, 5, 7) each upload and
 download successfully; before the fix only the id-1 session could transfer at
 all, and closing it did not help the others.
+
+**This entry used to give the offset itself, as a `u32le` at bytes 40–43, under
+a `CONFIRMED` tag — and it contradicted the `CONFIRMED` entry in the download
+half of this same section.** Both cannot be right, and the big-endian-at-37 one is the measured
+one: it was read off the original client downloading from a server where the
+session was user 975, `00 00 00 03 cf 00 00 00`
+(`captures/realclient-cli.log`), while the little-endian one was never read off
+anything but a local server's first few sessions. Every id below 256 lands its
+one significant byte on offset 40 under either reading, so the two agree on
+every id a fresh local server hands out and diverge only on the busy server this
+paragraph is about. `impl/kdx/handshake.py` writes the big-endian form.
+Recorded rather than quietly deleted because a section holding two `CONFIRMED`
+answers to one question is worse than a section holding none: it makes the wrong
+one look measured.
 
 ### 7.5 Accounts
 
@@ -2360,16 +2808,19 @@ a structured request via `0x8053a88` and needs a permission bit (`0x20` at
 
 ### 7.6 News & chat completions
 
-`CONFIRMED` — verified live (`impl/nc_*.py`):
+`CONFIRMED` — verified live against a stock vendor server (`impl/nc_*.py` with
+`docker/nc_*.sh`, which planted `vendor/KDXServer.lexe` and drove it; both sets
+were removed from the tree in `3b8cf2f` and `git show fd82626:impl/nc_probe.py`
+still has them):
 
 | Request | Payload | Response |
 |---|---|---|
-| 600 Create Newsgroup | newsgroup record (below) with group id 0 | 606 refresh |
-| 604 Set Newsgroup | the same record with the group id filled in | 606 refresh |
-| 601 Delete Newsgroup | `u32be` group id | 606 refresh |
+| 600 Create Newsgroup | newsgroup record (below) with group id 0 | type-1 `0/0` and **nothing else** (below) |
+| 604 Set Newsgroup | the same record with the group id filled in | type-1 `0/0` and **nothing else** (below) |
+| 601 Delete Newsgroup | `u32be` group id | type-1 `0/0` and **nothing else** (below) |
 | 602 Get Newsgroup | `u32be` group id | 603 Newsgroup Info |
-| 609 Get News Message | `u32be` group id, `u32be` message id (1-based) | 610 News Message |
-| 612 Delete News Message | `u32be` group id, `u32be` message id | 614 News Message Deleted |
+| 609 Get News Message | `u32be` group id, `u32be` message id (1-based) | 610 News Message — **the bare record**, no 608 header (below) |
+| 612 Delete News Message | `u32be` group id, `u32be` message id | a **pushed** 614 (below) |
 | 209 Set Chat Topic | `u32be` chat id, topic len at +0x0a, topic at +0x0c | 210 Chat Topic Changed |
 | 218 Get Chat | `u32be` chat id | 219 Chat Info |
 | 217 Create Chat | 0x30 header (access masks at +0x14/+0x18/+0x1c, name len at +0x2a, desc len at +0x2b), then name + description | 215 refresh |
@@ -2377,31 +2828,329 @@ a structured request via `0x8053a88` and needs a permission bit (`0x20` at
 
 **217 Create Chat** is the client's *Create Permanent Chat* (Chat window → right-click
 the server → Create Permanent Chat…). The three `u32be` masks are per-account-class
-access bitmaps — read, send, and set-topic — with bit 31 = class 0 (Administrator).
+access masks — read, send, and set-topic — with bit 31 = class 0 (Administrator).
 Verified live: the new chat appears in the 215 Chat List.
 
 The chat reference for 211 is the `u32be` at +0x08 of the 216 Create-Private-Chat
 reply (the first word of the chat's 8-byte token); user ids come from the user
 list / 103 User Joined.
 
+#### News notifications — 613, 614, and the silence of 604 and 601
+
+`CONFIRMED` — **a post and a message deletion are announced by a 12-byte push;
+a group edit and a group deletion are announced by nothing at all.** This is one
+run against a stock `KDXServer.lexe` driven by the vendor client, with both
+servers' frames dumped side by side for the same edit
+(`captures/rust4/news613_probe.py`, `post_push_probe.py`, `post_reply_probe.py`,
+`news_ops_probe.py`; summary in `captures/rust4/EVIDENCE.txt`, defect A).
+
+**613 News Message Posted** and **614 News Message Deleted** share one payload:
+
+```
++0x00  u32be   newsgroup id
++0x04  u32be   the message's id      (the new post's on 613, the deleted one's on 614)
++0x08  u32be   the group's message count AFTER the change
+```
+
+Both are **pushed, not replied**: counter 0, and field0 is the *server's own*
+reference, never the requester's (§4's reply rule is not used here). The actor
+is not exempt — the client that sent the 611 gets the same push as every other
+connected client, and that push is the whole of what the *server* volunteers.
+It is not the whole of the exchange: a 613 names a message and carries none of
+its text, and the client answers it with a **609 Get News Message** and renders
+the 610 that comes back (below). A 612 pushes the same way, with the deleted
+message's id and the count that remains — but a 614 is answered with nothing,
+because a deletion needs no text.
+
+Measured three times in one run: newsgroup 3, message ids 2, 3, 4, counts 1, 2,
+3 — so `+0x04` tracks the message and `+0x08` the count, and neither field is a
+restatement of the other.
+
+**600 Create Newsgroup pushes nothing either, and its old row here was
+wrong.** This section used to say a create draws "a 606 refresh to the creator",
+and two paragraphs on it admitted that 606 had been read off the creator's own
+link with no second client connected, so whether anybody else was told had not
+been measured. The experiment it named has now been run, twice, by two
+independent probes against a stock `KDXServer.lexe`: a 600 draws a type-1 `0/0`
+naming the request — `00 00 00 00 00 00 02 58`, `0x258` = 600, counter 1, eight
+bytes — to the creator, and **no 606 to anybody, the creator included**. An idle
+observer on its own link watched for 8 s and took nothing; the group is real, and
+a later 605 lists it.
+
+```
+type 1    counter=1 field0=<the 600's>  payload 00 00 00 00 00 00 02 58
+(nothing else, on any link)
+```
+
+So all three group-level operations — 600, 604 and 601 — are alike: an eight-byte
+acknowledgement to the requester and silence everywhere else. Only the two
+*message*-level operations, 611 and 612, push (§7.6's 613/614 above). A creator's
+own News window learns about the group it just made the same way every other
+window does: by asking 605 again.
+
+Evidence: `captures/vendor-613-614-notify.log` section D (all three rows, poster
+and idle observer columns) and a second run recorded in
+`captures/rust4/EVIDENCE.txt`. Both were driven against a local container, never
+a public server.
+
+**How this row came to be wrong is worth keeping.** It was filled in from
+`news_ops_probe.py`, which creates its group *before* the observer thread starts,
+so the only 606 in the capture was the creator's own — and the probe reads
+replies in order without checking the tag, so the 605 refresh the *client* asked
+for a moment later was scored as the 600's response. Every row in this section
+that was filled in that way deserves the same suspicion; the ones re-measured
+against a tagged dump are marked as such.
+
+**604 Set Newsgroup and 601 Delete Newsgroup push nothing.** Each is answered
+with a type-1 `0/0` naming the request — `00 00 00 00 00 00 02 5c` for 604,
+`… 02 59` for 601 (major 0, minor 0, opcode = the message type, counter 1) — to
+the requester, and *nothing at all* goes to anyone, the editor included:
+
+```
+type 1    counter=1 field0=<the 604's>  payload 00 00 00 00 00 00 02 5c
+(nothing else, on any link)
+```
+
+A rename therefore does **not** reach another administrator's News window; that
+window is stale until it asks 605 again. That is the vendor's behaviour, read
+off an idle observer's link in the same run, and a server must not improve on
+it: an unasked 606 is a frame the vendor never sends.
+
+**The visible consequence, which is why this was worth a run.** With the vendor's
+notification the client's News window Count goes to 3 and the post renders the
+instant it is made (`captures/rust4/vreg-03-after-post.png`). With this project's
+— a 4-byte 613 sent as a *reply* (counter 1, group id only) plus a 606 push — the
+Count stays 0 and the message pane reads "(empty)"
+(`captures/rust4/reg2-03-after-post.png`), while a reconnect shows every post
+(`captures/rust4/reg3-02-group-messages.png`). The store was right the whole
+time; only the notification was wrong, which is precisely the failure a
+round-trip test cannot see.
+
+`LIKELY` — **no type-1 ack accompanies the 613 or the 614.** The probes above
+collect *every* frame the actor's link delivers and recorded the push alone,
+and the same probes recorded the type-1 explicitly for 604 and 601 — so the
+absence is a reading of the same table rather than a hole in it. `LIKELY` and
+not `CONFIRMED` because no run has yet been made whose only purpose was that
+negative. *Experiment:* one 611 and one 612 through `news_ops_probe.py`'s frame
+collector, reading the actor's link for a type-1 naming `0x263` or `0x264`.
+
+**A note that is worth more than the byte table above.** This project's own code
+asserted, in a doc comment, under no tag and with no experiment behind it, that
+the 613 payload was *"unrecovered — no 613 from a real server has been
+captured"*, and beside it that *"the server also never pushes a new post"*. Both
+were false. One probe — three posts, two clients, a stock server, under a
+minute — recovered the whole shape. Nothing had ever tested either claim; each
+was a guess that hardened into documentation because nothing contradicted it,
+and it then justified shipping the broken notification above. **This is the
+second such claim falsified in a week** — §7.4's 64 KiB "block size" was the
+first, and it cost every download over 64 KiB. A sentence saying something is
+unknown is a claim like any other and needs the same evidence or the same
+experiment beside it. The rule this document holds itself to from here:
+**no bare "unknown"** — either the run that would settle it is named on the
+spot, or the claim does not go in.
+
+#### 610 News Message — the frame the client fetches when a 613 arrives
+
+`CONFIRMED` — **the vendor client answers a 613 push with a 609, and it is the
+610 that comes back that updates the News window.** The push carries a group id,
+a message id and a count and no text at all, so it cannot render anything by
+itself; the client turns round and asks. Read off the client's own traffic,
+decrypted, with two servers open in one client process — `fd=6` is this tree's
+server and `fd=7` a stock `KDXServer.lexe`, and both links show the same three
+frames (`captures/rust5/tapA-full.txt`):
+
+```
+S->C  613 News Message Posted   cnt=0  len=12   <gid> <message id> <count after>
+C->S  609 Get News Message      cnt=0  len=8    <gid> <message id>
+S->C  610 News Message          cnt=1  len=..   the record below
+```
+
+The client sends the 609 unprompted, 3–5 ms after the push, on the same link.
+The 609 is an ordinary request and the 610 an ordinary reply — counter 1, the
+requester's own reference, §4's reply rule — unlike the 613 that provoked it.
+
+**610 payload — the bare record, with nothing around it.** No 0x10-byte header,
+no count: the payload *is* one 608 record, timestamp first. Measured on the same
+post, in the same group, from a stock vendor server and from this tree's — the
+vendor's 76 bytes against our 92 (`captures/rust5/probe610.txt`):
+
+```
++0x00  u64be  timestamp (KDX ms since 1900, §6.3)
++0x08  u32be  newsgroup id          <- the group id, not a constant 1 (§7.2)
++0x0c  u32be  message id
++0x10  u32be  0
++0x14  u32be  0
++0x18  u16be  body length
++0x1c  u8     poster NAME length    (the "from" name the client shows)
++0x1d  u8     poster LOGIN length
++0x1e  u8     title length
++0x20         <name><login><title><body>, padded to a 4-byte boundary
+```
+
+The vendor's 76 bytes check out: `0x20` + an 8-byte name + a 5-byte login + a 16-byte
+title + a 13-byte body is 74, rounded up to 76. Our 92 are those same 76 with
+the 608's header (group id, 7, 0, count) glued on the front — the wrong shape
+by exactly one wrapper and one word.
+
+**Both differences matter, and that was measured rather than argued.**
+`captures/rust5/fix610_proxy.py` is a man-in-the-middle that forwards a whole
+session byte for byte and rewrites **only** S->C 610 frames, so the server, the
+session and the client process are identical across the three runs and the sole
+variable is the 610:
+
+| proxy mode | what the client received | the vendor client's News window |
+|---|---|---|
+| `--both` | wrapper stripped **and** `+0x08` = the group id | **the post appears** (`captures/rust5/P-06-after-proxy-post.png`) |
+| `--strip-only` | wrapper stripped, `+0x08` left at 1 | nothing (`captures/rust5/Q-03-after-strip-only-post.png`) |
+| `--gid-only` | wrapper kept, `+0x08` = the group id | nothing (`captures/rust5/Q-07-after-gid-only-post.png`) |
+
+Neither half is sufficient and both are necessary — which is why an A/B against
+two whole servers could not have said this, and why the proxy was worth writing.
+`captures/rust5/V-02-FINAL-side-by-side.png` is one client showing both states
+at once, one post by a third party, nobody touching either window: the node on
+our server reads Count 10 with only the Welcome post in the pane, the node on
+the same server through the fixing proxy reads Count 14 and is current.
+
+**Why a wrong 610 is worse than it sounds.** A client fetches a group's messages
+**once**, with a 607, when the group is first selected, and thereafter relies
+entirely on the pushes: re-selecting the group does **not** re-issue a 607
+(`captures/rust5/V-01-B-direct-group-selected-and-current.png`). So a server
+that pushes a byte-perfect 613 and then answers the 609 with the wrong shape
+leaves the user's News board **frozen for the life of the connection**, with no
+gesture in the client that would refresh it short of reconnecting. Six posts
+across the round-5 runs, from three client processes, and the Count never moved
+(`captures/rust5/N-05-both-group-selected.png`,
+`N-07-after-post-BOTH-UNTOUCHED.png`, `N-09-after-post-raised.png`,
+`N-14-after-python-post.png`, `T-04-after-vendor-post.png`,
+`R-01-direct-group-selected.png`).
+
+**Why 612 Delete looked fine while this was broken.** A 614 carries the group,
+the message id and the count that remains, and a deletion needs nothing more —
+the client already holds the record it is removing. So it issues no 609, the
+delete rendered live (`captures/rust5/R-05-after-delete-direct.png`), and the
+611 path looked fixed by association. Two pushes with one 12-byte payload, one
+of which starts a second exchange and one of which does not.
+
+**What this tree's 610 was built on**, recorded because it is the same class of
+error as `+0x08` and the front matter's rule catches both.
+`rust/kdx-net/src/news.rs` carried, in a doc comment under no tag: *"Unverified
+against the vendor. No 610 from a real server appears in any capture in this
+repository … this is what `impl/kdx/events.py` assumes and what
+`impl/kdxsrv/records.py` builds, and it is the only evidence there is."* Two of
+this project's own implementations agreeing is not evidence — they agreed
+because one was written from the other — and the shape they agreed on
+round-trips perfectly through this tree's own parser. That is why the tests were
+green while every vendor client on the server sat frozen, and it is why the
+comment's own words, *no 610 from a real server appears in any capture*, were an
+instruction to go and capture one rather than a fact about the protocol.
+
 **Newsgroup record** — shared by 600 Create and 604 Set (the client's *Edit
 Newsgroup*), captured from the real client:
 
 ```
 +0x00  u32be   group id (0 when creating)
-+0x18  8 bytes read-access bitmap (per account class)
-+0x20  8 bytes post-access bitmap
-+0x30  u16be   unknown; a server's own stock group holds 1 here and a value
-                written by a client is not kept (it reads back as 0)
++0x10  u64be   timestamp of the group's NEWEST POST; 0 until it has one
++0x18  u32be   read access mask, bit 31 = class 0
++0x1c  u32be   post access mask, bit 31 = class 0
++0x20  ??      8 bytes, meaning not recovered (see the OPEN below)
++0x30  u16be   the group's post count (a client's value is discarded)
 +0x32  u16be   archive size in KB (default 50, capped at 1024)
 +0x3c  u8      name length
 +0x3d  u8      description length
 +0x40  <name> <description>
 ```
 
-The access bitmaps are indexed by **account class id**: bit `1 << (id % 8)` of
-byte `id // 8`, so class 0 is byte 0 bit `0x01`. A stock server has read =
-`ff…ff` (everyone) and post = `01 00…` (Administrator only).
+`CONFIRMED` — **the access masks are two `u32be` words, read at `+0x18` and
+post at `+0x1c`, with bit 31 = class 0** — the same convention this section
+already documents for 217 Create Chat's three masks at `+0x14`/`+0x18`/`+0x1c`.
+A newsgroup simply has two of them where a chat has three. Three independent
+observations, each reproducible, and each from a vendor client driving a stock
+vendor server:
+
+1. **The vendor client writes them there.** Its *New Newsgroup* dialog set to
+   *Administrator: Read, Post* and nothing else sends `+0x18 = 80000000`,
+   `+0x1c = 80000000`, `+0x20 = 00 00 00 00 00 00 00 00`.
+2. **The vendor server reads them there.** Given exactly those bytes it stores
+   them verbatim, then lets Administrator both read and post, and its own *Edit
+   Newsgroup* dialog reads them back as *Administrator: Read, Post* with every
+   other class *(No Access)* — a clean round trip through the vendor's own
+   writer and its own reader.
+3. **The stock group rules `+0x20` out.** *General News* holds
+   `+0x18 = ff ff ff ff ff ff ff ff` and `+0x20 = 01 00 00 00 …`, and the
+   vendor client's Edit dialog shows **every** class as *Read, Post*. That is
+   only possible if `+0x18` and `+0x1c` are the two masks, both `ffffffff`; and
+   it is impossible if `+0x20` is the post mask, since `01 00 00 00` would grant
+   post to a single class where the dialog grants it to all of them.
+
+`LIKELY` — **`+0x30` is the group's post count**, the same number the 606 record
+carries at `+0x10` and the vendor client's News window shows as *Count*. Measured
+over one run against a stock vendor server: 0 → 1 → 2 → 3 as three posts arrived
+and 2 → 1 as two were deleted, equal to the 606 count at every step; the stock
+*General News*'s 1 is its one Welcome post. `LIKELY` rather than `CONFIRMED` on
+the strength of a single experiment. This supersedes the older reading — *"a
+stock group holds 1 and a client's value reads back as 0"* — which was both
+halves of the answer mistaken for a mystery, because it was measured on an empty
+group. A client's value being discarded still holds: the count is derived, so a
+server should send `messages.len()` and store nothing.
+
+`OPEN` — **the eight bytes at `+0x20`.** A stock server holds
+`01 00 00 00 00 00 00 00` there; the vendor client writes zeroes; the server
+keeps whichever it is given. Nothing observed so far depends on it, and a
+server that echoes what it was given matches the vendor either way.
+*Experiment:* 604 a stock group's `01 00 00 00 …` to zeros and back with a
+vendor client watching, and read its Edit dialog, its 606 list and its access
+decisions for any movement; `captures/rust4/news_dump.py` already prints every
+group's raw 603 for the before/after comparison, so this is one run, not a
+project.
+
+`CONFIRMED` — **`+0x10` is the timestamp of the group's newest post, and it is
+zero until the group has one.** It is the same eight bytes the group's 606 list
+record carries at `+0x00` — one number in two records — and the server owns it.
+Four questions to a stock vendor server, each reproducible:
+
+1. A group **just created** reads `00`×8 here, *and* `00`×8 at its 606 `+0x00`.
+   The server is not withholding a creation time it knows; it knows none.
+2. After one 611 both read the new post's own 608 `+0x00`, byte for byte. Posts
+   two and three move both again, each time to the newest post's stamp.
+3. A **604 does not move it**, and neither does deleting the newest post — after
+   deleting the newest of three it stayed on the deleted post's stamp. It is
+   written when a post is accepted and never recomputed: a high water mark.
+4. A **600 carrying `00 00 00 00 11 22 33 44`** there creates a group whose 603
+   reads `00`×8. A client's value is discarded, as at `+0x30`.
+
+Nothing the vendor client *displays* comes from it: the only consumer of 603 is
+*Edit Newsgroup*, whose four controls are Name, Description, Archive size and the
+per-class table (`captures/ng-edit.png`), and the News window has no date column
+(`captures/news-new.png`). That is a black-box statement — the client was not
+disassembled for it — and it does not weaken the field's meaning, which is fixed
+by the server's own writer.
+
+**An earlier revision of this entry said the opposite** — *"`LIKELY`, the eight
+bytes at `+0x10` are zero … in every 603 it has been asked for, its own General
+News included"* — and it was wrong on its own evidence. `captures/newsgroup-probe.log`
+phase 1 is the stock *General News*'s 603 and reads
+`+0x10 = 00 00 03 a2 72 a9 1f 92`; phase 3 is a freshly created group and reads
+zeros. The zeros were real and the generalisation was not: the sample was one
+empty group.
+
+**Our implementation was writing `now` here, and that was invented** — a `u64be`
+in the §6.3 epoch, set at create and again on every 604. It is wrong in both
+directions: a group with no posts must send zeros, and a group with posts must
+send its newest post's stamp, so a server that zeroes the field unconditionally
+trades one divergence for the opposite one (a stock *General News* sends a real
+stamp). The fix is a server that stamps the group when it accepts a post, and
+nowhere else.
+
+**What the earlier reading cost.** This entry used to describe `+0x18` and
+`+0x20` as two 8-byte per-class bitmaps indexed by byte `id // 8`, bit
+`1 << (id % 8)`, and it carried a `CONFIRMED` tag. **The tag was never earned:**
+it was inferred from how the field *looked* in a stock server's record, not from
+watching a vendor client write one, and on that one record the wrong reading and
+the right one happen to agree. Recorded here because it is the class of error
+this document exists to prevent — under the old rule the client's own
+`80000000`/`80000000` decodes as "classes 7 and 39 may read, nobody may post",
+so a client that created a newsgroup was **denied access to it** (`1/20`) the
+moment it clicked on it.
 
 `CONFIRMED` — **the archive size is 16 bits at +0x32, not 32 at +0x30.** Both
 readings agree on anything a client is likely to write, because the high half
@@ -2414,11 +3163,14 @@ to clamp 65586 to the cap instead. The cap is 1024: a write of 4464 comes back
 as 1024.
 
 Verified live: creating a group with a description and renaming an existing
-one both take effect in the 606 list; archive size and both access bitmaps
-round-trip through 604 and come back in 603.
+one both take effect in the 606 list; archive size and both access masks
+round-trip through 604 and come back in 603. Nothing else in the record moves:
+the id, the `??` at +0x30, the archive size at +0x32, the two lengths at
++0x3c/+0x3d and the strings at +0x40 all round-tripped unchanged in the same
+runs — the masks were the only wrong field.
 
 `CONFIRMED` — **603 Newsgroup Info is this same record**, not a variant: id at
-+0x00, the two bitmaps, the archive size and the two lengths all sit where 600
++0x00, the two masks, the archive size and the two lengths all sit where 600
 and 604 put them, with the name and description following at +0x40. Checked
 by writing distinctive values and reading them back (`captures/newsgroup-probe.log`).
 
@@ -2492,7 +3244,14 @@ mask**; the table sits at **+0x0c** in the 1100 record (class 0 = Administrator,
 Established by two controlled captures: setting one privilege for the
 Administrator row put the bit at +0x0c, and the same privilege for the `[Owner]`
 row put it at +0x8c. In the 1104 Folder Access Info reply the same masks appear
-from **+0x10** (with the item id at +0x04 and the linked folder id at +0x08).
+from **+0x0c**, with the item id at +0x00 and the linked folder id at +0x08.
+
+(An earlier revision of this paragraph said +0x10, +0x04 and +0x08, which
+contradicted the *Class indexing* note a few lines below and was noticed only
+when the Rust port had to pick one. Both implementations use +0x0c —
+`impl/kdxsrv/records.py::folder_access_info` and
+`impl/kdx/messages.py::parse_folder_access_info` — so the +0x10 reading was
+never the one that ran.)
 
 `CONFIRMED` — **bit 31 (`0x80000000`) is "Can See Folder"**, isolated by creating
 an item with exactly that one privilege set.
@@ -2799,6 +3558,7 @@ untouched. `impl/tests/test_settings_greeting.py`.
 | Request | Payload | Response |
 |---|---|---|
 | 108 Ping | empty | 109 Pong |
+| 112 Get Server Greeting | empty | 107 Server Greeting, **pushed**, and nothing else — no type-1 ack |
 | 113 Get Extra Server Info | empty | 114 Extra Server Info |
 | 115 Get My Address | empty | 116 Your Address |
 | 152 Get User Info | `u32be` user id | 153 User Info (§6.7b) |
@@ -2811,6 +3571,58 @@ untouched. `impl/tests/test_settings_greeting.py`.
 | 504 Set Account Class | the 503 header + name + second string (see §7.5) | success |
 | 550 Change Own Password | the new **master key** (§4.4) | 551 Done |
 | 1103 Get Folder Access | raw item name | 1104 Folder Access Info |
+
+`CONFIRMED` — **112 Get Server Greeting**, client to server, empty payload,
+answered with **107**. The greeting is normally pushed unasked at login, so
+nothing needed to request it and neither implementation had this; the client's
+*Commands → server → Show Greeting* is what sends it, and against a server that
+does not answer, the client says `Operation: Unknown!`.
+
+Confirmed from both ends, which is worth the sentence because one end alone
+would not settle it. The **vendor client** sends it: instrumenting our Python
+server's dispatch and clicking the menu item logs `[op] 112 len=0`. The
+**vendor server** answers it: our client sending a bare 112 to `KDXServer.lexe`
+gets a 107 Server Greeting of 18 bytes back. The answer must be framed as a
+**push** and not as a reply — see below.
+
+`CONFIRMED` — **the whole answer is that one pushed 107.** The vendor server
+sends no type-1 acknowledgement with it: our client put a bare 112 to a stock
+`KDXServer.lexe` and read everything that came back on the link, and it was one
+push-framed 107 of 18 bytes and then silence.
+
+This document previously described the answer as a pushed 107 **plus a type-1
+`0/0`**. That was **our** shape, not the vendor's: our server acks every request
+it routes, so the ack in the 112 exchange came from our own dispatcher and was
+written down as though it had been observed. Corrected here because an
+implementer copying it emits a frame the vendor never emits.
+
+It also makes this section's type-1 entry, further down, too strong where it
+called `0/0` the ack that **every** request receives; that sentence is corrected
+there. What survives is that a `0/0` is an acknowledgement and not a failure, so
+a client must never read one as an error. How many other requests the vendor
+answers without one is `OPEN` — 112 is the only request whose whole answer has
+been read off a vendor server frame by frame.
+
+The push framing itself is not ours and is not in doubt: the vendor server frames
+its own 107 the same way, which is the second, independent reason to believe the
+rule the next paragraph records from the client's side.
+
+`CONFIRMED` — **107 Server Greeting is push-only: the 107 answering a 112 must
+carry push framing.** §8.1's reply rule — a reply echoes the request's `field0`
+and sets the header counter to 1 — does not hold for this type. Observed both
+ways against the vendor client, with the *same payload bytes* in each run and
+only the framing changed:
+
+| 107 framed as | `field0` | counter | vendor client does |
+|---|---|---|---|
+| reply, exactly as §8.1 prescribes | the 112's | 1 | **nothing** — no window, no error |
+| push | its own reference | 0 | opens the greeting window with the full text |
+
+The silence is what makes this expensive: there is no type-1 back, no dialog and
+no log line, so a server obeying the rule correctly looks to its author like a
+server whose greeting *text* is wrong. Stated as observed — 107 is the one type
+we have caught behaving this way — and it means the reply rule is **not
+universal**: at least one type is push-only (§8.1).
 
 `CONFIRMED` — **155 Rcv Broadcast Message** has a **28-byte** header, *not* the
 16 bytes the 154 request uses, followed by the message text as the remainder.
@@ -2852,8 +3664,11 @@ came back with `modified_by = admin`. Implemented as
 answered.** Haxial's own error page writes these as *"ID major/minor"* and names
 several: `1/4` *Operation is unimplemented*, `1/20` *Access Denied*, `2/101` out
 of memory, `4/106`–`4/109` network failures
-(`analysis/haxial-site/errors.txt`). `0/0` is the success ack that every request
-receives, so a type-1 frame arriving is not the same as a request failing.
+(`analysis/haxial-site/errors.txt`). `0/0` is an acknowledgement of success, so
+a type-1 frame arriving is not the same as a request failing. It was recorded
+here as the ack that **every** request receives; 112 Get Server Greeting is one
+the vendor server answers without any type-1 at all (above), so a client must
+not wait for one.
 
 `CONFIRMED` — **three more codes, seen live** while driving the Rust CLI against
 the vendor server (2026-08-21):
@@ -2885,7 +3700,70 @@ Refusals observed, now named:
 |---|---|---|
 | `0001 0014` | **Access Denied** | 411 rename by a non-admin; 423 Set Volume Info even *as* admin |
 | `0001 000a` | 1/10, not on the errors page | 409 with a malformed path; 1100 with a bad record |
+| `0001 000c` | 1/12, **no such newsgroup** | 602 / 607 / 609 naming a group id that does not exist |
 | `0003 0076` | 3/118, class 3 is undocumented | 402 Create Folder at the volume root |
+
+`CONFIRMED` — **a vendor type-1 that reports a failure is twenty-four bytes; one
+that acknowledges success is eight.** The eight documented above are the whole of
+an ack and the whole of what any reader needs, but the frame an error arrives in
+is longer: the same major, minor and opcode followed by **sixteen zero bytes**.
+What those sixteen bytes are for is **not recovered** — every error yet measured
+has them all zero, so nothing distinguishes "reserved" from "a field no observed
+failure fills in". *Experiment:* provoke failures that plausibly carry detail — a
+quota refusal, a ban, a `2/101` out-of-memory — and look for a non-zero byte;
+one non-zero example would turn the tail into a field.
+
+Measured against a stock `KDXServer.lexe` in a local container, twice in one
+session and again in a fresh one:
+
+```
+600 Create Newsgroup, success   len=8    0000 0000 0000 0258
+607 for a group that is absent  len=24   0001 000c 0000 025f  0000...0000  (16 zeros)
+602 for a group that is absent  len=24   0001 000c 0000 025a  0000...0000
+609 for a group that is absent  len=24   0001 000c 0000 0261  0000...0000
+```
+
+**Both implementations in this tree send eight bytes for an error as well as for
+an ack**, and have done throughout, including in every run the vendor *client*
+has been driven against — most recently a full round-5 regression in which that
+client logged in, listed users, chatted, downloaded, and opened and saved *Edit
+Newsgroup* against this tree's server without complaint
+(`captures/rust5/EVIDENCE.txt`, the regression list; `S-10-edit-newsgroup.png`).
+So a short type-1 is evidently accepted; the divergence is recorded rather than
+repaired, because nothing has been measured that depends on the length and a
+wire change needs a reason better than symmetry. What has *not* been shown is
+that the client ignores the missing sixteen bytes in a case where it displays
+the error — the regression above is a list of things that succeeded.
+*Experiment:* provoke a refusal the client renders in a dialog (a 411 rename as
+a non-admin) against a short type-1 and against a 24-byte one, and compare what
+the dialog says.
+
+The **code** also differs, and there the divergence is deliberate. This tree
+answers `1/20` *Access Denied* for a newsgroup that does not exist as well as for
+one the account may not read, where the vendor distinguishes them with `1/12`.
+Copying the vendor here would build the enumeration oracle §6.6 exists to avoid:
+a client that can tell "absent" from "forbidden" can map every group on the
+server. See `rust/kdx-server/src/session.rs`, where the choice is made and said.
+
+`OPEN` — **what the vendor answers a 602 on an absent group with is unsettled,
+and this entry keeps the disagreement rather than resolving it.** Two runs
+disagree and only one can be right about the general rule:
+
+| run | account | 602 on an absent group | seen |
+|---|---|---|---|
+| the three rows above | the **owner** | `0001 000c` — 1/12, matching 607 and 609 | twice in one session, again in a fresh one |
+| an earlier probe | a link that was **not** the owner's | `0001 0014` — 1/20 *Access Denied* | once |
+
+Neither observation is being discarded, and no winner is picked here: the
+condition that differs between them is **the account**, which is precisely the
+unvaried condition the front matter's rule is about, and the honest reading is
+that the minor code may depend on who is asking — which would make `1/12` mean
+"no such group, *and you are entitled to know that*". Both readings survive the
+evidence, so the entry stays `OPEN`. *Experiment that settles it:* the same
+three requests (602, 607, 609, each naming a group id that does not exist) from
+an ordinary account and from the owner, in one run, against one server, with the
+two columns printed side by side; a `1/12` in both columns kills the
+account-dependent reading outright.
 
 That 423 returns **Access Denied** rather than a format complaint is worth
 noting for §7.3: Set Volume Info is refused on permission grounds even to the
@@ -3018,6 +3896,20 @@ wire (`captures/volume-cli.log`):
 So whatever reaches 422 is not in the file-browsing UI. Two possibilities left:
 a server configured with more than one base *volume* rather than more than one
 base folder, or a client build newer than the 1.620 pair we hold.
+
+**Ours, not the vendor's.** The two rules below are *implementation policy* in
+our server. They are not protocol: nothing of the sort was observed of the
+vendor, none of it shows on the wire, and no client can tell they exist except
+by being refused a connection.
+
+- Live sessions are bounded **per source address** and **per account**.
+- The **guest class is exempt from the per-account bound**, because a shared
+  unauthenticated account is one name for everybody — bounding guest per account
+  would cap the whole server at one guest.
+
+The vendor's nearest equivalent is the automatic `4/119` flooding ban above, and
+it is a different mechanism: a ban by address on connection *rate*, not a cap on
+concurrent sessions.
 
 ### 7.11 Remaining chat and file operations
 
@@ -3171,6 +4063,28 @@ list…"* forever, with the correct listing already delivered and decrypted. Our
 own client never noticed, because it reads replies in order and ignores the
 tag; only the original client is strict. Pushes (user lists, chat, broadcasts)
 keep their own reference and counter 0.
+
+`CONFIRMED` — **the rule is not universal: at least one type is push-only.**
+107 Server Greeting is consumed by the vendor client *only* as a push. Answering
+a 112 Get Server Greeting with a reply-framed 107 — the request's `field0`
+echoed, counter 1, exactly as the rule above prescribes — produces no error and
+no window; the client silently ignores it. Answering the same 112 with a
+push-framed 107 — our own frame reference, counter 0 — opens the greeting window
+with the full text. The payload bytes were identical in both runs; only the
+framing changed.
+
+The **vendor server frames it the same way**: a bare 112 put to a stock
+`KDXServer.lexe` comes back as a single push-framed 107 and nothing else — no
+reply framing, and no type-1 ack either (§7.10, where an earlier claim of an
+accompanying `0/0` is corrected). So this is not a client quirk that a server has
+to work around; it is what the protocol's own server does, observed from both
+ends.
+
+So the rule above is the **default**, not a law. A type the client only ever
+expects unsolicited is answered by pushing it, request or no request, and it
+fails silently when it is not — which is the worst way for a framing rule to
+fail, since the visible symptom is a feature that does nothing. 112/107 is the
+one such pair observed (§7.10); whether others exist is `OPEN`.
 
 `CONFIRMED` — the accept token signs the **initiator's opener nonces** (verified
 offline against a real login capture: the server's token `E_k` matches

@@ -20,13 +20,22 @@
 //!
 //! Nothing here interprets a payload. `read_frame` returns the header and the
 //! plaintext bytes, and `messages` decides what they mean.
+//!
+//! There are two ways to read a frame, and the difference is memory rather
+//! than meaning. [`Conn::read_frame`] hands back a whole `Vec`, which is what
+//! a message link wants and what everything on one uses. A transfer link
+//! (§7.4) carries a whole file in a single 414, so a `Vec` there is the file:
+//! [`Conn::read_frame_streaming`] deciphers that payload a cipher block at a
+//! time and hands it out in slices, and [`Conn::read_frame_to`] pours it
+//! straight into a `Write`. Both read the same bytes off the same wire and
+//! neither changes what the other does.
 
 use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-use kdx_proto::cipher::{decrypt_block, ecb_decrypt, ExpandedKey, BLOCK_LEN};
+use kdx_proto::cipher::{decrypt_block, ExpandedKey, BLOCK_LEN};
 use kdx_proto::frame::{self, Header, HEADER_LEN};
 use kdx_proto::header;
 use kdx_proto::keyderive::{master_key, GUEST_KEY, MASTER_LEN};
@@ -67,12 +76,41 @@ pub const TRANSFER_TIMEOUT: Duration = Duration::from_secs(15);
 /// The largest payload an inbound frame may claim, before the read is sized
 /// from it.
 ///
-/// **Not a protocol constant.** §7.4 puts the vendor's *download* block at
-/// 64 KiB, but a legitimate 417 upload frame carries a whole file in one go —
-/// the Python's `UPLOAD_CHUNK` is 64 MiB and has been exercised to 16 MB — so
-/// there is no recovered maximum to use. This is policy, chosen to match what
-/// the upload side already assumes. See [`Conn::set_max_payload`].
+/// **Not a protocol constant, and there is no recovered maximum for it to
+/// be.** §7.4 is `CONFIRMED` that a data frame carries the whole remaining
+/// file in one go in *both* directions — a 5,000,003-byte file is one 414 of
+/// 5,000,003, and the Python sends an upload as one 417 — so the largest
+/// legitimate frame is the largest file, and no ceiling was ever observed.
+///
+/// The one number §7.4 does record, the vendor's `0x10000`, is **not** it: it
+/// is the size of a single socket *write* in the bulk sender, and reading it
+/// as a "64 KiB download block" is the mistake §7.4 spends a paragraph
+/// retracting — a mistake an earlier revision of this very comment repeated.
+/// A cap built from it would refuse the vendor's own shape.
+///
+/// So this is policy: 64 MiB, the Python's `UPLOAD_CHUNK`, which is what the
+/// upload side already assumes and which has been exercised to 16 MB. A
+/// transfer link does not keep it: `files::download_payload_cap` replaces it
+/// with the size the 413 announced, the one number both ends have already
+/// agreed on (§7.4). See [`Conn::set_max_payload`].
 pub const DEFAULT_MAX_PAYLOAD: u32 = 64 << 20;
+
+/// How much of a streamed payload [`Conn::read_frame_to`] moves at a time.
+///
+/// 64 KiB: `files::UPLOAD_SLICE` on this port's sending side, and `0x10000`
+/// on the vendor's. §7.4 reads that number off the bulk sender's transfer
+/// state and is careful about what it means — the size of one **socket
+/// write**, chosen freely by the sender, and never a frame or block size — so
+/// nothing obliges a *reader* to use it and no byte on the wire changes if it
+/// does not. It is here so that a transfer driven by either end of this port
+/// moves in the same steps as the vendor's.
+///
+/// What it buys is the whole point of the streaming reader: the memory of a
+/// download stops depending on the file. Measured against `kdx-server`,
+/// [`Conn::read_frame_to`] peaks at 1.7 MB of RSS for a 200 MB file and at
+/// 1.7 MB for a 3,000,000,000-byte one, where [`Conn::read_frame`] peaks a
+/// little over the file itself.
+pub const STREAM_SLICE: usize = 64 << 10;
 
 /// Server Info (§6.2), the frame that carries the transfer key.
 const SERVER_INFO: u32 = 105;
@@ -80,6 +118,11 @@ const SERVER_INFO: u32 = 105;
 /// Where our own user id sits in a Server Info payload: a u64 big-endian at
 /// +0x20 (§7.4).
 const SERVER_INFO_USER_ID: usize = 0x20;
+
+/// How much of a Server Info a streaming read has to keep to learn both of the
+/// things [`Conn::capture_server_info`] wants: the 32-byte transfer key at +0
+/// and the u64 user id at +0x20 (§7.4).
+const SERVER_INFO_HEAD: usize = SERVER_INFO_USER_ID + 8;
 
 /// The header's outer-loop counter at +0x08 (§3.1).
 ///
@@ -93,6 +136,18 @@ const SERVER_INFO_USER_ID: usize = 0x20;
 /// byte-exactness comparison against a *vendor* capture will differ in exactly
 /// this field, and nowhere else.
 const FRAGMENT_COUNTER: u16 = 0;
+
+/// The header counter a **reply** carries (§3.1, §8).
+///
+/// A reply echoes the request's frame reference in `field0` **and** sets this
+/// field to 1; a server-initiated push keeps its own reference and leaves the
+/// counter 0. Both halves are load-bearing and both fail invisibly: a
+/// byte-perfect 401 carrying our own reference — or the right reference and a
+/// zero counter — leaves the vendor client's File Browser on *"Waiting for
+/// list…"* forever, with the correct listing already delivered and decrypted.
+/// Our own client never notices, because it reads replies in order and ignores
+/// the tag, so no test built only from this port can catch it.
+pub const REPLY_COUNTER: u16 = 1;
 
 // --- tracing ---------------------------------------------------------------
 
@@ -154,9 +209,16 @@ pub enum ConnError {
     /// bugs: the first is a peer that died mid-frame, the second a peer that
     /// hung up cleanly.
     Closed { got: usize, want: usize },
-    /// A read timed out after some bytes of a frame had been consumed, so the
-    /// stream is now part-way through a frame with no way to find the next
-    /// boundary. The connection cannot be reused.
+    /// The stream is part-way through a frame with no way to find the next
+    /// boundary, so the connection cannot be reused.
+    ///
+    /// Two things produce it. A read that times out after some bytes of a
+    /// frame have been consumed — the original cause, and what [`read_exact`]
+    /// reports. And a [`FrameBody`] dropped before it was drained, which
+    /// leaves the rest of that payload unread on the socket: the next
+    /// [`Conn::read_frame`] would decipher file bytes as a header and believe
+    /// whatever length fell out. Both are the same condition and neither is
+    /// recoverable, which is why they are one variant.
     Desynchronised,
     /// The challenge did not start with `%TXP` — not a KDX peer, or the wrong
     /// port.
@@ -197,8 +259,9 @@ impl fmt::Display for ConnError {
             }
             Self::Desynchronised => write!(
                 f,
-                "a read timed out part-way through a frame, which consumed bytes and left the \
-                 stream with no findable frame boundary; this connection cannot be reused"
+                "the stream is part-way through a frame with no findable boundary after it, so \
+                 this connection cannot be reused; either a read timed out after consuming part \
+                 of a frame, or a streamed frame body was dropped before it had been drained"
             ),
             Self::NotKdx(m) => write!(
                 f,
@@ -514,6 +577,20 @@ pub struct Conn {
     user_id: Option<u64>,
     max_payload: u32,
     trace: Option<Trace>,
+    /// Whether a [`FrameBody`] has left part of a frame on the socket.
+    ///
+    /// A streaming read hands the payload out in slices, so a caller that
+    /// stops early — a full disk, a cancelled download, an error from its own
+    /// sink — leaves the rest of the frame unread. There is no way to find
+    /// the next frame's boundary after that: the very next header would be
+    /// deciphered out of file bytes, and its length field would size a read
+    /// from whatever they happened to be. So the connection is marked and
+    /// every later read refuses with [`ConnError::Desynchronised`] instead.
+    ///
+    /// Set when a body with bytes outstanding is handed out and cleared when
+    /// the last of that body is delivered; nothing else touches it. It can
+    /// never be true for a caller that only uses [`Conn::read_frame`].
+    mid_frame: bool,
 }
 
 impl fmt::Debug for Conn {
@@ -527,6 +604,7 @@ impl fmt::Debug for Conn {
             .field("has_transfer_key", &self.transfer_master.is_some())
             .field("max_payload", &self.max_payload)
             .field("traced", &self.trace.is_some())
+            .field("mid_frame", &self.mid_frame)
             .finish()
     }
 }
@@ -743,6 +821,7 @@ impl Conn {
             user_id: None,
             max_payload: DEFAULT_MAX_PAYLOAD,
             trace,
+            mid_frame: false,
         };
         match conn
             .run_handshake(spec)
@@ -783,6 +862,7 @@ impl Conn {
             user_id: None,
             max_payload: DEFAULT_MAX_PAYLOAD,
             trace: None,
+            mid_frame: false,
         }
     }
 
@@ -900,6 +980,48 @@ impl Conn {
         frame::encode(&self.ek, msgtype, payload, field0, FRAGMENT_COUNTER)
     }
 
+    /// Encipher and send one §3 frame as a **reply** to `reference` (§8).
+    ///
+    /// [`Conn::send_message`] is the *push* shape and is the only shape the
+    /// client path ever needs: it draws `field0` from [`Conn::next_seq`] and
+    /// leaves the header counter at 0. A server answering a request must do
+    /// the opposite — echo the request's `field0` and set the counter to
+    /// [`REPLY_COUNTER`] — and there is no way to say that with the push API.
+    ///
+    /// **Does not consume a sequence number.** `field0` on a reply is the
+    /// peer's request/response tag, not a number of ours (§3.3 against §8), and
+    /// `impl/kdxsrv`'s `User.send` leaves `self.seq` untouched on a reply too.
+    ///
+    /// On a transfer connection (§7.4) *every* frame the server sends is a
+    /// reply: the 413, each 414 of the data run, and the zero-length 414 that
+    /// ends it. The vendor's bulk sender echoes the reference as its ordinary
+    /// builder does, and a client that checks — the vendor's does — refuses a
+    /// 414 under any other reference.
+    pub fn send_reply(
+        &mut self,
+        msgtype: u32,
+        payload: &[u8],
+        reference: u32,
+    ) -> Result<(), ConnError> {
+        self.trace_out(Dir::Tx, i64::from(msgtype), payload);
+        let wire = self.encode_reply(msgtype, payload, reference);
+        self.write_all(&wire)
+    }
+
+    /// Build a reply frame without sending it.
+    ///
+    /// `&self`, not `&mut self`: a reply advances no counter, so there is
+    /// nothing here to mutate.
+    ///
+    /// Note that [`frame::encode`] seeds the LCG that fills the short final
+    /// block from `field0` (§3.2), so a reply's padding is seeded by the
+    /// **echoed** reference rather than by any number of ours. That is what the
+    /// Python does — `encode_frame(ek, t, p, seq=ref, counter=1)` — and it is
+    /// byte-visible, so the two implementations only agree if this does.
+    pub fn encode_reply(&self, msgtype: u32, payload: &[u8], reference: u32) -> Vec<u8> {
+        frame::encode(&self.ek, msgtype, payload, reference, REPLY_COUNTER)
+    }
+
     /// Raw write, for the sliced sends above. Does not touch the counter.
     pub fn write_all(&mut self, bytes: &[u8]) -> Result<(), ConnError> {
         self.stream.write_all(bytes)?;
@@ -917,7 +1039,15 @@ impl Conn {
     /// `field0` and the counter come back in the header and are never
     /// validated: the peer has its own sequence and neither side checks the
     /// other's.
+    ///
+    /// **The payload is one allocation of its full size**, so this is the
+    /// wrong reader for a §7.4 transfer link, where one 414 is a whole file.
+    /// [`Conn::read_frame_streaming`] is the one for that; everything on a
+    /// message link belongs here.
     pub fn read_frame(&mut self) -> Result<(Header, Vec<u8>), ConnError> {
+        if self.mid_frame {
+            return Err(ConnError::Desynchronised);
+        }
         let mut hdr_wire = [0u8; HEADER_LEN];
         read_exact(&mut self.stream, &mut hdr_wire, 0)?;
         let hdr = Header::from_bytes(&header::decode(&decrypt_block(&self.ek, &hdr_wire)));
@@ -938,23 +1068,32 @@ impl Conn {
 
         let len = hdr.length as usize;
         let payload = if len > 0 {
-            // Padded to the cipher's block, not to the header's length: the
-            // two are both 16 and only one of them is the reason (§3.2).
-            let pad = (BLOCK_LEN - len % BLOCK_LEN) % BLOCK_LEN;
-            // A u32 length plus its padding overflows a 32-bit `usize`, and
-            // the length came off the wire. Unreachable at the default limit
-            // and one line to make it stay unreachable at any other.
-            let total = len.checked_add(pad).ok_or(ConnError::FrameTooLarge {
+            let total = padded_len(len).ok_or(ConnError::FrameTooLarge {
                 length: hdr.length,
                 max: self.max_payload,
             })?;
             let mut body = vec![0u8; total];
             read_exact(&mut self.stream, &mut body, HEADER_LEN)?;
-            let mut plain = ecb_decrypt(&self.ek, &body).ok_or(ConnError::Malformed(
-                "a frame body is a whole number of 16-byte blocks, and this one is not",
-            ))?;
-            plain.truncate(len);
-            plain
+            // Deciphered **where it lies**. §5 is ECB: a block's plaintext
+            // depends on that block and the key and on nothing else, so this
+            // produces the same bytes `ecb_decrypt` did — but `ecb_decrypt`
+            // returns a fresh `Vec`, which meant a 1 GiB frame held a gibibyte
+            // of ciphertext and a gibibyte of plaintext at the same instant.
+            // Measured: `kdx files get` of a 1 GiB file peaked at 2.1 GB of
+            // footprint, and 1.05 GB of it was this line. That is not the fix
+            // for a transfer — [`FrameBody`] is — but it is free, it changes
+            // no byte, and it applies to every caller.
+            //
+            // `padded_len` returns a whole number of blocks, so
+            // `chunks_exact_mut` leaves no remainder behind; the `Malformed`
+            // refusal that used to guard this was unreachable for the same
+            // reason.
+            for block in body.chunks_exact_mut(BLOCK_LEN) {
+                let plain = decrypt_block(&self.ek, block);
+                block.copy_from_slice(&plain);
+            }
+            body.truncate(len);
+            body
         } else {
             Vec::new()
         };
@@ -962,6 +1101,168 @@ impl Conn {
         self.capture_server_info(hdr.msgtype, &payload);
         self.trace_out(Dir::Rx, i64::from(hdr.msgtype), &payload);
         Ok((hdr, payload))
+    }
+
+    // -- streaming reads ----------------------------------------------------
+
+    /// Read one §3 frame's header and hand back a reader for its payload,
+    /// which is never materialised whole (§3.1, §7.4).
+    ///
+    /// This exists because a transfer link is not a message link. §7.4 is
+    /// `CONFIRMED` that a 414 is never chunked — a 3 GB file is one 3 GB
+    /// frame — and [`Conn::read_frame`] answers with a `Vec`, so reading that
+    /// frame means holding the file. The sending side already refuses to:
+    /// `files::DownloadStream` builds the header from the size the 413
+    /// announced and streams the body to the socket, and §7.4 says the reader
+    /// may do exactly the same in reverse, because §5 is ECB and a block
+    /// deciphers on its own. This is that reverse.
+    ///
+    /// Four things differ from [`Conn::read_frame`], and each of them is the
+    /// price of not holding the payload:
+    ///
+    /// * **The body is not traced.** The hook takes a `&[u8]` and there is no
+    ///   payload to hand it; passing an empty slice would write a zero-length
+    ///   414 into a trace file, which is the shape that *ends* a transfer
+    ///   (§7.4). A transfer link's own trace is the pair of [`Dir::Xfer`]
+    ///   notes from [`Conn::connect_transfer_with_trace`].
+    /// * **A Server Info is snooped from its first 0x28 bytes**, as they pass,
+    ///   rather than from a finished payload. A 105 read through this path
+    ///   still leaves the transfer key and the user id on the connection —
+    ///   the invariant [`Conn::capture_server_info`] exists for — provided
+    ///   the caller reads at least that far.
+    /// * **An abandoned body poisons the connection.** See
+    ///   [`Conn::mid_frame`]: the rest of the payload is still on the socket
+    ///   and nothing can find the next boundary past it.
+    /// * **The borrow is exclusive** for as long as the body lives, which is
+    ///   what stops a second read from interleaving with a half-read frame.
+    ///
+    /// The bound is the same one and is applied in the same place: a header
+    /// claiming more than [`Conn::max_payload`] is refused before a byte of
+    /// its body is read. Nothing sized by the peer is allocated here at all —
+    /// the reader is a fixed 40-odd bytes of counters and two cipher blocks —
+    /// but the limit is what the caller said it would accept, so it is still
+    /// what the caller gets.
+    pub fn read_frame_streaming(&mut self) -> Result<FrameBody<'_>, ConnError> {
+        self.stream_body(false)
+    }
+
+    /// [`Conn::read_frame_streaming`], but the §3.2 tail padding is **handed
+    /// to the caller** instead of being read and dropped (§3.2, §7.4).
+    ///
+    /// One caller needs this and the rule it breaks is worth stating plainly:
+    /// §3.1 says a payload ends at the declared length, and every reader on a
+    /// message link must believe that. A **double-encrypted 414** is the one
+    /// frame where the bytes past the declared length are not padding in any
+    /// meaningful sense. The vendor's server declares the file's *true* size
+    /// there while writing `round16(size)` bytes, and the file's own cipher
+    /// layer — applied by the sender *before* the frame layer, over the padded
+    /// chunk — has its final block straddling the boundary: `size % 16` file
+    /// bytes inside the declared length and `16 - size % 16` zero bytes past
+    /// it. A reader that drops the tail cannot undo that block at all, so the
+    /// last few bytes of every such file are lost. Measured against a stock
+    /// server in `captures/414-double-truesize-probe.log`: a 34-byte file's
+    /// 414 declares 34, carries 48 bytes, and re-enciphering all 48 gives the
+    /// file followed by fourteen zeros.
+    ///
+    /// So this is not a general-purpose door. [`Header::length`] still holds
+    /// the declared length, and a caller that reads past it is taking
+    /// responsibility for knowing why the extra bytes mean something —
+    /// [`files::Download`] trims back to the size the 413 promised the moment
+    /// the cipher layer is off. Everything else on the connection is
+    /// identical: the same cap on the same field, the same 105 snoop, the same
+    /// `mid_frame` poisoning of an abandoned body, the same exclusive borrow.
+    ///
+    /// [`files::Download`]: crate::files::Download
+    pub fn read_frame_streaming_padded(&mut self) -> Result<FrameBody<'_>, ConnError> {
+        self.stream_body(true)
+    }
+
+    /// The body of both streaming readers. `keep_padding` is the only
+    /// difference, and it moves exactly one number: what the caller is owed.
+    fn stream_body(&mut self, keep_padding: bool) -> Result<FrameBody<'_>, ConnError> {
+        if self.mid_frame {
+            return Err(ConnError::Desynchronised);
+        }
+        let mut hdr_wire = [0u8; HEADER_LEN];
+        read_exact(&mut self.stream, &mut hdr_wire, 0)?;
+        let hdr = Header::from_bytes(&header::decode(&decrypt_block(&self.ek, &hdr_wire)));
+
+        // The same check as [`Conn::read_frame`]'s and for a weaker reason
+        // than its own: nothing here is allocated from the length. It stays
+        // because the cap is the caller's statement of what this exchange may
+        // carry — on a transfer link `files::download_payload_cap` sets it to
+        // the size the 413 announced — and a frame claiming more than that is
+        // a peer disagreeing about the file, whether or not it costs memory.
+        if hdr.length > self.max_payload {
+            return Err(ConnError::FrameTooLarge {
+                length: hdr.length,
+                max: self.max_payload,
+            });
+        }
+        let len = hdr.length as usize;
+        let total = padded_len(len).ok_or(ConnError::FrameTooLarge {
+            length: hdr.length,
+            max: self.max_payload,
+        })?;
+        // A zero-length frame — the 414 or 417 that ends a transfer — leaves
+        // nothing on the socket, so it never marks the connection.
+        self.mid_frame = total > 0;
+        // The whole of `keep_padding`. `read_chunk` already reads and
+        // deciphers `total` bytes either way — the tail has to come off the
+        // socket before the next header can be found — and trims what it hands
+        // back to `left` in the two places a final block is delivered. Owing
+        // the caller `total` instead of `len` stops both trims, and nothing
+        // else in the reader has to know which mode it is in.
+        let owed = if keep_padding { total } else { len };
+        Ok(FrameBody {
+            conn: self,
+            hdr,
+            left: owed,
+            wire_left: total,
+            total,
+            cin: [0u8; BLOCK_LEN],
+            cin_len: 0,
+            pout: [0u8; BLOCK_LEN],
+            pout_off: 0,
+            pout_len: 0,
+            head: [0u8; SERVER_INFO_HEAD],
+            head_len: 0,
+        })
+    }
+
+    /// Read one §3 frame and pour its payload into `sink`, returning the
+    /// header (§7.4).
+    ///
+    /// The whole of [`Conn::read_frame_streaming`] for a caller whose answer
+    /// to "where does this go" is a file: a download's data frame becomes one
+    /// call and one [`STREAM_SLICE`] buffer, whatever the file weighs.
+    ///
+    /// A failure from `sink` — a full disk — arrives as [`ConnError::Io`] and
+    /// leaves the connection marked, because the rest of the frame is still on
+    /// the socket. That is the honest outcome: there is nothing to resume, and
+    /// §7.4 has no download resume either.
+    ///
+    /// The payload arrives at `sink` **unchanged**: the §3.2 tail padding is
+    /// dropped, and everything above the frame layer — the optional second
+    /// cipher layer of a 414, trimming a payload to the size a 413 promised —
+    /// belongs to the caller, exactly as it does with [`Conn::read_frame`].
+    pub fn read_frame_to<W: Write + ?Sized>(
+        &mut self,
+        sink: &mut W,
+    ) -> Result<Header, ConnError> {
+        let mut body = self.read_frame_streaming()?;
+        let hdr = *body.header();
+        // One buffer, sized once, whatever the frame claims. Heap rather than
+        // stack because 64 KiB of stack is a lot to ask of a thread whose size
+        // this file does not choose.
+        let mut buf = vec![0u8; STREAM_SLICE];
+        loop {
+            let n = body.read_chunk(&mut buf)?;
+            if n == 0 {
+                return Ok(hdr);
+            }
+            sink.write_all(&buf[..n])?;
+        }
     }
 
     /// Steal the transfer key and our user id out of a Server Info (§7.4,
@@ -1120,6 +1421,240 @@ impl Conn {
     }
 }
 
+// --- a frame body, read in slices ------------------------------------------
+
+/// One §3 frame's payload, deciphered a block at a time as it is asked for
+/// (§7.4).
+///
+/// Handed out by [`Conn::read_frame_streaming`], which has already read the
+/// header and checked its length against the cap. Read it with
+/// [`FrameBody::read_chunk`], or through the [`Read`] implementation, until it
+/// answers 0.
+///
+/// Nothing here scales with the frame: two cipher blocks, a 40-byte window on
+/// a possible Server Info, and four counters. A 3 GB frame and a 3-byte frame
+/// cost the same.
+///
+/// **Drain it or lose the connection.** Whatever is left of the payload stays
+/// on the socket, and there is no framing that could find the next header past
+/// it — so a body that is dropped early marks the connection and every later
+/// read answers [`ConnError::Desynchronised`]. Reading to 0 clears the mark;
+/// so does the zero-length frame that ends a transfer, which never sets it.
+///
+/// ```no_run
+/// # use std::fs::File;
+/// # use kdx_net::conn::{Conn, ConnError, STREAM_SLICE};
+/// # fn go(conn: &mut Conn, out: &mut File) -> Result<(), ConnError> {
+/// use std::io::Write;
+/// let mut body = conn.read_frame_streaming()?;
+/// let msgtype = body.header().msgtype;
+/// let mut buf = vec![0u8; STREAM_SLICE];
+/// loop {
+///     let n = body.read_chunk(&mut buf)?;
+///     if n == 0 {
+///         break;
+///     }
+///     out.write_all(&buf[..n])?;
+/// }
+/// # let _ = msgtype;
+/// # Ok(())
+/// # }
+/// ```
+pub struct FrameBody<'a> {
+    /// Borrowed for as long as the body lives, so no second read can
+    /// interleave with a half-read frame.
+    conn: &'a mut Conn,
+    hdr: Header,
+    /// Plaintext payload bytes still owed to the caller.
+    left: usize,
+    /// Ciphertext bytes still to take off the socket: the payload plus its
+    /// §3.2 tail padding, which is read and thrown away rather than delivered.
+    wire_left: usize,
+    /// What `wire_left` began as, for the `Closed { got, want }` diagnostic.
+    total: usize,
+    /// Ciphertext that arrived without completing a block. A socket read
+    /// stops where it likes and the cipher does not, so up to 15 bytes wait
+    /// here for the next one.
+    cin: [u8; BLOCK_LEN],
+    cin_len: usize,
+    /// A deciphered block the caller's buffer had no room for — only ever the
+    /// case for a caller reading in pieces smaller than a block.
+    pout: [u8; BLOCK_LEN],
+    pout_off: usize,
+    pout_len: usize,
+    /// The front of the payload, kept only for a 105. See
+    /// [`Conn::read_frame_streaming`]: a streamed Server Info must still leave
+    /// the transfer key and the user id behind.
+    head: [u8; SERVER_INFO_HEAD],
+    head_len: usize,
+}
+
+impl fmt::Debug for FrameBody<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrameBody")
+            .field("msgtype", &self.hdr.msgtype)
+            .field("field0", &self.hdr.field0)
+            .field("length", &self.hdr.length)
+            .field("left", &self.left)
+            .finish()
+    }
+}
+
+impl FrameBody<'_> {
+    /// The frame's header, already deciphered. A 414 must be checked against
+    /// the 412's reference before its bytes are believed (§7.4), and this is
+    /// where that check reads it.
+    pub fn header(&self) -> &Header {
+        &self.hdr
+    }
+
+    /// Payload bytes not yet handed over. Counts down to 0, which is when the
+    /// connection is usable again.
+    pub fn remaining(&self) -> usize {
+        self.left
+    }
+
+    /// Fill as much of `out` as the next read yields, and return how much that
+    /// was. `Ok(0)` means the payload is finished — never that the peer is
+    /// slow.
+    ///
+    /// Any buffer size works and none of them change the bytes: whole blocks
+    /// are read straight into `out` and deciphered where they lie, and a
+    /// caller with less than a block of room gets one block at a time out of
+    /// [`FrameBody::pout`]. What a large buffer buys is fewer `read` calls,
+    /// not less memory — nothing here allocates.
+    ///
+    /// The errors are [`Conn::read_frame`]'s, in the same words:
+    /// [`ConnError::Closed`] with the counts for a peer that hung up
+    /// mid-frame, [`ConnError::Desynchronised`] for a timeout — which past
+    /// the header is always mid-frame — and [`ConnError::Io`] for the rest.
+    pub fn read_chunk(&mut self, out: &mut [u8]) -> Result<usize, ConnError> {
+        loop {
+            // 1. Whatever a previous call deciphered and had no room to give
+            //    back. Always the front of the queue: it is older wire.
+            if self.pout_off < self.pout_len {
+                let n = (self.pout_len - self.pout_off).min(out.len());
+                if n == 0 {
+                    return Ok(0);
+                }
+                out[..n].copy_from_slice(&self.pout[self.pout_off..self.pout_off + n]);
+                self.pout_off += n;
+                self.left -= n;
+                self.delivered(&out[..n]);
+                return Ok(n);
+            }
+            if self.left == 0 || out.is_empty() {
+                return Ok(0);
+            }
+            // The last payload byte and the last wire byte are in the same
+            // cipher block — the §3.2 padding is under 16 bytes and fills out
+            // the block the payload ends in — so payload cannot outlive wire.
+            // A refusal rather than a spin, because "unreachable" is a claim
+            // about this file and not about the next edit of it.
+            if self.wire_left == 0 {
+                return Err(ConnError::Malformed(
+                    "a frame body ran out of wire before it ran out of payload",
+                ));
+            }
+
+            // 2. The fast path, and the reason this type exists: whole blocks
+            //    read into the caller's own buffer and deciphered in place,
+            //    so a gigabyte crosses this function without ever being
+            //    copied. `room` and `wire_left` are both whole numbers of
+            //    blocks, so `want` is one too.
+            let room = out.len() - out.len() % BLOCK_LEN;
+            if self.cin_len == 0 && room >= BLOCK_LEN {
+                let want = room.min(self.wire_left);
+                let got = self.total - self.wire_left;
+                let n = read_body(&mut self.conn.stream, &mut out[..want], got, self.total)?;
+                self.wire_left -= n;
+                // A socket read stops where it likes. The whole blocks are
+                // deciphered now; the ragged tail waits for the next read.
+                let whole = n - n % BLOCK_LEN;
+                if n > whole {
+                    self.cin[..n - whole].copy_from_slice(&out[whole..n]);
+                    self.cin_len = n - whole;
+                }
+                for block in out[..whole].chunks_exact_mut(BLOCK_LEN) {
+                    let plain = decrypt_block(&self.conn.ek, block);
+                    block.copy_from_slice(&plain);
+                }
+                // `whole` exceeds `left` only in the final block, where the
+                // excess is the §3.2 padding: read, counted, and not given to
+                // the caller.
+                let give = whole.min(self.left);
+                if give == 0 {
+                    // A read too short to finish a block. Nothing to hand
+                    // back yet, and `Ok(0)` here would read as end-of-frame.
+                    continue;
+                }
+                self.left -= give;
+                self.delivered(&out[..give]);
+                return Ok(give);
+            }
+
+            // 3. A block at a time, for a caller reading in pieces smaller
+            //    than a block or for the tail a short read left behind.
+            let want = (BLOCK_LEN - self.cin_len).min(self.wire_left);
+            let end = self.cin_len + want;
+            let got = self.total - self.wire_left;
+            let n = read_body(
+                &mut self.conn.stream,
+                &mut self.cin[self.cin_len..end],
+                got,
+                self.total,
+            )?;
+            self.wire_left -= n;
+            self.cin_len += n;
+            if self.cin_len == BLOCK_LEN {
+                self.pout = decrypt_block(&self.conn.ek, &self.cin);
+                self.cin_len = 0;
+                self.pout_off = 0;
+                // Trimmed to what is still owed, which is how the padding in
+                // a final block is dropped on this path.
+                self.pout_len = BLOCK_LEN.min(self.left);
+            }
+        }
+    }
+
+    /// Book-keeping for bytes just handed to the caller: keep the front of a
+    /// Server Info, and, on the last of them, release the connection.
+    ///
+    /// The 105 snoop is [`Conn::capture_server_info`]'s invariant kept alive
+    /// on this path — *every* path that reads frames leaves the transfer key
+    /// behind, or the ones that do not silently cannot transfer. A payload
+    /// shorter than [`SERVER_INFO_HEAD`], or a caller that stops before it,
+    /// sets what it can, exactly as a short 105 does.
+    fn delivered(&mut self, bytes: &[u8]) {
+        if self.hdr.msgtype == SERVER_INFO && self.head_len < SERVER_INFO_HEAD {
+            let take = (SERVER_INFO_HEAD - self.head_len).min(bytes.len());
+            self.head[self.head_len..self.head_len + take].copy_from_slice(&bytes[..take]);
+            self.head_len += take;
+        }
+        if self.left == 0 && self.wire_left == 0 {
+            self.conn.mid_frame = false;
+            let head = self.head;
+            self.conn.capture_server_info(self.hdr.msgtype, &head[..self.head_len]);
+        }
+    }
+}
+
+/// So that `io::copy` and everything else that takes a reader can drain a
+/// frame body.
+///
+/// The mapping keeps a real I/O failure as itself and wraps the protocol
+/// errors, which have no `ErrorKind` that would not lie: a caller that wants
+/// to tell [`ConnError::Desynchronised`] from a closed socket should use
+/// [`FrameBody::read_chunk`], and one that does not can ignore this note.
+impl Read for FrameBody<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.read_chunk(out).map_err(|e| match e {
+            ConnError::Io(e) => e,
+            other => io::Error::other(other),
+        })
+    }
+}
+
 // --- socket helpers --------------------------------------------------------
 
 /// Connect to the first address that answers, within [`CONNECT_TIMEOUT`] for
@@ -1167,6 +1702,84 @@ fn dial(host: &str, port: u16) -> Result<TcpStream, ConnError> {
     })))
 }
 
+/// The wire length of a `len`-byte payload (§3.2).
+///
+/// Padded to the **cipher's** block and not to the header's length: the two
+/// are both 16 and only one of them is the reason. `None` when a `u32` length
+/// plus its padding overflows a 32-bit `usize` — the length came off the wire,
+/// so it is checked rather than trusted. Unreachable at the default limit and
+/// one line to make it stay unreachable at any other.
+///
+/// One function because the two readers must agree about it: a buffered read
+/// that consumed a different number of bytes from a streamed one would leave
+/// the stream where the other could not find a frame.
+fn padded_len(len: usize) -> Option<usize> {
+    let pad = (BLOCK_LEN - len % BLOCK_LEN) % BLOCK_LEN;
+    len.checked_add(pad)
+}
+
+/// The most any one `read` here may ask the kernel for, whatever the buffer
+/// holds.
+///
+/// **A platform limit, not a protocol one, and it fails hard rather than
+/// slowly.** macOS refuses `read(2)` outright with `EINVAL` when the count is
+/// over `INT_MAX`; measured on 26.5 against a socket with five bytes waiting,
+/// a count of 2,147,483,647 reads them and 2,147,483,648 comes back *Invalid
+/// argument (os error 22)* with nothing consumed. Linux does not error but
+/// truncates the count at 0x7ffff000 and returns a short read.
+///
+/// That is a §7.4 problem and not a hypothetical one, because §7.4 is
+/// `CONFIRMED` that a data frame carries the whole file: [`Conn::read_frame`]
+/// sizes one buffer from the header and hands the whole of it to a single
+/// `read`, so on macOS every download of a file over 2 GiB failed before a
+/// byte moved. It reported *"the transfer failed after 0 bytes: Invalid
+/// argument (os error 22)"*, which reads as a broken server rather than as a
+/// buffer too large to pass to the kernel in one piece.
+///
+/// Both loops below already handle a short read, so clamping changes only how
+/// many times they go round: 1 GiB, which no message link comes near
+/// ([`DEFAULT_MAX_PAYLOAD`] is 64 MiB) and which costs a 3 GB transfer two
+/// extra syscalls.
+const READ_SPAN_MAX: usize = 1 << 30;
+
+/// How much of `buf` to offer the kernel in one call. See [`READ_SPAN_MAX`].
+fn read_span(buf: &mut [u8]) -> &mut [u8] {
+    let n = buf.len().min(READ_SPAN_MAX);
+    &mut buf[..n]
+}
+
+/// One `read` on a frame body, with [`read_exact`]'s diagnostics and none of
+/// its insistence on filling the buffer.
+///
+/// A streaming reader must hand bytes over as they arrive, so it cannot wait
+/// for a full buffer the way [`read_exact`] does — but the three things that
+/// function was written for still apply, and `got`/`want` count the whole
+/// body rather than this call:
+///
+/// * `Ok(0)` is a peer that hung up **mid-frame**, and the counts say how far
+///   it got, because "closed after 12/16" and "closed after 0/16" are
+///   different bugs;
+/// * `Interrupted` (EINTR) is retried rather than reported;
+/// * a timeout past the header is always mid-frame — bytes are already
+///   consumed and there is no boundary to retry from — so it is
+///   [`ConnError::Desynchronised`] and never a timeout the caller might retry.
+fn read_body(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    got: usize,
+    want: usize,
+) -> Result<usize, ConnError> {
+    loop {
+        match stream.read(read_span(buf)) {
+            Ok(0) => return Err(ConnError::Closed { got, want }),
+            Ok(n) => return Ok(n),
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(ref e) if is_timeout(e) => return Err(ConnError::Desynchronised),
+            Err(e) => return Err(ConnError::Io(e)),
+        }
+    }
+}
+
 /// Whether an error is a socket timeout.
 ///
 /// Both kinds have to be handled: `std` maps a `SO_RCVTIMEO` expiry to
@@ -1203,12 +1816,21 @@ fn check_timeout(t: Option<Duration>) -> Result<(), ConnError> {
 ///   call, so a timeout that arrives mid-frame can be reported as
 ///   [`ConnError::Desynchronised`] rather than as an ordinary timeout the
 ///   caller might retry into a stream that no longer has a frame boundary
-///   where it thinks.
-fn read_exact(stream: &mut TcpStream, buf: &mut [u8], already: usize) -> Result<(), ConnError> {
+///   where it thinks;
+/// * and, since §7.4's data frames are the size of a file, no single `read`
+///   may ask for more than [`READ_SPAN_MAX`] — `std`'s own `read_exact` hands
+///   the kernel the whole remaining buffer, which macOS refuses with `EINVAL`
+///   above `INT_MAX`.
+///
+/// Public because the SERVER needs exactly this and copying it is how the two
+/// drift: the diagnostics above - `Closed { got, want }` and the mid-frame
+/// `Desynchronised` - are the whole value, and a second implementation would
+/// get one of them subtly wrong.
+pub fn read_exact(stream: &mut TcpStream, buf: &mut [u8], already: usize) -> Result<(), ConnError> {
     let want = buf.len();
     let mut got = 0;
     while got < want {
-        match stream.read(&mut buf[got..]) {
+        match stream.read(read_span(&mut buf[got..])) {
             Ok(0) => return Err(ConnError::Closed { got, want }),
             Ok(n) => got += n,
             Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -1253,6 +1875,34 @@ mod tests {
             server,
             ek,
         )
+    }
+
+    #[test]
+    fn a_reply_echoes_the_reference_at_counter_one_and_burns_no_sequence() {
+        // §8, and the half of the framing rule a server gets wrong invisibly.
+        let (mut conn, _far, ek) = pair(0x3095_1824);
+        let reference = 0x3095_1825u32;
+
+        let reply = conn.encode_reply(401, b"listing", reference);
+        let hdr = Header::from_bytes(&header::decode(&decrypt_block(&ek, &reply[..HEADER_LEN])));
+        assert_eq!(hdr.field0, reference, "field0 is the request's, verbatim");
+        assert_eq!(hdr.counter, REPLY_COUNTER, "a reply's counter is 1");
+        assert_eq!(hdr.msgtype, 401);
+        assert_eq!(hdr.length, 7);
+        assert_eq!(conn.seq(), 0x3095_1824, "a reply consumes no sequence number");
+
+        // A push over the same connection is the other shape entirely, and the
+        // next sequence number is still the one the reply did not take.
+        let push = conn.encode_message(401, b"listing");
+        let hdr = Header::from_bytes(&header::decode(&decrypt_block(&ek, &push[..HEADER_LEN])));
+        assert_eq!(hdr.field0, 0x3095_1825, "a push draws its own reference");
+        assert_eq!(hdr.counter, FRAGMENT_COUNTER, "a push leaves the counter 0");
+
+        // The padding is seeded from field0 (§3.2), so the same payload under
+        // the two shapes differs past the header even when the references
+        // happen to coincide — which is why `encode_reply` may not be faked by
+        // rewinding the counter and calling `encode_message`.
+        assert_ne!(reply, push);
     }
 
     #[test]
@@ -1499,6 +2149,220 @@ mod tests {
             format!("handshake failed: {err}")
         );
         peer.join().expect("the peer thread");
+    }
+
+    // -- streaming reads ----------------------------------------------------
+
+    /// A payload with no repeating structure, so that a block delivered twice
+    /// or dropped is visible in the comparison rather than hidden by it.
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i * 31 + i / 251) as u8).collect()
+    }
+
+    /// Drain a whole frame through `chunk`-sized reads.
+    fn drain(c: &mut Conn, chunk: usize) -> (Header, Vec<u8>) {
+        let mut body = c.read_frame_streaming().expect("a frame");
+        let hdr = *body.header();
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; chunk];
+        loop {
+            let n = body.read_chunk(&mut buf).expect("a slice");
+            if n == 0 {
+                break;
+            }
+            assert!(n <= chunk);
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(body.remaining(), 0, "a drained body owes nothing");
+        (hdr, got)
+    }
+
+    #[test]
+    fn a_streamed_frame_is_the_buffered_one_read_in_slices() {
+        // The lengths that exercise §3.2's padding — a block short, a block
+        // exactly, a block over — against buffer sizes above, below and
+        // athwart the cipher block. All 56 combinations must produce the one
+        // payload `frame::encode` was given.
+        for len in [0usize, 1, 15, 16, 17, 31, 4099] {
+            let payload = pattern(len);
+            for chunk in [1usize, 7, 15, 16, 17, 64, 4096, 40_000] {
+                let (mut c, mut srv, ek) = pair(0);
+                srv.write_all(&frame::encode(&ek, 414, &payload, 9, REPLY_COUNTER))
+                    .expect("write");
+                let (hdr, got) = drain(&mut c, chunk);
+                assert_eq!(hdr.msgtype, 414);
+                assert_eq!(hdr.field0, 9, "a 414 echoes the 412's reference");
+                assert_eq!(hdr.length as usize, len);
+                assert_eq!(got, payload, "len {len} in {chunk}-byte reads");
+            }
+        }
+    }
+
+    #[test]
+    fn the_two_readers_agree_byte_for_byte() {
+        // The same frame twice, once each way. This is the claim that lets a
+        // download change readers without changing what lands on disk.
+        let payload = pattern(5003);
+        let (mut c, mut srv, ek) = pair(0);
+        let wire = frame::encode(&ek, 414, &payload, 3, REPLY_COUNTER);
+        srv.write_all(&wire).expect("write");
+        srv.write_all(&wire).expect("write");
+        let (buffered_hdr, buffered) = c.read_frame().expect("the buffered read");
+        let (streamed_hdr, streamed) = drain(&mut c, 300);
+        assert_eq!(buffered, payload);
+        assert_eq!(streamed, buffered);
+        assert_eq!(streamed_hdr, buffered_hdr);
+    }
+
+    #[test]
+    fn a_streamed_frame_leaves_the_next_one_where_it_should_be() {
+        // The §3.2 padding is read and dropped, not left on the socket: if it
+        // were, this second frame would decipher out of the wrong offset.
+        let (mut c, mut srv, ek) = pair(0);
+        srv.write_all(&frame::encode(&ek, 414, &pattern(17), 4, REPLY_COUNTER))
+            .expect("write");
+        srv.write_all(&frame::encode(&ek, 414, b"", 4, REPLY_COUNTER))
+            .expect("write");
+        srv.write_all(&frame::encode(&ek, 200, b"after", 5, 0))
+            .expect("write");
+
+        let mut first = Vec::new();
+        let hdr = c.read_frame_to(&mut first).expect("the data frame");
+        assert_eq!((hdr.msgtype, hdr.length), (414, 17));
+        assert_eq!(first, pattern(17));
+
+        // The zero-length 414 that ends a transfer (§7.4): no body at all, and
+        // nothing left behind either.
+        let (hdr, empty) = drain(&mut c, 64);
+        assert_eq!((hdr.msgtype, hdr.length), (414, 0));
+        assert!(empty.is_empty());
+
+        let (hdr, payload) = c.read_frame().expect("the buffered read still works");
+        assert_eq!((hdr.msgtype, payload.as_slice()), (200, b"after".as_slice()));
+    }
+
+    #[test]
+    fn a_frame_bigger_than_the_socket_buffer_streams_through() {
+        // Past any loopback buffer, so the reader really is taking short reads
+        // and re-entering `read_chunk` with a straddling block held back.
+        let payload = pattern(1 << 20);
+        let (mut c, mut srv, ek) = pair(0);
+        let wire = frame::encode(&ek, 414, &payload, 11, REPLY_COUNTER);
+        let writer = std::thread::spawn(move || {
+            srv.write_all(&wire).expect("write");
+            srv
+        });
+        let (hdr, got) = drain(&mut c, STREAM_SLICE);
+        assert_eq!(hdr.length as usize, payload.len());
+        assert_eq!(got, payload);
+        drop(writer.join().expect("the writer thread"));
+    }
+
+    #[test]
+    fn a_streamed_frame_is_refused_over_the_cap_before_its_body_is_read() {
+        // The same bound as the buffered reader's, for a different reason:
+        // nothing here is allocated from the length, but the cap is still what
+        // the caller said this exchange may carry (§7.4).
+        let (mut c, mut srv, ek) = pair(0);
+        c.set_max_payload(16);
+        srv.write_all(&frame::encode(&ek, 414, &[0u8; 32], 1, REPLY_COUNTER))
+            .expect("write");
+        assert!(matches!(
+            c.read_frame_streaming().err(),
+            Some(ConnError::FrameTooLarge {
+                length: 32,
+                max: 16
+            })
+        ));
+    }
+
+    #[test]
+    fn an_abandoned_body_stops_the_connection_rather_than_desynchronising_it() {
+        let (mut c, mut srv, ek) = pair(0);
+        srv.write_all(&frame::encode(&ek, 414, &pattern(4096), 1, REPLY_COUNTER))
+            .expect("write");
+        srv.write_all(&frame::encode(&ek, 200, b"after", 2, 0))
+            .expect("write");
+        {
+            let mut body = c.read_frame_streaming().expect("a frame");
+            let mut buf = [0u8; 32];
+            assert_eq!(body.read_chunk(&mut buf).expect("a slice"), 32);
+            // and then the caller gives up: a full disk, a cancel key.
+        }
+        // The rest of that payload is still on the socket, so the frame after
+        // it cannot be found. Both readers say so, and neither reads a header
+        // out of file bytes.
+        assert!(matches!(c.read_frame(), Err(ConnError::Desynchronised)));
+        assert!(matches!(
+            c.read_frame_streaming().err(),
+            Some(ConnError::Desynchronised)
+        ));
+    }
+
+    #[test]
+    fn a_streamed_server_info_still_leaves_the_transfer_key_behind() {
+        // The invariant `capture_server_info` exists for: *every* path that
+        // reads frames learns the transfer key, or the ones that do not
+        // silently cannot transfer (§7.4).
+        let (mut c, mut srv, ek) = pair(0);
+        let mut payload = vec![0u8; SERVER_INFO_HEAD];
+        payload[..MASTER_LEN].copy_from_slice(&[0xAB; MASTER_LEN]);
+        payload[SERVER_INFO_USER_ID..].copy_from_slice(&975u64.to_be_bytes());
+        srv.write_all(&frame::encode(&ek, SERVER_INFO, &payload, 7, 0))
+            .expect("write");
+        // Five bytes at a time, so the id is assembled from nine separate
+        // deliveries and not from one buffer that happened to be big enough.
+        let (_, got) = drain(&mut c, 5);
+        assert_eq!(got, payload);
+        assert_eq!(c.transfer_master(), Some(&[0xAB; MASTER_LEN]));
+        assert_eq!(c.user_id(), Some(975));
+    }
+
+    #[test]
+    fn a_streamed_body_says_how_far_a_dying_peer_got() {
+        let (mut c, mut srv, ek) = pair(0);
+        let wire = frame::encode(&ek, 414, &pattern(32), 1, REPLY_COUNTER);
+        srv.write_all(&wire[..HEADER_LEN + 8]).expect("write");
+        srv.shutdown(Shutdown::Both).expect("shutdown");
+        let mut body = c.read_frame_streaming().expect("the header arrived");
+        let mut buf = [0u8; 64];
+        assert!(matches!(
+            body.read_chunk(&mut buf),
+            Err(ConnError::Closed { got: 8, want: 32 })
+        ));
+    }
+
+    #[test]
+    fn a_streamed_body_reads_like_any_other_reader() {
+        // `io::copy` is the whole reason for the `Read` implementation.
+        let (mut c, mut srv, ek) = pair(0);
+        let payload = pattern(3001);
+        srv.write_all(&frame::encode(&ek, 414, &payload, 1, REPLY_COUNTER))
+            .expect("write");
+        let mut sink = Vec::new();
+        let mut body = c.read_frame_streaming().expect("a frame");
+        let n = std::io::copy(&mut body, &mut sink).expect("copy");
+        assert_eq!(n, payload.len() as u64);
+        assert_eq!(sink, payload);
+    }
+
+    #[test]
+    fn no_single_read_asks_the_kernel_for_more_than_it_will_take() {
+        // §7.4 makes a frame the size of a file, so this is the difference
+        // between a 3 GB download and *"the transfer failed after 0 bytes:
+        // Invalid argument (os error 22)"* — macOS refuses a `read` count over
+        // INT_MAX outright rather than shortening it.
+        let mut small = [0u8; 64];
+        assert_eq!(read_span(&mut small).len(), 64, "a short buffer is untouched");
+        assert!(
+            READ_SPAN_MAX < i32::MAX as usize,
+            "the clamp has to sit under the platform's own cap, not on it"
+        );
+        // Allocated and never written to, so this costs address space and not
+        // memory: `vec![0u8; n]` is untouched zero pages, and slicing does not
+        // touch them.
+        let mut huge = vec![0u8; READ_SPAN_MAX + 1];
+        assert_eq!(read_span(&mut huge).len(), READ_SPAN_MAX);
     }
 
     #[test]

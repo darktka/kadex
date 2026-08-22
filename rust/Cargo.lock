@@ -20,3 +20,11 @@ dependencies = [
 [[package]]
 name = "kdx-proto"
 version = "0.1.0"
+
+[[package]]
+name = "kdx-server"
+version = "0.1.0"
+dependencies = [
+ "kdx-net",
+ "kdx-proto",
+]

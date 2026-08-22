@@ -373,6 +373,7 @@ const TYPE_NAMES: &[(u32, &str)] = &[
     (109, "Pong"),
     (110, "Set Mini User Icon"),
     (111, "Mini User Icon Changed"),
+    (112, "Get Server Greeting"),
     (113, "Get Extra Server Info"),
     (114, "Extra Server Info"),
     (115, "Get My Address"),

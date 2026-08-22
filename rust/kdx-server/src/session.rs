@@ -1,0 +1,4599 @@
+//! One control connection, from the end of the handshake to the socket closing
+//! — protocol.md §3, §6, §7.1–§7.7, §7.10, §8.1.
+//!
+//! The accept layer hands over an [`Accepted`]; this module registers
+//! the user, sends 101 / 105 / 107, broadcasts 103, pumps §3 frames until the
+//! peer goes away, and on **every** exit path deregisters and broadcasts 104.
+//!
+//! # The one rule this module exists to get right
+//!
+//! §8.1, `CONFIRMED`: *a reply echoes its request's frame reference, and sets
+//! the header counter to 1 … pushes (user lists, chat, broadcasts) keep their
+//! own reference and counter 0.*
+//!
+//! Both halves. A byte-perfect 401 carrying our own reference — **or** the
+//! right reference and counter 0 — leaves the vendor client's File Browser on
+//! *"Waiting for list…"* forever with the correct listing already delivered
+//! and decrypted. Our own client never notices, because it reads replies in
+//! order and ignores the tag; only the original client is strict.
+//!
+//! There is exactly **one observed exception**, and it runs the other way: a
+//! 107 Server Greeting answering a 112 must be a **push**. Reply-framed, the
+//! vendor client drops it in silence — no error, no window — while the
+//! byte-identical push opens the greeting. The observation is written down at
+//! [`on_112_get_server_greeting`], which is the only place in this file that
+//! answers a request with a frame it did not tag as a reply — and the push is
+//! the **whole** answer there: a stock server sends no type-1 with it, so
+//! neither do we.
+//!
+//! `impl/kdxsrv` enforces this with a mutable `User.reply_ref` field that the
+//! read loop sets before dispatch and clears afterwards, plus an `own=True`
+//! opt-out on `User.send`. That shape carries a live bug: `on_300` reaches
+//! *another* connection with `target.send(RECV_PM, …)` and no `own=True`, so
+//! if the recipient happens to be dispatching its own request in its own
+//! thread at that instant the 301 goes out framed as a reply to that unrelated
+//! request — the recipient's reference, counter 1 — and a strict client
+//! attributes it to whatever it last asked for. Every other cross-connection
+//! send in that codebase remembers `own=True`; this one does not, and nothing
+//! about the shape of the code makes that visible.
+//!
+//! So the capability is split in two and the bug is not expressible:
+//!
+//! * [`Peer`] (= [`crate::state::Handle`]) is **push only**. It is what every other
+//!   thread holds, and it has no `reply` that could be reached without a
+//!   request to answer.
+//! * [`Responder`] is the right to answer **exactly one** request. It lives on
+//!   the reading thread's stack for the duration of one dispatch and nowhere
+//!   else, and it carries the request's reference as a value rather than as
+//!   connection state.
+//!
+//! # Locking
+//!
+//! No fan-out ever writes to a socket with the roster lock held.
+//! [`crate::state::State::push`] snapshots `Vec<Arc<Handle>>` under the lock, drops
+//! it, and only then writes; every fan-out in this file goes through it. A
+//! peer that completes the handshake and then stops reading otherwise fills
+//! its socket buffer, blocks `write_all`, and — with the lock held — wedges
+//! every other thread on the server. The closures handed to `with_user`,
+//! `update_user` and `board` run **under** that lock, so nothing in this file
+//! calls back into `State` or touches a socket from inside one.
+//!
+//! # Panic budget
+//!
+//! Zero. Every byte reaching a handler came off a socket and a length field is
+//! attacker-controlled. Nothing here indexes with a wire value, sizes an
+//! allocation from one, unwraps a parse, or casts one narrowing. The workspace
+//! builds with `panic = "abort"`, so a panic is not a caught exception like the
+//! Python's blanket `except Exception` — it is the whole daemon.
+
+// `kdx-server` is a binary-only crate, so rustc measures every item here
+// against what `main` happens to reach and calls the rest dead. This module is
+// a library whose callers are the listen loop and the tests. Same reasoning,
+// and same allow, as `accept.rs` and `state.rs`.
+#![allow(dead_code)]
+
+use std::fmt;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use kdx_net::conn::{Conn, ConnError};
+use kdx_net::files::{self, FileItem};
+use kdx_net::messages::{self, op};
+use kdx_net::news;
+use kdx_proto::Header;
+
+use crate::accept::{same_login, Accepted, Identity, OsRandom};
+// `request_path` and nothing else: §7.3 path decoding is not a `Tree`, and the
+// [`FileService`] seam stays the only way this module reaches the filesystem.
+use crate::files_srv;
+use crate::state::{
+    class_allowed, privileges, records, AdmitError, Audience, ClassId, Handle, Post, SendError,
+    State, UserEntry, UserId,
+};
+
+/// Public Chat, re-exported rather than restated (§6.8).
+pub use kdx_net::messages::PUBLIC_CHAT;
+
+/// The write half of one logged-in connection, as everybody else holds it.
+///
+/// **Push only, by construction.** `state.rs` owns the type because the roster
+/// stores it; the alias is here so that the name the porting notes use resolves
+/// at the call sites that reason about the reply rule. There is deliberately no
+/// `reply` on it: a reply needs a request's frame reference, and the only
+/// thread that legitimately holds one is the thread that read the request. See
+/// [`Responder`].
+pub type Peer = Handle;
+
+// ===========================================================================
+// policy constants
+// ===========================================================================
+
+/// The largest payload an inbound **control** frame may claim (§3.1's `u32be`).
+///
+/// Not a protocol constant. `Conn`'s `DEFAULT_MAX_PAYLOAD` is 64 MiB because a
+/// legitimate 417 upload frame carries a whole file (§7.4) — but that is the
+/// *transfer* link, and this is not it. The largest legitimate control request
+/// is a 611 post: `0x10` header + `0x80` title + `0x4000` body = 16 528 bytes.
+/// A 100 Set Identity with a 256-colour icon is `0x1c` + 1794 + 255 + 255 + 255
+/// = 2587. 64 KiB is four times the largest of those, and it is what stops one
+/// 64 MiB 207 from being fanned out to every user in the room.
+///
+/// Deliberately **smaller** than [`crate::state::DEFAULT_MAX_PAYLOAD`], which bounds
+/// what this server *emits*: a 101 carrying a few hundred users with icons is
+/// legitimately far larger than any request. The two limits are different
+/// numbers because they bound different things — see [`serve`].
+pub const MAX_CONTROL_PAYLOAD: u32 = 64 << 10;
+
+/// No read timeout on a control connection, on purpose.
+///
+/// The Python reads with `_recv_exact(sock, 16, None)`. A control connection
+/// may legitimately say nothing for hours — the vendor client sends 108 only
+/// when it feels like it — so a read timeout here disconnects idle users. Worse
+/// than that, a timeout part-way through a §3 frame has already consumed bytes
+/// and left no findable boundary, so it would cost the connection anyway.
+/// Idleness is the accept layer's problem (a connection cap and a handshake
+/// deadline, both in `accept.rs`), not this one's.
+pub const READ_TIMEOUT: Option<Duration> = None;
+
+/// A write timeout, which the Python does not have.
+///
+/// This is `SO_SNDTIMEO`: a bound on **one `write` syscall**, not on a peer. A
+/// client that reads a trickle renews it for as long as it likes, so it is not
+/// the thing that protects third parties. Its job is to be the per-connection
+/// writer thread's backstop, so that a wedged peer eventually releases that
+/// thread and its descriptor instead of holding both forever.
+///
+/// The fan-out bound is [`crate::state::OUTBOX_MAX_BYTES`], a queue depth,
+/// because a depth is the one thing a slow consumer cannot renew. Pushes are
+/// no longer written on any session thread at all: [`crate::state::Handle`]
+/// encrypts, appends to a bounded per-connection queue and returns, and one
+/// writer thread per connection drains it. This doc used to say that a push
+/// was written while holding the target's writer lock and that one dead client
+/// froze chat for everyone. That was true, it was measured at 65 s for a
+/// 64-peer fan-out, and it is what the queue fixed.
+///
+/// [`crate::state::Handle::new`] already sets [`crate::state::WRITE_TIMEOUT`]
+/// on every handle it wraps; this is the same number, named here because the
+/// reasoning belongs with the session loop.
+pub const WRITE_TIMEOUT: Option<Duration> = Some(crate::state::WRITE_TIMEOUT);
+
+/// 214 Get Chat List. Neither `messages::op` nor `records::op` names the
+/// *request* side of §6.8 — they name 215, the reply — so it is named here
+/// rather than written as a bare integer in the dispatch table.
+pub const GET_CHAT_LIST: u32 = 214;
+
+/// 505 Get Account Class List (§7.5, §7.2's request table). `records::op`
+/// names 503, 504 and 506 — the two info messages and the *reply* — but not
+/// the request, so it is named here rather than written as a bare integer.
+///
+/// It was missing from the dispatch table altogether, so it fell through to
+/// `1/20`. The vendor client asks for the class list the instant its New
+/// Newsgroup dialog opens, to fill the permissions dropdown; Access Denied
+/// there is what stopped a newsgroup being created at all.
+pub const GET_ACCOUNT_CLASS_LIST: u32 = 505;
+
+/// 112 Get Server Greeting, client to server, **empty payload** (§6.7a).
+///
+/// §1.1 of protocol.md records 112 as "unassigned, a hole in an otherwise
+/// contiguous 100–117 run". It is not a hole: the vendor client's *Commands →
+/// server → Show Greeting* sends `112 len=0`. Neither this port nor
+/// `impl/kdxsrv` dispatched it, so both answered `1/20` and the client printed
+/// *"Operation: Unknown!"*.
+pub const GET_SERVER_GREETING: u32 = 112;
+
+/// How many fan-out requests one connection may make in a burst, and how fast
+/// the allowance comes back. See [`Budget`].
+const BUDGET_BURST: f32 = 24.0;
+/// Refill rate, per second.
+const BUDGET_REFILL: f32 = 6.0;
+
+// ===========================================================================
+// errors
+// ===========================================================================
+
+/// Errors this module produces.
+///
+/// Every one of them is *close the connection*; a fault a client can recover
+/// from is answered with a type 1 and never reaches this type. Nothing here
+/// panics and nothing unwraps a value that came off a socket.
+///
+/// There is no `Poisoned` variant. The porting notes call for one because a
+/// `.unwrap()` on a poisoned lock turns one thread's fault into every thread's
+/// — but `state.rs` already recovers poisoning at every one of its own lock
+/// sites (`state::recover`), so no lock this file touches can hand back a
+/// `PoisonError` in the first place. A variant nobody can construct would be a
+/// claim that the danger is handled here when it is handled one file over.
+#[derive(Debug)]
+pub enum SessionError {
+    /// The frame layer gave up: a short read, a timeout mid-frame, a length
+    /// past `max_payload`, a body that is not a block multiple. Unrecoverable
+    /// — past a bad header the stream cannot be resynchronised, because §3 has
+    /// no frame delimiter to hunt for.
+    Conn(ConnError),
+    /// A write failed. Also unrecoverable for this connection: a failed or
+    /// timed-out `write_all` may have put part of a frame on the wire, and the
+    /// peer cannot resynchronise from that.
+    Send(SendError),
+    /// Something below the frame layer: cloning the socket, or asking it for
+    /// its peer address.
+    Io(io::Error),
+    /// The roster would not take this login — the server is full, or the id
+    /// space is exhausted (§6.3). Close without replying: there is no opcode
+    /// for "the server is full" and a client that gets an unsolicited type 1
+    /// before its first request has nothing to match it against.
+    Admit(AdmitError),
+    /// A link that is not a logged-in control connection reached [`serve`]: a
+    /// transfer link (§7.4), a DCC control link (§8.1) or a voice link (§9.2).
+    /// Those have their own services and no place in the user list.
+    NotAControlLink,
+    /// The OS random source was unreadable, so the 16 random bytes of the
+    /// §7.4 transfer key could not be drawn. Refused rather than filled from a
+    /// weak source: those bytes are a **credential** — see
+    /// [`mint_transfer_key`].
+    NoEntropy,
+    /// The account named by the handshake was gone by the time the session
+    /// started — deleted by a 508 in the window between the two.
+    NoSuchAccount,
+}
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Conn(e) => write!(f, "{e}"),
+            Self::Send(e) => write!(f, "{e}"),
+            Self::Io(e) => write!(f, "{e}"),
+            Self::Admit(e) => write!(f, "{e}"),
+            Self::NotAControlLink => write!(
+                f,
+                "this link is not a logged-in control connection and has no place in the user list"
+            ),
+            Self::NoEntropy => write!(
+                f,
+                "the OS random source is unreadable, so this session's file-transfer key \
+                 cannot be minted; refusing the login rather than issuing a guessable one"
+            ),
+            Self::NoSuchAccount => write!(f, "the account was deleted during the handshake"),
+        }
+    }
+}
+
+impl std::error::Error for SessionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Conn(e) => Some(e),
+            Self::Send(e) => Some(e),
+            Self::Io(e) => Some(e),
+            Self::Admit(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<ConnError> for SessionError {
+    fn from(e: ConnError) -> Self {
+        Self::Conn(e)
+    }
+}
+
+impl From<SendError> for SessionError {
+    fn from(e: SendError) -> Self {
+        Self::Send(e)
+    }
+}
+
+impl From<io::Error> for SessionError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<AdmitError> for SessionError {
+    fn from(e: AdmitError) -> Self {
+        Self::Admit(e)
+    }
+}
+
+// ===========================================================================
+// Responder — the right to answer exactly one request
+// ===========================================================================
+
+/// The right to answer exactly one request (§3, §8.1).
+///
+/// Lives on the reading thread's stack for the duration of one dispatch and
+/// nowhere else, so it cannot be handed to another thread and cannot outlive
+/// the request it answers. Compare `impl/kdxsrv`'s `User.reply_ref`, which is a
+/// field on the shared user object and is therefore visible to every thread
+/// that can reach that user — see this module's header.
+pub struct Responder<'a> {
+    peer: &'a Peer,
+    /// The opcode being answered, for the type-1 payload's `+0x04` (§7.10).
+    msgtype: u32,
+    /// The request's `field0`, echoed verbatim — **including 0**, which is a
+    /// perfectly legal reference and must not be used as a sentinel. The
+    /// Python distinguishes `None` from `0` with `is not None`; a port that
+    /// used `0` to mean "not a reply" would silently turn every such reply
+    /// into a push (§6.8 of the porting notes).
+    reference: u32,
+    answered: bool,
+}
+
+impl<'a> Responder<'a> {
+    pub fn new(peer: &'a Peer, hdr: &Header) -> Self {
+        Self {
+            peer,
+            msgtype: hdr.msgtype,
+            reference: hdr.field0,
+            answered: false,
+        }
+    }
+
+    /// Echo `reference` in `field0`, counter 1. The one write path for a reply.
+    pub fn reply(&mut self, msgtype: u32, payload: &[u8]) -> Result<(), SessionError> {
+        self.answered = true;
+        self.peer.reply(msgtype, payload, self.reference)?;
+        Ok(())
+    }
+
+    /// Record that a **push** has already answered this request, so [`pump`]
+    /// does not add a `0/0` on top of it.
+    ///
+    /// Three callers, and each one is a measurement rather than a preference.
+    /// [`on_112_get_server_greeting`]: §7.10 is `CONFIRMED` that a stock server
+    /// answers a 112 with a single push-framed 107 **and nothing else** — no
+    /// reply framing, and no type-1 ack either.
+    /// [`on_611_post_news_message`] and [`on_612_delete_news_message`]: §7.6
+    /// says of the 613 that "that push is the whole of what it gets back", and
+    /// two runs against a stock `KDXServer.lexe` put exactly one frame on the
+    /// actor's link per 611 and per successful 612. A server that pushes *and*
+    /// acks puts a frame on the wire that no capture shows.
+    ///
+    /// Deliberately not `pub`, and deliberately not able to send anything: it
+    /// is the opt-out from the one rule this module exists to enforce, so every
+    /// use has to be an observation about a named opcode, written down at the
+    /// handler that makes it. It cannot make silence expressible either — the
+    /// flag only claims that a frame *was* written, and the caller writes it on
+    /// the line above.
+    fn answered_by_push(&mut self) {
+        self.answered = true;
+    }
+
+    /// Type 1, `0/0` — the success ack (§7.10). **Not an error:** a type-1
+    /// frame arriving is not the same as a request failing, and earlier
+    /// sessions reading the ever-present ack as an error concluded the
+    /// opposite of the truth.
+    pub fn ack(&mut self) -> Result<(), SessionError> {
+        self.refuse(0, 0)
+    }
+
+    /// Type 1 with an explicit code (§7.10).
+    pub fn refuse(&mut self, major: u16, minor: u16) -> Result<(), SessionError> {
+        self.answered = true;
+        self.peer
+            .reply(op::ERROR, &messages::build_error(major, minor, self.msgtype), self.reference)?;
+        Ok(())
+    }
+
+    /// `1/20` *Access Denied* — what a stock server says for a request an
+    /// account may not make (§7.10, `captures/acct-error-*.bin`).
+    pub fn denied(&mut self) -> Result<(), SessionError> {
+        self.refuse(1, 20)
+    }
+
+    /// `1/10` — not on Haxial's own error page, but what a real server answers
+    /// a 409 carrying a malformed path and a 1100 carrying a bad record
+    /// (§7.10). This server's answer to any payload it could not parse.
+    pub fn malformed(&mut self) -> Result<(), SessionError> {
+        self.refuse(1, 10)
+    }
+
+    /// `3/104` — **no newsgroup has that id** (§7.6's 601, 604 and 612).
+    ///
+    /// `GUESS`, and the guess is only half of it. **Class 3 is not a guess:**
+    /// it was read off a real server twice on 2026-08-21 and both readings mean
+    /// *the thing you named is not there* — `3/104` answering a 400 on a folder
+    /// that does not exist, `3/103` a 412 on a file that does not (§7.10). The
+    /// **minor is a guess**: nobody has yet put a 601, 604 or 612 carrying an
+    /// id that names nothing to a vendor server, so borrowing the folder/file
+    /// pair for group/message is an analogy from the file area and not an
+    /// observation.
+    ///
+    /// It is still the better wrong answer. `impl/kdxsrv` says `1/20` *Access
+    /// Denied* for all of it, and so does this file's `_ =>` fallback — which
+    /// is precisely how a **missing dispatch arm** for 604 came to look like a
+    /// permission bug in the news ACLs for as long as it did. An operator whose
+    /// group was deleted from another window should not be shown a permissions
+    /// problem that is not there.
+    ///
+    /// What would settle it: a vendor server, a 602 / 604 / 601 / 612 carrying
+    /// a group id no group has (`0x7fffffff` will do), and the type-1 it
+    /// answers with — `u16be` major at `+0x00`, minor at `+0x02`, and the
+    /// opcode echoed at `+0x04`.
+    pub fn no_such_group(&mut self) -> Result<(), SessionError> {
+        self.refuse(3, 104)
+    }
+
+    /// `3/103` — the group is there and no message in it has that id. Exactly
+    /// the standing of [`Responder::no_such_group`], and one capture settles
+    /// both.
+    pub fn no_such_message(&mut self) -> Result<(), SessionError> {
+        self.refuse(3, 103)
+    }
+
+    /// `4/119` *Banned for flooding* — the vendor's own code for exactly this
+    /// condition, imposed by a real server on a source that talks too fast
+    /// (§7.10, named by the server in its own `Error Journal.txt`).
+    pub fn flooding(&mut self) -> Result<(), SessionError> {
+        self.refuse(4, 119)
+    }
+
+    /// Has this request been answered? Drives the `0/0` fallback in [`pump`].
+    pub fn answered(&self) -> bool {
+        self.answered
+    }
+
+    /// The request's frame reference, for a caller that has to log it.
+    pub fn reference(&self) -> u32 {
+        self.reference
+    }
+
+    pub fn msgtype(&self) -> u32 {
+        self.msgtype
+    }
+}
+
+// ===========================================================================
+// the file seam
+// ===========================================================================
+
+/// Why a file request could not be served.
+///
+/// The Python answers `1/20` *Access Denied* for **every** failure — no share
+/// configured, a bad path, a missing folder, a permission refusal — which tells
+/// a client the wrong thing three times out of four. §7.10 records what the
+/// vendor actually sends, and [`Session::refuse_fault`] maps onto it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileFault {
+    /// Nothing is shared. Refusing is the honest answer.
+    NoShare,
+    /// The §7.3 path block did not add up, or a component is not usable as one.
+    BadPath,
+    NotFound,
+    NotAFolder,
+    /// A genuine permission refusal (§7.8).
+    Denied,
+}
+
+/// What the session loop needs from the file area, and no more.
+///
+/// A seam rather than a direct call into `files_srv` for two reasons: this
+/// module must not reach into a `Tree`, and a server with nothing shared is a
+/// legitimate configuration that must still answer 400 and 409 (see
+/// [`NoShare`]). `main.rs`'s `Share` is the implementation, built out of
+/// `Tree::list`, `Tree::info` and the §7.8 folder-access helpers; `files_srv.rs`
+/// deliberately carries no request handler of its own. It once carried a
+/// second, complete pair — named for the requests rather than for the data —
+/// that nothing called and that had already drifted from this path in the bytes
+/// it put on the wire. Two implementations of one rule is how they drift.
+///
+/// **The permission check belongs inside the implementation, before the disk
+/// work.** `on_400` in the Python lists the folder, records it as the user's
+/// last-listed, and only *then* asks whether the user may see it. The listing
+/// is discarded, so nothing leaks through the reply — but the disk work happens
+/// for a caller with no right to it, and the ordering is an accident (§5.7).
+pub trait FileService: Send + Sync {
+    fn list(&self, state: &State, user_id: UserId, path: &[String])
+        -> Result<Vec<FileItem>, FileFault>;
+
+    fn info(&self, state: &State, user_id: UserId, path: &[String]) -> Result<FileItem, FileFault>;
+}
+
+/// A server with no share configured. Both requests answer `1/20`, which is
+/// what `impl/kdxsrv` does when `self.files is None`.
+pub struct NoShare;
+
+impl FileService for NoShare {
+    fn list(&self, _: &State, _: UserId, _: &[String]) -> Result<Vec<FileItem>, FileFault> {
+        Err(FileFault::NoShare)
+    }
+
+    fn info(&self, _: &State, _: UserId, _: &[String]) -> Result<FileItem, FileFault> {
+        Err(FileFault::NoShare)
+    }
+}
+
+/// The file service a listener uses until a real one is configured.
+pub fn no_share() -> Arc<dyn FileService> {
+    Arc::new(NoShare)
+}
+
+// ===========================================================================
+// Budget — a token bucket over the opcodes that fan out
+// ===========================================================================
+
+/// A token bucket over the opcodes one connection can make expensive: 100,
+/// 207, 300, 400, 600, 601, 604, 611, 612.
+///
+/// **Two different costs share one bucket.** Most of these turn one cheap
+/// inbound frame into a write to *every* other connection, an N× amplifier
+/// that costs the attacker almost nothing: a 2 KB 102 carrying a 256-colour
+/// icon pushed to N users for every 100, a 64 KiB 208 to the room for every
+/// 207, and a 613 to every client that may read the group for every 611.
+/// `MAX_CONTROL_PAYLOAD` bounds the size of each; this bounds the rate.
+///
+/// 400 Get File List is the other kind, and it was **not** metered at all. It
+/// fans out to nobody — but a 20-byte request is a `readdir` plus a `stat` per
+/// entry, measured at 0.12 s of disk and CPU on a 40 000-entry folder, and
+/// nothing stopped a peer repeating it the instant each answer landed. One
+/// connection could hold a core and the disk busy indefinitely.
+/// `files_srv::MAX_LIST_ENTRIES` bounds how big one answer gets; only this
+/// bounds how many there are.
+///
+/// The porting notes name 100, 207 and 300. 611 and 612 are added because
+/// they reach every connected client that may read the group and write the
+/// store on the way. Both are *smaller* amplifiers than they were: each used
+/// to push the entire 606 newsgroup list to everyone, and the shape a vendor
+/// server actually sends is twelve bytes (§7.2, and the banner above
+/// [`news_audience`]). One frame per connected reader is still an amplifier,
+/// and `state.rs`'s own `Board::newsgroup_list_payload` asks in as many words
+/// for a per-connection rate limit.
+///
+/// 600, 601 and 604 stayed metered after their pushes were removed, and the
+/// bucket is the wrong name for what they now cost: none of them fans out at
+/// all, but each takes the board lock, adds, rewrites or drops a whole record
+/// and marks the store dirty for the janitor to write. That is the 400 kind of
+/// expensive rather than the 207 kind, and one bucket covers both.
+///
+/// Exhaustion is answered `4/119` *Banned for flooding* — the vendor's own code
+/// for exactly this condition (§7.10). We do not actually ban; a real server
+/// does, and the code is what a client is built to understand.
+pub struct Budget {
+    tokens: f32,
+    last: Instant,
+    /// Whether this run of refusals has already been written to the audit log.
+    ///
+    /// Without it the log is an amplifier of its own: `State::say` pushes a 183
+    /// to every history watcher, so a peer sending a thousand 207s a second
+    /// would have us fan a thousand audit lines out to the administrators
+    /// watching — turning a refused flood into a delivered one. One line per
+    /// run, cleared as soon as the bucket lets something through again.
+    warned: bool,
+}
+
+impl Budget {
+    pub fn new() -> Self {
+        Self {
+            tokens: BUDGET_BURST,
+            last: Instant::now(),
+            warned: false,
+        }
+    }
+
+    /// False when the client is talking faster than the bucket refills.
+    pub fn take(&mut self) -> bool {
+        let now = Instant::now();
+        // `Instant::duration_since` saturates rather than panicking on a clock
+        // that went backwards, which is the only arithmetic here that could.
+        let elapsed = now.duration_since(self.last).as_secs_f32();
+        self.last = now;
+        self.tokens = (self.tokens + elapsed * BUDGET_REFILL).min(BUDGET_BURST);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            self.warned = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Should this refusal be logged? True once per run of refusals.
+    fn should_warn(&mut self) -> bool {
+        !std::mem::replace(&mut self.warned, true)
+    }
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ===========================================================================
+// Session
+// ===========================================================================
+
+/// One connection's own state, owned by its reading thread.
+///
+/// The user's *visible* state — name, colours, icon, DCC port, chat membership
+/// — is deliberately **not** here: other threads must read it to build a 101
+/// for a newcomer, so it lives in the roster behind the roster lock. Only
+/// things nobody else looks at live here.
+pub struct Session {
+    pub user_id: UserId,
+    /// The account's **canonical** spelling, from the accept layer — not the
+    /// bytes the peer sent, because the vendor's login comparison is
+    /// case-insensitive (§4.3).
+    pub login: String,
+    pub addr: SocketAddr,
+    /// KDX milliseconds since 1900 (§6.3).
+    pub connected_at: u64,
+    /// §7.4; handed out in the 105 and used to key this session's transfer
+    /// connections.
+    pub transfer_key: [u8; 32],
+    pub peer: Arc<Peer>,
+    pub state: Arc<State>,
+    pub files: Arc<dyn FileService>,
+    /// The folder this connection last listed, so an operation can refresh it.
+    ///
+    /// Per-connection, unlike `impl/kdxsrv`'s server-wide `_last_listed`, which
+    /// is keyed by user id and never cleaned up on disconnect. `State` keeps
+    /// its own copy for the file area's benefit (`State::note_listed`), and
+    /// that one *is* cleaned up by `State::remove`.
+    pub last_listed: Vec<String>,
+    /// Flood budget for the opcodes that fan out.
+    pub budget: Budget,
+}
+
+impl Session {
+    /// This user's privilege bitmap, read fresh from the roster.
+    ///
+    /// Not cached on the session: a 511 Set Account followed by
+    /// `State::resync_perms` pushes an edit into live sessions, and a cached
+    /// copy would keep a revoked privilege alive until reconnect. One lock
+    /// acquisition, and the closure touches nothing but the entry — the roster
+    /// lock is not reentrant, so a `State` call from inside it would deadlock
+    /// the whole server.
+    fn perms(&self) -> [u8; privileges::PERM_LEN] {
+        self.state
+            .with_user(self.user_id, |u| u.perms)
+            .unwrap_or([0u8; privileges::PERM_LEN])
+    }
+
+    /// This user's account class, which is what the chat masks and the
+    /// newsgroup masks are indexed by — **one** convention, not two: a `u32be`
+    /// with bit 31 = class 0 (§7.6).
+    ///
+    /// This comment used to say the news masks were 8-byte bitmaps indexed
+    /// `byte[id/8] bit (1 << (id%8))`, and that `state.rs` kept two conventions
+    /// apart. There was only ever one. See `kdx_net::news` for what the second
+    /// reading cost.
+    fn class_id(&self) -> u8 {
+        self.state.with_user(self.user_id, |u| u.class_id).unwrap_or(0)
+    }
+
+    /// Is this bit set in the account's own bitmap (§7.5)?
+    ///
+    /// The **account's** bitmap and not its class's: §7.5's whole behavioural
+    /// method rests on it, and the vendor's 150 handler reads the session's
+    /// copy at `+0x44`. `state.rs` materialises it at login for that reason.
+    fn may(&self, at: privileges::bit::Bit) -> bool {
+        privileges::has_bit(&self.perms(), at)
+    }
+
+    /// The display name this user last set with a 100, for the audit log.
+    fn display_name(&self) -> String {
+        self.state
+            .with_user(self.user_id, |u| u.name.clone())
+            .unwrap_or_else(|| self.login.clone())
+    }
+
+    /// Map a [`FileFault`] onto the code the vendor actually sends (§7.10).
+    ///
+    /// `for_a_file` picks between the two class-3 codes: `3/103` *no such file*
+    /// answers a 412 on a path that does not exist, `3/104` *no such folder* a
+    /// 400. Both were seen live on 2026-08-21.
+    fn refuse_fault(
+        &self,
+        r: &mut Responder<'_>,
+        fault: FileFault,
+        for_a_file: bool,
+    ) -> Result<(), SessionError> {
+        match fault {
+            // Nothing is shared, or the caller has no right to it. `1/20` is
+            // what a real server answers a 411 rename by a non-admin.
+            FileFault::NoShare | FileFault::Denied => r.denied(),
+            FileFault::BadPath => r.malformed(),
+            FileFault::NotFound if for_a_file => r.refuse(3, 103),
+            FileFault::NotFound | FileFault::NotAFolder => r.refuse(3, 104),
+        }
+    }
+
+    /// Spend one token, or answer `4/119` and give up on this request.
+    ///
+    /// Returns whether the caller may proceed.
+    fn spend(&mut self, r: &mut Responder<'_>) -> Result<bool, SessionError> {
+        if self.budget.take() {
+            return Ok(true);
+        }
+        if self.budget.should_warn() {
+            self.state.say(format!(
+                "{} is sending {} faster than the budget refills; answering 4/119",
+                log_safe(&self.login, 32),
+                r.msgtype()
+            ));
+        }
+        r.flooding()?;
+        Ok(false)
+    }
+}
+
+// ===========================================================================
+// the life of one connection
+// ===========================================================================
+
+/// The whole life of one control connection after the handshake.
+///
+/// Registers the user, sends 101 / 105 / 107, broadcasts 103, pumps frames,
+/// and on any exit deregisters and broadcasts 104. **Never returns without
+/// having deregistered**: the cleanup is a `Drop` guard, so it runs on an early
+/// `?` and on an unwind alike. A session that dies without deregistering leaves
+/// a ghost in the roster whose `Peer` writes fail forever and whose id is shown
+/// to every new client.
+pub fn serve(
+    accepted: Accepted,
+    state: Arc<State>,
+    files: Arc<dyn FileService>,
+) -> Result<(), SessionError> {
+    // A transfer link (§7.4), a DCC control link (§8.1) and a voice link
+    // (§9.2) all complete the same handshake and none of them is a logged-in
+    // user. `impl/kdxsrv` branches on an empty login inside its session
+    // function; the accept layer has already decided, and saying so here keeps
+    // a transfer connection from ever reaching the roster.
+    let login = match accepted.identity {
+        Identity::Account { ref login } => login.clone(),
+        _ => return Err(SessionError::NotAControlLink),
+    };
+
+    let mut conn = accepted.conn;
+    let addr = conn.peer_addr()?;
+
+    // The inbound bound, set **immediately**: without it a single header
+    // claiming 0xFFFFFFFF asks `read_frame` to allocate at the default 64 MiB,
+    // and 64 MiB x N connections is the whole machine (§6.1). `read_frame`
+    // already checks the length *before* sizing the allocation and already
+    // guards the `len + pad` overflow; neither is re-implemented here.
+    conn.set_max_payload(MAX_CONTROL_PAYLOAD);
+    conn.set_read_timeout(READ_TIMEOUT)?;
+
+    // The account is re-read rather than carried from the handshake: a 508
+    // Delete Account can land in between, and admitting a session on an
+    // account that no longer exists gives it privileges nobody can revoke.
+    let account = state.account(&login).ok_or(SessionError::NoSuchAccount)?;
+
+    // §7.4: `SHA1(password)[0..16] || 16 fresh random bytes`. Minted before
+    // anything is registered, because a failure here refuses the login.
+    let mut rng = OsRandom::new();
+    let transfer_key =
+        mint_transfer_key(&accepted.master, &mut rng).ok_or(SessionError::NoEntropy)?;
+
+    let user_id = state.reserve_user_id()?;
+    let connected_at = messages::kdx_now();
+
+    // The write half. Every frame this connection ever sends goes through it,
+    // including the ones below: the socket and the sequence counter sit behind
+    // one lock, because two threads interleaving `write_all` would split a
+    // frame down the middle on the wire.
+    //
+    // `state.max_payload()` and not `MAX_CONTROL_PAYLOAD`: this is the
+    // **outbound** cap, and a 101 carrying a few hundred users with icons is
+    // legitimately far larger than any request this server will accept.
+    let peer = Handle::new(
+        user_id,
+        addr,
+        conn.key().clone(),
+        conn.seq(),
+        conn.try_clone_stream()?,
+        state.max_payload(),
+    );
+
+    let entry = UserEntry {
+        handle: Arc::clone(&peer),
+        login: login.clone(),
+        // Until a 100 arrives the user is shown under the account's real name,
+        // which is what `impl/kdxsrv`'s `User.__init__` does.
+        name: account.realname.clone(),
+        status: String::new(),
+        extra: String::new(),
+        foreground: messages::DEFAULT_FOREGROUND,
+        background: messages::DEFAULT_BACKGROUND,
+        icon: None,
+        // 0 is "no listener advertised" (§8) and stays 0 until a 100 says
+        // otherwise. Filling in the default 10600 for a user who never claimed
+        // it points a DCC attempt at a dead port — or, worse, at the dialler's
+        // own listener.
+        dcc_port: 0,
+        connected_at,
+        last_active: connected_at,
+        // §4.5: a user is in Public Chat without ever joining it.
+        // `User.__init__` seeds `self.chats = {PUBLIC_CHAT}`, so a 208
+        // filtered by `chat=1` reaches everyone from the moment they log in
+        // with no 202 required. There *is* a *Join Chat On Connect* bit
+        // (§7.5, byte 4 `0x08`) that looks like it governs this, but it is
+        // clear in the stock User and Guest masks, so gating on it would leave
+        // every stock account out of Public Chat and make chat look broken.
+        chats: [PUBLIC_CHAT].into_iter().collect(),
+        transfer_key,
+        perms: account.perms,
+        class_id: account.class_id,
+        is_owner: account.is_owner,
+    };
+
+    // Register **and** build the 101 from the table including us, in one lock
+    // acquisition. Doing these separately is a live race, and it is what
+    // `impl/kdxsrv` does: between building the 101 and inserting into the map,
+    // a second login can complete — it is missing from our 101, and its own
+    // 103 push missed us because we were not yet in the table, so *neither
+    // user ever learns about the other* (§6.2).
+    let (user_id, user_list) = state.admit(entry)?;
+
+    // From here on every exit path must deregister, including the `?` on the
+    // very next line. The guard does it on drop.
+    let _departure = Departure {
+        state: Arc::clone(&state),
+        user_id,
+        name: account.realname.clone(),
+    };
+
+    state.note_login(&login);
+    state.say(format!(
+        "{} logged in as {} (id {})",
+        addr.ip(),
+        log_safe(&login, 32),
+        user_id
+    ));
+
+    // What a real server sends on connect. All three are **pushes**: nothing
+    // asked for them, so they carry their own reference and counter 0 (§8.1).
+    //
+    // §7.1 is `CONFIRMED` that a *real* server sends 105 only after the client
+    // sends 100 Set Identity — a client that logs in and waits gets 101 and
+    // nothing else, and never learns its transfer key. The Python sends all
+    // three immediately and the vendor client accepts that, so the Python's
+    // order is kept because it is the one verified against the vendor client.
+    // A *client* must not assume it.
+    peer.push(op::USER_LIST, &user_list)?;
+
+    let (name, description, hostname, greeting) = state.with_config(|c| {
+        (
+            c.name.clone(),
+            c.description.clone(),
+            c.hostname.clone(),
+            c.greeting.clone(),
+        )
+    });
+    peer.push(
+        op::SERVER_INFO,
+        &messages::build_server_info(
+            &transfer_key,
+            u64::from(user_id),
+            messages::VERSION_WORD,
+            &name,
+            &description,
+            &hostname,
+        ),
+    )?;
+
+    // §7.5's *Dont Show Greeting* bit (byte 7, `0x02`). Clear in all three
+    // stock masks, so a stock account still gets the greeting; the Python has
+    // no such gate at all.
+    let hushed = privileges::has_bit(&account.perms, privileges::bit::DONT_SHOW_GREETING);
+    if !greeting.is_empty() && !hushed {
+        peer.push(op::SERVER_GREETING, &messages::build_greeting(&greeting))?;
+    }
+
+    // 103 to everyone but the joiner, after we are in the table.
+    if let Some(rec) = state.user_record_payload(user_id) {
+        state.push(Audience::AllExcept(user_id), op::USER_JOINED, &rec);
+    }
+
+    let mut sess = Session {
+        user_id,
+        login,
+        addr,
+        connected_at,
+        transfer_key,
+        peer,
+        state: Arc::clone(&state),
+        files,
+        last_listed: Vec::new(),
+        budget: Budget::new(),
+    };
+
+    pump(&mut conn, &mut sess)
+}
+
+/// Deregister and announce a departure, whatever the reason.
+///
+/// A guard rather than a `finally`-shaped tail so that an early `?` between the
+/// successful `admit` and the read loop cannot skip it.
+struct Departure {
+    state: Arc<State>,
+    user_id: UserId,
+    name: String,
+}
+
+impl Drop for Departure {
+    fn drop(&mut self) {
+        let name = match self.state.remove(self.user_id) {
+            Some(u) => u.name,
+            None => std::mem::take(&mut self.name),
+        };
+        // 104 (§6.10): the id that left, then the constant `0x07000000` — read
+        // the same for a clean close, an admin kick and a kick with a ban, so
+        // it does **not** encode why.
+        self.state.push(
+            Audience::All,
+            op::USER_DEPARTED,
+            &messages::build_user_departed(self.user_id),
+        );
+        self.state
+            .say(format!("{} left", log_safe(&name, 32)));
+    }
+}
+
+/// Read frames and dispatch until the peer goes away.
+fn pump(conn: &mut Conn, sess: &mut Session) -> Result<(), SessionError> {
+    loop {
+        let (hdr, body) = match conn.read_frame() {
+            Ok(f) => f,
+            // A peer that hung up cleanly on a frame boundary is not an error;
+            // "closed after 12/16" and "closed after 0/16" are different bugs
+            // and `ConnError::Closed` carries the counts so they can be told
+            // apart.
+            Err(ConnError::Closed { got: 0, .. }) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+
+        // 153 User Info reports this (§6.7b). One lock acquisition per inbound
+        // frame, touching nothing else.
+        let now = messages::kdx_now();
+        sess.state.update_user(sess.user_id, |u| u.last_active = now);
+
+        // The `Arc` is cloned out first so the `Responder` borrows a local
+        // rather than `sess`, which the handlers take by `&mut`.
+        let peer = Arc::clone(&sess.peer);
+        let mut r = Responder::new(&peer, &hdr);
+        dispatch(sess, &hdr, &body, &mut r)?;
+
+        // §4.8: §7.10 calls `0/0` "the success ack that every request
+        // receives" and `kdx-net/tests/live.rs` asserts the vendor server acks
+        // a 100 with one, but `impl/kdxsrv` sends it from `on_300` and nowhere
+        // else — and the vendor client is content either way. So: answer every
+        // request that produced no frame of its own, and **never** send `0/0`
+        // in addition to a data reply, which would put two frames on one
+        // reference and is untested. The load-bearing part is that *something*
+        // comes back: silence is what hangs a client.
+        if !r.answered() {
+            r.ack()?;
+        }
+    }
+}
+
+/// One request.
+fn dispatch(
+    sess: &mut Session,
+    hdr: &Header,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    match hdr.msgtype {
+        op::SET_IDENTITY => on_100_set_identity(sess, body, r),
+        op::PING => on_108_ping(sess, body, r),
+        GET_SERVER_GREETING => on_112_get_server_greeting(sess, body, r),
+        op::JOIN_CHAT => on_202_join_chat(sess, body, r),
+        op::LEAVE_CHAT => on_204_leave_chat(sess, body, r),
+        op::SEND_CHAT_TEXT => on_207_send_chat_text(sess, body, r),
+        GET_CHAT_LIST => on_214_get_chat_list(sess, body, r),
+        records::op::SEND_PM => on_300_send_private_message(sess, body, r),
+        files::op::GET_FILE_LIST => on_400_get_file_list(sess, body, r),
+        files::op::GET_FILE_INFO => on_409_get_file_info(sess, body, r),
+        GET_ACCOUNT_CLASS_LIST => on_505_get_account_class_list(sess, body, r),
+        news::op::CREATE_NEWSGROUP => on_600_create_newsgroup(sess, body, r),
+        news::op::DELETE_NEWSGROUP => on_601_delete_newsgroup(sess, body, r),
+        news::op::GET_NEWSGROUP => on_602_get_newsgroup(sess, body, r),
+        news::op::SET_NEWSGROUP => on_604_set_newsgroup(sess, body, r),
+        news::op::GET_NEWSGROUP_LIST => on_605_get_newsgroup_list(sess, body, r),
+        news::op::GET_NEWS_MESSAGES => on_607_get_news_messages(sess, body, r),
+        news::op::GET_NEWS_MESSAGE => on_609_get_news_message(sess, body, r),
+        news::op::POST_NEWS_MESSAGE => on_611_post_news_message(sess, body, r),
+        news::op::DELETE_NEWS_MESSAGE => on_612_delete_news_message(sess, body, r),
+        // Anything else. `impl/kdxsrv`'s `dispatch` answers `1/20` *Access
+        // Denied*, whose comment says it is "what a stock server says for a
+        // request an account may not make" — true, but a different condition
+        // from this one. §7.10 names `1/4` *Operation is unimplemented* for
+        // exactly this, and `state::Handle::unimplemented` sends it.
+        //
+        // `1/20` is kept for parity with the implementation the vendor client
+        // has actually been driven against; `1/4` is the semantically right
+        // code and is **untested here**. The load-bearing part is that
+        // *something* type-1 comes back with the echo rules — silence is what
+        // hangs a client — not which code it is (§4.7).
+        _ => r.denied(),
+    }
+}
+
+// ===========================================================================
+// handlers — §6.1, §6.4, §6.5, §6.8, §7.1–§7.7, §7.10
+// ===========================================================================
+
+/// 100 Set Identity (§6.1) → `0/0`, and a 102 to everyone including the sender.
+fn on_100_set_identity(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    // A fan-out: one 100 with a 256-colour icon becomes a ~2 KB 102 to every
+    // connected user.
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+
+    // A record whose declared strings overrun it is `None`, and a hostile icon
+    // block is a *missing* icon rather than a disconnect: `parse_icon_block`
+    // returns `None` for anything whose pixel count is neither 512 nor 1024,
+    // so a `u16` icon length of 65 535 is honoured by the stride and then
+    // dropped. A parsed icon is at most `2 + 3*256 + 1024` = 1794 bytes.
+    let Some((rec, _stride)) = messages::parse_user_record(body, 0) else {
+        return r.malformed();
+    };
+
+    // §6.5 of the porting notes: the id at `+0x00` is the client's and is
+    // ignored. Ids are assigned server-side, and a client sending someone
+    // else's must not be able to impersonate them. `apply_identity` never
+    // looks at it.
+    //
+    // The three field rules are asymmetric **on purpose** (§4.13): the name is
+    // kept when the new one is empty, the colours are taken unconditionally,
+    // and the DCC port is taken only when non-zero.
+    //
+    // Ignoring the inbound DCC port at `+0x08` was a real, hard-found bug:
+    // leaving every user on the default 10600 meant a peer dialling from the
+    // user list reached whatever happened to be on that port — usually the
+    // dialler's own listener (§8).
+    if sess
+        .state
+        .update_user(sess.user_id, |u| u.apply_identity(&rec))
+        .is_none()
+    {
+        // Removed under us — the connection is finished either way.
+        return r.denied();
+    }
+
+    r.ack()?;
+
+    // §6.1: 102 goes to **everyone including the sender**. It is a push even
+    // for the sender, whose own 100 is in flight at this moment — that is the
+    // exact case `impl/kdxsrv`'s `own=True` flag exists for, and the one a
+    // naive port gets wrong.
+    if let Some(payload) = sess.state.user_record_payload(sess.user_id) {
+        sess.state.push(Audience::All, op::USER_CHANGED, &payload);
+    }
+    Ok(())
+}
+
+/// 108 Ping → 109 with an empty payload (§7.10).
+fn on_108_ping(
+    _sess: &mut Session,
+    _body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    r.reply(op::PONG, &[])
+}
+
+/// 112 Get Server Greeting (§6.7a) → 107 Server Greeting, **pushed, and
+/// nothing else**.
+///
+/// The request carries an empty payload and it is not read. Answering it at
+/// all is the first half of the fix: 112 was in no dispatch table, in either
+/// implementation, so *Commands → server → Show Greeting* in the vendor client
+/// got `1/20` and the client said *"Operation: Unknown!"*.
+///
+/// The second half is the framing, and it is **the one observed exception to
+/// §8.1's reply rule** in this file. See the comment on the send below: a
+/// reply-framed 107 is dropped by the vendor client without a word; the
+/// byte-identical push opens the window.
+fn on_112_get_server_greeting(
+    sess: &mut Session,
+    _body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    // §7.5's *Dont Show Greeting* bit (byte 7, `0x02`), read fresh from the
+    // roster rather than from the login-time copy so that a 511 which sets it
+    // takes effect without a reconnect. Honoured here as well as in [`serve`]:
+    // the bit is named for the greeting, not for one moment in the session, so
+    // an operator who sets it on an account means that account does not see
+    // it. It is clear in all three stock masks, so no stock account is
+    // affected. If it turns out to govern only the connect-time push, this is
+    // the line to delete.
+    if sess.may(privileges::bit::DONT_SHOW_GREETING) {
+        return r.ack();
+    }
+    let greeting = sess.state.with_config(|c| c.greeting.clone());
+    // No greeting configured is not a failure: `0/0` says "done, nothing to
+    // show". An empty 107 would pop an empty window on a client that asked a
+    // perfectly reasonable question. [`serve`] suppresses the same case.
+    if greeting.is_empty() {
+        return r.ack();
+    }
+    // A **push**, not a reply — and then the `0/0` ack. §8.1 is `CONFIRMED`
+    // that a frame answering a request echoes the request's reference with
+    // counter 1, and this frame does answer a 112, so this handler used to
+    // send it as a reply on the specification's authority alone. That was the
+    // one part of it not backed by an observation, and the observation has
+    // since been made: **107 is the exception.**
+    //
+    // Driven against the vendor client, local server, *Commands → server →
+    // Show Greeting*. With the reply: the 112 arrives, a reply-framed 107 of
+    // 103 bytes goes back over the same connection, the client reports no
+    // error of any kind — and no greeting window opens. Rebuilt with the push
+    // below and nothing else changed, on the same client and the same
+    // greeting, the window opens with the full text. A reply-framed 107 is
+    // dropped in silence; the push-framed one is not.
+    //
+    // The likely reason is that the payload here is the connect-time
+    // greeting's, byte for byte ([`serve`] sends the same
+    // `build_greeting(&greeting)`), so the client has exactly one 107 handler
+    // and it hangs off the push path — it never learned to expect a 107 as an
+    // answer to anything, because until 112 was dispatched at all nothing ever
+    // sent one that way. Nothing new goes on the wire either way: the frame
+    // this line writes is the frame the connect-time greeting already writes.
+    //
+    // **And nothing else.** This used to send the push *and* a `0/0`, on the
+    // reasoning that a strict client waiting on its own reference must get
+    // something back. The vendor server was then read from the other end: a
+    // bare 112 put to a stock `KDXServer.lexe` comes back as one push-framed
+    // 107 and no type-1 at all (§7.10, §8.1). So the ack was ours, not the
+    // protocol's — one frame per session that a stock server does not send.
+    //
+    // Dropped rather than kept, for three reasons and in this order:
+    //
+    // 1. **The capture decides.** Where a vendor server has been observed, a
+    //    clean-room server sends what it sends; "harmless and also correct" is
+    //    not a reason to add a frame nobody saw. The client that matters is
+    //    happy either way, which makes this exactly the kind of divergence that
+    //    survives forever because nothing ever fails because of it.
+    // 2. **It contradicted this file's own rule.** `pump` says: never send
+    //    `0/0` in addition to a frame of the request's own, because that puts
+    //    two answers on one request and is untested. The push *is* that frame;
+    //    it just does not carry reply framing.
+    // 3. A client that waited on the reference would already hang against the
+    //    vendor, so nothing can depend on the ack that does not depend on the
+    //    vendor being unusable.
+    //
+    // The two branches above still ack, and that is not an inconsistency: they
+    // push nothing, and a request that produces no frame at all must produce
+    // something — silence is what hangs a client. What a vendor server does
+    // when it has no greeting to show is unobserved (`GUESS`); a capture of a
+    // 112 put to a server whose greeting is empty would settle it.
+    sess.peer
+        .push(op::SERVER_GREETING, &messages::build_greeting(&greeting))?;
+    // Not `r.ack()`: this tells `pump` the request has been answered without
+    // writing anything more.
+    r.answered_by_push();
+    Ok(())
+}
+
+/// 202 Join Chat (§6.4) → 203 to the caller, 205 to the room.
+fn on_202_join_chat(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    // The payload is eight bytes with the id in the first word; the second is
+    // zero in every capture. `impl/kdxsrv` falls back to Public Chat for a
+    // short body, which turns a malformed request into a silent join
+    // somewhere the client is not expecting.
+    let Some(chat_id) = messages::be32(body, 0) else {
+        return r.malformed();
+    };
+
+    if !sess.may(privileges::bit::JOIN_CHAT) {
+        return r.denied();
+    }
+
+    // `State::join_chat` refuses an id that is not in the chat table and caps
+    // membership; `on_202` in the Python does neither, so a peer sending 202
+    // for 2^32 distinct ids grows the set without limit (§6.4). All three
+    // refusals answer `1/20` and do not say which: distinguishing "no such
+    // room" from "not allowed" makes the id space enumerable.
+    //
+    // **The cap is `ServerConfig::max_chats_per_user` and lives nowhere else.**
+    // This module used to open with a `pub const MAX_CHATS_PER_USER: usize =
+    // 64` that named the same limit and stated a different number from the one
+    // actually in force (32), which nothing read — a constant that documents a
+    // limit it does not impose is worse than no constant, because the next
+    // reader believes it. If this file ever needs the number, it asks
+    // `with_config` for it.
+    let Ok(members) = sess.state.join_chat(sess.user_id, chat_id) else {
+        return r.denied();
+    };
+
+    let name = sess.state.chat_name(chat_id);
+    r.reply(
+        op::CHAT_WINDOW_INFO,
+        &messages::build_chat_window_info(chat_id, &name, &members, messages::kdx_now()),
+    )?;
+
+    // 205 (§6.10) is **twelve** bytes — `chat_id || user_id || flags`.
+    // `impl/kdxsrv/chatops.py` sends `struct.pack(">II", …)` = eight, and the
+    // vendor client tolerates it the same way it tolerated the four-byte 104
+    // that stayed wrong for months. §6.10 is `CONFIRMED` at twelve and the
+    // spec wins (§5.2). `messages::parse_chat_user` accepts both.
+    sess.state.push(
+        Audience::ChatExcept(chat_id, sess.user_id),
+        op::CHAT_USER_JOINED,
+        &records::build_chat_user(chat_id, sess.user_id),
+    );
+    Ok(())
+}
+
+/// 204 Leave Chat → `0/0`, and a 206 to the room.
+fn on_204_leave_chat(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    let Some(chat_id) = messages::be32(body, 0) else {
+        return r.malformed();
+    };
+    let was_member = sess.state.leave_chat(sess.user_id, chat_id);
+    r.ack()?;
+    // Only when they were actually in it. The Python pushes unconditionally,
+    // so a client repeating 204 for a room it is not in fans a 206 out to that
+    // room every time.
+    if was_member {
+        // The leaver is no longer a member, so `Audience::Chat` already
+        // excludes them.
+        sess.state.push(
+            Audience::Chat(chat_id),
+            op::CHAT_USER_DEPARTED,
+            &records::build_chat_user(chat_id, sess.user_id),
+        );
+    }
+    Ok(())
+}
+
+/// 207 Send Chat Text (§6.5) → `0/0`, and a 208 to the room **including the
+/// sender**.
+fn on_207_send_chat_text(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    // `+0x00` chat id, `+0x04` sender, `+0x08` flags, then the text. §6.5
+    // records **no length cap** for 207/208 and none has ever been measured,
+    // so none is invented here — but `MAX_CONTROL_PAYLOAD` bounds it at
+    // 64 KiB, and that is what makes the fan-out affordable. Anyone raising
+    // that cap is raising it once per member of the room.
+    if body.len() < 12 {
+        return r.malformed();
+    }
+    let Some(raw_chat) = messages::be32(body, 0) else {
+        return r.malformed();
+    };
+    // 0 means Public Chat (§6.5).
+    let chat_id = if raw_chat == 0 { PUBLIC_CHAT } else { raw_chat };
+
+    if !sess.may(privileges::bit::SEND_CHAT) {
+        return r.denied();
+    }
+    // **Membership first, then §7.6's per-room send mask.**
+    //
+    // The mask alone was not enough and the hole was demonstrated: a private
+    // chat (200/216) is created with `FULL_ACCESS` in all three masks and is
+    // absent from the 215 list, so its id is unadvertised but not secret — a
+    // 216 hands it to the owner and a 212 to each invitee. Any *other*
+    // logged-in user who learned that id could speak into the room without
+    // ever joining it, and `Audience::Chat` delivered the text to exactly the
+    // people who believed the room was theirs. `state.rs` names this case in
+    // as many words at `stock_chats`: narrowing a room's masks is not enough
+    // if a session loop gates 207 on the mask without also checking
+    // membership. Neither implementation checked it.
+    //
+    // Both facts in one lock acquisition, and both answering the same `1/20`
+    // every other 207 refusal sends: distinguishing "you are not in that room"
+    // from "your class may not speak there" from "there is no such room" makes
+    // the chat id space enumerable (§6.6).
+    //
+    // This costs a legitimate client nothing. §4.5 seeds every user into
+    // Public Chat at login, a chat id of 0 means Public Chat, and every other
+    // room the vendor client can address it has opened with a 202 first.
+    let Some((class_id, member)) = sess
+        .state
+        .with_user(sess.user_id, |u| (u.class_id, u.chats.contains(&chat_id)))
+    else {
+        // Removed from the roster under us; this connection is finished either
+        // way, and `sess.class_id()`'s fallback of class 0 would be the wrong
+        // guess to make here.
+        return r.denied();
+    };
+    let allowed = member
+        && match sess.state.chat(chat_id) {
+            Some(c) => class_allowed(c.send_mask, class_id),
+            None => false,
+        };
+    if !allowed {
+        return r.denied();
+    }
+
+    let out = forward_chat_text(body, chat_id, sess.user_id);
+    r.ack()?;
+    sess.state.push(Audience::Chat(chat_id), op::RECV_CHAT_TEXT, &out);
+
+    sess.state.say(format!(
+        "<{}> {}",
+        log_safe(&sess.display_name(), 32),
+        log_safe(&messages::text(&body[12..]), 80)
+    ));
+    Ok(())
+}
+
+/// 214 Get Chat List (§6.8) → 215.
+fn on_214_get_chat_list(
+    sess: &mut Session,
+    _body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    // Private chats are excluded from the list. Chat ids are **not**
+    // sequential — §6.8 records a 217-created room coming back as
+    // `1993642396` — so a client must take ids from the record and never
+    // assume 1, 2, 3 continues.
+    r.reply(records::op::CHAT_LIST, &sess.state.chat_list_payload())
+}
+
+/// 300 Send Private Message (§7.7) → `0/0`, and a 301 to the target only.
+fn on_300_send_private_message(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    // 17 bytes is the vendor's own minimum payload (§7.7).
+    if body.len() < 0x11 {
+        return r.malformed();
+    }
+    let Some(target_id) = messages::be32(body, 0) else {
+        return r.malformed();
+    };
+
+    if !sess.may(privileges::bit::SEND_MESSAGES) {
+        return r.denied();
+    }
+
+    // A missing target answers `1/20`, exactly as a refusal does: do not
+    // answer anything that distinguishes "no such user" from "not allowed", or
+    // the id space becomes enumerable (§6.6). Sending to yourself is allowed
+    // and harmless.
+    let Some(target) = sess.state.handle(target_id) else {
+        return r.denied();
+    };
+
+    let Some(out) = forward_private_message(body, sess.user_id) else {
+        return r.malformed();
+    };
+
+    // A **push** to another connection, and the only way to reach one. This is
+    // the send `impl/kdxsrv` gets wrong: `target.send(RECV_PM, …)` with no
+    // `own=True`, so the 301 can go out framed as a reply to whatever the
+    // *recipient* last asked for. With `Peer::push` as the only way across a
+    // connection boundary the bug is not expressible.
+    let _ = target.push(records::op::RECV_PM, &out);
+    r.ack()
+}
+
+/// 400 Get File List (§6.3, §7.3) → 401.
+fn on_400_get_file_list(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    // **Metered, and not because it fans out** — it does not reach another
+    // connection at all. A 20-byte 400 is a `readdir` plus a `stat` per entry,
+    // measured at 0.12 s of disk and CPU on a 40 000-entry folder and
+    // repeatable as fast as the answers come back, so one connection could
+    // hold a core and the disk busy without limit. `MAX_LIST_ENTRIES` bounds
+    // one answer; the bucket is what bounds how many. Spent before the path is
+    // parsed and before the service is asked, since the point is to not do the
+    // work. The burst of 24 is a person clicking through folders; the refill
+    // of 6 a second is faster than anyone browses.
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+
+    // **`files_srv::request_path`, not `files::parse_path_strict`.** Both
+    // refuse a block that does not add up — `parse_path` returns whatever
+    // components it managed to read along with a `desync` note, and acting on
+    // a half-read path is how a resolver ends up outside its root — but only
+    // `request_path` checks that the components **re-encode to the bytes they
+    // arrived as**.
+    //
+    // That check is the one this handler was missing. `parse_path` decodes with
+    // `messages::text`, which falls back to **latin-1 per byte** for invalid
+    // UTF-8 and never fails, so a component of `\xE9` became the string "é"
+    // and reached the syscall as `C3 A9` — a *different filename on disk* from
+    // the one the client asked for. The file is not found, or a different one
+    // is, and any name-based check upstream sees a name that is not the one
+    // being opened. `request_path` also applies the §5.2 component and length
+    // limits before a string touches the filesystem. An empty payload — and
+    // the two-byte `0000` a client may send instead — is still the share root.
+    let path = match files_srv::request_path(body) {
+        Ok(p) => p,
+        // A 400 wants a folder, so `wanted_folder` is true. A block we could
+        // not read is `1/10`, exactly as before; the codes this adds are
+        // `TreeError::wire_code`'s, which is the side derived from what a real
+        // server was seen to send (§7.10).
+        Err(e) => {
+            let (major, minor) = e.wire_code(true);
+            return r.refuse(major, minor);
+        }
+    };
+
+    match sess.files.list(&sess.state, sess.user_id, &path) {
+        Ok(items) => {
+            sess.last_listed.clone_from(&path);
+            sess.state.note_listed(sess.user_id, path);
+            // **`build_file_list_tagged`, not `build_file_list`.** The
+            // tagless encoder suppresses string 2 on every entry, so the
+            // *Kind* column in the vendor client's File Browser came up empty
+            // for every file in every folder — where a stock 1.620 server
+            // fills it in. §6.3's own capture settles it arithmetically: the
+            // 292-byte listing of four entries only adds up if the two files
+            // with a settled type carry `exttype/bin` as string 2, and only
+            // the folders and the in-progress `.prt` go without. The sentence
+            // in §7.3 that says a listing carries no type string is the stale
+            // one.
+            //
+            // The encoder still derives the suppression itself — a container
+            // gets no tag even when the caller filled one in — so `files_srv`
+            // may keep setting `type_tag` uniformly for the 410 path without
+            // that leaking into a 401.
+            //
+            // No byte moves for a folder. For a file with a known extension
+            // this adds string 2 and lengthens the record: `+0x36` stops being
+            // zero and the record grows by `round4` of the tag.
+            match r.reply(files::op::FILE_LIST, &files::build_file_list_tagged(&items)) {
+                // A listing past this connection's **outbound** cap cannot be
+                // delivered, and this used to propagate: the `SendError` left
+                // `dispatch`, `pump` returned it, and the session was torn down
+                // with **no frame sent at all**. The vendor client sat on
+                // *"Waiting for list…"* and then the socket dropped — the same
+                // symptom as the §8 framing bug this module exists to avoid —
+                // and the only thing the operator saw was `SendError`'s own
+                // Display, a byte count with no user and no path.
+                //
+                // Refusing with a type-1 keeps the connection alive and tells
+                // the client something happened. `1/20` rather than a class-3
+                // code: §7.10 has none for "too big", and `1/20` is the least
+                // informative true thing to say.
+                //
+                // The two limits either side of this are **not** consistent and
+                // that is not fixable from here: `files_srv::MAX_LIST_ENTRIES`
+                // is 20 000 while the 1 MiB default outbound cap holds roughly
+                // 13 100 §6.3 records, so a folder between those two numbers is
+                // read off the disk in full and then refused. Making the entry
+                // cap derive from the payload cap belongs in `files_srv.rs`.
+                Err(SessionError::Send(SendError::TooLarge(n))) => {
+                    sess.state.say(format!(
+                        "{} listed /{} — {} entries, a {n}-byte 401, past this \
+                         connection's {}-byte cap; answering 1/20",
+                        log_safe(&sess.login, 32),
+                        log_safe(&sess.last_listed.join("/"), 256),
+                        items.len(),
+                        sess.state.max_payload(),
+                    ));
+                    r.denied()
+                }
+                other => other,
+            }
+        }
+        Err(fault) => sess.refuse_fault(r, fault, false),
+    }
+}
+
+/// 409 Get File/Folder Info (§7.1) → 410.
+fn on_409_get_file_info(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    // `request_path` and not `files::parse_path_strict`, for the reason spelled
+    // out on [`on_400_get_file_list`]: only `request_path` re-encodes, and
+    // without that a component of `\xE9` is silently rewritten to `C3 A9`
+    // between the wire and the syscall.
+    let path = match files_srv::request_path(body) {
+        Ok(p) => p,
+        // `1/10` for a malformed path block is what a real server was seen to
+        // answer exactly this request with (§7.10). A 409 may name a file as
+        // readily as a folder, so `wanted_folder` is false and its "not there"
+        // code is `3/103`.
+        Err(e) => {
+            let (major, minor) = e.wire_code(false);
+            return r.refuse(major, minor);
+        }
+    };
+    match sess.files.info(&sess.state, sess.user_id, &path) {
+        Ok(item) => r.reply(files::op::FILE_INFO, &files::build_file_info(&item)),
+        // A 409 addresses a file as readily as a folder, so a missing target
+        // is `3/103` *no such file* unless the service says it stumbled over a
+        // non-folder on the way.
+        Err(fault) => sess.refuse_fault(r, fault, true),
+    }
+}
+
+/// 505 Get Account Class List (§7.5) → 506 Account Class List.
+fn on_505_get_account_class_list(
+    sess: &mut Session,
+    _body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    // The request's payload is empty and is not read.
+    //
+    // Byte 9 bit `0x40` is the bit a real server was observed to require for
+    // exactly this request and nothing else that was tried (§7.5). No editor
+    // row obviously corresponds, so `state.rs` records it as `UNNAMED_9_40`
+    // rather than inventing a label. It is set in the stock Administrator mask
+    // (byte 9 = `0xe0`) and clear in User and Guest (`0x20`, `0x00`), which is
+    // why an administrator sees the class list and nobody else does.
+    //
+    // `is_owner` is deliberately not consulted. §7.5's rule is the **account's
+    // own bitmap**, and `state.rs` is emphatic that being the owner grants
+    // nothing by itself; the §7.8 folder table is the one place a separate
+    // administrator flag means anything.
+    if !sess.may(privileges::bit::UNNAMED_9_40) {
+        return r.denied();
+    }
+    // Twelve 0x30-byte records on a stock server, so no cap check: unlike a
+    // 401 this payload is bounded by the class list, which only a 504 can
+    // change and which cannot grow (the id is an index into a fixed list).
+    r.reply(
+        records::op::ACCOUNT_CLASS_LIST,
+        &sess.state.class_list_payload(),
+    )
+}
+
+// ===========================================================================
+// news notifications (§7.2)
+// ===========================================================================
+
+// `CONFIRMED` — **613 and 614 are twelve-byte pushes, and they are the whole
+// of how a client's News window learns that anything *happened*. They are not
+// the whole of how it learns *what*.**
+//
+// ```text
+// +0x00  u32be  newsgroup id
+// +0x04  u32be  the message id — the one just posted, or the one just deleted
+// +0x08  u32be  the group's message count *after* the change
+// ```
+//
+// Recovered from a stock `KDXServer.lexe` driven by the vendor's own client
+// with this server's frames dumped beside it. The vendor sends the frame with
+// **its own reference and counter 0** — a push by §8.1's rule, not a reply —
+// to the poster *and* to every other connected client, and it sends nothing
+// else with it. In particular there is **no 606 refresh**: 604 Set Newsgroup
+// and 601 Delete Newsgroup push nothing at all and are answered with a type-1
+// `0/0` and that is the end of them.
+//
+// # A 613 is a prompt, and the 610 behind it is the post
+//
+// `CONFIRMED`, and it is the correction to the sentence this banner opened
+// with for one round. Twelve bytes name a group, a message and a count; they
+// carry no title, no author and no body, so a client cannot draw a post from
+// one. **It asks.** The vendor 1.620 client, tapped against both servers in
+// one session (`captures/rust5/tapA-full.txt`):
+//
+// ```text
+// S->C  613 News Message Posted   cnt=0  len=12   00000002 00000005 00000005
+// C->S  609 Get News Message      cnt=0  len=8    00000002 00000005
+// S->C  610 News Message          cnt=1           the post
+// ```
+//
+// Three milliseconds apart, unprompted by the user, on both servers. So a 613
+// that is byte-perfect still moves nothing if the 610 that follows it cannot
+// be parsed — and ours could not: 92 bytes against the vendor's 76, a
+// one-record 608 where a bare record belongs, with a constant 1 at record
+// `+0x08` where the group id belongs. [`on_609_get_news_message`] carries the
+// table and `Board::news_message_payload` the proxy run that shows both
+// halves are load-bearing.
+//
+// **This is why a 612 looked fixed and a 611 did not.** A 614 carries the id
+// being removed and the count that remains, which is everything needed to take
+// a row out of a list, so the client never issues a 609 for a delete and the
+// delete worked on screen the whole time. A post needs text the push does not
+// have. One notification shape, two very different dependencies on the reply
+// path — and the working half hid the broken one.
+//
+// # What this replaced, and what the wrong version cost
+//
+// This file used to answer a 611 with a **four-byte 613 framed as a reply**
+// and then push the whole 606 newsgroup list; a 612 got an eight-byte 614 and
+// another 606; 604 and 601 pushed a 606 each. Against the vendor client that
+// is not merely unidiomatic, it is visibly broken: after a post the client's
+// News window left the group's *Count* at 0 and the message pane read
+// `(empty)`, while the identical post against a vendor server took the Count
+// to 3 and drew the message at once. The post itself was stored correctly the
+// whole time — a reconnect showed everything — so the entire defect was the
+// notification. The client takes the new count from `+0x08` and does not go
+// back to the 606 to find it.
+//
+// Two doc comments in `kdx-net/src/news.rs` asserted that this was
+// unrecoverable — *"the vendor's payload is unrecovered … no 613 from a real
+// server has been captured"* and *"the server also never pushes a new
+// post"* — and one probe against the vendor binaries settled both. A
+// confident wrong comment is worse than no comment, and this is the second
+// time in this codebase that "unknown" outlived the minute it would have
+// taken to check.
+//
+// # What the follow-up runs added
+//
+// Landing the shape above left three things in this file marked `GUESS` or
+// taken from §7.2 on trust. Since the vendor server was already sitting in
+// `vendor/` and starts in one command (`docker/vendor_server.sh` in
+// `kdx-ui:latest`), all three were put to it rather than shipped as guesses.
+// Two runs, an administrator and an ordinary account made with a 507, an idle
+// observer on a second link, every inbound frame dumped with its header:
+//
+// * **The audience is filtered by the read mask.** A group whose read mask was
+//   `80000000` — class 0 alone, read back with a 602 to prove it stuck — took
+//   a post from the administrator, and the ordinary account's link stayed
+//   silent while the administrator's took the 613. The control with the mask
+//   at `ffffffff` put the same twelve bytes on both. See [`news_audience`],
+//   including why the *first* attempt at this got the opposite answer.
+// * **There is no ack in front of the push.** One 611, one frame on the
+//   poster's link; one successful 612, one frame. §7.6 says as much in words —
+//   "that push is the whole of what it gets back" — and this file was sending
+//   a type-1 `0/0` in front of both.
+// * **A post the group's mask refuses gets `1/20`, not a 613.** §7.2's
+//   "acknowledged with 613 and silently discarded" does not survive the
+//   experiment: the ordinary account's 611 into a group whose post mask
+//   excluded it came back `0001 0014 0000 0263`, reply-framed, and the group's
+//   count did not move.
+//
+// The same runs answered a question §7.6 explicitly left open and contradicted
+// the row above it: **600 Create Newsgroup is answered with a type-1 `0/0` and
+// no 606 to anybody** ([`on_600_create_newsgroup`]). Frames from both servers,
+// side by side, are in the report this change came with.
+
+/// A group's message count as the third word of a 613 or a 614.
+///
+/// Saturating rather than `as`: a narrowing cast of a count past `u32::MAX`
+/// wraps to a small number and puts a *lower* count on the wire than the group
+/// really holds, which reads as correct and is not. Saturating is wrong by a
+/// number no archive limit lets anyone reach.
+fn wire_count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// Who hears a 613 or a 614 about one newsgroup.
+///
+/// The requester always, and then every connected client whose class may
+/// **read** the group — `Board::may_read`, the `u32be` at record `+0x18` with
+/// bit 31 = class 0 (§7.6).
+///
+/// `CONFIRMED` — **the vendor filters, and this is the run that says so.**
+/// The recovering capture could not answer it: every client in it could read
+/// the group, so "the poster and every other connected client" was as far as
+/// it went, and the filter below shipped as a `GUESS` with an experiment
+/// written out beside it. The experiment has now been run, on a stock
+/// `KDXServer.lexe` in `kdx-ui:latest`, and it says the guess was right:
+///
+/// * an ordinary account (`reader`, the stock User bitmap, made with a 507)
+///   logged in beside the administrator and sent nothing;
+/// * the group's read mask was set to `80000000` — class 0 alone — with a 604,
+///   and read back with a 602 to prove it stuck (`603 … 80000000 ffffffff` at
+///   `+0x18`/`+0x1c`);
+/// * the administrator posted.
+///
+/// The administrator's link took `00000002 00000003 00000002`. **The reader's
+/// link took nothing at all**, and the control a minute earlier — the same
+/// post with the mask at `ffffffff` — had put the same twelve bytes on both.
+///
+/// The first attempt at this experiment got the opposite answer and was wrong
+/// for a reason worth keeping: its observer was a *second connection of the
+/// administrator's own account*, and a stock server's owner walks through the
+/// per-group ACLs. The same run had that account post straight through a post
+/// mask of `00000000`. An observer who bypasses the mask cannot measure the
+/// mask, and the second run exists because the first one's result did not
+/// survive being explained.
+///
+/// **It is still not a boundary, and this file is why.**
+/// `on_605_get_newsgroup_list` hands the whole 606 list to anybody who asks,
+/// each record's count at `+0x10` included, so the same number is already
+/// there for the polling. This filter narrows that channel to the polling rate
+/// rather than closing it. The two ought to agree, and making them agree means
+/// deciding whether the *vendor's* 606 is filtered — a separate capture and a
+/// separate change, so 605 is deliberately left as it is.
+///
+/// The requester is in the audience unconditionally and ahead of the mask: the
+/// capture is explicit that the poster gets its own 613, an account in a class
+/// that may post but not read would otherwise be told nothing about the
+/// message it just made, and it learns nothing it did not itself supply. On a
+/// vendor server that case is nearly unreachable — the poster in the run above
+/// was the administrator, whom the masks do not bind — so what a stock server
+/// does for an ordinary account that may post but not read is `OPEN`. Sending
+/// it its own 613 is the reading that keeps 611 answerable at all: since a
+/// successful 611 is answered by the push and by nothing else (see
+/// [`on_611_post_news_message`]), a poster left out of its own audience gets
+/// silence, and silence is what hangs a client.
+fn news_audience(sess: &Session, gid: u32) -> Vec<UserId> {
+    // Two lock acquisitions and neither nested in the other: the roster is
+    // read out first, then the board is asked once with the answer in hand.
+    // `with_user`'s closure runs **under** the roster lock and `State` is not
+    // reentrant, so the board cannot be consulted from inside it (this
+    // module's header, "Locking").
+    let roster: Vec<(UserId, ClassId)> = sess
+        .state
+        .user_ids()
+        .into_iter()
+        .filter_map(|id| sess.state.with_user(id, |u| (id, u.class_id)))
+        .collect();
+    sess.state.board(|b| {
+        roster
+            .into_iter()
+            .filter(|(id, class_id)| *id == sess.user_id || b.may_read(gid, *class_id))
+            .map(|(id, _)| id)
+            .collect()
+    })
+}
+
+/// Push one 613 or one 614 to that audience, and say how many links took it.
+fn push_news_change(sess: &Session, gid: u32, msgtype: u32, payload: &[u8]) -> usize {
+    // One `Audience::One` per recipient rather than a single `Audience::All`,
+    // because the audience is the group's read mask and `state.rs` has no
+    // variant that expresses it. Every `push` snapshots and releases the
+    // roster lock by itself, so this still never holds a lock across a socket
+    // write (this module's header, "Locking"); the cost is one lock
+    // acquisition per connected reader, on an opcode that is already metered.
+    news_audience(sess, gid)
+        .into_iter()
+        .map(|uid| sess.state.push(Audience::One(uid), msgtype, payload))
+        .sum()
+}
+
+/// 600 Create Newsgroup (§7.6) → a type-1 `0/0`, **and nothing else**.
+///
+/// `CONFIRMED` — **there is no 606 anywhere.** §7.6's table says "606 refresh
+/// to the creator" and this handler duly replied with the whole list and
+/// pushed it to everyone else. A stock `KDXServer.lexe`, driven twice for this
+/// change with an idle observer on a second link, answers a 600 with
+/// `00 00 00 00 00 00 02 58` — major 0, minor 0, opcode 600, counter 1, the
+/// requester's reference — and sends no 606 to anybody. The group is created:
+/// a 605 a moment later lists it, with the id the server picked.
+///
+/// So a creator does **not** learn its new group's id from the answer. It
+/// asks. That is the same shape 604 and 601 have, and the same shape §7.6's
+/// own note admits it never measured: the row was filled in from `impl/nc_*.py`,
+/// which reads replies in order and ignores the tag, so a probe that sent a
+/// 600 and then a 605 would record the 605's 606 as the 600's answer. Every
+/// row in that table filled in the same way is worth the same suspicion.
+///
+/// It was in no dispatch table, in either implementation of this port's
+/// lineage, so a 600 got `1/20` and **no client could create a newsgroup at
+/// all**. That is also why 611 Post has never been driven by the vendor
+/// client: with no way to make a group, there was nothing to post to but the
+/// stock one.
+///
+/// The stock group is **not** the reason. This doc used to say that a stock
+/// *General News* posts to class 0 only, so an ordinary account had nowhere to
+/// post — that came from reading `+0x20` as the post mask, which §7.6 has
+/// since retracted. A stock group's post mask is `ffffffff`: every class may
+/// post to it. Why the vendor server acknowledged a 611 with a 613 and then
+/// discarded the message is `OPEN` again (§7.2).
+///
+/// The payload is the same 0x40-byte record 603 returns and 604 sends, and
+/// §7.6 is `CONFIRMED` on every field of it — group id at `+0x00` (**0** when
+/// creating), the read mask as a `u32be` at `+0x18`, the post mask as a
+/// `u32be` at `+0x1c`, the archive size in KB as a `u16be` **at `+0x32`, not a
+/// `u32be` at `+0x30`**, the two `u8` lengths at `+0x3c`/`+0x3d`, and the name
+/// and description from `+0x40`. The two masks are indexed by account class
+/// exactly as the chat masks are — bit 31 = class 0 — and the eight bytes at
+/// `+0x20` are `OPEN`: the client writes zeroes there and a stock server holds
+/// `01 00 00 00 00 00 00 00`.
+///
+/// `impl/kdxsrv`'s `on_600` reads the name and description and drops the rest
+/// on the floor, because its `Board` has no field for either mask or for the
+/// archive size (§5.1). A group created against that server is readable and
+/// postable by whatever its defaults happen to be, whatever the dialog asked
+/// for.
+fn on_600_create_newsgroup(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    // Metered, though it no longer fans anything out: a 600 takes the board
+    // lock, grows the group table and marks the store dirty, and the table it
+    // grows is capped only by `state::MAX_NEWSGROUPS`. Same bucket and same
+    // reasoning as 601's and 604's (§6.7).
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+
+    // **Which privilege bit governs 600 is not known**, and this is a choice
+    // rather than a captured rule. §7.5 records thirteen editor rows whose
+    // bits were never mapped, and `state.rs`'s `privileges::has` names *Can
+    // Create/Modify Newsgroups* as one of them: the vendor plainly has a bit
+    // for this and nobody has found it.
+    //
+    // Byte 9 `0x40` is the bit a real server was observed to require for the
+    // 505 account-class list and nothing else that was tried (§7.5), and it is
+    // the one gate this request is already behind in practice: the vendor
+    // client's New Newsgroup dialog asks for the class list the instant it
+    // opens, to fill in the per-class permissions, so an account without the
+    // bit cannot populate the two masks and never reaches the OK button.
+    // Gating here makes the set of accounts that may create a group exactly
+    // the set that can open the dialog. It is set in stock Administrator
+    // (byte 9 = `0xe0`) and clear in stock User and Guest (`0x20`, `0x00`),
+    // which is the same answer `impl/kdxsrv`'s `_is_admin` gate gives for the
+    // stock classes.
+    //
+    // The error direction is deliberate: refusing an account the vendor would
+    // have allowed costs an operator one privilege tick, while allowing one it
+    // would have refused hands every logged-in user the news board — 256
+    // groups, each of them a 606 to everybody. When the real bit is mapped,
+    // this line is the only thing to change. `is_owner` is not consulted, for
+    // the reason the 505 handler gives: §7.5's rule is the account's **own**
+    // bitmap, and being the owner grants nothing by itself.
+    if !sess.may(privileges::bit::UNNAMED_9_40) {
+        return r.denied();
+    }
+
+    // `None` below 0x40 bytes, or if the two declared string lengths overrun
+    // the payload — both of which arrive from a socket.
+    let Some(spec) = news::parse_newsgroup_info(body) else {
+        return r.malformed();
+    };
+
+    // **The id in the record is ignored.** §7.6 says a create carries 0 there,
+    // and honouring a non-zero one would be worse than pointless:
+    // `Board::add_group` inserts *by* id, so a 600 naming an existing group
+    // would replace it — every post in it gone, with no 601 sent and nothing
+    // in the log. `None` takes the next free id, and that counter never moves
+    // backwards, so a stale client's 602 can never be answered by a different
+    // group than the one it asked about.
+    //
+    // The create and the rest of the record are one lock acquisition: a group
+    // published with `add_group`'s default access — everyone reads, class 0
+    // posts, **this port's choice and not the vendor's** (§7.6: a stock group
+    // is `ffffffff` in both masks) — and narrowed a moment later is a window in
+    // which the wrong people can read it. `set_group` is what applies the two
+    // masks and the archive size the dialog actually sent, clamping the
+    // archive to
+    // `ARCHIVE_MAX_KB` and clearing `+0x30`, both of which are what a real
+    // server was measured doing (§7.6).
+    let created = sess.state.board_mut(|b| {
+        let gid = b.add_group(spec.name.clone(), spec.description.clone(), None)?;
+        b.set_group(gid, &spec);
+        Some(gid)
+    });
+    let Some(gid) = created else {
+        // Past `state::MAX_NEWSGROUPS`. §7.10 has no code for "too many", and
+        // `1/20` is the least informative true thing to say — the same choice
+        // the over-large 401 makes a few handlers up.
+        sess.state.say(format!(
+            "{} asked for a newsgroup past the {} this server holds; answering 1/20",
+            log_safe(&sess.login, 32),
+            crate::state::MAX_NEWSGROUPS,
+        ));
+        return r.denied();
+    };
+
+    // The answer, and the whole of what this request puts on the wire. The
+    // comment that stood here argued the opposite from §8.1's reply rule and
+    // ended "if a capture turns up for 600, this is the handler to change" —
+    // one has, and this is the change. The creator's own window learns the new
+    // group the way every other window does: by asking.
+    r.ack()?;
+
+    if let Err(e) = sess.state.autosave() {
+        sess.state
+            .say(format!("autosave failed after a newsgroup was created: {e}"));
+    }
+    sess.state.say(format!(
+        "{} created newsgroup {} ({})",
+        log_safe(&sess.display_name(), 32),
+        gid,
+        log_safe(&spec.name, 40)
+    ));
+    Ok(())
+}
+
+/// 601 Delete Newsgroup (§7.6) → a type-1 `0/0`, **and nothing else**.
+///
+/// The payload is a bare `u32be` **group id** — the id a 606 record carries at
+/// `+0x08`, which is not its position in the list and is never reused (§7.2).
+///
+/// `CONFIRMED` — **a vendor server pushes nothing here.** The capture behind
+/// the banner above [`news_audience`] dumped a stock `KDXServer.lexe` and this
+/// server side by side: 604 and 601 are answered with a type-1 `0/0` and that
+/// is the whole of what goes on the wire, on the requester's link and on every
+/// other. The 606 refresh this handler used to push to [`Audience::All`] was
+/// modelled on §7.6's response column, which was filled in from `impl/nc_*.py`
+/// — a reader that takes replies in order and ignores the tag, so it recorded
+/// *that* a 606 arrived and never what framed it or what else came with it.
+/// It is gone.
+///
+/// The cost of it having been there is worth writing down, because it is not
+/// obviously a cost at all: an unasked 606 is a **correct** newsgroup list,
+/// and a client that redraws from it is not wrong afterwards. It was removed
+/// because it is not what the vendor sends, and a server that volunteers
+/// frames the original does not is a server whose behaviour no capture can be
+/// checked against.
+fn on_601_delete_newsgroup(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    // Metered, though it no longer fans anything out: a 601 takes the board
+    // lock, drops a group and every post in it, and marks the store dirty for
+    // the janitor to write. The bucket is spent before the privilege gate on
+    // purpose — an account without the bit costs a `1/20` per token and no
+    // more (§6.7).
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+
+    // The gate 600 is behind, for the reason written out in full there: the bit
+    // that really governs *Can Create/Modify Newsgroups* is one of §7.5's
+    // thirteen unmapped editor rows, byte 9 `0x40` is the one a real server was
+    // seen to require for the account-class list that both newsgroup dialogs
+    // open with, and it is set in stock Administrator (`0xe0`) and clear in
+    // stock User and Guest. Creating, editing and deleting a group are one
+    // right in the vendor's own manual — *"Administrators can create or edit
+    // newsgroups on their server"* — so they are one gate here, and when the
+    // real bit is mapped there are three lines to change instead of one.
+    //
+    // **Not** `DELETE_NEWS` (byte 9 `0x80`): the editor's row for that one is
+    // *Can Delete News Messages*, and messages are what 612 deletes. An account
+    // trusted to delete a post is not thereby trusted to delete the group it is
+    // in, with every other post in it.
+    if !sess.may(privileges::bit::UNNAMED_9_40) {
+        return r.denied();
+    }
+
+    let Some(gid) = messages::be32(body, 0) else {
+        return r.malformed();
+    };
+
+    // Distinguishable from the refusal above — and reachable only by an account
+    // that already holds the bit, because the gate is tested first. So `3/104`
+    // never tells a stranger which ids exist, and telling a holder costs
+    // nothing anyway: 605 hands the whole list to anyone who asks.
+    let existed = sess.state.board_mut(|b| b.delete_group(gid));
+    if !existed {
+        return r.no_such_group();
+    }
+
+    // The answer, and the whole of what this request puts on the wire.
+    r.ack()?;
+
+    if let Err(e) = sess.state.autosave() {
+        sess.state
+            .say(format!("autosave failed after a newsgroup was deleted: {e}"));
+    }
+    sess.state.say(format!(
+        "{} deleted newsgroup {}",
+        log_safe(&sess.display_name(), 32),
+        gid
+    ));
+    Ok(())
+}
+
+/// 602 Get Newsgroup (§7.6) → 603, the **0x40-byte** newsgroup record.
+fn on_602_get_newsgroup(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    let Some(gid) = messages::be32(body, 0) else {
+        return r.malformed();
+    };
+    let class_id = sess.class_id();
+    // Not readable and not there answer alike: 607 leaking a group's absence
+    // differently from its inaccessibility is an enumeration oracle.
+    let info = sess.state.board(|b| {
+        if b.may_read(gid, class_id) {
+            b.group(gid).map(|g| g.info())
+        } else {
+            None
+        }
+    });
+    let Some(info) = info else {
+        return r.denied();
+    };
+    // **Not the 606 list record.** `impl/kdxsrv/records.py:newsgroup_info`
+    // builds the 606 shape here — a 0x18 header with the id at `+0x08` — and
+    // its strings land exactly on top of the read mask. §7.6 is `CONFIRMED`
+    // that 603 is this record: id at `+0x00`, the two `u32be` masks at `+0x18`
+    // and `+0x1c`, the archive size at `+0x32`, the two lengths at `+0x3c`/`+0x3d`
+    // and the strings at `+0x40`. A Rust client tested only against the Python
+    // will look broken here; that is the Python's fault (§5.1).
+    r.reply(news::op::NEWSGROUP_INFO, &news::build_newsgroup_info(&info))
+}
+
+/// 604 Set Newsgroup (§7.6) — the vendor client's *Edit Newsgroup* → a type-1
+/// `0/0`, **and nothing else**.
+///
+/// # The bug this handler is
+///
+/// 604 was in **no dispatch table**, in either implementation, so every save
+/// the vendor client attempted fell through to `_ => r.denied()` and came back
+/// `1/20` *Access Denied* — to the server's owner, on a group he had just
+/// created himself. Worth a sentence because of how the symptom read: an
+/// unimplemented opcode that answers with a permission code is
+/// indistinguishable from a permission bug, and the news ACLs had just been
+/// rewritten (§7.6), so there was a plausible culprit standing next to it. The
+/// same fallback still answers `1/20` for everything else it catches; the file
+/// that decides what a *missing* thing is answered with is one seam over, at
+/// [`Responder::no_such_group`].
+///
+/// # The record
+///
+/// The payload is the same 0x40-byte record 600 sends and 603 returns, with the
+/// group id filled in at `+0x00` where a create carries 0: read mask `u32be` at
+/// `+0x18`, post mask `u32be` at `+0x1c`, archive size `u16be` at `+0x32` (not
+/// a `u32be` at `+0x30`), the two `u8` lengths at `+0x3c`/`+0x3d`, name and
+/// description from `+0x40`. `Board::set_group` applies all of it, clamps the
+/// archive to `ARCHIVE_MAX_KB` and clears `+0x30`, which is what a real server
+/// was measured doing (§7.6).
+///
+/// `CONFIRMED` — **the answer is a type-1 `0/0`.** A vendor server acks a 604
+/// with one carrying the opcode `0x25c` at `+0x04`, and the record it then
+/// stores for the dialog's *read {0,1,2}, post {1}* is `e0000000` / `40000000`
+/// — the two `u32be` masks with bit 31 = class 0, which is one more independent
+/// confirmation that they are two adjacent words at `+0x18`/`+0x1c` and not one
+/// 8-byte bitmap. That is what this sends, and `Responder::ack` puts exactly
+/// those eight bytes on the wire: `0000 0000 0000 025c`.
+///
+/// `CONFIRMED` — **and nothing follows it.** This handler used to push a 606
+/// to [`Audience::All`] behind the ack, reasoning that a rename has to reach
+/// the other administrator's open news window somehow and 606 is the only
+/// shape that carries one. The reasoning is fine and the vendor does not do
+/// it: the side-by-side capture behind the banner above [`news_audience`]
+/// shows a stock server answering a 604 with the type-1 and going quiet, on
+/// the editor's link and on every other. So the other administrator's window
+/// does **not** learn about the rename, and the vendor's own answer to that is
+/// evidently that he presses refresh — his client sends 605 and gets a 606.
+/// Guessing otherwise put a frame on the wire that no capture could justify,
+/// which is the thing this port most needs not to do.
+fn on_604_set_newsgroup(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    // Metered, though it no longer fans anything out: a 604 takes the board
+    // lock, rewrites a whole 0x40-byte record and marks the store dirty. Same
+    // bucket and same reasoning as 601's (§6.7).
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    // One right with 600 and 601 — see [`on_601_delete_newsgroup`] for why this
+    // bit and not another, and for what to change when the real one is mapped.
+    if !sess.may(privileges::bit::UNNAMED_9_40) {
+        return r.denied();
+    }
+
+    // `None` below 0x40 bytes, or if the two declared string lengths overrun —
+    // both of which arrive from a socket.
+    let Some(spec) = news::parse_newsgroup_info(body) else {
+        return r.malformed();
+    };
+
+    // **The record's own id decides which group is edited**, unlike 600, where
+    // it is ignored: that is the entire difference between the two requests.
+    // A 604 carrying 0 — a create's sentinel, or a dialog that never loaded —
+    // therefore lands on "no such group" all by itself, because `Board` hands
+    // out ids from 1. It must never mean "create": a stale dialog would then
+    // silently make a second group instead of failing where a user can see it.
+    let gid = spec.group_id;
+
+    // One lock acquisition, and the whole 0x40 record with it. An empty name
+    // leaves the old one in place (`Board::set_group`), since a rename with no
+    // name is not a rename.
+    if !sess.state.board_mut(|b| b.set_group(gid, &spec)) {
+        return r.no_such_group();
+    }
+
+    // The answer, and the whole of what this request puts on the wire.
+    r.ack()?;
+
+    if let Err(e) = sess.state.autosave() {
+        sess.state
+            .say(format!("autosave failed after a newsgroup was edited: {e}"));
+    }
+    sess.state.say(format!(
+        "{} edited newsgroup {} ({}), read {:08x} post {:08x}",
+        log_safe(&sess.display_name(), 32),
+        gid,
+        log_safe(&spec.name, 40),
+        spec.read_mask,
+        spec.post_mask
+    ));
+    Ok(())
+}
+
+/// 605 Get Newsgroup List (§7.2) → 606.
+fn on_605_get_newsgroup_list(
+    sess: &mut Session,
+    _body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    // The request's payload is empty and is not read. The list itself is not
+    // filtered by the read masks: 606 is what the client draws its news window
+    // from, and a group whose posts a class may not read is still a group it
+    // can see — 607 is where the refusal happens.
+    r.reply(
+        news::op::NEWSGROUP_LIST,
+        &sess.state.newsgroup_list_payload(),
+    )
+}
+
+/// 607 Get News Messages (§7.2) → 608, or `1/20` for a group this class may
+/// not read or that is not there.
+///
+/// The 608 is a 0x10-byte header and then one record per post, and **every one
+/// of those records names the group at `+0x08`** — the same value the header
+/// opens with. §7.2's table calls that word a constant 1 and this server wrote
+/// one there until `captures/rust5/probe608.txt`: a stock server's 608 for its
+/// group 2 reads `00 00 00 02` in the header and in all five records. The
+/// constant survived because every capture behind it came from group 1, where
+/// a 1 and the group id are the same four bytes. It is the same defect that
+/// made the 610 unreadable ([`on_609_get_news_message`]) and it was harmless
+/// here only because a 608 is read as a list whose group the header has
+/// already given: the record's copy is redundant in a 608 and load-bearing in
+/// a 610, so one wrong builder broke exactly one of the two.
+///
+/// **The vendor answers differently, and this is deliberate.** Measured on a
+/// stock `KDXServer.lexe` with an ordinary account and a group whose read mask
+/// excluded it: the 607 came back as an **empty 608** — `00000002 00000001
+/// 00000000 00000000`, the group's own id and a count of 0 — for a group that
+/// held a message and that the account could not read; a 607 naming a group
+/// that does not exist at all came back `1/12` (`0001 000c 0000 025f`). So the
+/// vendor *does* distinguish "not for you" from "not there", and by two
+/// different shapes rather than two codes.
+///
+/// This handler answers `1/20` to both, which is §6.6's rule everywhere else
+/// in this file: a refusal that differs by whether the thing exists is an
+/// enumeration oracle, and a news board is exactly the kind of thing an
+/// operator hides from a class. Copying the vendor here would mean copying the
+/// oracle. It is written down rather than silently diverged: a capture of this
+/// server will not match a capture of the vendor's on this line, and `1/12`'s
+/// meaning is not in §7.10's table at all — that code, and the sixteen extra
+/// zero bytes the vendor's type-1 errors carry that its `0/0` acks do not, are
+/// for whoever owns §7.10 and `messages::build_error`.
+fn on_607_get_news_messages(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    let Some(gid) = messages::be32(body, 0) else {
+        return r.malformed();
+    };
+    let class_id = sess.class_id();
+    let payload = sess.state.board(|b| {
+        if b.may_read(gid, class_id) {
+            b.news_messages_payload(gid)
+        } else {
+            None
+        }
+    });
+    match payload {
+        Some(p) => r.reply(news::op::NEWS_MESSAGES, &p),
+        None => r.denied(),
+    }
+}
+
+/// 609 Get News Message (§7.6) → **the bare 610 record**, reply-framed.
+///
+/// `CONFIRMED` — **the client answers a 613 with a 609, and this is the frame
+/// that draws the post.** That is the piece nobody had: a 613 push carries a
+/// group id, a message id and a count, and no text at all, so it cannot fill a
+/// News window by itself. The vendor 1.620 client's own traffic, tapped
+/// against both servers in one run (`captures/rust5/tapA-full.txt`):
+///
+/// ```text
+/// S->C  613 News Message Posted   len=12   <group, message, count>
+/// C->S  609 Get News Message      len=8    <group, message>
+/// S->C  610 News Message                   the post
+/// ```
+///
+/// So the 613 that was recovered and fixed first (the banner above
+/// [`news_audience`]) is only the prompt. Everything the user sees comes back
+/// through here, and until `captures/rust5/probe610.txt` what came back was
+/// unreadable: 92 bytes where a stock server sends 76, because
+/// [`crate::state::Board::news_message_payload`] built a **one-record 608** —
+/// the record behind a 0x10 header — and wrote a constant 1 at record `+0x08`
+/// where the group id belongs. That doc carries the byte table and the proxy
+/// run that proves both halves are needed; §7.6 has no 610 table at all and
+/// wants one.
+///
+/// `CONFIRMED` — **the 610 is a reply and not a push**: counter 1, the 609's
+/// own reference. Both servers in the tap send it that way and both clients
+/// accept it, so this is the ordinary §8.1 rule and not [`on_112_get_server_greeting`]'s
+/// exception. `Responder::reply` is therefore right and no `answered_by_push`
+/// belongs here.
+///
+/// A 609 for a group this class may not read, or for a message that is not
+/// there, is `1/20` — §6.6's rule, and the same answer
+/// [`on_607_get_news_messages`] gives, so a stranger cannot tell "deleted"
+/// from "hidden" from "never existed" by the code that comes back. What the
+/// vendor answers is a separate shape (§7.10 records `1/12` for a 609 naming a
+/// group that does not exist) and copying it would copy an enumeration oracle;
+/// the divergence is deliberate and is argued at [`on_607_get_news_messages`].
+///
+/// `OPEN` — whether a client that is *refused* a 610 after taking a 613 for
+/// the same post leaves a blank row in its window. It cannot arise on a stock
+/// server, because [`news_audience`] filters the 613 by the same `may_read`
+/// this handler gates on, and no run has produced the case.
+fn on_609_get_news_message(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    // The message id is **1-based within the group** and never reused after a
+    // delete, so it is not an index into the message list.
+    let (Some(gid), Some(mid)) = (messages::be32(body, 0), messages::be32(body, 4)) else {
+        return r.malformed();
+    };
+    let class_id = sess.class_id();
+    let payload = sess.state.board(|b| {
+        if b.may_read(gid, class_id) {
+            b.news_message_payload(gid, mid)
+        } else {
+            None
+        }
+    });
+    match payload {
+        Some(p) => r.reply(news::op::NEWS_MESSAGE, &p),
+        None => r.denied(),
+    }
+}
+
+/// 611 Post News Message (§7.2) → a twelve-byte **613 pushed** to the poster
+/// and to every other client that may read the group, and **nothing else**.
+///
+/// The 613 is the whole of what this server *sends*, and it is not the whole
+/// of what the client needs: its `+0x08` is the group's new message count and
+/// its `+0x04` is the id to fetch — and the client fetches it, with a 609,
+/// three milliseconds later. So a correct 613 is necessary and not sufficient,
+/// and [`on_609_get_news_message`] is the other half. The recovered shape,
+/// what the reply-framed four-byte 613 plus a 606 refresh that used to be here
+/// cost on screen, and the 613 → 609 → 610 loop are written out at the banner
+/// above [`news_audience`].
+///
+/// `CONFIRMED` — **there is no ack.** This handler used to send the type-1
+/// `0/0` *and* the push. §7.6 says of the 613 in as many words that "that push
+/// is the whole of what it gets back", and a stock `KDXServer.lexe` driven
+/// twice for this change put exactly one frame on the poster's link per 611 —
+/// the 613, counter 0, the server's own reference — with no type-1 anywhere
+/// near it. The ack is dropped for [`on_112_get_server_greeting`]'s reasons,
+/// which apply here word for word: `pump`'s rule is never to send `0/0` on top
+/// of a frame of the request's own, the push *is* that frame, and a client
+/// that waited on the reference would already hang against the vendor.
+///
+/// `CONFIRMED` — **a post the group's mask refuses is answered `1/20`, and no
+/// 613 is sent.** §7.2 has said since the beginning that a well-formed 611 is
+/// "acknowledged with 613 and silently discarded" when the class is out of the
+/// post bitmap, and this handler faithfully sent a 613 with message id 0. It
+/// is wrong. Measured: the group's post mask set to `80000000` with a 604 and
+/// read back with a 602, an ordinary account — the stock User bitmap, so *Can
+/// Post News* is set and only the group's mask can refuse it — sends a 611 and
+/// gets back a reply-framed type-1, counter 1, `0001 0014 0000 0263` and
+/// sixteen trailing zero bytes: major 1, minor 20, opcode 611. A 607
+/// afterwards shows the group's count unmoved. Nothing is pushed, to anybody.
+///
+/// Where §7.2's claim came from is not established, and the difference that
+/// matters is which refusal was being tested: the run above refuses on the
+/// *group's* mask, and an account whose own *Can Post News* bit is clear was
+/// not tried. The vendor's 24-byte type-1 is also worth a note for whoever
+/// owns §7.10 — `messages::build_error` produces the first eight of those
+/// bytes, and a stock server's `0/0` acks in the same runs are eight bytes
+/// exactly, so the sixteen extra bytes are something an *error* carries and an
+/// ack does not.
+fn on_611_post_news_message(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    // A 611 reaches every connected client that may read the group, and
+    // writes the store on the way. Twelve bytes each rather than the whole
+    // newsgroup list it used to push, so it is no longer the largest amplifier
+    // in the dispatch table — but it is still one frame per reader (§6.7).
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+
+    // The body length at `+0x0c` is a **16-bit** field: a `u8` read at `+0x0d`
+    // truncates any post over 255 bytes. `parse_post_news` reads it wide and
+    // refuses a record whose strings overrun the payload.
+    let Some(req) = news::parse_post_news(body) else {
+        return r.malformed();
+    };
+    // The caps in `news::build_post_news` are the *client's*, and a peer is
+    // not obliged to have applied them. `Board::post` truncates as well; this
+    // refuses instead, because a silently shortened post is worse than a
+    // refused one when the client can see both (§7.2, handler `0x0805d758`).
+    if req.title.len() > news::TITLE_MAX || req.body.len() > news::BODY_MAX {
+        return r.malformed();
+    }
+
+    let gid = req.group_id;
+    let exists = sess.state.board(|b| b.group(gid).is_some());
+    if !exists {
+        return r.denied();
+    }
+
+    // A post the group's mask refuses is answered `1/20` and nothing is
+    // stored — measured against a stock server, see this handler's doc. The
+    // account's own *Can Post News* bit (§7.5, byte 8 `0x01`) is folded into
+    // the same outcome: an account the server would not let post anywhere is
+    // refused the same way as one this group will not take, which is the rule
+    // §6.6 asks for everywhere else — two refusals that a client could tell
+    // apart are two facts a client did not have to be given. That the vendor
+    // answers *that* case identically is a `GUESS` by analogy and nothing
+    // more; the run behind the doc refuses on the group's mask alone.
+    // `impl/kdxsrv` has no post ACL at all — its `Board` carries no masks — so
+    // this is a gap the Rust closes (§4.15).
+    let class_id = sess.class_id();
+    let permitted =
+        sess.may(privileges::bit::POST_NEWS) && sess.state.board(|b| b.may_post(gid, class_id));
+    if !permitted {
+        // The `1/20` the vendor sends, and nothing pushed to anybody: no
+        // window changed, and telling a room that somebody was refused is a
+        // thing a server should not volunteer.
+        //
+        // What stood here until the probe ran was an ack followed by a 613
+        // carrying message id 0 and the unmoved count — §7.2's "acknowledged
+        // with 613 and silently discarded", taken at its word and given twelve
+        // honest bytes. It put two frames on the wire that a stock server does
+        // not send, and it told a refused client the same thing it tells a
+        // successful one, which is the *worst* reading of §7.2's claim that
+        // nothing distinguishes the two.
+        return r.denied();
+    }
+
+    // §6.5 of the porting notes: the poster's display name and login are taken
+    // from the session, never from the payload — 611 carries neither, and a
+    // field a client controls that names *who posted* is an impersonation.
+    let post = Post {
+        // Overwritten by `Board::post`, which owns the group's counter: an id
+        // is never `messages.len() + 1` and is never reused after a delete.
+        id: 0,
+        group_id: gid,
+        timestamp: messages::kdx_now(),
+        from: sess.display_name(),
+        login: sess.login.clone(),
+        title: req.title.clone(),
+        body: req.body,
+    };
+    // The store and the two numbers the 613 carries, under **one** lock. The
+    // count is read after `Board::post` has run `trim`, so it is the count the
+    // group really has and not "the count before, plus one": a group at its
+    // archive limit drops its oldest post to make room for this one, and the
+    // client is being told what to display.
+    let stored = sess.state.board_mut(|b| {
+        let mid = b.post(gid, post)?;
+        Some((mid, wire_count(b.group(gid).map_or(0, |g| g.messages.len()))))
+    });
+    let Some((mid, count)) = stored else {
+        // Deleted between the check and the write.
+        return r.denied();
+    };
+
+    // The 613 is the answer and the only frame: its own reference, counter 0,
+    // even though a request caused it. The poster is in the audience
+    // unconditionally, so this write reaches *this* connection too — that is
+    // what makes it an answer rather than a notification about somebody else.
+    let told = push_news_change(
+        sess,
+        gid,
+        news::op::NEWS_MESSAGE_POSTED,
+        &news::build_news_posted(gid, mid, count),
+    );
+    if told > 0 {
+        // Tell `pump` the request has been answered, without writing anything
+        // more (§7.10's `0/0` is not sent on top of a frame of the request's
+        // own). `answered_by_push` cannot write, so the claim is only ever
+        // made on the line after the write that justifies it.
+        r.answered_by_push();
+    }
+    // `told == 0` deliberately leaves the flag alone: the poster is always in
+    // the audience, so the only way to get here is a write to this very socket
+    // having failed, and `pump`'s `0/0` fallback then fails the same way and
+    // ends the session. What must not happen is a client left waiting on a
+    // request that produced no frame at all.
+
+    if let Err(e) = sess.state.autosave() {
+        sess.state.say(format!("autosave failed after a post: {e}"));
+    }
+    sess.state.say(format!(
+        "{} posted {} to group {} as message {}; 613 to {} client(s)",
+        log_safe(&sess.display_name(), 32),
+        log_safe(&req.title, 40),
+        gid,
+        mid,
+        told
+    ));
+    Ok(())
+}
+
+/// What a 612 did, and why it did not.
+///
+/// Four outcomes rather than a `bool`, because the point of the handler is that
+/// *not allowed*, *no such group* and *no such message* are three different
+/// answers. `impl/kdxsrv` collapses all three into `1/20`, which tells an
+/// operator whose group was deleted in another window that he has a permissions
+/// problem he does not have.
+enum Deletion {
+    /// The group's message count **after** the delete — the 614's `+0x08`.
+    /// Carried out of the closure rather than read again afterwards, because
+    /// reading it again is a second lock acquisition and another thread's 611
+    /// fits between the two.
+    Done(u32),
+    NoGroup,
+    NoMessage,
+    NotAllowed,
+}
+
+/// 612 Delete News Message (§7.6) → a twelve-byte **614 pushed** to the
+/// deleter and to every other client that may read the group, so the counts
+/// drop in every open news window. On success that push is the whole answer;
+/// the three ways to fail are three different type-1s.
+///
+/// `+0x00 u32be` group id, `+0x04 u32be` message id — the 1-based id a 608
+/// record carries at `+0x0c`, never an index into the list, and never reused
+/// after a delete (§7.2). 614 echoes both ids back.
+///
+/// # Two ways to be allowed, and the second one is the vendor's
+///
+/// The privilege is *Can Delete News Messages* (§7.5, byte 9 `0x80`), and the
+/// 1.520 manual documents an exception to it in as many words — the same source
+/// §7.8's folder-access items come from:
+///
+/// > If you post a news message, and then immediately realize that you made a
+/// > mistake, you can delete your own message, even if you do not have the
+/// > "Can Delete News Messages" access privilege. This only works if your
+/// > message is still the most recent message in the newsgroup, and you are not
+/// > logged in as guest. The most recent message is considered to be your own
+/// > if the login stored with the message is the same as your own.
+///
+/// All four conditions are implemented, and each one matters on its own:
+///
+/// * **your own**, by the login stored with the post and not by the display
+///   name — 611 takes both from the session for exactly this reason (§6.5 of
+///   the porting notes), and a name is settable with a 100 by anybody.
+///   Compared with [`same_login`], because §4.3 is `CONFIRMED` that the
+///   vendor's login comparison is case-insensitive.
+/// * **still the most recent**, by position in the group and not by id: after
+///   the newest post is deleted the one before it becomes the most recent, and
+///   ids do not come back, so "the highest id" and "the last record" are the
+///   same thing only until somebody deletes something.
+/// * **not guest**, or a shared account is a delete button on the newest post
+///   in every group for everyone who knows the password.
+/// * and it is a **delete**, so the failure to test any of them is silent: the
+///   post is simply gone.
+///
+/// `GUESS` — **how "logged in as guest" is decided.** This tests the account's
+/// class against the stock Guest class id (2), which is what `state.rs` already
+/// uses to exempt guests from the per-account connection cap. An operator who
+/// renumbered or renamed his classes would disagree with the vendor here, and
+/// nobody has watched a vendor server refuse this case. What would settle it:
+/// on a vendor server, post as an account in the Guest class and try to delete
+/// that post; then repeat with an account *named* `guest` sitting in an
+/// ordinary class. The two runs disagree exactly if the vendor tests the name.
+///
+/// `CONFIRMED` — **the framing and the payload of 614.** It is a push, its own
+/// reference and counter 0, twelve bytes with the group at `+0x00`, the
+/// deleted message's id at `+0x04` and the group's remaining count at `+0x08`
+/// — the same shape 613 has, recovered the same way (the banner above
+/// [`news_audience`]). It used to be an eight-byte **reply** with a 606
+/// refresh behind it, which is what left a vendor client's News window showing
+/// a message it had already deleted.
+///
+/// `CONFIRMED` — **and there is no ack in front of it.** A stock server
+/// deleting the last message of its `General News` put one frame on each of
+/// two links and no more: `00000001 00000001 00000000` — group 1, message 1,
+/// nothing left — counter 0, its own reference, on the deleter's link and on
+/// an idle observer's alike. 611 lost its ack in the same change and for the
+/// same reason ([`on_611_post_news_message`]).
+///
+/// **A 614 needs no 610 behind it, and that is why this one worked while 611
+/// did not.** Removing a row needs an id and a count, and both are in the
+/// twelve bytes; drawing a row needs text, which is not, so a client answers a
+/// 613 with a 609 and never answers a 614 with anything
+/// (`captures/rust5/tapA-full.txt` — the tap shows a 609 after every 613 and
+/// none after a 614). For a whole round this file read "delete updates the
+/// window, so the notification shape is right" as evidence about *both*
+/// pushes. It was evidence about the one that does not depend on the reply
+/// path. See the banner above [`news_audience`].
+///
+/// **The failures are this port's, not the vendor's.** A stock server sends
+/// *nothing at all* for a 612 naming a group it does not have — no 614, no
+/// type-1, measured in the same run — and this handler answers `3/104`
+/// instead. That divergence is deliberate and is the whole reason [`Deletion`]
+/// exists: silence tells an operator whose group was deleted in another window
+/// exactly as much as `impl/kdxsrv`'s blanket `1/20` does, which is nothing.
+/// It is written down here because a capture of this server will differ from a
+/// capture of the vendor's on that line, and a difference nobody wrote down is
+/// a bug in waiting.
+fn on_612_delete_news_message(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    // Metered: a 614 to every connected reader of the group, like 611's 613
+    // (§6.7).
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+
+    let (Some(gid), Some(mid)) = (messages::be32(body, 0), messages::be32(body, 4)) else {
+        return r.malformed();
+    };
+
+    // Read out of the roster **before** the board lock is taken. The closures
+    // handed to `board_mut` run under that lock and `State` is not reentrant,
+    // so a `sess.may()` from inside one deadlocks the server (this module's
+    // header, "Locking").
+    let operator = sess.may(privileges::bit::DELETE_NEWS);
+    let is_guest = sess.class_id() == privileges::GUEST_CLASS;
+    let login = sess.login.clone();
+
+    // One lock, one decision. Split across two acquisitions, the group could be
+    // deleted by a 601 on another thread in between and the answer would name
+    // the wrong missing thing.
+    let outcome = sess.state.board_mut(|b| {
+        let Some(g) = b.group(gid) else {
+            // A stranger is told the same `1/20` whatever the id was: 612 is
+            // not an enumeration oracle for accounts that cannot use it, which
+            // is the rule 607 and 609 already follow. A holder of the bit may
+            // know, and 605 would have told him anyway.
+            return if operator {
+                Deletion::NoGroup
+            } else {
+                Deletion::NotAllowed
+            };
+        };
+        if !operator {
+            let own_latest = g.messages.last().is_some_and(|p| {
+                p.id == mid && same_login(p.login.as_bytes(), login.as_bytes())
+            });
+            if is_guest || !own_latest {
+                return Deletion::NotAllowed;
+            }
+        }
+        if b.delete_message(gid, mid) {
+            Deletion::Done(wire_count(b.group(gid).map_or(0, |g| g.messages.len())))
+        } else {
+            // Unreachable without the bit: the only way past the test above is
+            // a message that was just found.
+            Deletion::NoMessage
+        }
+    });
+
+    let count = match outcome {
+        Deletion::NotAllowed => return r.denied(),
+        Deletion::NoGroup => return r.no_such_group(),
+        Deletion::NoMessage => return r.no_such_message(),
+        Deletion::Done(count) => count,
+    };
+
+    // The 614 is the answer, exactly as 611's 613 is: no type-1 in front of
+    // it, the deleter reached through the audience like everybody else, and
+    // the flag claimed only if something was actually written.
+    let told = push_news_change(
+        sess,
+        gid,
+        news::op::NEWS_MESSAGE_DELETED,
+        &news::build_news_deleted(gid, mid, count),
+    );
+    if told > 0 {
+        r.answered_by_push();
+    }
+
+    if let Err(e) = sess.state.autosave() {
+        sess.state
+            .say(format!("autosave failed after a post was deleted: {e}"));
+    }
+    // The recipient count is logged for 611's reason and one more: the 614's
+    // audience is the group's read mask, so an operator who has narrowed a
+    // group can see from the log that the push went where he expects. It is
+    // also the only place the mask filter is visible at run time.
+    sess.state.say(format!(
+        "{} deleted message {} from group {}{}; 614 to {} client(s)",
+        log_safe(&sess.display_name(), 32),
+        mid,
+        gid,
+        if operator { "" } else { " (own latest post)" },
+        told
+    ));
+    Ok(())
+}
+
+// ===========================================================================
+// free functions
+// ===========================================================================
+
+/// 16 bytes of the account's master key plus 16 fresh random bytes (§7.4).
+///
+/// The account key is not handed out; the first half of it is. That is what
+/// lets a transfer connection be authenticated without a second password.
+///
+/// **The 16 random bytes are a credential**, not a nonce: they authenticate a
+/// second connection that can read and write the share. `conn::random_u32` is
+/// explicitly *not* cryptographic — its doc says so, and `RandomState::new`
+/// increments a per-thread counter by 1 per call, so successive draws are
+/// *related*. That is fine for a handshake nonce, where §4.1a establishes that
+/// nobody checks it; it is not fine here. [`crate::accept::OsRandom`] reads
+/// `/dev/urandom` through `std::fs` (no crate) and reports when it could not,
+/// and a failure is a reason to refuse the login rather than to fall back to a
+/// weak key — hence the `Option`.
+///
+/// `state.rs` used to export a `transfer_key` that built the same 32 bytes
+/// from `conn::random_u32`. It was deleted for that reason, and the comment
+/// standing where it was says why it must not come back. This is the only
+/// minter.
+fn mint_transfer_key(master: &[u8; 32], rng: &mut OsRandom) -> Option<[u8; 32]> {
+    let mut key = [0u8; 32];
+    key[..16].copy_from_slice(&master[..16]);
+    for chunk in key[16..].chunks_mut(4) {
+        let word = rng.next_u32().to_be_bytes();
+        // `chunks_mut(4)` over 16 bytes yields four whole chunks; the `min`
+        // costs nothing and keeps the copy in bounds if that ever changes.
+        let n = chunk.len().min(4);
+        chunk[..n].copy_from_slice(&word[..n]);
+    }
+    // Set by the refill that filled the buffer these words came from. A
+    // degraded draw is a hash of the clock, which is guessable, so the login
+    // is refused instead.
+    if rng.degraded() {
+        return None;
+    }
+    Some(key)
+}
+
+/// 208 from a 207: the request's payload with the ids overwritten (§6.5).
+///
+/// **Not** `parse_chat_text` then `build_chat_text_push`. That round trip is
+/// lossy: `messages::text` falls back to one byte per code point for
+/// non-UTF-8 input and `wire` re-encodes as UTF-8, so a Latin-1 `0xE9` in a
+/// chat line comes back out as `C3 A9`. §7.7 says a private message's payload
+/// is forwarded **verbatim** with the leading id overwritten; the same
+/// treatment for 208 is byte-faithful and cheaper.
+///
+/// `+0x08` (flags — `??` in §6.5, zero in every capture) is forwarded as sent,
+/// for the same reason: the vendor forwards what it was given, and inventing a
+/// scrub of an unidentified field is a deviation nobody has measured. The
+/// caller has already refused anything shorter than twelve bytes.
+fn forward_chat_text(request: &[u8], chat_id: u32, sender_id: u32) -> Vec<u8> {
+    let mut out = request.to_vec();
+    // Guarded rather than indexed: the length check is the caller's, and this
+    // must still be correct if a future caller forgets it.
+    if out.len() >= 8 {
+        out[0..4].copy_from_slice(&chat_id.to_be_bytes());
+        out[4..8].copy_from_slice(&sender_id.to_be_bytes());
+    }
+    out
+}
+
+/// 301 from a 300 (§7.7): the payload verbatim, with `+0x00` replaced by the
+/// **sender's** id and the tail capped at [`messages::PM_MAX`].
+///
+/// `None` below `0x11` bytes, which is the vendor's own minimum (§7.7).
+///
+/// The cap is applied on the way out and it cuts **bytes**, so it can split a
+/// multi-byte character — as the vendor's does, because the protocol's length
+/// fields count bytes (§2). Nothing downstream decodes it, so the split is
+/// carried through rather than papered over.
+///
+/// `impl/kdxsrv`'s `on_300` decodes with `text()` and rebuilds with `wire()`,
+/// which changes the bytes for any non-UTF-8 message (§5.4).
+fn forward_private_message(request: &[u8], from_id: u32) -> Option<Vec<u8>> {
+    if request.len() < 0x11 {
+        return None;
+    }
+    let end = request.len().min(0x10 + messages::PM_MAX);
+    let mut out = request.get(..end)?.to_vec();
+    out[0..4].copy_from_slice(&from_id.to_be_bytes());
+    Some(out)
+}
+
+/// Render text that is about to reach the audit log (§7.10) or another
+/// operator's screen.
+///
+/// A login arrives from the handshake as up to 31 bytes decoded with `text()`,
+/// which never fails and can carry C0 control characters; a chat line and a
+/// news title arrive from a socket entirely. Neither is ever used *as* a format
+/// string, and neither reaches a log with its controls intact: a `\r` rewrites
+/// the line a reader has already seen, and an escape sequence in a terminal is
+/// a good deal worse than that (§6.7).
+///
+/// The cut is on characters rather than bytes because nothing downstream reads
+/// this as a protocol field.
+fn log_safe(s: &str, limit: usize) -> String {
+    s.chars()
+        .take(limit)
+        .map(|c| if c.is_control() { '.' } else { c })
+        .collect()
+}
+
+// ===========================================================================
+// tests
+// ===========================================================================
+//
+// The two behaviours a server gets wrong invisibly are the ones tested first,
+// and they are tested by reading the bytes off a socket rather than by asking
+// our own client whether it was happy — our client reads replies in order and
+// ignores the tag, which is exactly how the rule stayed hidden while two
+// clean-room peers agreed with each other.
+//
+//   1. Every reply carries the request's `field0` and counter 1.
+//   2. Every push carries `++seq` and counter 0 — **including** the 208
+//      echoed back to the sender while that sender's own 207 is being handled.
+//      That is the case `impl/kdxsrv`'s `own=True` flag exists for.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{ServerConfig, PUBLIC_CHAT};
+    use kdx_proto::keysched::expand;
+    use kdx_proto::ExpandedKey;
+    use std::collections::BTreeSet;
+    use std::net::{TcpListener, TcpStream};
+
+    /// The reference §8.1 names: a real server answers a 400 whose `field0` is
+    /// this with a 401 carrying it back.
+    const REF: u32 = 0x3095_1825;
+    const MASTER: [u8; 32] = [0x5a; 32];
+
+    fn key() -> ExpandedKey {
+        expand(&MASTER)
+    }
+
+    /// A connected pair: `(what the client reads, what the server writes)`.
+    fn pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = l.local_addr().expect("local addr");
+        let client = TcpStream::connect(addr).expect("connect");
+        let (server, _) = l.accept().expect("accept");
+        (client, server)
+    }
+
+    /// How long a test waits for a frame the server has already written.
+    ///
+    /// Every frame in this module's tests is written by `dispatch` before
+    /// anything reads — `Handle::reply` and `Handle::push` both write to the
+    /// socket on the calling thread — so a legitimate read finds its bytes in
+    /// the kernel buffer and returns at once. The timeout is paid only by
+    /// `quiet`, which is asserting that nothing was written at all.
+    ///
+    /// **Without it the suite hangs rather than fails.** The 604 and 601 tests
+    /// used to read a 606 refresh after the ack; when those pushes were
+    /// removed, because a vendor server sends nothing there (the banner above
+    /// `news_audience`), the blocking `read_frame` had nothing to return and
+    /// never came back. A stale expectation has to fail in half a second and
+    /// name itself, not wedge `cargo test` with no output at all.
+    const TEST_READ_TIMEOUT: Duration = Duration::from_millis(500);
+
+    /// A reader over the client end of a pair.
+    fn reader(client: TcpStream) -> Conn {
+        let mut c = Conn::from_parts(client, key(), MASTER, 0);
+        c.set_max_payload(MAX_CONTROL_PAYLOAD);
+        c.set_read_timeout(Some(TEST_READ_TIMEOUT))
+            .expect("a loopback socket takes a read timeout");
+        c
+    }
+
+    /// Assert that the server wrote **nothing more** on this link.
+    ///
+    /// The rest of this module's assertions say what a handler sends; this is
+    /// the one that says what it does not, and after the news notifications
+    /// were recovered that is half of the specification: 604 and 601 answer
+    /// with a type-1 and go silent, and a 613 must not reach a client that may
+    /// not read the group. A read that times out is the pass. `WouldBlock` on
+    /// Unix, `TimedOut` on Windows — the same two kinds `conn.rs` folds
+    /// together for exactly this reason.
+    fn quiet(rd: &mut Conn, why: &str) {
+        match rd.read_frame() {
+            Err(ConnError::Io(e))
+                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+            Ok((h, _)) => panic!("{why}: a {} frame arrived instead of silence", h.msgtype),
+            Err(e) => panic!("{why}: {e}"),
+        }
+    }
+
+    fn handle(server: TcpStream, user_id: UserId, seq: u32) -> Arc<Handle> {
+        let addr = server.peer_addr().expect("peer addr");
+        Handle::new(user_id, addr, key(), seq, server, 1 << 20)
+    }
+
+    fn header(msgtype: u32, field0: u32) -> Header {
+        Header {
+            field0,
+            msgtype,
+            counter: 0,
+            length: 0,
+        }
+    }
+
+    fn entry(h: &Arc<Handle>, login: &str, perms: [u8; privileges::PERM_LEN]) -> UserEntry {
+        let now = messages::kdx_now();
+        let mut chats = BTreeSet::new();
+        chats.insert(PUBLIC_CHAT);
+        UserEntry {
+            handle: Arc::clone(h),
+            login: login.to_string(),
+            name: login.to_string(),
+            status: String::new(),
+            extra: String::new(),
+            foreground: messages::DEFAULT_FOREGROUND,
+            background: messages::DEFAULT_BACKGROUND,
+            icon: None,
+            dcc_port: 0,
+            connected_at: now,
+            last_active: now,
+            chats,
+            transfer_key: [0u8; 32],
+            perms,
+            class_id: 1,
+            is_owner: false,
+        }
+    }
+
+    fn session(state: &Arc<State>, h: &Arc<Handle>, user_id: UserId) -> Session {
+        Session {
+            user_id,
+            login: "tester".to_string(),
+            addr: h.addr,
+            connected_at: messages::kdx_now(),
+            transfer_key: [0u8; 32],
+            peer: Arc::clone(h),
+            state: Arc::clone(state),
+            files: no_share(),
+            last_listed: Vec::new(),
+            budget: Budget::new(),
+        }
+    }
+
+    // -- the reply rule -----------------------------------------------------
+
+    #[test]
+    fn a_reply_echoes_the_requests_reference_and_sets_counter_1() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 500);
+        let mut rd = reader(client);
+
+        let mut r = Responder::new(&h, &header(files::op::GET_FILE_LIST, REF));
+        r.reply(files::op::FILE_LIST, &[1, 2, 3, 4]).expect("reply");
+
+        let (hdr, body) = rd.read_frame().expect("read the reply");
+        assert_eq!(hdr.field0, REF, "a reply echoes the request's reference");
+        assert_eq!(hdr.counter, 1, "a reply's header counter is 1");
+        assert_eq!(hdr.msgtype, files::op::FILE_LIST);
+        assert_eq!(body, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_reference_of_zero_is_echoed_and_is_not_a_sentinel() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 500);
+        let mut rd = reader(client);
+
+        let mut r = Responder::new(&h, &header(op::PING, 0));
+        r.reply(op::PONG, &[]).expect("reply");
+
+        let (hdr, _) = rd.read_frame().expect("read the reply");
+        assert_eq!(hdr.field0, 0, "0 is a legal reference and must be echoed");
+        assert_eq!(hdr.counter, 1, "still a reply, so still counter 1");
+    }
+
+    #[test]
+    fn a_push_uses_its_own_reference_and_counter_0() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 500);
+        let mut rd = reader(client);
+
+        h.push(op::USER_JOINED, &[9, 9, 9, 9]).expect("push");
+
+        let (hdr, _) = rd.read_frame().expect("read the push");
+        assert_eq!(hdr.counter, 0, "a push's header counter is 0");
+        assert_eq!(hdr.field0, 501, "a push pre-increments the connection's counter");
+    }
+
+    #[test]
+    fn the_type_1_ack_names_the_opcode_it_answers() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+
+        let mut r = Responder::new(&h, &header(op::SET_IDENTITY, REF));
+        r.ack().expect("ack");
+
+        let (hdr, body) = rd.read_frame().expect("read the ack");
+        assert_eq!(hdr.msgtype, op::ERROR);
+        assert_eq!(hdr.field0, REF);
+        assert_eq!(hdr.counter, 1);
+        // major, minor, opcode — and 0/0 is success, not an error (§7.10).
+        assert_eq!(body, messages::build_error(0, 0, op::SET_IDENTITY).to_vec());
+    }
+
+    #[test]
+    fn an_unanswered_request_is_still_answered() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let mut sess = session(&state, &h, 1);
+
+        // 999 is not in the dispatch table. Silence is what hangs a client.
+        let hdr = header(999, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(&mut sess, &hdr, &[], &mut r).expect("dispatch");
+        assert!(r.answered(), "an unknown opcode is answered, not ignored");
+
+        let (got, body) = rd.read_frame().expect("read the refusal");
+        assert_eq!(got.field0, REF);
+        assert_eq!(got.counter, 1);
+        assert_eq!(body, messages::build_error(1, 20, 999).to_vec());
+    }
+
+    // -- the case a naive port gets wrong -----------------------------------
+
+    #[test]
+    fn the_208_echoed_to_the_sender_is_a_push_while_its_own_207_is_in_flight() {
+        let (client, server) = pair();
+        let h = handle(server, 7, 100);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid, _) = state
+            .admit(entry(&h, "tester", privileges::STOCK_USER))
+            .expect("admit");
+        let mut sess = session(&state, &h, uid);
+
+        // chat 0 (Public Chat), sender 0 (the client's claim, to be
+        // overwritten), flags 0, then Latin-1 "é" — a byte a decode/re-encode
+        // round trip would turn into `C3 A9`.
+        let mut body = vec![0u8; 12];
+        body.push(0xE9);
+        let hdr = header(op::SEND_CHAT_TEXT, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(&mut sess, &hdr, &body, &mut r).expect("dispatch");
+
+        // First the ack, framed as a reply to the 207.
+        let (ack, _) = rd.read_frame().expect("read the ack");
+        assert_eq!(ack.msgtype, op::ERROR);
+        assert_eq!(ack.field0, REF);
+        assert_eq!(ack.counter, 1);
+
+        // Then the 208 — to the sender's own connection, while that sender's
+        // request is being handled, and still a push.
+        let (push, payload) = rd.read_frame().expect("read the 208");
+        assert_eq!(push.msgtype, op::RECV_CHAT_TEXT);
+        assert_eq!(push.counter, 0, "the echo is a push, not a second reply");
+        assert_ne!(push.field0, REF, "a push uses its own reference");
+        assert_eq!(messages::be32(&payload, 0), Some(PUBLIC_CHAT), "0 means Public Chat");
+        assert_eq!(messages::be32(&payload, 4), Some(uid), "the server writes the sender");
+        assert_eq!(payload.get(12), Some(&0xE9), "the text is forwarded verbatim");
+    }
+
+    // -- payload shapes -----------------------------------------------------
+
+    #[test]
+    fn chat_text_is_forwarded_with_only_the_two_ids_overwritten() {
+        let mut req = vec![0u8; 12];
+        req[0..4].copy_from_slice(&99u32.to_be_bytes()); // the client's chat id
+        req[4..8].copy_from_slice(&4242u32.to_be_bytes()); // a forged sender
+        req[8..12].copy_from_slice(&0u32.to_be_bytes());
+        req.extend_from_slice(&[0x80, 0xFE, 0xFF]); // not valid UTF-8
+
+        let out = forward_chat_text(&req, PUBLIC_CHAT, 7);
+        assert_eq!(messages::be32(&out, 0), Some(PUBLIC_CHAT));
+        assert_eq!(messages::be32(&out, 4), Some(7), "the forged sender is overwritten");
+        assert_eq!(&out[8..], &req[8..], "everything past the ids is untouched");
+    }
+
+    #[test]
+    fn a_private_message_is_forwarded_verbatim_and_capped() {
+        let mut req = vec![0u8; 0x10];
+        req[0..4].copy_from_slice(&1234u32.to_be_bytes()); // the target
+        req.extend(std::iter::repeat(0xE9).take(messages::PM_MAX + 100));
+
+        let out = forward_private_message(&req, 7).expect("a long message is still a message");
+        assert_eq!(messages::be32(&out, 0), Some(7), "the target becomes the sender");
+        assert_eq!(out.len(), 0x10 + messages::PM_MAX, "capped at PM_MAX bytes");
+        assert!(out[0x10..].iter().all(|&b| b == 0xE9), "the tail is not re-encoded");
+    }
+
+    #[test]
+    fn a_private_message_below_the_vendors_minimum_is_refused() {
+        // §7.7: 17 bytes is the vendor's own minimum payload.
+        assert!(forward_private_message(&[0u8; 0x10], 7).is_none());
+        assert!(forward_private_message(&[0u8; 0x11], 7).is_some());
+    }
+
+    // -- hostile input ------------------------------------------------------
+
+    #[test]
+    fn every_short_payload_is_refused_and_none_of_them_panics() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid, _) = state
+            .admit(entry(&h, "tester", privileges::STOCK_USER))
+            .expect("admit");
+        let mut sess = session(&state, &h, uid);
+
+        let opcodes = [
+            op::SET_IDENTITY,
+            GET_SERVER_GREETING,
+            op::JOIN_CHAT,
+            op::LEAVE_CHAT,
+            op::SEND_CHAT_TEXT,
+            records::op::SEND_PM,
+            files::op::GET_FILE_LIST,
+            files::op::GET_FILE_INFO,
+            GET_ACCOUNT_CLASS_LIST,
+            news::op::CREATE_NEWSGROUP,
+            news::op::DELETE_NEWSGROUP,
+            news::op::GET_NEWSGROUP,
+            news::op::SET_NEWSGROUP,
+            news::op::GET_NEWS_MESSAGES,
+            news::op::GET_NEWS_MESSAGE,
+            news::op::POST_NEWS_MESSAGE,
+            news::op::DELETE_NEWS_MESSAGE,
+        ];
+        // Every prefix length from nothing up to just past the largest fixed
+        // header any of them has.
+        for op_code in opcodes {
+            for n in 0..0x14usize {
+                let body = vec![0xFFu8; n];
+                let hdr = header(op_code, REF);
+                let mut r = Responder::new(&h, &hdr);
+                dispatch(&mut sess, &hdr, &body, &mut r).expect("dispatch");
+                assert!(r.answered(), "{op_code} with a {n}-byte body went unanswered");
+                // Drain whatever came back so the socket buffer cannot fill.
+                while let Ok((got, _)) = rd.read_frame() {
+                    if got.counter == 1 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_block_that_does_not_add_up_is_1_10_and_not_a_guess() {
+        // A declared component of 255 bytes with two on the wire: `parse_path`
+        // would hand back a two-byte component and a note, and acting on a
+        // half-read path is how a resolver ends up outside its root.
+        assert!(files_srv::request_path(b"\x00\x01\x00\x00\xffAB").is_err());
+        // The empty payload is the share root and must still parse, and so
+        // must the two-byte `0000` a client may send for it instead.
+        assert_eq!(
+            files_srv::request_path(b"").expect("the empty block is the root"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            files_srv::request_path(b"\x00\x00").expect("0000 is the root"),
+            Vec::<String>::new()
+        );
+    }
+
+    /// Why the two file handlers moved off `files::parse_path_strict`.
+    #[test]
+    fn a_latin_1_fallback_would_rename_the_file_between_the_wire_and_the_disk() {
+        // One component, one byte: `E9`. Not valid UTF-8.
+        let block = b"\x00\x01\x00\x00\x01\xe9";
+        // `parse_path_strict` is happy with it and hands back "é" — which is
+        // two bytes, `C3 A9`, the moment it reaches a syscall. A different
+        // file from the one that was asked for, and a name no upstream check
+        // ever saw.
+        let lenient = files::parse_path_strict(block).expect("latin-1 never fails");
+        assert_eq!(lenient, vec!["\u{e9}".to_string()]);
+        assert_eq!(lenient[0].as_bytes(), &[0xC3, 0xA9]);
+        // `request_path` re-encodes and refuses, which is `1/10` on the wire.
+        let refused = files_srv::request_path(block).expect_err("does not re-encode");
+        assert_eq!(refused.wire_code(true), (1, 10));
+        assert_eq!(refused.wire_code(false), (1, 10));
+    }
+
+    /// A 401 too large for the connection used to leave `dispatch` as a
+    /// `SendError` — the session died with **nothing** on the wire and the
+    /// client hung on "Waiting for list…". It is a `1/20` now.
+    #[test]
+    fn a_401_past_the_outbound_cap_is_refused_and_the_session_survives() {
+        /// A file service that hands back however many entries it was built
+        /// with, so the 401 can be made larger than the cap without touching a
+        /// disk.
+        struct Flood(usize);
+
+        impl FileService for Flood {
+            fn list(
+                &self,
+                _: &State,
+                _: UserId,
+                _: &[String],
+            ) -> Result<Vec<FileItem>, FileFault> {
+                Ok(vec![FileItem::default(); self.0])
+            }
+
+            fn info(&self, _: &State, _: UserId, _: &[String]) -> Result<FileItem, FileFault> {
+                Ok(FileItem::default())
+            }
+        }
+
+        let (client, server) = pair();
+        let addr = server.peer_addr().expect("peer addr");
+        // 64 bytes out: one §6.3 record is already past it, and the type-1
+        // that replaces the listing still fits.
+        let h = Handle::new(1, addr, key(), 0, server, 64);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid, _) = state
+            .admit(entry(&h, "tester", privileges::STOCK_USER))
+            .expect("admit");
+        let mut sess = session(&state, &h, uid);
+        sess.files = Arc::new(Flood(64));
+
+        let hdr = header(files::op::GET_FILE_LIST, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(&mut sess, &hdr, &[], &mut r).expect("too large is answered, not fatal");
+
+        let (got, body) = rd.read_frame().expect("a frame came back");
+        assert_eq!(got.msgtype, op::ERROR);
+        assert_eq!(got.field0, REF, "the refusal is still a reply (§8.1)");
+        assert_eq!(got.counter, 1);
+        assert_eq!(
+            body,
+            messages::build_error(1, 20, files::op::GET_FILE_LIST).to_vec()
+        );
+        // And the operator can tell who asked for what.
+        let said = state.history(4);
+        assert!(
+            said.iter().any(|l| l.line.contains("tester") && l.line.contains("1/20")),
+            "the audit line names the user: {said:?}"
+        );
+    }
+
+    /// A 401 carries the derived type tag as **string 2** (§6.3).
+    ///
+    /// It did not: this handler built the listing with `build_file_list`,
+    /// which suppresses string 2 on every entry, so the vendor client's File
+    /// Browser drew an empty *Kind* column where a stock 1.620 server shows
+    /// `exttype/bin`. The suppression on a container is the encoder's own rule
+    /// and is checked here too, because a caller that fills `type_tag` in
+    /// uniformly (the 410 path wants `"folder"` there) must not be able to put
+    /// it into a listing.
+    ///
+    /// The `+0x34` subtype is the other half of the same fix and is **not**
+    /// asserted here: letting an explicit `0x00` survive `build_record_head`
+    /// lives in `kdx-net/src/files.rs`, and this test must not pin the byte
+    /// that file is in the middle of changing.
+    #[test]
+    fn a_401_carries_the_type_tag_on_a_file_and_never_on_a_folder() {
+        /// Two entries, one of each kind, both with `type_tag` filled in — the
+        /// shape `files_srv` hands over.
+        struct Tagged;
+
+        impl FileService for Tagged {
+            fn list(
+                &self,
+                _: &State,
+                _: UserId,
+                _: &[String],
+            ) -> Result<Vec<FileItem>, FileFault> {
+                Ok(vec![
+                    FileItem {
+                        kind_word: files::KIND_FILE,
+                        name: "blob.bin".to_string(),
+                        type_tag: "exttype/bin".to_string(),
+                        ..FileItem::default()
+                    },
+                    FileItem {
+                        kind_word: files::KIND_FOLDER,
+                        name: "Uploads".to_string(),
+                        type_tag: "folder".to_string(),
+                        ..FileItem::default()
+                    },
+                ])
+            }
+
+            fn info(&self, _: &State, _: UserId, _: &[String]) -> Result<FileItem, FileFault> {
+                Err(FileFault::NotFound)
+            }
+        }
+
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid, _) = state
+            .admit(entry(&h, "tester", privileges::STOCK_USER))
+            .expect("admit");
+        let mut sess = session(&state, &h, uid);
+        sess.files = Arc::new(Tagged);
+
+        let hdr = header(files::op::GET_FILE_LIST, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(&mut sess, &hdr, &[], &mut r).expect("dispatch");
+
+        let (got, body) = rd.read_frame().expect("the listing came back");
+        assert_eq!(got.msgtype, files::op::FILE_LIST);
+        assert_eq!(got.field0, REF, "a listing is a reply (§8.1)");
+        assert_eq!(got.counter, 1);
+
+        let listed = files::parse_file_list(&body);
+        assert_eq!(listed.desync, None, "the records walk cleanly");
+        assert_eq!(listed.count, 2);
+        assert_eq!(listed.items.len(), 2);
+        assert_eq!(listed.items[0].name, "blob.bin");
+        assert_eq!(
+            listed.items[0].type_tag, "exttype/bin",
+            "the Kind column is populated from string 2 of the listing"
+        );
+        assert_eq!(listed.items[1].name, "Uploads");
+        assert_eq!(
+            listed.items[1].type_tag, "",
+            "a container carries no tag, whatever the caller filled in"
+        );
+    }
+
+    /// 505 was in no dispatch table, so the vendor client's New Newsgroup
+    /// dialog got `1/20` for the class list it opens with.
+    #[test]
+    fn get_account_class_list_answers_506_for_the_bit_and_1_20_without_it() {
+        for (perms, admin) in [
+            (privileges::STOCK_ADMINISTRATOR, true),
+            (privileges::STOCK_USER, false),
+        ] {
+            let (client, server) = pair();
+            let h = handle(server, 1, 0);
+            let mut rd = reader(client);
+            let state = Arc::new(State::in_memory(ServerConfig::default()));
+            let (uid, _) = state.admit(entry(&h, "tester", perms)).expect("admit");
+            let mut sess = session(&state, &h, uid);
+
+            let hdr = header(GET_ACCOUNT_CLASS_LIST, REF);
+            let mut r = Responder::new(&h, &hdr);
+            dispatch(&mut sess, &hdr, &[], &mut r).expect("dispatch");
+
+            let (got, body) = rd.read_frame().expect("a frame came back");
+            assert_eq!(got.field0, REF);
+            assert_eq!(got.counter, 1);
+            if admin {
+                assert_eq!(got.msgtype, records::op::ACCOUNT_CLASS_LIST);
+                assert_eq!(body, state.class_list_payload());
+            } else {
+                assert_eq!(got.msgtype, op::ERROR);
+                assert_eq!(
+                    body,
+                    messages::build_error(1, 20, GET_ACCOUNT_CLASS_LIST).to_vec()
+                );
+            }
+        }
+    }
+
+    /// 112 Get Server Greeting (§6.7a). Both implementations answered `1/20`
+    /// and the vendor client printed "Operation: Unknown!".
+    ///
+    /// The framing is the second half and it is checked here because it is the
+    /// one place this file departs from §8.1: the 107 is a **push** (its own
+    /// reference, counter 0) and it is the **whole** answer. Reply-framed, the
+    /// vendor client drops the 107 in silence and no greeting window opens —
+    /// which is why an assertion on `counter == 0` is worth having rather than
+    /// looking like pedantry about a field nobody reads.
+    ///
+    /// The sentinel at the end pins the other half, which this handler used to
+    /// get wrong in the harmless direction: a stock server answers a 112 with
+    /// one push-framed 107 and **no type-1 at all** (§7.10), and we sent the
+    /// push *and* a `0/0`. With no greeting there is nothing to push and
+    /// nothing to be the answer, so the `0/0` stands alone — that half is
+    /// unobserved and is the branch the loop's empty string covers.
+    #[test]
+    fn get_server_greeting_pushes_107_and_nothing_else_and_acks_when_there_is_none() {
+        for greeting in ["", "Welcome to the server."] {
+            let (client, server) = pair();
+            let h = handle(server, 1, 0);
+            let mut rd = reader(client);
+            let config = ServerConfig {
+                greeting: greeting.to_string(),
+                ..ServerConfig::default()
+            };
+            let state = Arc::new(State::in_memory(config));
+            let (uid, _) = state
+                .admit(entry(&h, "tester", privileges::STOCK_USER))
+                .expect("admit");
+            let mut sess = session(&state, &h, uid);
+
+            let hdr = header(GET_SERVER_GREETING, REF);
+            let mut r = Responder::new(&h, &hdr);
+            dispatch(&mut sess, &hdr, &[], &mut r).expect("dispatch");
+            assert!(r.answered(), "112 must never go unanswered");
+
+            if greeting.is_empty() {
+                // Nothing to push, so the request needs an answer of its own:
+                // silence is what hangs a client.
+                let (got, body) = rd.read_frame().expect("the ack came back");
+                assert_eq!(got.msgtype, op::ERROR);
+                assert_eq!(got.field0, REF, "a reply echoes the reference (§8.1)");
+                assert_eq!(got.counter, 1);
+                assert_eq!(body, messages::build_error(0, 0, GET_SERVER_GREETING).to_vec());
+                continue;
+            }
+
+            // The text, and it comes as a push.
+            let (push, body) = rd.read_frame().expect("the greeting came back");
+            assert_eq!(push.msgtype, op::SERVER_GREETING);
+            assert_eq!(
+                push.counter, 0,
+                "a reply-framed 107 is dropped by the vendor client (§6.7a)"
+            );
+            assert_ne!(
+                push.field0, REF,
+                "a push carries its own reference, not the request's"
+            );
+            assert_eq!(body, messages::build_greeting(greeting));
+
+            // And **nothing else**. Pinned with a sentinel rather than by
+            // waiting for a socket to stay quiet: if the `0/0` this handler
+            // used to send were still there, it would be read here instead of
+            // the 109.
+            h.push(op::PONG, &[]).expect("the sentinel goes out");
+            let (next, _) = rd.read_frame().expect("the sentinel came back");
+            assert_eq!(
+                next.msgtype,
+                op::PONG,
+                "a stock server sends one push-framed 107 and no type-1 (§7.10)"
+            );
+        }
+    }
+
+    // -- the budget ---------------------------------------------------------
+
+    #[test]
+    fn the_budget_runs_out_and_then_refills() {
+        let mut b = Budget::new();
+        let mut taken = 0;
+        for _ in 0..1000 {
+            if b.take() {
+                taken += 1;
+            }
+        }
+        assert!(taken >= 1, "a fresh bucket allows a burst");
+        assert!(
+            taken <= BUDGET_BURST as usize + 2,
+            "a thousand calls in a tight loop must not all be allowed: {taken}"
+        );
+
+        // Wind the clock back rather than sleeping: a test that sleeps for a
+        // second to prove a refill is a test nobody runs.
+        b.last = Instant::now() - Duration::from_secs(10);
+        assert!(b.take(), "the bucket refills with time");
+    }
+
+    #[test]
+    fn a_refused_flood_writes_one_audit_line_and_not_one_per_frame() {
+        let mut b = Budget::new();
+        b.tokens = 0.0;
+        assert!(b.should_warn(), "the first refusal of a run is logged");
+        assert!(!b.should_warn(), "the rest of the run is not");
+        // A `State::say` per refused frame would push a 183 to every history
+        // watcher, turning a refused flood into a delivered one.
+        b.last = Instant::now() - Duration::from_secs(10);
+        assert!(b.take(), "and the next run starts clean");
+        assert!(b.should_warn());
+    }
+
+    #[test]
+    fn a_flood_is_answered_4_119_rather_than_dropped() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid, _) = state
+            .admit(entry(&h, "tester", privileges::STOCK_USER))
+            .expect("admit");
+        let mut sess = session(&state, &h, uid);
+        sess.budget.tokens = 0.0;
+        sess.budget.last = Instant::now();
+        // The audit line is written once per run of refusals, not once per
+        // refused frame — see `Budget::should_warn`.
+        sess.budget.warned = true;
+
+        let body = vec![0u8; 12];
+        let hdr = header(op::SEND_CHAT_TEXT, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(&mut sess, &hdr, &body, &mut r).expect("dispatch");
+
+        // The audit line goes to the history watchers first; there are none,
+        // so the next frame on this socket is the refusal.
+        let (got, payload) = rd.read_frame().expect("read the refusal");
+        assert_eq!(got.field0, REF, "even a refusal echoes the reference");
+        assert_eq!(got.counter, 1);
+        assert_eq!(
+            payload,
+            messages::build_error(4, 119, op::SEND_CHAT_TEXT).to_vec(),
+            "4/119 is the vendor's own code for a source that talks too fast"
+        );
+    }
+
+    // -- the transfer key ---------------------------------------------------
+
+    #[test]
+    fn the_transfer_key_is_half_the_master_and_half_fresh() {
+        let mut rng = OsRandom::new();
+        let a = mint_transfer_key(&MASTER, &mut rng);
+        let b = mint_transfer_key(&MASTER, &mut rng);
+        // On a platform with no /dev/urandom both are `None`, and that is the
+        // documented behaviour: refuse the login rather than issue a guessable
+        // credential.
+        if let (Some(a), Some(b)) = (a, b) {
+            assert_eq!(&a[..16], &MASTER[..16], "§7.4: the first half is the master key");
+            assert_ne!(&a[16..], &b[16..], "the second half is fresh per session");
+        }
+    }
+
+    // -- logging ------------------------------------------------------------
+
+    #[test]
+    fn log_text_loses_its_control_characters() {
+        assert_eq!(log_safe("a\r\nb\x1b[2J", 64), "a..b.[2J");
+        assert_eq!(log_safe("abcdef", 3), "abc");
+    }
+
+    // -- a whole request through dispatch -----------------------------------
+
+    #[test]
+    fn a_ping_is_answered_with_an_empty_109() {
+        let (client, server) = pair();
+        let h = handle(server, 3, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let mut sess = session(&state, &h, 3);
+
+        let hdr = header(op::PING, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(&mut sess, &hdr, &[], &mut r).expect("dispatch");
+
+        let (got, body) = rd.read_frame().expect("read the pong");
+        assert_eq!(got.msgtype, op::PONG);
+        assert_eq!(got.field0, REF);
+        assert_eq!(got.counter, 1);
+        assert!(body.is_empty());
+    }
+
+    #[test]
+    fn joining_a_room_that_does_not_exist_is_refused_rather_than_remembered() {
+        let (client, server) = pair();
+        let h = handle(server, 5, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid, _) = state
+            .admit(entry(&h, "tester", privileges::STOCK_USER))
+            .expect("admit");
+        let mut sess = session(&state, &h, uid);
+
+        let hdr = header(op::JOIN_CHAT, REF);
+        let mut r = Responder::new(&h, &hdr);
+        // `on_202` in the Python adds this id to the user's set before any
+        // check that the room exists, so 2^32 of these grow it without bound.
+        dispatch(&mut sess, &hdr, &0xDEAD_BEEFu32.to_be_bytes(), &mut r).expect("dispatch");
+
+        let (got, body) = rd.read_frame().expect("read the refusal");
+        assert_eq!(got.field0, REF);
+        assert_eq!(body, messages::build_error(1, 20, op::JOIN_CHAT).to_vec());
+        let joined = state
+            .with_user(uid, |u| u.chats.contains(&0xDEAD_BEEF))
+            .unwrap_or(false);
+        assert!(!joined, "a refused join must not be remembered");
+    }
+
+    #[test]
+    fn joining_public_chat_replies_203_and_the_room_gets_a_twelve_byte_205() {
+        let (client_a, server_a) = pair();
+        let (client_b, server_b) = pair();
+        let ha = handle(server_a, 1, 0);
+        let hb = handle(server_b, 2, 0);
+        let mut rd_a = reader(client_a);
+        let mut rd_b = reader(client_b);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        // B is already in Public Chat, as every user is from the moment they
+        // log in (§4.5).
+        let (_uid_b, _) = state
+            .admit(entry(&hb, "watcher", privileges::STOCK_USER))
+            .expect("admit b");
+        let (uid_a, _) = state
+            .admit(entry(&ha, "joiner", privileges::STOCK_USER))
+            .expect("admit a");
+        let mut sess = session(&state, &ha, uid_a);
+
+        let hdr = header(op::JOIN_CHAT, REF);
+        let mut r = Responder::new(&ha, &hdr);
+        let mut body = PUBLIC_CHAT.to_be_bytes().to_vec();
+        body.extend_from_slice(&[0u8; 4]);
+        dispatch(&mut sess, &hdr, &body, &mut r).expect("dispatch");
+
+        let (got, payload) = rd_a.read_frame().expect("read the 203");
+        assert_eq!(got.msgtype, op::CHAT_WINDOW_INFO);
+        assert_eq!(got.field0, REF);
+        assert_eq!(got.counter, 1);
+        let info = messages::parse_chat_window_info(&payload).expect("a 203 we built");
+        assert_eq!(info.chat_id, PUBLIC_CHAT);
+        assert!(info.members.contains(&uid_a));
+
+        let (push, joined) = rd_b.read_frame().expect("read the 205");
+        assert_eq!(push.msgtype, op::CHAT_USER_JOINED);
+        assert_eq!(push.counter, 0, "205 is a push");
+        // §6.10 is CONFIRMED at twelve bytes; `chatops.py` sends eight (§5.2).
+        assert_eq!(joined.len(), 12, "205 is chat_id || user_id || flags");
+        assert_eq!(messages::be32(&joined, 0), Some(PUBLIC_CHAT));
+        assert_eq!(messages::be32(&joined, 4), Some(uid_a));
+    }
+
+    #[test]
+    fn a_private_message_reaches_its_target_as_a_push_and_the_sender_gets_an_ack() {
+        let (client_a, server_a) = pair();
+        let (client_b, server_b) = pair();
+        let ha = handle(server_a, 1, 0);
+        let hb = handle(server_b, 2, 0);
+        let mut rd_a = reader(client_a);
+        let mut rd_b = reader(client_b);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid_a, _) = state
+            .admit(entry(&ha, "sender", privileges::STOCK_USER))
+            .expect("admit a");
+        let (uid_b, _) = state
+            .admit(entry(&hb, "target", privileges::STOCK_USER))
+            .expect("admit b");
+        let mut sess = session(&state, &ha, uid_a);
+
+        let mut body = vec![0u8; 0x10];
+        body[0..4].copy_from_slice(&uid_b.to_be_bytes());
+        body.extend_from_slice(b"hello");
+        let hdr = header(records::op::SEND_PM, REF);
+        let mut r = Responder::new(&ha, &hdr);
+        dispatch(&mut sess, &hdr, &body, &mut r).expect("dispatch");
+
+        let (pm, payload) = rd_b.read_frame().expect("read the 301");
+        assert_eq!(pm.msgtype, records::op::RECV_PM);
+        assert_eq!(
+            pm.counter, 0,
+            "a 301 crossing a connection boundary is a push, never a reply to \
+             whatever the recipient last asked"
+        );
+        assert_eq!(messages::be32(&payload, 0), Some(uid_a), "the leading id becomes the sender");
+        assert_eq!(&payload[0x10..], b"hello");
+
+        let (ack, _) = rd_a.read_frame().expect("read the ack");
+        assert_eq!(ack.field0, REF);
+        assert_eq!(ack.counter, 1);
+    }
+
+    #[test]
+    fn a_message_to_a_stranger_is_refused_the_same_way_a_forbidden_one_is() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid, _) = state
+            .admit(entry(&h, "sender", privileges::STOCK_USER))
+            .expect("admit");
+        let mut sess = session(&state, &h, uid);
+
+        let mut body = vec![0u8; 0x10];
+        body[0..4].copy_from_slice(&999u32.to_be_bytes());
+        body.push(b'x');
+        let hdr = header(records::op::SEND_PM, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(&mut sess, &hdr, &body, &mut r).expect("dispatch");
+
+        let (_, payload) = rd.read_frame().expect("read the refusal");
+        assert_eq!(
+            payload,
+            messages::build_error(1, 20, records::op::SEND_PM).to_vec(),
+            "no such user and not allowed must be indistinguishable (§6.6)"
+        );
+    }
+
+    #[test]
+    fn a_post_the_groups_mask_refuses_is_1_20_and_pushes_nothing() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        // STOCK_USER carries Can Post News, but the stock group's post bitmap
+        // is class 0 only, and this user is class 1.
+        let (uid, _) = state
+            .admit(entry(&h, "poster", privileges::STOCK_USER))
+            .expect("admit");
+        let gid = state
+            .board_mut(|b| b.add_group("Announcements".into(), String::new(), None))
+            .expect("a fresh board has room");
+        let mut sess = session(&state, &h, uid);
+
+        let hdr = header(news::op::POST_NEWS_MESSAGE, REF);
+        let mut r = Responder::new(&h, &hdr);
+        let body = news::build_post_news(gid, "title", "body");
+        dispatch(&mut sess, &hdr, &body, &mut r).expect("dispatch");
+
+        // One frame: the `1/20` a stock server sends, reply-framed, naming
+        // the opcode it refused. This test used to assert §7.2's "acknowledged
+        // with 613 and silently discarded" — an ack plus a 613 with message id
+        // 0 — and a probe against a stock `KDXServer.lexe` says otherwise.
+        let (got, body) = rd.read_frame().expect("read the refusal");
+        assert_eq!(got.msgtype, op::ERROR);
+        assert_eq!(got.field0, REF);
+        assert_eq!(got.counter, 1);
+        assert_eq!(
+            body,
+            messages::build_error(1, 20, news::op::POST_NEWS_MESSAGE).to_vec()
+        );
+
+        let stored = state.board(|b| b.group(gid).map(|g| g.messages.len()));
+        assert_eq!(stored, Some(0), "the post is dropped, not stored");
+        quiet(&mut rd, "a refused post puts nothing else on the wire");
+    }
+
+    /// The notification, end to end and on three links at once: the poster,
+    /// a watcher who has issued no news request at all, and an account whose
+    /// class is outside the group's read mask.
+    ///
+    /// This test used to assert a **reply-framed four-byte 613** followed by
+    /// the whole 606 newsgroup list, and it passed for as long as that was
+    /// what we sent. On screen the vendor client left the group's *Count* at 0
+    /// with an `(empty)` message pane while the same post against a vendor
+    /// server drew immediately — the post was stored correctly the whole time.
+    /// The shape below is the recovered one (the banner above
+    /// `news_audience`), and the assertions that matter are the framing
+    /// (`counter` 0, its own reference) and `+0x08`, which is the number the
+    /// client puts in the Count column.
+    #[test]
+    fn a_post_that_is_permitted_is_stored_and_the_613_reaches_every_reader() {
+        let (client_a, server_a) = pair();
+        let (client_b, server_b) = pair();
+        let (client_c, server_c) = pair();
+        let ha = handle(server_a, 1, 0);
+        let hb = handle(server_b, 2, 0);
+        let hc = handle(server_c, 3, 0);
+        let mut rd_a = reader(client_a);
+        let mut rd_b = reader(client_b);
+        let mut rd_c = reader(client_c);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        // The poster is class 0, which is in the post mask below.
+        let mut e = entry(&ha, "admin", privileges::STOCK_ADMINISTRATOR);
+        e.class_id = 0;
+        let (uid_a, _) = state.admit(e).expect("admit a");
+        // The watcher is class 1 and may read. It sends nothing all test: a
+        // 613 reaches a client that has issued neither 605 nor 607.
+        state
+            .admit(entry(&hb, "watcher", privileges::STOCK_USER))
+            .expect("admit b");
+        // The outsider is class 2 and is out of the read mask.
+        let mut out = entry(&hc, "outsider", privileges::STOCK_USER);
+        out.class_id = privileges::GUEST_CLASS;
+        state.admit(out).expect("admit c");
+
+        let gid = state
+            .board_mut(|b| b.add_group("Announcements".into(), String::new(), None))
+            .expect("a fresh board has room");
+        // Read by classes 0 and 1, posted to by class 0. `archive_kb` 0 is
+        // "keep everything": `Board::trim` treats a zero budget as no limit,
+        // so nothing is dropped under this one post.
+        assert!(state.board_mut(|b| b.set_group(
+            gid,
+            &news::NewsgroupInfo {
+                group_id: gid,
+                read_mask: news::class_mask(&[0, 1]),
+                post_mask: news::class_mask(&[0]),
+                ..Default::default()
+            }
+        )));
+        let mut sess = session(&state, &ha, uid_a);
+
+        let hdr = header(news::op::POST_NEWS_MESSAGE, REF);
+        let mut r = Responder::new(&ha, &hdr);
+        dispatch(&mut sess, &hdr, &news::build_post_news(gid, "hi", "there"), &mut r)
+            .expect("dispatch");
+
+        assert_eq!(state.board(|b| b.group(gid).map(|g| g.messages.len())), Some(1));
+        let mid = state
+            .board(|b| b.group(gid).and_then(|g| g.messages.last().map(|p| p.id)))
+            .expect("the post is stored");
+        let notice = news::build_news_posted(gid, mid, 1).to_vec();
+        assert_eq!(notice.len(), news::NEWS_NOTICE_LEN);
+
+        // The poster's **first and only** frame is its own copy of the 613,
+        // which is a push: a client correlating on its 611's reference waits
+        // for ever, and a client waiting for a type-1 waits just as long.
+        let (push_a, payload_a) = rd_a.read_frame().expect("the poster's 613");
+        assert_eq!(push_a.msgtype, news::op::NEWS_MESSAGE_POSTED);
+        assert_eq!(push_a.counter, 0, "the poster's 613 is a push, not a reply");
+        assert_ne!(push_a.field0, REF, "a push carries its own reference");
+        assert_eq!(payload_a, notice);
+
+        // The watcher: the same twelve bytes, and nothing else behind them.
+        let (push_b, payload_b) = rd_b.read_frame().expect("the watcher's 613");
+        assert_eq!(push_b.msgtype, news::op::NEWS_MESSAGE_POSTED);
+        assert_eq!(push_b.counter, 0);
+        assert_eq!(payload_b, notice);
+        assert_eq!(messages::be32(&payload_b, 0x00), Some(gid));
+        assert_eq!(messages::be32(&payload_b, 0x04), Some(mid), "the id to fetch");
+        assert_eq!(
+            messages::be32(&payload_b, 0x08),
+            Some(1),
+            "the Count column is drawn from +0x08 and from nothing else"
+        );
+
+        quiet(&mut rd_a, "the 613 is the whole answer: no type-1, no 606");
+        quiet(&mut rd_b, "no 606 refresh follows the 613");
+        // `GUESS` — the read-mask filter, and the conservative half of it. See
+        // `news_audience` for the run that would settle whether the vendor
+        // filters at all.
+        quiet(&mut rd_c, "a class outside the read mask is not told the group grew");
+    }
+
+    /// The whole loop, as the vendor client walks it: a 611 from one client, a
+    /// 613 to another, that client's **own 609** built from the pushed bytes,
+    /// and the 610 it draws the post from
+    /// (`captures/rust5/tapA-full.txt`, `probe610.txt`).
+    ///
+    /// The 613 half of this had a test and passed; the loop did not, and that
+    /// is how a 610 nothing could parse survived a round of "news is fixed".
+    /// The watcher here is told the group and the message id by the push and
+    /// by nothing else — it never reads them out of the board — because that
+    /// is the only information the vendor client has at that moment.
+    #[test]
+    fn a_613_is_answered_with_a_609_and_the_610_is_the_bare_record() {
+        const REF_609: u32 = 0x0bad_c0de;
+        let (client_a, server_a) = pair();
+        let (client_b, server_b) = pair();
+        let ha = handle(server_a, 1, 0);
+        let hb = handle(server_b, 2, 0);
+        let mut rd_a = reader(client_a);
+        let mut rd_b = reader(client_b);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+
+        // The poster is class 0 and posts under a display name that is not its
+        // login, so the two `u8` lengths at +0x1c and +0x1d cannot be swapped
+        // without the assertion below noticing.
+        let mut e = entry(&ha, "poster", privileges::STOCK_ADMINISTRATOR);
+        e.class_id = 0;
+        e.name = "Post Er".to_string();
+        let (uid_a, _) = state.admit(e).expect("admit a");
+        // The watcher is class 1, may read, and has asked for nothing.
+        let (uid_b, _) = state
+            .admit(entry(&hb, "watcher", privileges::STOCK_USER))
+            .expect("admit b");
+
+        // Two groups, and the post goes in the **second**: in group 1 the
+        // constant this file used to write at record +0x08 and the group id
+        // are the same four bytes, which is precisely why nine captures
+        // agreed with the constant.
+        state
+            .board_mut(|b| b.add_group("Filler".into(), String::new(), None))
+            .expect("a fresh board has room");
+        let gid = state
+            .board_mut(|b| b.add_group("Announcements".into(), String::new(), None))
+            .expect("a fresh board has room");
+        assert_ne!(gid, 1, "a group id of 1 cannot tell this test anything");
+        assert!(state.board_mut(|b| b.set_group(
+            gid,
+            &news::NewsgroupInfo {
+                group_id: gid,
+                read_mask: news::class_mask(&[0, 1]),
+                post_mask: news::class_mask(&[0]),
+                ..Default::default()
+            }
+        )));
+
+        // --- A posts ------------------------------------------------------
+        let title = "the loop";
+        let body = "a 613 is a prompt";
+        let mut sess_a = session(&state, &ha, uid_a);
+        sess_a.login = "poster".to_string();
+        let hdr = header(news::op::POST_NEWS_MESSAGE, REF);
+        let mut r = Responder::new(&ha, &hdr);
+        dispatch(&mut sess_a, &hdr, &news::build_post_news(gid, title, body), &mut r)
+            .expect("dispatch the 611");
+
+        // --- B takes the 613 and reads the two ids out of it ---------------
+        let (push, notice) = rd_b.read_frame().expect("the watcher's 613");
+        assert_eq!(push.msgtype, news::op::NEWS_MESSAGE_POSTED);
+        assert_eq!(push.counter, 0, "a 613 is a push");
+        let (Some(push_gid), Some(push_mid)) =
+            (messages::be32(&notice, 0x00), messages::be32(&notice, 0x04))
+        else {
+            panic!("a 613 is twelve bytes");
+        };
+        assert_eq!(push_gid, gid);
+        assert_eq!(
+            push_mid,
+            crate::state::FIRST_MESSAGE_ID,
+            "a fresh group's first post is id 2 on a stock server"
+        );
+
+        // --- B answers it with a 609, exactly as the vendor client does ----
+        let mut sess_b = session(&state, &hb, uid_b);
+        sess_b.login = "watcher".to_string();
+        let hdr609 = header(news::op::GET_NEWS_MESSAGE, REF_609);
+        let mut r609 = Responder::new(&hb, &hdr609);
+        let mut req = [0u8; 8];
+        req[0..4].copy_from_slice(&push_gid.to_be_bytes());
+        req[4..8].copy_from_slice(&push_mid.to_be_bytes());
+        dispatch(&mut sess_b, &hdr609, &req, &mut r609).expect("dispatch the 609");
+
+        // --- and draws the post from the 610 ------------------------------
+        let (reply, payload) = rd_b.read_frame().expect("the 610");
+        assert_eq!(reply.msgtype, news::op::NEWS_MESSAGE);
+        assert_eq!(reply.counter, 1, "a 610 is a reply, not a push");
+        assert_eq!(reply.field0, REF_609, "and it echoes the 609's reference");
+
+        // The stamp is the only field this test cannot know, so it is read
+        // back; every other byte below is written out.
+        let when = state
+            .board(|b| b.message(gid, push_mid).map(|m| m.timestamp))
+            .expect("the post is stored");
+        let mut want = vec![0u8; news::MESSAGE_RECORD_HEAD];
+        want[0x00..0x08].copy_from_slice(&when.to_be_bytes());
+        want[0x08..0x0c].copy_from_slice(&gid.to_be_bytes());
+        want[0x0c..0x10].copy_from_slice(&push_mid.to_be_bytes());
+        want[0x18..0x1a].copy_from_slice(&(body.len() as u16).to_be_bytes());
+        want[0x1c] = 7; // "Post Er"
+        want[0x1d] = 6; // "poster"
+        want[0x1e] = title.len() as u8;
+        want.extend_from_slice(b"Post Er");
+        want.extend_from_slice(b"poster");
+        want.extend_from_slice(title.as_bytes());
+        want.extend_from_slice(body.as_bytes());
+        want.resize(messages::round4(want.len()), 0);
+
+        assert_eq!(
+            payload.len(),
+            72,
+            "0x20 + 7 + 6 + 8 + 17, padded to 4 — a 610 carries no 608 header"
+        );
+        assert_eq!(payload, want, "the bare record, byte for byte");
+        // Said again as a claim rather than as a consequence: this is the
+        // pair of bytes the fix610 proxy had to rewrite before a vendor
+        // client would draw anything.
+        assert_eq!(
+            messages::be32(&payload, 0x08),
+            Some(gid),
+            "record +0x08 is the group id, and it is not the constant 1"
+        );
+
+        quiet(&mut rd_b, "the 610 is the whole answer to a 609");
+        // The poster took its own 613 and nothing else; it never asked.
+        let (push_a, _) = rd_a.read_frame().expect("the poster's 613");
+        assert_eq!(push_a.msgtype, news::op::NEWS_MESSAGE_POSTED);
+        quiet(&mut rd_a, "no 610 goes out unasked");
+    }
+
+    #[test]
+    fn a_603_is_the_0x40_byte_record_and_not_the_606_list_shape() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let mut e = entry(&h, "admin", privileges::STOCK_ADMINISTRATOR);
+        e.class_id = 0;
+        let (uid, _) = state.admit(e).expect("admit");
+        let gid = state
+            .board_mut(|b| b.add_group("Announcements".into(), "News".into(), None))
+            .expect("a fresh board has room");
+        let mut sess = session(&state, &h, uid);
+
+        let hdr = header(news::op::GET_NEWSGROUP, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(&mut sess, &hdr, &gid.to_be_bytes(), &mut r).expect("dispatch");
+
+        let (got, payload) = rd.read_frame().expect("read the 603");
+        assert_eq!(got.msgtype, news::op::NEWSGROUP_INFO);
+        assert_eq!(got.counter, 1);
+        // `parse_newsgroup_info` refuses the Python's 606-shaped 603 outright,
+        // so this is the check that we did not build that one (§5.1).
+        let info = news::parse_newsgroup_info(&payload).expect("the 0x40-byte record");
+        assert_eq!(info.group_id, gid);
+        assert_eq!(info.name, "Announcements");
+        assert_eq!(info.description, "News");
+    }
+
+    /// The demonstrated bypass. A private chat (200/216) carries `FULL_ACCESS`
+    /// in all three masks, so gating 207 on the send mask alone let a user who
+    /// had never joined the room speak into it — and `Audience::Chat` put the
+    /// text in front of exactly the people who believed the room was theirs.
+    #[test]
+    fn a_207_into_a_room_the_speaker_never_joined_is_refused() {
+        let (client_a, server_a) = pair();
+        let (client_b, server_b) = pair();
+        let ha = handle(server_a, 1, 0);
+        let hb = handle(server_b, 2, 0);
+        let mut rd_a = reader(client_a);
+        let mut rd_b = reader(client_b);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid_a, _) = state
+            .admit(entry(&ha, "stranger", privileges::STOCK_USER))
+            .expect("admit a");
+        let (uid_b, _) = state
+            .admit(entry(&hb, "owner", privileges::STOCK_USER))
+            .expect("admit b");
+        let mut sess = session(&state, &ha, uid_a);
+
+        // B's own private room: open to every class, and A is not in it.
+        let room = state.create_private_chat(uid_b);
+        assert_eq!(
+            state.with_user(uid_a, |u| u.chats.contains(&room.id)),
+            Some(false),
+            "the stranger never joined"
+        );
+
+        let hdr = header(op::SEND_CHAT_TEXT, REF);
+        let mut body = room.id.to_be_bytes().to_vec();
+        body.extend_from_slice(&[0u8; 8]);
+        body.extend_from_slice(b"before");
+        let mut r = Responder::new(&ha, &hdr);
+        dispatch(&mut sess, &hdr, &body, &mut r).expect("dispatch");
+
+        let (got, payload) = rd_a.read_frame().expect("read the refusal");
+        assert_eq!(got.msgtype, op::ERROR);
+        assert_eq!(got.field0, REF);
+        assert_eq!(
+            payload,
+            messages::build_error(1, 20, op::SEND_CHAT_TEXT).to_vec(),
+            "the same 1/20 a mask refusal sends, so the chat id space stays \
+             unenumerable"
+        );
+
+        // The control that says the check does not simply refuse everything:
+        // A joins and the same 207 goes through. The two lines differ, so if
+        // the refused one had been delivered it would be the *first* frame B
+        // reads.
+        state.join_chat(uid_a, room.id).expect("the room is open to A's class");
+        let mut second = room.id.to_be_bytes().to_vec();
+        second.extend_from_slice(&[0u8; 8]);
+        second.extend_from_slice(b"after");
+        let mut r = Responder::new(&ha, &hdr);
+        dispatch(&mut sess, &hdr, &second, &mut r).expect("dispatch");
+
+        let (push, text) = rd_b.read_frame().expect("read the 208");
+        assert_eq!(push.msgtype, op::RECV_CHAT_TEXT);
+        assert_eq!(push.counter, 0);
+        assert_eq!(&text[12..], b"after", "the refused line was never delivered");
+    }
+
+    /// 400 fans out to nobody, so it was outside the budget — but a 20-byte
+    /// request is a `readdir` plus a `stat` per entry, 0.12 s measured on a
+    /// 40 000-entry folder, repeatable as fast as the answers come back.
+    #[test]
+    fn a_400_is_metered_even_though_it_fans_out_to_nobody() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid, _) = state
+            .admit(entry(&h, "tester", privileges::STOCK_USER))
+            .expect("admit");
+        let mut sess = session(&state, &h, uid);
+        sess.budget.tokens = 0.0;
+        sess.budget.last = Instant::now();
+        sess.budget.warned = true;
+
+        let hdr = header(files::op::GET_FILE_LIST, REF);
+        let mut r = Responder::new(&h, &hdr);
+        // The empty payload is the share root, so nothing but the budget can
+        // refuse this one.
+        dispatch(&mut sess, &hdr, &[], &mut r).expect("dispatch");
+
+        let (got, payload) = rd.read_frame().expect("read the refusal");
+        assert_eq!(got.field0, REF, "even a refusal echoes the reference");
+        assert_eq!(got.counter, 1);
+        assert_eq!(
+            payload,
+            messages::build_error(4, 119, files::op::GET_FILE_LIST).to_vec()
+        );
+    }
+
+    /// 600 was in no dispatch table, so no client could create a newsgroup at
+    /// all. It now answers the way a stock server answers — a type-1 `0/0` and
+    /// no 606 to anybody — while still storing the whole 0x40-byte record,
+    /// which `impl/kdxsrv` does not.
+    #[test]
+    fn a_600_creates_the_group_acks_0_0_and_pushes_nothing() {
+        let (client_a, server_a) = pair();
+        let (client_b, server_b) = pair();
+        let ha = handle(server_a, 1, 0);
+        let hb = handle(server_b, 2, 0);
+        let mut rd_a = reader(client_a);
+        let mut rd_b = reader(client_b);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let mut e = entry(&ha, "admin", privileges::STOCK_ADMINISTRATOR);
+        e.class_id = 0;
+        let (uid_a, _) = state.admit(e).expect("admit a");
+        let (_uid_b, _) = state
+            .admit(entry(&hb, "watcher", privileges::STOCK_USER))
+            .expect("admit b");
+        let mut sess = session(&state, &ha, uid_a);
+
+        // The §7.6 record as the vendor's New Newsgroup dialog fills it in:
+        // id 0, 200 KB of archive, everyone reads, classes 0 and 1 post.
+        let spec = news::NewsgroupSpec {
+            group_id: 0,
+            name: "Notices".to_string(),
+            description: "What is going on".to_string(),
+            archive_kb: 200,
+            read_mask: news::READ_ALL,
+            post_mask: news::class_mask(&[0, 1]),
+            unknown_30: 0,
+        };
+        let hdr = header(news::op::CREATE_NEWSGROUP, REF);
+        let mut r = Responder::new(&ha, &hdr);
+        dispatch(&mut sess, &hdr, &news::build_newsgroup(&spec), &mut r).expect("dispatch");
+
+        // The answer is the type-1 `0/0`, naming 600 — `00 00 00 00 00 00 02
+        // 58`, the eight bytes a stock server sends — and that is all: this
+        // test used to read a 606 reply here and a 606 push on the watcher's
+        // link, and a stock server sends neither.
+        let (got, body) = rd_a.read_frame().expect("read the ack");
+        assert_eq!(got.msgtype, op::ERROR);
+        assert_eq!(got.field0, REF);
+        assert_eq!(got.counter, 1);
+        assert_eq!(
+            body,
+            messages::build_error(0, 0, news::op::CREATE_NEWSGROUP).to_vec()
+        );
+        assert_eq!(body, vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x58]);
+        quiet(&mut rd_a, "a 600 is answered with the type-1 and nothing else");
+        quiet(&mut rd_b, "a create reaches nobody but the creator");
+
+        // The creator finds its new group the way the vendor client has to:
+        // by asking. The id is the server's, never the record's.
+        let hdr = header(news::op::GET_NEWSGROUP_LIST, REF);
+        let mut r = Responder::new(&ha, &hdr);
+        dispatch(&mut sess, &hdr, &[], &mut r).expect("dispatch");
+        let (got, payload) = rd_a.read_frame().expect("read the 606");
+        assert_eq!(got.msgtype, news::op::NEWSGROUP_LIST);
+        assert_eq!(got.counter, 1);
+        let listed = news::parse_newsgroup_list(&payload);
+        let g = listed
+            .groups
+            .iter()
+            .find(|g| g.name == "Notices")
+            .expect("the new group is in the 606");
+        assert_ne!(g.group_id, 0, "a create sends id 0 and the server picks");
+
+        // The **whole** record round-trips, not just the two strings:
+        // `impl/kdxsrv` keeps neither bitmap nor the archive size at all.
+        let info = state
+            .board(|b| b.group(g.group_id).map(|g| g.info()))
+            .expect("the group was stored");
+        assert_eq!(info.description, "What is going on");
+        assert_eq!(info.archive_kb, 200);
+        assert_eq!(info.read_mask, news::READ_ALL);
+        assert_eq!(info.post_mask, news::class_mask(&[0, 1]));
+        // §7.6: a client's `+0x30` is discarded and reads back as 0.
+        assert_eq!(info.unknown_30, 0);
+    }
+
+    #[test]
+    fn a_600_without_the_bit_is_1_20_and_creates_nothing() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid, _) = state
+            .admit(entry(&h, "tester", privileges::STOCK_USER))
+            .expect("admit");
+        let mut sess = session(&state, &h, uid);
+        let before = state.board(|b| b.len());
+
+        let hdr = header(news::op::CREATE_NEWSGROUP, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(&mut sess, &hdr, &news::build_create_newsgroup("mine", ""), &mut r)
+            .expect("dispatch");
+
+        let (got, body) = rd.read_frame().expect("read the refusal");
+        assert_eq!(got.field0, REF);
+        assert_eq!(got.counter, 1);
+        assert_eq!(
+            body,
+            messages::build_error(1, 20, news::op::CREATE_NEWSGROUP).to_vec()
+        );
+        assert_eq!(state.board(|b| b.len()), before, "nothing was created");
+    }
+
+    /// A 600 naming a group that exists must not replace it: `Board::add_group`
+    /// inserts *by* id, so honouring the record's `+0x00` would delete every
+    /// post in the named group with no 601 and no trace.
+    #[test]
+    fn a_600_cannot_overwrite_an_existing_group_by_naming_its_id() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let mut e = entry(&h, "admin", privileges::STOCK_ADMINISTRATOR);
+        e.class_id = 0;
+        let (uid, _) = state.admit(e).expect("admit");
+        let gid = state
+            .board_mut(|b| b.add_group("Announcements".into(), String::new(), None))
+            .expect("a fresh board has room");
+        state
+            .board_mut(|b| {
+                b.post(
+                    gid,
+                    Post {
+                        id: 0,
+                        group_id: gid,
+                        timestamp: messages::kdx_now(),
+                        from: "admin".into(),
+                        login: "admin".into(),
+                        title: "keep me".into(),
+                        body: "please".into(),
+                    },
+                )
+            })
+            .expect("the group takes a post");
+        let mut sess = session(&state, &h, uid);
+
+        let hdr = header(news::op::CREATE_NEWSGROUP, REF);
+        let mut r = Responder::new(&h, &hdr);
+        let body = news::build_newsgroup(&news::NewsgroupSpec {
+            group_id: gid,
+            name: "Hijack".to_string(),
+            ..Default::default()
+        });
+        dispatch(&mut sess, &hdr, &body, &mut r).expect("dispatch");
+        let _ = rd.read_frame().expect("a frame came back");
+
+        let kept = state.board(|b| {
+            b.group(gid)
+                .map(|g| (g.name.clone(), g.messages.len()))
+        });
+        assert_eq!(
+            kept,
+            Some(("Announcements".to_string(), 1)),
+            "the named group keeps its name and its post"
+        );
+        assert_eq!(state.board(|b| b.len()), 2, "the create made a new group instead");
+    }
+
+    // -- 604 Set Newsgroup, 601 Delete Newsgroup, 612 Delete News Message ---
+
+    /// Seed a post without going through 611, so a test can set the login on it.
+    fn seed(state: &Arc<State>, gid: u32, login: &str, title: &str) -> u32 {
+        state
+            .board_mut(|b| {
+                b.post(
+                    gid,
+                    Post {
+                        id: 0,
+                        group_id: gid,
+                        timestamp: messages::kdx_now(),
+                        from: login.to_string(),
+                        login: login.to_string(),
+                        title: title.to_string(),
+                        body: "body".to_string(),
+                    },
+                )
+            })
+            .expect("the group takes a post")
+    }
+
+    /// 604 end to end: the record the vendor's *Edit Newsgroup* dialog sends,
+    /// the answer it gets, the refresh everybody gets, and the same record read
+    /// back through 602/603.
+    ///
+    /// The masks are the vendor's own bytes. Its dialog set to *read {0,1,2},
+    /// post {1}* puts `e0000000` at `+0x18` and `40000000` at `+0x1c`, and the
+    /// server acks with a type-1 `0/0` naming `0x25c` (§7.6). Before this
+    /// handler existed the same 604 came back `1/20` from the `_ =>` fallback,
+    /// so *Edit Newsgroup* could not save anything at all.
+    #[test]
+    fn a_604_stores_the_whole_record_acks_0_0_and_pushes_nothing() {
+        let (client_a, server_a) = pair();
+        let (client_b, server_b) = pair();
+        let ha = handle(server_a, 1, 0);
+        let hb = handle(server_b, 2, 0);
+        let mut rd_a = reader(client_a);
+        let mut rd_b = reader(client_b);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let mut e = entry(&ha, "admin", privileges::STOCK_ADMINISTRATOR);
+        e.class_id = 0;
+        let (uid_a, _) = state.admit(e).expect("admit a");
+        let (_uid_b, _) = state
+            .admit(entry(&hb, "watcher", privileges::STOCK_USER))
+            .expect("admit b");
+        let gid = state
+            .board_mut(|b| b.add_group("Announcements".into(), "before".into(), None))
+            .expect("a fresh board has room");
+        let mut sess = session(&state, &ha, uid_a);
+
+        let body = news::build_newsgroup(&news::NewsgroupSpec {
+            group_id: gid,
+            name: "Notices".to_string(),
+            description: "renamed by the dialog".to_string(),
+            archive_kb: 77,
+            read_mask: news::class_mask(&[0, 1, 2]),
+            post_mask: news::class_mask(&[1]),
+            unknown_30: 0,
+        });
+        // What the vendor client puts on the wire, asserted before it is sent:
+        // two `u32be` words at `+0x18` and `+0x1c`, bit 31 = class 0 (§7.6).
+        assert_eq!(messages::be32(&body, 0x18), Some(0xe000_0000));
+        assert_eq!(messages::be32(&body, 0x1c), Some(0x4000_0000));
+
+        let hdr = header(news::op::SET_NEWSGROUP, REF);
+        let mut r = Responder::new(&ha, &hdr);
+        dispatch(&mut sess, &hdr, &body, &mut r).expect("dispatch");
+
+        // The answer is the type-1 `0/0`, echoing the reference with counter 1
+        // — and its payload is the vendor's own eight bytes, opcode included.
+        let (got, payload) = rd_a.read_frame().expect("read the ack");
+        assert_eq!(got.msgtype, op::ERROR);
+        assert_eq!(got.field0, REF);
+        assert_eq!(got.counter, 1);
+        assert_eq!(payload, vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x5c]);
+        assert_eq!(
+            payload,
+            messages::build_error(0, 0, news::op::SET_NEWSGROUP).to_vec()
+        );
+
+        // And that is the whole of it. This test used to read a 606 refresh
+        // here, on the editor's link and on the watcher's, on the reasoning
+        // that a rename has to reach another administrator's open news window
+        // somehow. A stock server sends neither (the banner above
+        // `news_audience`): the other window learns about the rename when its
+        // user presses refresh and his client sends a 605.
+        quiet(&mut rd_a, "a 604 is answered with the type-1 and nothing else");
+        quiet(&mut rd_b, "a 604 reaches nobody but the editor");
+
+        // Read back the way the dialog reads it: 602 → 603, the same 0x40-byte
+        // record, with both masks where §7.6 puts them.
+        let hdr = header(news::op::GET_NEWSGROUP, REF);
+        let mut r = Responder::new(&ha, &hdr);
+        dispatch(&mut sess, &hdr, &gid.to_be_bytes(), &mut r).expect("dispatch");
+        let (got, payload) = rd_a.read_frame().expect("read the 603");
+        assert_eq!(got.msgtype, news::op::NEWSGROUP_INFO);
+        assert_eq!(messages::be32(&payload, 0x18), Some(0xe000_0000));
+        assert_eq!(messages::be32(&payload, 0x1c), Some(0x4000_0000));
+        let back = news::parse_newsgroup_info(&payload).expect("the 0x40-byte record");
+        assert_eq!(back.group_id, gid);
+        assert_eq!(back.name, "Notices");
+        assert_eq!(back.description, "renamed by the dialog");
+        assert_eq!(back.archive_kb, 77);
+        assert_eq!(back.read_mask, 0xe000_0000);
+        assert_eq!(back.post_mask, 0x4000_0000);
+        // §7.6: a client's `+0x30` is discarded and reads back as 0.
+        assert_eq!(back.unknown_30, 0);
+    }
+
+    /// The two refusals a 604 can get, and they are different answers: `1/20`
+    /// for an account that may not edit groups, `3/104` for an id that names
+    /// none. Order matters — the gate is tested first, so `3/104` never tells a
+    /// stranger which ids exist.
+    #[test]
+    fn a_604_is_1_20_without_the_bit_and_3_104_for_an_id_that_names_nothing() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid, _) = state
+            .admit(entry(&h, "tester", privileges::STOCK_USER))
+            .expect("admit");
+        let gid = state
+            .board_mut(|b| b.add_group("Announcements".into(), String::new(), None))
+            .expect("a fresh board has room");
+        let mut sess = session(&state, &h, uid);
+
+        let edit = |gid: u32| {
+            news::build_newsgroup(&news::NewsgroupSpec {
+                group_id: gid,
+                name: "Hijacked".to_string(),
+                ..Default::default()
+            })
+        };
+
+        // Without the bit: `1/20`, and the group is untouched.
+        let hdr = header(news::op::SET_NEWSGROUP, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(&mut sess, &hdr, &edit(gid), &mut r).expect("dispatch");
+        let (got, body) = rd.read_frame().expect("read the refusal");
+        assert_eq!(got.field0, REF);
+        assert_eq!(got.counter, 1);
+        assert_eq!(
+            body,
+            messages::build_error(1, 20, news::op::SET_NEWSGROUP).to_vec()
+        );
+        assert_eq!(
+            state.board(|b| b.group(gid).map(|g| g.name.clone())),
+            Some("Announcements".to_string()),
+            "a refused 604 changes nothing"
+        );
+
+        // With the bit but no such group: `3/104`, not `1/20`.
+        state.update_user(uid, |u| u.perms = privileges::STOCK_ADMINISTRATOR);
+        let hdr = header(news::op::SET_NEWSGROUP, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(&mut sess, &hdr, &edit(0x7fff_ffff), &mut r).expect("dispatch");
+        let (got, body) = rd.read_frame().expect("read the refusal");
+        assert_eq!(got.counter, 1);
+        assert_eq!(
+            body,
+            messages::build_error(3, 104, news::op::SET_NEWSGROUP).to_vec()
+        );
+
+        // And a 604 carrying a create's id 0 is that same "no such group",
+        // never a create: `Board` hands out ids from 1.
+        let before = state.board(|b| b.len());
+        let hdr = header(news::op::SET_NEWSGROUP, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(&mut sess, &hdr, &edit(0), &mut r).expect("dispatch");
+        let (_, body) = rd.read_frame().expect("read the refusal");
+        assert_eq!(
+            body,
+            messages::build_error(3, 104, news::op::SET_NEWSGROUP).to_vec()
+        );
+        assert_eq!(state.board(|b| b.len()), before, "nothing was created");
+    }
+
+    /// 601 takes the group and its posts and answers `0/0` — and pushes
+    /// nothing, to anybody; without the bit it takes nothing at all.
+    #[test]
+    fn a_601_deletes_the_group_acks_pushes_nothing_and_is_1_20_without_the_bit() {
+        let (client_a, server_a) = pair();
+        let (client_b, server_b) = pair();
+        let ha = handle(server_a, 1, 0);
+        let hb = handle(server_b, 2, 0);
+        let mut rd_a = reader(client_a);
+        let mut rd_b = reader(client_b);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let mut e = entry(&ha, "admin", privileges::STOCK_ADMINISTRATOR);
+        e.class_id = 0;
+        let (uid_a, _) = state.admit(e).expect("admit a");
+        let (uid_b, _) = state
+            .admit(entry(&hb, "watcher", privileges::STOCK_USER))
+            .expect("admit b");
+        let gid = state
+            .board_mut(|b| b.add_group("Doomed".into(), String::new(), None))
+            .expect("a fresh board has room");
+        seed(&state, gid, "admin", "goes with it");
+        let mut sess_b = session(&state, &hb, uid_b);
+
+        // The watcher has no bit: refused, and the group survives.
+        let hdr = header(news::op::DELETE_NEWSGROUP, REF);
+        let mut r = Responder::new(&hb, &hdr);
+        dispatch(&mut sess_b, &hdr, &gid.to_be_bytes(), &mut r).expect("dispatch");
+        let (got, body) = rd_b.read_frame().expect("read the refusal");
+        assert_eq!(
+            body,
+            messages::build_error(1, 20, news::op::DELETE_NEWSGROUP).to_vec()
+        );
+        assert_eq!(got.counter, 1);
+        assert!(state.board(|b| b.group(gid).is_some()), "the group survives");
+
+        // The administrator's 601: `0/0`, and that is all that goes out.
+        let mut sess_a = session(&state, &ha, uid_a);
+        let hdr = header(news::op::DELETE_NEWSGROUP, REF);
+        let mut r = Responder::new(&ha, &hdr);
+        dispatch(&mut sess_a, &hdr, &gid.to_be_bytes(), &mut r).expect("dispatch");
+
+        let (got, body) = rd_a.read_frame().expect("read the ack");
+        assert_eq!(got.msgtype, op::ERROR);
+        assert_eq!(got.field0, REF);
+        assert_eq!(got.counter, 1);
+        assert_eq!(
+            body,
+            messages::build_error(0, 0, news::op::DELETE_NEWSGROUP).to_vec()
+        );
+        quiet(&mut rd_a, "a 601 is answered with the type-1 and nothing else");
+        quiet(&mut rd_b, "a 601 reaches nobody but the deleter");
+        assert!(state.board(|b| b.group(gid).is_none()));
+
+        // The group really is out of the list — the 606 that used to be pushed
+        // here was correct, it simply is not a frame the vendor sends. A
+        // client that wants the new list asks for it.
+        let hdr = header(news::op::GET_NEWSGROUP_LIST, REF);
+        let mut r = Responder::new(&ha, &hdr);
+        dispatch(&mut sess_a, &hdr, &[], &mut r).expect("dispatch");
+        let (got, list) = rd_a.read_frame().expect("read the 606");
+        assert_eq!(got.msgtype, news::op::NEWSGROUP_LIST);
+        assert_eq!(got.counter, 1, "605 is answered with a reply");
+        assert!(
+            !news::parse_newsgroup_list(&list)
+                .groups
+                .iter()
+                .any(|g| g.group_id == gid),
+            "the deleted group is out of the 606"
+        );
+
+        // Deleting it twice: the second one names nothing.
+        let hdr = header(news::op::DELETE_NEWSGROUP, REF);
+        let mut r = Responder::new(&ha, &hdr);
+        dispatch(&mut sess_a, &hdr, &gid.to_be_bytes(), &mut r).expect("dispatch");
+        let (_, body) = rd_a.read_frame().expect("read the refusal");
+        assert_eq!(
+            body,
+            messages::build_error(3, 104, news::op::DELETE_NEWSGROUP).to_vec()
+        );
+    }
+
+    /// 612 with *Can Delete News Messages*: any post goes, and the twelve-byte
+    /// 614 push is the whole answer — no type-1 in front of it, so the counts
+    /// drop in every open news window off one frame.
+    #[test]
+    fn a_612_by_an_operator_deletes_any_post_and_pushes_a_614() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let mut e = entry(&h, "admin", privileges::STOCK_ADMINISTRATOR);
+        e.class_id = 0;
+        let (uid, _) = state.admit(e).expect("admit");
+        let gid = state
+            .board_mut(|b| b.add_group("Announcements".into(), String::new(), None))
+            .expect("a fresh board has room");
+        let first = seed(&state, gid, "bob", "somebody else's");
+        seed(&state, gid, "bob", "and another");
+        let mut sess = session(&state, &h, uid);
+
+        // Not the newest, and not his own: the operator's bit covers both.
+        let hdr = header(news::op::DELETE_NEWS_MESSAGE, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(
+            &mut sess,
+            &hdr,
+            &news::build_delete_news_message(gid, first),
+            &mut r,
+        )
+        .expect("dispatch");
+
+        // The 614: the group, the id that went, and the **one** post left.
+        // It used to be an eight-byte reply with a 606 behind it, which is
+        // what left a vendor client showing a message it had just deleted.
+        let (push, payload) = rd.read_frame().expect("the 614");
+        assert_eq!(push.msgtype, news::op::NEWS_MESSAGE_DELETED);
+        assert_eq!(push.counter, 0, "614 is a push, not the reply");
+        assert_ne!(push.field0, REF, "a push carries its own reference");
+        assert_eq!(payload.len(), news::NEWS_NOTICE_LEN);
+        assert_eq!(payload, news::build_news_deleted(gid, first, 1).to_vec());
+        assert!(state.board(|b| b.message(gid, first).is_none()));
+        quiet(&mut rd, "the 614 is the whole answer: no type-1, no 606");
+
+        // The ids that name nothing are two different answers, and neither is
+        // `1/20`: the group is there, the message is not.
+        let hdr = header(news::op::DELETE_NEWS_MESSAGE, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(
+            &mut sess,
+            &hdr,
+            &news::build_delete_news_message(gid, first),
+            &mut r,
+        )
+        .expect("dispatch");
+        let (_, body) = rd.read_frame().expect("read the refusal");
+        assert_eq!(
+            body,
+            messages::build_error(3, 103, news::op::DELETE_NEWS_MESSAGE).to_vec()
+        );
+
+        let hdr = header(news::op::DELETE_NEWS_MESSAGE, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(
+            &mut sess,
+            &hdr,
+            &news::build_delete_news_message(0x7fff_ffff, 1),
+            &mut r,
+        )
+        .expect("dispatch");
+        let (_, body) = rd.read_frame().expect("read the refusal");
+        assert_eq!(
+            body,
+            messages::build_error(3, 104, news::op::DELETE_NEWS_MESSAGE).to_vec()
+        );
+    }
+
+    /// The 1.520 manual's exception, all four conditions: without the bit you
+    /// may delete **your own** post while it is **still the most recent** one
+    /// in the group, and **not as a guest**. Everything else is `1/20`, which
+    /// is also what keeps 612 from telling a stranger what is in a group.
+    #[test]
+    fn a_612_without_the_bit_takes_your_own_latest_post_and_nothing_else() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid, _) = state
+            .admit(entry(&h, "tester", privileges::STOCK_USER))
+            .expect("admit");
+        let gid = state
+            .board_mut(|b| b.add_group("Announcements".into(), String::new(), None))
+            .expect("a fresh board has room");
+        // `session()` logs in as "tester"; §4.3's comparison is case-folded, so
+        // the stored login is written back in another case on purpose.
+        let mine_old = seed(&state, gid, "TESTER", "mine, but not the newest");
+        let theirs = seed(&state, gid, "bob", "not mine");
+        let mut sess = session(&state, &h, uid);
+
+        let mut refuse = |mid: u32, why: &str| {
+            let hdr = header(news::op::DELETE_NEWS_MESSAGE, REF);
+            let mut r = Responder::new(&h, &hdr);
+            dispatch(
+                &mut sess,
+                &hdr,
+                &news::build_delete_news_message(gid, mid),
+                &mut r,
+            )
+            .expect("dispatch");
+            let (_, body) = rd.read_frame().expect("read the refusal");
+            assert_eq!(
+                body,
+                messages::build_error(1, 20, news::op::DELETE_NEWS_MESSAGE).to_vec(),
+                "{why}"
+            );
+            assert!(state.board(|b| b.message(gid, mid).is_some()), "{why}");
+        };
+
+        refuse(theirs, "somebody else's post, and it is the newest");
+        refuse(mine_old, "mine, but no longer the newest");
+
+        // Now mine is the newest: the manual's own case.
+        state.board_mut(|b| b.delete_message(gid, theirs));
+        let hdr = header(news::op::DELETE_NEWS_MESSAGE, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(
+            &mut sess,
+            &hdr,
+            &news::build_delete_news_message(gid, mine_old),
+            &mut r,
+        )
+        .expect("dispatch");
+        // The group is empty afterwards, so `+0x08` is 0 — a count and not a
+        // sentinel, and the client is meant to draw it. The same twelve bytes
+        // a stock server sent for the last message of its `General News`.
+        let (push, payload) = rd.read_frame().expect("the 614");
+        assert_eq!(push.msgtype, news::op::NEWS_MESSAGE_DELETED);
+        assert_eq!(push.counter, 0);
+        assert_eq!(payload, news::build_news_deleted(gid, mine_old, 0).to_vec());
+        assert!(state.board(|b| b.message(gid, mine_old).is_none()));
+    }
+
+    /// The same post, the same account, one difference: the class is Guest.
+    /// The manual excludes it by name, and a shared account otherwise carries a
+    /// delete button for the newest post in every group.
+    #[test]
+    fn a_612_by_a_guest_is_refused_even_on_its_own_latest_post() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let mut e = entry(&h, "tester", privileges::STOCK_GUEST);
+        e.class_id = privileges::GUEST_CLASS;
+        let (uid, _) = state.admit(e).expect("admit");
+        let gid = state
+            .board_mut(|b| b.add_group("Announcements".into(), String::new(), None))
+            .expect("a fresh board has room");
+        let mine = seed(&state, gid, "tester", "posted from the shared account");
+        let mut sess = session(&state, &h, uid);
+
+        let hdr = header(news::op::DELETE_NEWS_MESSAGE, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(
+            &mut sess,
+            &hdr,
+            &news::build_delete_news_message(gid, mine),
+            &mut r,
+        )
+        .expect("dispatch");
+        let (_, body) = rd.read_frame().expect("read the refusal");
+        assert_eq!(
+            body,
+            messages::build_error(1, 20, news::op::DELETE_NEWS_MESSAGE).to_vec()
+        );
+        assert!(state.board(|b| b.message(gid, mine).is_some()));
+    }
+
+}

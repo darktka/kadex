@@ -1,0 +1,18 @@
+[package]
+name = "kdx-server"
+version = "0.1.0"
+description = "A KDX server the vendor's own client can log in to"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kdxd"
+path = "src/main.rs"
+
+# std only, as everywhere else in this port. The one thing that would tempt a
+# dependency here is the account store's crypto; the Python carries its own
+# ChaCha20-Poly1305 transcribed from RFC 8439 for the same reason.
+[dependencies]
+kdx-net = { path = "../kdx-net" }
+kdx-proto = { path = "../kdx-proto" }

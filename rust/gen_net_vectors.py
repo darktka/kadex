@@ -62,6 +62,11 @@ def txt(s):
     return hexs(s.encode("utf-8")) if s else "-"
 
 
+def csvs(ids):
+    """A list of small ids as one space-free field; empty is `-`."""
+    return ",".join(str(i) for i in ids) if ids else "-"
+
+
 def emit(*parts):
     lines.append(" ".join(str(p) for p in parts))
 
@@ -351,8 +356,13 @@ comment("typename <code> <name-hex>")
 for code in sorted(messages.TYPE_NAME):
     emit("typename", code, txt(messages.TYPE_NAME[code]))
 comment("typename_none <code>   ; unassigned, including type 1 the ack (§7.10)")
-for code in (1, 2, 99, 112, 118, 199, 224, 302, 500, 1108, 0xffffffff):
-    assert code not in messages.TYPE_NAME
+# 112 was in this list until the vendor client was seen sending it and the
+# vendor server was seen answering it with a 107 (protocol.md §7.1). The
+# assertion is what caught the half-done change: a name added to TYPE_NAME
+# while the generated vectors still claimed the code was unassigned.
+for code in (1, 2, 99, 118, 199, 224, 302, 500, 1108, 0xffffffff):
+    assert code not in messages.TYPE_NAME, (
+        "%d is assigned now - move it out of the unassigned list" % code)
     emit("typename_none", code)
 
 # --- type 1, the error / ack (§7.10) ---------------------------------------
@@ -544,25 +554,27 @@ for payload, in (
     emit("userlistparse", hexs(payload), len(got), txt(desync) if desync else "-")
 
 # --- 104 User Departed (§6.10) ---------------------------------------------
-# **Eight bytes**, not the four `impl/kdxsrv` sends. protocol.md §6.10 is
-# CONFIRMED that a real server sends the id and then a constant `07000000`, and
-# the spec wins over the Python (`rust/README.md`). The Python's short form is
-# still on the wire - the vendor client accepts it - so it is kept below as a
-# thing the parser must read, with the trailing word absent.
+# **Eight bytes**: protocol.md §6.10 is CONFIRMED that a real server sends the
+# id and then a constant `07000000`. Both implementations send that now - the
+# Python sent four until this port made the disagreement visible, and the
+# vendor client accepts either, which is why it went unnoticed. The four-byte
+# form is still tested below as something the PARSER must read, because other
+# servers send it.
 comment("departed <user_id> <hex>   ; the §6.10 eight-byte form")
 DEPARTED_WORD = 0x07000000
 for uid in (1, 2, 975, 0xffffffff):
-    body = records.user_departed(uid) + struct.pack(">I", DEPARTED_WORD)
-    assert len(body) == 8
+    body = records.user_departed(uid)
+    assert len(body) == 8, "the Python emits the eight-byte form now"
     emit("departed", uid, hexs(body))
 
 comment("departedparse <hex> <user_id> <flags>")
 for uid in (1, 975, 0xffffffff):
-    long_form = records.user_departed(uid) + struct.pack(">I", DEPARTED_WORD)
+    long_form = records.user_departed(uid)
     got = messages.parse_user_departed(long_form)
     emit("departedparse", hexs(long_form), got["user_id"], got["flags"])
-    # The four-byte form `impl/kdxsrv` sends: the trailing word reads as 0.
-    short = records.user_departed(uid)
+    # The four-byte form, which a parser must still read: the word is absent
+    # and reads as 0.
+    short = struct.pack(">I", uid)
     emit("departedparse", hexs(short), messages.be32(short, 0), 0)
 
 # --- 105 Server Info (§6.2, §7.4) ------------------------------------------
@@ -665,6 +677,158 @@ for body in ("", "Welcome", "café ™", "x" * 300):
     payload = records.greeting(body)
     assert messages.parse_server_greeting(payload)["text"] == body
     emit("greeting", txt(body), hexs(payload))
+
+# --- the 0x40-byte newsgroup record: 600 Create / 604 Set / 603 Info -------
+#
+# This record had no vector at all while its two access masks were being read
+# wrongly - 8-byte bitmaps at +0x18/+0x20 instead of two u32be words at
+# +0x18/+0x1c (protocol.md §7.6) - and nothing cross-checked the two
+# implementations, so the mistake lived in both at once. That is the hole this
+# section closes: the masks are the field the vendor's own dialog disagreed
+# with, so they are the field a vector is worth having.
+#
+# The masks are given as class-id lists rather than as words, so a vector says
+# what it means and a bit-order slip cannot be copied identically into both
+# sides. Read and post differ in every record on purpose: a builder that wrote
+# one word twice, or the two in the wrong order, still passes when they match.
+comment("newsgroup <id> <archive-kb> <read-classes> <post-classes> "
+        "<name-hex> <desc-hex> <hex>")
+NEWSGROUPS = [
+    # id, archive KB, read classes, post classes, name, description
+    (0, messages.ARCHIVE_DEFAULT_KB, list(range(32)), [0], "General News", ""),
+    (2, 123, [0, 2], [0], "Probe Group", "made by the probe"),
+    (7, 0, [0], [0], "Administrator", "read and post, the client's own record"),
+    (9, 4096, [0, 1, 31], [1, 31], "Edges", "first, second and last class"),
+    (11, 50, [], [], "Nobody", "no class may read or post"),
+]
+for gid, kb, rcs, pcs, name, desc in NEWSGROUPS:
+    rm, pm = messages.class_mask(rcs), messages.class_mask(pcs)
+    payload = messages._newsgroup_body(gid, name, desc, kb, rm, pm)
+    got = messages.parse_newsgroup_info(payload)
+    # The record round-trips through this implementation before it is written,
+    # so a vector can only pin bytes the Python itself agrees about.
+    assert got["group_id"] == gid, got
+    assert got["read_mask"] == rm and got["post_mask"] == pm, got
+    assert got["read_classes"] == rcs and got["post_classes"] == pcs, got
+    assert got["name"] == name and got["description"] == desc, got
+    # The archive is clamped, not echoed: 4096 comes back as ARCHIVE_MAX_KB.
+    assert got["archive_kb"] == min(kb, messages.ARCHIVE_MAX_KB), got
+    # +0x20 is OPEN and we write the vendor client's zeroes there.
+    assert payload[0x20:0x28] == b"\x00" * 8, payload[0x20:0x28].hex()
+    emit("newsgroup", gid, kb, csvs(rcs), csvs(pcs), txt(name), txt(desc),
+         hexs(payload))
+
+# --- the 12-byte news notification: 613 Posted / 614 Deleted --------------
+#
+# The record this project got wrong in both implementations at once, in two
+# different ways, for as long as it has existed: a 4-byte 613 carrying only the
+# group id, an 8-byte 614 carrying the group and the message, and both sent as
+# *replies* to the request. A stock server pushes twelve bytes - group id,
+# message id, and the group's message count AFTER the change - to every client
+# that may read the group, the actor included (protocol.md §7.6).
+#
+# So this is exactly the shape a vector is for. The three words are given
+# distinct values in every row on purpose: a builder that wrote the group id
+# twice, or swapped the message id and the count, still passes when any two of
+# them are equal. The count is the field that used not to exist at all, and it
+# is the one the vendor client's News window reads to move its Count column.
+comment("newsnotice <group-id> <message-id> <count-after> <hex>")
+NEWS_NOTICES = [
+    # The vendor's own bytes, read off a stock KDXServer.lexe
+    # (captures/vendor-613-614-notify.log): a fresh group's first post is
+    # message id 2 in a group of 1, so no two of the three words agree.
+    (1, 2, 1),
+    (5, 5, 3),
+    (1, 1, 0),          # the 614 that empties a group
+    (0, 0, 0),          # every word zero: the shape must still be 12 bytes
+    (0xffffffff, 0xffffffff, 0xffffffff),
+]
+for gid, mid, count in NEWS_NOTICES:
+    payload = messages.build_news_notification(gid, mid, count)
+    assert len(payload) == messages.NEWS_NOTIFY_LEN == 12, len(payload)
+    got = messages.parse_news_notification(payload)
+    assert got["group_id"] == gid, got
+    assert got["message_id"] == mid, got
+    assert got["count"] == count, got
+    emit("newsnotice", gid, mid, count, hexs(payload))
+
+
+# --- the news message record: the unit 608 and 610 are both built from ----
+#
+# This round's defect, and the reason this section exists. The record's +0x08
+# was written as a constant 1 by both implementations, and every capture that
+# "confirmed" the constant came from group id 1 - where a constant 1 and the
+# group id are the same four bytes. On top of that our server wrapped its 610
+# in a 0x10-byte 608 header and our client parsed a 610 with the 608 parser, so
+# the wrong writer and the wrong reader agreed and every round-trip test in
+# both languages passed. Nothing compared the two implementations at the byte
+# level, because this record had no vector.
+#
+# So the rows below are chosen so that no field can be confused with another:
+#
+#   * the group id, the message id and the record's own length are three
+#     different numbers in every row, and NO ROW USES GROUP ID 1 except the one
+#     that exists to pin the historical case;
+#   * two rows give "from", "login" and "title" three different lengths, so a
+#     builder that wrote the three u8s at +0x1c/+0x1d/+0x1e in the wrong order
+#     fails here instead of round-tripping. Not every row: the two transcribed
+#     ones keep the real posters' names, and "probe"/"admin" and "KDX"/"KDX"
+#     happen to match in length, which is exactly the kind of coincidence the
+#     other rows exist to break;
+#   * one body is longer than 255 bytes, which is the 16-bit length field at
+#     +0x18 - writing only its low byte truncates the post and desynchronises
+#     the walk, and no other vector in this file would notice;
+#   * one row has a body of zero length, and one lands on a length that is not
+#     a multiple of four, so the pad-to-4 is pinned in both directions.
+#
+# The vector carries the bare record. The Rust test builds the 610 from it and
+# the 608 around it, so both carriers are checked against one set of bytes.
+comment("newsrecord <group-id> <message-id> <timestamp> <from-hex> <login-hex> "
+        "<title-hex> <body-hex> <record-hex>")
+NEWS_RECORDS = [
+    # group, message, timestamp, from, login, title, body
+    # A fresh vendor group's first post is message id 2 in group 2 - the shape
+    # probe610.txt caught the wrapped 610 with.
+    (2, 6, 0x000003a27be29845, "probe", "admin", "probe610",
+     "the 610 is the post"),
+    # Group id 1, message id 1: the historical case, kept on purpose. Every
+    # earlier capture looked like this, which is why a constant 1 survived.
+    (1, 1, 0x000003a26f000000, "KDX", "KDX", "Welcome",
+     "Welcome to this server."),
+    # Three different string lengths, and a body over 255 bytes so the u16 at
+    # +0x18 is exercised. 300 characters.
+    (4, 2, 0x000003a27c0f0b21, "a", "bb", "ccc", "x" * 300),
+    # An empty body, and an empty display name: the lengths are zero but the
+    # record is still 0x20 bytes plus its strings.
+    (9, 41, 0, "", "root", "no body at all", ""),
+    # A length that is not a multiple of four before padding, and non-ASCII in
+    # every string so the UTF-8 rule is pinned too (§2).
+    (11, 7, 0x000003a27c208b3a, "café", "jürgen", "™",
+     "smørrebrød"),
+]
+for gid, mid, ts, who, login, title, body in NEWS_RECORDS:
+    m = {"id": mid, "timestamp": ts, "from": who, "login": login,
+         "title": title, "body": body}
+    rec = records.news_record(gid, m)
+    assert len(rec) % 4 == 0, len(rec)
+    # +0x08 is the group, and this is the assertion the old code could not have
+    # made: it wrote a literal 1 there.
+    assert rec[0x08:0x0c] == struct.pack(">I", gid), rec[0x08:0x0c].hex()
+    # The record round-trips through the Python before it is written out, so a
+    # vector can only pin bytes this implementation itself agrees about.
+    got, off = messages.parse_news_record(rec, 0)
+    assert off == len(rec), (off, len(rec))
+    assert got["group_id"] == gid, got
+    assert got["id"] == mid and got["timestamp"] == ts, got
+    assert got["from"] == who and got["login"] == login, got
+    assert got["title"] == title and got["body"] == body, got
+    # The 610 is the bare record and the 608 is a 0x10 header in front of it.
+    assert records.news_message(m, gid) == rec
+    assert records.news_messages(gid, [m]) == \
+        struct.pack(">IIII", gid, 7, 0, 1) + rec
+    emit("newsrecord", gid, mid, ts, txt(who), txt(login), txt(title),
+         txt(body), hexs(rec))
+
 
 with open(os.path.join(OUT, "vectors.txt"), "w") as fh:
     fh.write("\n".join(lines) + "\n")

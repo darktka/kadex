@@ -26,14 +26,28 @@
 //! A transfer link is **single-use**: one 412 or one 415, and then it is
 //! closed. [`Download`] and [`Upload`] own their [`Conn`] for that reason and
 //! never hand it back.
+//!
+//! **A data frame is one frame, in both directions.** §7.4 is `CONFIRMED` that
+//! a 414 carries the whole remaining file however large it is, exactly as a
+//! 417 does: the receiver reads a data frame's payload as a raw stream of the
+//! length the metadata reply already announced, so a second data frame's
+//! 16-byte header is swallowed as file bytes and everything after it lands
+//! where nothing expects it. Measured against the vendor client, same client
+//! and same file with only the frame count changed: 65,536 bytes in one frame
+//! finishes and 65,537 in two gives *"Error. 0/64.0K"*. Any chunking happens
+//! at the socket ([`UPLOAD_SLICE`]) and never at the frame — see
+//! [`DownloadStream`], which builds the header from a size known before a byte
+//! of the file is read.
 
 use std::fmt;
+use std::io::Write;
 
-use kdx_proto::cipher::ecb_encrypt;
-use kdx_proto::frame::Header;
+use kdx_proto::cipher::{ecb_decrypt, ecb_encrypt, encrypt_block, ExpandedKey, BLOCK_LEN};
+use kdx_proto::frame::{lcg_pad, Header, HEADER_LEN};
+use kdx_proto::header;
 use kdx_proto::keyderive::MASTER_LEN;
 
-use crate::conn::{Conn, ConnError};
+use crate::conn::{Conn, ConnError, REPLY_COUNTER, STREAM_SLICE};
 use crate::messages::{
     be16, be32, be64, kdx_now, kdx_to_unix_ms, parse_error, round4, text, wire, wire_capped,
     ErrorMsg,
@@ -98,15 +112,55 @@ pub const SUBTYPE_PLAIN_FOLDER: u8 = 3;
 pub const SUBTYPE_DROP_BOX: u8 = 4;
 /// `+0x34` on an uploads folder (record 0).
 pub const SUBTYPE_UPLOADS: u8 = 5;
-/// `+0x34` on a **file**.
+/// `+0x34` on a file the server has settled a **kind** for — in every capture
+/// so far, text (§7.3's table, `captures/real-401.bin` record 3).
 ///
-/// §6.3's table in protocol.md still says "0 on files" and §7.3's table says
-/// `0x10`. `captures/real-401.bin` record 3 (`hello.txt`) reads `0x10` and
-/// `impl/kdxsrv` writes `0x10`, so §7.3 and the capture win; §6.3's claim is
-/// stale. The Python's `parse_file_record` carries the stale wording as a
-/// comment while its own parse returns 16, which is why the comment is not
-/// carried across.
+/// §6.3's table says "0 on files" and §7.3's says `0x10`, and this constant's
+/// comment used to call §6.3 stale. It is not stale. **The byte is the kind**,
+/// and the two tables were read from two captures holding two different kinds
+/// of file: §7.3's listing has one file, `hello.txt` — text, `0x10`, and no
+/// string 2 — while §6.3's has `small.bin` and `mid.bin`, unknown binaries
+/// carrying `exttype/bin` as string 2. A stock vendor server listing `blob.bin`
+/// beside `readme.txt` sends **both** bytes in one 401, so neither table is
+/// wrong and 0 is a value a listing really carries. `kdx-server` names that 0
+/// `SUBTYPE_UNTYPED_FILE` and decides which files get it; this module only has
+/// to be able to *send* it.
+///
+/// Which is why 0 cannot also mean "the caller filled nothing in" — that job
+/// belongs to [`SUBTYPE_UNSET`].
+///
+/// A **410 Info** is a different question and answers `0x10` for any file,
+/// `blob.bin` included. Nothing observed moves it, and [`build_file_info`] is
+/// unaffected by any of this: its callers set the byte.
 pub const SUBTYPE_FILE: u8 = 0x10;
+
+/// `+0x34` meaning **"encoder, choose"**. Not a value any record carries.
+///
+/// `build_record_head` fills in a subtype for an item that has not set one,
+/// so that a `FileItem::default()` cannot go out as a record the vendor client
+/// stalls on. It used to spell "unset" as **0** — and 0 is precisely what a
+/// listing puts on a file with no settled kind (see [`SUBTYPE_FILE`]), so a
+/// caller could not say it: every binary we listed went out as `0x10`, the
+/// client drew a text document where the vendor draws a blank sheet, and its
+/// Kind column came up empty.
+///
+/// **Why a sentinel and not an `Option<u8>` or an enum.** [`FileItem`] mirrors
+/// a §6.3 record, and `+0x34` there is one byte with no absent state; the
+/// parser must be able to report whatever byte arrived, so an `Option` would be
+/// `Some` on every read and the `None` arm would exist for the encoder alone —
+/// a two-mode struct where the wire has one mode. An enum has the same problem
+/// plus an `Other(u8)` arm for the values no capture has pinned yet. The
+/// sentinel keeps the field a plain byte, which is also what lets `kdx-server`
+/// keep assigning a `u8` to it.
+///
+/// **Why `0xFF`.** The values ever observed are 0, 3, 4, 5 and `0x10` — a small
+/// enumeration at the bottom of the byte — and `0xFF` is the far end of it. The
+/// cost is stated plainly: an item parsed from a record whose `+0x34` really is
+/// `0xFF` re-encodes as 3 or `0x10` rather than `0xFF`. No capture carries it,
+/// and nothing here re-encodes what it parsed except the round-trip test, so
+/// the trade is one unsendable value nobody has seen against one unsendable
+/// value the vendor sends every time it lists a binary.
+pub const SUBTYPE_UNSET: u8 = 0xFF;
 
 /// The most bytes a §7.3 path component can carry: its length is a `u8`.
 pub const PATH_COMPONENT_MAX: usize = 0xFF;
@@ -138,19 +192,69 @@ pub const UPLOAD_HEADER_LEN: usize = 0x4c;
 /// A 416 payload is exactly this long (§7.4).
 pub const UPLOAD_READY_LEN: usize = 24;
 
-/// The vendor's download block: `[conn+0x1a0] = 0x10000`, 64 KiB (§7.4).
-/// `impl/kdxsrv/server.py` mirrors it, so a server built on this module sends
-/// the same shape.
-pub const TRANSFER_BLOCK: usize = 0x10000;
-
-/// How much of the one 417 frame to hand the socket per write.
+/// How much of the one data frame to hand the socket per write — **in either
+/// direction** (§7.4).
 ///
-/// **Not a protocol constant.** §7.4 is `CONFIRMED` that the whole remaining
-/// file goes in a *single* 417 frame however large — a second one kills the
-/// connection — so the slicing happens at the socket and never at the frame.
-/// This is `impl/kdx/client.py`'s `SLICE`, and it exists so that progress and
-/// a Pause key stay responsive while one 16 MB frame is written.
+/// **Not a protocol constant, and above all not a frame size.** §7.4 is
+/// `CONFIRMED` for both directions that the whole remaining file goes in a
+/// *single* data frame however large it is — one 417 up, one 414 down — and
+/// that a second data frame kills the transfer. The slicing happens at the
+/// socket and never at the frame. This is `impl/kdx/client.py`'s `SLICE`, and
+/// it exists so that progress and a Pause key stay responsive while one 16 MB
+/// frame is written.
+///
+/// **This constant replaced `TRANSFER_BLOCK`, and that removal is the fix for
+/// a bug, not tidying.** `TRANSFER_BLOCK` held the same 64 KiB and its doc
+/// comment called it *"the vendor's download block: `[conn+0x1a0] = 0x10000`"*
+/// — which reads as a frame size and was implemented as one, so downloads went
+/// out in 64 KiB 414 frames and the vendor client refused every file over
+/// 65,536 bytes with *"Error. 0/64.0K"*. `[conn+0x1a0]` is the size of one
+/// **socket write** in the bulk sender at `0x80868b4`; nothing ever observed
+/// tied it to a frame boundary, and it agreed with every experiment only
+/// because no test file exceeded one write. There is one number here with one
+/// meaning, so there is one constant: whatever the sender happens to be
+/// writing, a data frame is still one frame.
+///
+/// The name is the 417 side's and is historical; a 414 run uses it for exactly
+/// the same job. See [`DownloadStream`] for the download half.
 pub const UPLOAD_SLICE: usize = 64 << 10;
+
+/// The most a single §3 frame can declare: the payload length at `+0x0c` is a
+/// `u32be` (§3.1).
+///
+/// This is the one real ceiling on "a data frame is never chunked". §7.4 says a
+/// 5 GB file is one 5 GB frame, and 5 GB does not fit this field.
+///
+/// **What a vendor server does above it is measured, and it is neither of the
+/// two things this comment used to offer** — it does not reach for the fragment
+/// counter at `+0x08`, and it is not that nobody ever tried. Asked for a sparse
+/// file of 4 GiB + 1 bytes, a stock `KDXServer.lexe` declares the true size as
+/// the `u64be` the 413 has always carried (`00000001 00000001`) and then puts
+/// **`size mod 2^32`** in the 414's length field — 1 — while streaming the
+/// whole file regardless: 64 KiB read straight off that socket after the header
+/// is the file's own content, every cipher block alike and deciphering to the
+/// zeros a sparse file holds (`captures/414-over-4gib-vendor-probe.log`). So
+/// the data run really is a raw stream, the length field is unusable above the
+/// ceiling, and a receiver up there has only the 413's `u64` to go by.
+///
+/// [`DownloadStream::new`] **refuses** such a file rather than copying that.
+/// A truncated length disagrees with the 413 by exactly 4 GiB and no reader
+/// that believes frame lengths can follow it — [`Download::next_chunk`] would
+/// take one byte and then read file data as the next frame header. Serving one
+/// correctly means a run sized by the 413 rather than by the frame, at both
+/// ends; until that exists, refusing is the honest answer and it is what
+/// `kdx-server` turns into a 1/20 before the 413 goes out.
+pub const FRAME_PAYLOAD_MAX: u64 = u32::MAX as u64;
+
+/// The floor under [`download_payload_cap`].
+///
+/// A transfer link carries short **control** frames beside its data run — a
+/// type-1 refusal is eight bytes (§7.10), a 416 is 24, a 413 is at most
+/// `0x4c + 255 + 255` — and sizing the cap from the file alone would make a
+/// three-byte download refuse the very frame that explains why it failed.
+/// Seven times the largest control frame §7.4 has, and still nothing next to a
+/// message cap.
+pub const TRANSFER_CONTROL_FLOOR: u32 = 4096;
 
 /// What [`UploadRequest::new`] sends as the mime type, and what
 /// `impl/kdxsrv` falls back to in a 413 when a file has no derived type tag.
@@ -258,12 +362,38 @@ pub enum FileError {
     Malformed(&'static str),
     /// The 414 run ended before `size` bytes arrived (§7.4).
     ///
-    /// Never returned by this module: [`Download::next_chunk`] ends the run
-    /// and [`Download::complete`] says whether it ended early, because only
-    /// the caller's loop knows it has stopped asking. It lives here so that
-    /// the CLI has one error type and does not invent a second — the Python
-    /// returns the short file silently and reports nothing at all.
+    /// Never returned by the **reading** side: [`Download::next_chunk`] ends
+    /// the run and [`Download::complete`] says whether it ended early, because
+    /// only the caller's loop knows it has stopped asking. It lives here so
+    /// that the CLI has one error type and does not invent a second — the
+    /// Python returns the short file silently and reports nothing at all.
+    ///
+    /// The **writing** side does return it, from [`DownloadStream::finish`]: a
+    /// sender that declared *n* bytes in a frame header and then read fewer
+    /// off the disk cannot patch it up, because the length is already on the
+    /// wire and the reader is counting.
     Truncated { got: u64, want: u64 },
+    /// A 414 header claimed more than this transfer can possibly carry (§7.4).
+    ///
+    /// The data direction of a transfer link is bounded by the size the 413
+    /// announced, plus the one cipher block a peer that declares the padded
+    /// length is over by — see [`download_payload_cap`], which is what
+    /// [`start_download`] sets on the link. A length field arriving from the
+    /// network sizes an allocation, so "not a message cap" must not become "no
+    /// cap": a hostile 413 of 40 bytes followed by a 414 claiming 4 GiB is a
+    /// memory bomb, and this is the refusal.
+    Oversized { length: u32, cap: u32 },
+    /// A file too large for a single data frame's length field (§3.1, §7.4).
+    ///
+    /// See [`FRAME_PAYLOAD_MAX`], which records what a vendor server does with
+    /// one instead: it truncates the field to `size mod 2^32` and streams the
+    /// file anyway. Refusing is still the honest answer here — chunking is the
+    /// bug this module exists to not have, and a truncated `u32` puts a length
+    /// on the wire that disagrees with the 413 by exactly 4 GiB.
+    Unframeable { size: u64 },
+    /// More body bytes were handed to [`DownloadStream::body`] than its header
+    /// declared (§7.4).
+    Overrun { extra: u64 },
 }
 
 impl fmt::Display for FileError {
@@ -285,6 +415,25 @@ impl fmt::Display for FileError {
             Self::Truncated { got, want } => write!(
                 f,
                 "the data run ended after {got} of the {want} bytes the reply promised"
+            ),
+            Self::Oversized { length, cap } => write!(
+                f,
+                "a 414 header claimed a payload of {length} bytes and this transfer's data \
+                 frames are bounded at {cap} by the size the 413 announced (§7.4); a transfer \
+                 link is not a message link, but nor is it unbounded"
+            ),
+            Self::Unframeable { size } => write!(
+                f,
+                "{size} bytes cannot go in one 414: §7.4 is CONFIRMED that a data frame is \
+                 never chunked and §3.1 gives a frame's payload length a u32be, so \
+                 {FRAME_PAYLOAD_MAX} is the ceiling; a vendor server truncates the field to \
+                 size mod 2^32 and streams the file regardless, which no reader that believes \
+                 frame lengths can follow"
+            ),
+            Self::Overrun { extra } => write!(
+                f,
+                "{extra} bytes more than the 414 header declared were handed to the encoder, \
+                 and that length is already on the wire (§7.4)"
             ),
         }
     }
@@ -480,7 +629,7 @@ pub fn parse_path_strict(payload: &[u8]) -> Option<Vec<String>> {
 // --- §6.3 the item record, 400 / 401 / 409 / 410 ---------------------------
 
 /// One entry in a 401 File List or a 410 File/Folder Info (§6.3).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileItem {
     /// `u64be` at `+0x00`. Folders report [`FOLDER_SIZE`], not 0.
     pub size: u64,
@@ -502,22 +651,62 @@ pub struct FileItem {
     /// `u16be` at `+0x30`. `0x2b`/`0x2c` on the server's own two root folders,
     /// 0 on everything else.
     pub id: u16,
-    /// `u8` at `+0x34`: 3 plain folder, 4 drop box, 5 uploads, `0x10` file.
+    /// `u8` at `+0x34`: 3 plain folder, 4 drop box, 5 uploads, `0x10` a file
+    /// the server has a kind for, 0 a file it has none for.
+    ///
+    /// [`SUBTYPE_UNSET`] leaves the choice to the encoder and is what
+    /// [`FileItem::default`] carries; every other value, **0 included**,
+    /// reaches the wire as written.
     pub subtype: u8,
     /// String 1.
     pub name: String,
     /// String 2 — the derived type tag (`"folder"`, `"exttype/bin"`).
     ///
-    /// **Always empty in a 401**: a listing carries no type string, on files
-    /// as well as folders. It appears only in 410 Info, so a browser that
-    /// shows a type column has to fetch a 410 per item or derive the tag
-    /// itself. `LIKELY` (§6.3) that the tag is derived from the extension
-    /// rather than being the mime type given at upload: files uploaded as
+    /// §7.3 says a 401 never carries this — *"a listing carries no type
+    /// string, on files as well as folders"* — and that is true only of the
+    /// capture it was written from, whose one file is text. §6.3's listing
+    /// carries `exttype/bin` on its two binaries, and its 292-byte walk only
+    /// closes with those strings present; a stock vendor server sends the tag
+    /// on `blob.bin` and nothing on `readme.txt` in the same 401. So the rule
+    /// is **a file the server has no settled kind for carries the tag**, which
+    /// is the same split [`SUBTYPE_FILE`] describes for `+0x34`, and a
+    /// container carries nothing in a listing.
+    ///
+    /// A 410 Info carries it on everything: `"folder"` on a container, the
+    /// derived type on a file. [`build_file_record`] suppresses this field,
+    /// [`build_file_record_tagged`] and [`build_file_info`] send it.
+    ///
+    /// `LIKELY` (§6.3) that the tag is derived from the extension rather than
+    /// being the mime type given at upload: files uploaded as
     /// `application/octet-stream` come back as `exttype/bin`.
     pub type_tag: String,
     /// String 3 — zero-length in every capture, carried so that a walk which
     /// meets one does not lose it.
     pub extra: String,
+}
+
+/// Every field zero **except the subtype**, which is [`SUBTYPE_UNSET`].
+///
+/// Hand-written for that one field: a derived `Default` would put 0 there, and
+/// 0 is a subtype a listing really sends (see [`SUBTYPE_FILE`]), so it cannot
+/// double as "not filled in". Nothing else about a `Default`-built item moves —
+/// it is still a container with a zero kind word, which `build_record_head`
+/// fills in as it always has.
+impl Default for FileItem {
+    fn default() -> Self {
+        Self {
+            size: 0,
+            created: 0,
+            modified: 0,
+            kind_word: 0,
+            folder_word: 0,
+            id: 0,
+            subtype: SUBTYPE_UNSET,
+            name: String::new(),
+            type_tag: String::new(),
+            extra: String::new(),
+        }
+    }
 }
 
 impl FileItem {
@@ -753,8 +942,7 @@ fn build_record_head(item: &FileItem) -> [u8; FILE_RECORD_HEAD] {
     // A zero kind word is not a value any capture carries — §6.3 has 1 for a
     // file and 2, 0x01000002 or 0x44 for a container — so a `Default`-built
     // item is filled in rather than sent as a record the vendor client
-    // stalls on. Same for the subtype, where 0 is §6.3's stale claim about
-    // files (see SUBTYPE_FILE) and never appears on the wire.
+    // stalls on.
     let kind_word = if item.kind_word == 0 {
         if is_folder {
             KIND_FOLDER
@@ -764,7 +952,13 @@ fn build_record_head(item: &FileItem) -> [u8; FILE_RECORD_HEAD] {
     } else {
         item.kind_word
     };
-    let subtype = if item.subtype == 0 {
+    // The subtype is filled in for the same reason but off a **different**
+    // marker: SUBTYPE_UNSET, never 0. 0 is what the vendor puts on a file it
+    // has no kind for, so reading it as "the caller said nothing" made it
+    // unsendable and turned every listed binary into a text document in the
+    // vendor client. Everything else — 0, 3, 4, 5, 0x10, and a value no capture
+    // has pinned yet — is the caller's and is copied out untouched.
+    let subtype = if item.subtype == SUBTYPE_UNSET {
         if is_folder {
             SUBTYPE_PLAIN_FOLDER
         } else {
@@ -812,6 +1006,81 @@ pub fn build_file_list(items: &[FileItem]) -> Vec<u8> {
     out.extend_from_slice(&(items.len() as u32).to_be_bytes());
     for item in items {
         out.extend_from_slice(&build_file_record(item));
+    }
+    out
+}
+
+/// One §6.3 record **carrying the derived type tag as string 2**, padded to
+/// four bytes.
+///
+/// [`build_file_record`] suppresses the tag on §7.3's authority — *"a listing
+/// carries no type string — all three lengths after the name are zero, on files
+/// as well as folders"*. That sentence is stale, and §6.3's own capture
+/// contradicts it arithmetically. The walk in §6.3 consumed **292 of 292
+/// bytes** for four entries whose table lists `small.bin` and `mid.bin` with
+/// the tag `exttype/bin`:
+///
+/// ```text
+/// with tags:    round4(56+9+11)=76  round4(56+7+11)=76  round4(56+11)=68  round4(56+11)=68  = 288 + 4 = 292 ok
+/// without:      round4(56+9)=68     round4(56+7)=64     68                68                 = 268 + 4 = 272 no
+/// ```
+///
+/// So a real 1.620 listing does carry string 2 on a file with a settled type,
+/// and does not on a folder or on the in-progress `big.bin.prt`. Not fatal
+/// either way — the vendor client populates its browser from a tagless listing
+/// — but its "Kind" column comes up empty.
+///
+/// **The tag is suppressed on a container here**, exactly as the capture has
+/// it, so a caller that fills `type_tag` in for every item (a 410 wants
+/// `"folder"` there) cannot accidentally put it in a listing. That is the same
+/// kind of rule the encoder already applies to the size and the `+0x2c` word:
+/// derived from folder-ness, not copied from the caller.
+///
+/// **On a file the tag is the caller's, copied through and not derived.** The
+/// only thing that happens to it is [`wire_capped`]'s cap at
+/// [`PATH_COMPONENT_MAX`], because string 2's length is a `u8`; an empty
+/// `type_tag` stays empty and produces no string 2 at all, which is what the
+/// vendor sends for a file it has a kind for. Deriving a tag here would put
+/// this module in the business of guessing types, and the extension-to-type
+/// table is the server's (`kdx-server`'s `type_tag`), not the wire's.
+///
+/// The **subtype** is the caller's in the same way — see [`SUBTYPE_UNSET`].
+/// Together those two are the whole listing half of the vendor's shape:
+/// `0x00` plus `exttype/bin` for a file with no settled kind, `0x10` and no
+/// string 2 for one with a kind.
+///
+/// [`build_file_record`] is left exactly as it was so that no existing vector
+/// moves.
+pub fn build_file_record_tagged(item: &FileItem) -> Vec<u8> {
+    let name = wire_capped(&item.name, PATH_COMPONENT_MAX);
+    let tag = if item.is_folder() {
+        Vec::new()
+    } else {
+        wire_capped(&item.type_tag, PATH_COMPONENT_MAX)
+    };
+    let mut rec = build_record_head(item).to_vec();
+    // Both capped at 255 just above, so neither of these truncates.
+    rec[0x35] = name.len() as u8;
+    rec[0x36] = tag.len() as u8;
+    rec.extend_from_slice(&name);
+    rec.extend_from_slice(&tag);
+    rec.resize(round4(rec.len()), 0);
+    rec
+}
+
+/// 401 File List built from [`build_file_record_tagged`].
+///
+/// Beside [`build_file_list`] rather than replacing it: the tagless form is
+/// what every vector in this port was generated against, and the count and the
+/// record loop belong together in one place rather than being written a second
+/// time in `kdx-server`.
+pub fn build_file_list_tagged(items: &[FileItem]) -> Vec<u8> {
+    let mut out = Vec::new();
+    // The count is what a client sizes its walk by, so it is the number of
+    // records actually written.
+    out.extend_from_slice(&(items.len() as u32).to_be_bytes());
+    for item in items {
+        out.extend_from_slice(&build_file_record_tagged(item));
     }
     out
 }
@@ -896,6 +1165,53 @@ pub fn build_download_request<S: AsRef<str>>(
     Ok(out)
 }
 
+/// The 412 Download File payload as a **server** reads it (§7.4).
+///
+/// The mirror of [`build_download_request`]; every other message in this module
+/// has both directions and 412 had only the encode side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadRequest {
+    /// The whole flag byte at `+0x17`, kept so a log can show what arrived.
+    /// Only bit 0 acts — see [`DOWNLOAD_FLAG_DOUBLE_ENCRYPT`].
+    pub flags: u8,
+    /// `flags & DOWNLOAD_FLAG_DOUBLE_ENCRYPT != 0`.
+    pub double_encrypt: bool,
+    /// The §7.3 path of the **file**, from `+0x18`, decoded leniently.
+    ///
+    /// **Not fit to reach a filesystem.** [`parse_path`] falls back to latin-1
+    /// per byte for invalid UTF-8 and never fails, so a component of `\xE9`
+    /// becomes `"é"` — a *different* name on disk from the one the peer asked
+    /// for. A server must put the raw block through the strict decode its own
+    /// resolver owns (`kdx-server`'s `files_srv::request_path`), which re-encodes
+    /// and compares, and use these components for nothing but a log line.
+    pub path: ParsedPath,
+}
+
+/// Read a 412 payload, or `None` if there is no 24-byte header.
+///
+/// `None` means **answer nothing at all**. §7.4 is explicit that a request
+/// without the fixed header is *silently dropped* by the vendor — no reply, no
+/// type-1 — so a caller must not turn this into an error frame. A header
+/// *longer* than 24 bytes is a different case and is refused with a type-1,
+/// which in practice means: the path is parsed at exactly `+0x18` and a block
+/// that does not decode there is a refusal.
+///
+/// Nothing here is indexed: the one byte read is guarded by the length check,
+/// and the tail slice is taken with `get`.
+pub fn parse_download_request(payload: &[u8]) -> Option<DownloadRequest> {
+    if payload.len() < DOWNLOAD_HEADER_LEN {
+        return None;
+    }
+    let flags = *payload.get(DOWNLOAD_FLAG_OFF)?;
+    Some(DownloadRequest {
+        flags,
+        // Bits 1-7 change nothing (§7.4), so they are recorded and masked out
+        // rather than being allowed to mean anything.
+        double_encrypt: flags & DOWNLOAD_FLAG_DOUBLE_ENCRYPT != 0,
+        path: parse_path(payload.get(DOWNLOAD_HEADER_LEN..)?),
+    })
+}
+
 /// The 413 payload, read at its **fixed** offsets (§7.4).
 ///
 /// | `+0x00` | `u64be` | file size in bytes |
@@ -929,7 +1245,9 @@ pub fn build_download_request<S: AsRef<str>>(
 /// `size` is attacker-controlled and about to size a download. It must not be
 /// narrowed into a `usize` and pre-allocated: a `u64::MAX` here is a one-frame
 /// allocation bomb. Accumulate as the bytes arrive, or stream to a sink, and
-/// impose whatever ceiling the caller has.
+/// impose whatever ceiling the caller has. It is also the **only** bound the
+/// 414 run has — see [`download_payload_cap`], which is the ceiling
+/// [`start_download`] puts on the link the moment this parses.
 pub fn parse_download_reply(payload: &[u8]) -> Option<DownloadReply> {
     if payload.len() < DOWNLOAD_REPLY_HEAD {
         return None;
@@ -976,6 +1294,392 @@ pub fn build_download_reply(
     body.extend_from_slice(&n);
     body.extend_from_slice(&m);
     body
+}
+
+// --- the one 414: how long it is, and how to write it without holding it ----
+
+/// `size` rounded up to a whole number of cipher blocks, or `None` if that
+/// overflows a `u64`.
+///
+/// The cipher is ECB over 16-byte blocks (§5.1), so this is the number of
+/// bytes a double-encrypted 414 puts on the wire. It is **not** the number
+/// such a frame declares — see [`download_frame_len`] — and the only caller
+/// left is [`download_payload_cap`], which uses it to decide what to accept.
+fn round16(size: u64) -> Option<u64> {
+    let block = BLOCK_LEN as u64;
+    Some(size.checked_add(block - 1)? / block * block)
+}
+
+/// What the **one** 414 of a download declares in its length field, for a file
+/// of `size` (§7.4).
+///
+/// **The file's true size — under the double-encryption flag as well as
+/// without it.** §3.1 gives `+0x0c` the payload length *before* padding, and
+/// the flag does not change what that field means. What it changes is who does
+/// the padding: the file's own cipher layer has already rounded the data up to
+/// a whole 16-byte block before the frame layer ever sees it, so the padding is
+/// on the wire either way and only the number in the header differs.
+///
+/// **This used to return `round16(size)` under the flag, and this comment used
+/// to call that deliberate.** It is not what the vendor does. Measured against
+/// a stock `KDXServer.lexe` on a local container, one flagged fetch each, the
+/// 414 header read decrypted off the transfer link
+/// (`captures/414-double-truesize-probe.log`):
+///
+/// | file | the vendor's 414 declares | `round16`, which this returned |
+/// |---|---|---|
+/// | 34 bytes | 34 (`0x22`) | 48 (`0x30`) |
+/// | 200,003 bytes | 200,003 (`0x30d43`) | 200,016 (`0x30d50`) |
+///
+/// **Not one byte of the body moves**, which is exactly why every transfer
+/// test passed with the wrong number: `round16` is idempotent, so a payload
+/// declared as 200,003 is padded back up to 200,016 by §3.2 and one declared
+/// as 200,016 already is, and the same ciphertext bytes land after the header
+/// either way. Two implementations making the same mistake round-trip
+/// perfectly. The only reader that can tell them apart is one that sizes the
+/// file from the 414 rather than from the 413 — and it sees the difference as
+/// 13 or 14 trailing bytes of cipher padding written into the file.
+///
+/// `None` when the size does not fit the frame header's `u32be` length field
+/// ([`FRAME_PAYLOAD_MAX`]). That is a real boundary and not a defensive one:
+/// §7.4 says a 5 GB file is one 5 GB frame, and 5 GB is larger than that field
+/// can describe.
+///
+/// **The flag is gone from the signature** rather than kept and ignored: there
+/// is one answer for both, and a parameter that no longer changes it is how a
+/// padded length finds its way back in. [`download_payload_cap`] still takes
+/// one, for a different question — what this end will *accept* — and the two
+/// deliberately do not agree.
+pub fn download_frame_len(size: u64) -> Option<u32> {
+    u32::try_from(size).ok()
+}
+
+/// The largest 414 this transfer will **accept**, for
+/// [`Conn::set_max_payload`] (§7.4).
+///
+/// **A transfer link is not a message link.** A frame's declared length sizes
+/// an allocation the moment it is believed, so [`Conn`] refuses anything over
+/// its cap — and the default cap is chosen for control messages, which a
+/// single 414 of a 5,000,003-byte file is nowhere near. Inheriting the message
+/// cap in the data direction means refusing the vendor's own shape; dropping
+/// the cap instead means a peer's `u32` sizes a `Vec`. The bound that is both
+/// safe and correct is the one number this exchange already agreed on: **the
+/// size the 413 announced**, which is known before the first 414 arrives.
+///
+/// **What this accepts is one cipher block wider than what
+/// [`download_frame_len`] declares, and that gap is deliberate.** The vendor
+/// declares the true size under the double-encryption flag and so does this
+/// port now — but a peer that declares the *padded* length is over the file by
+/// at most 15 bytes while sending byte-for-byte the right body: `impl/kdxsrv`
+/// does it today and this project's own server did it until the vendor was
+/// measured. Refusing a transfer over a rounding difference costs a download;
+/// accepting it costs one block of allocation. Anything above `round16(size)`
+/// is [`FileError::Oversized`] and always was.
+///
+/// Saturates at [`FRAME_PAYLOAD_MAX`] rather than wrapping, and never falls
+/// below [`TRANSFER_CONTROL_FLOOR`] so that a tiny file can still be told why
+/// it failed.
+///
+/// This cap is **not** the peak memory of a download any more. It used to be:
+/// [`Conn::read_frame`] hands back a whole payload, so a 3 GB file cost 3 GB,
+/// and this paragraph said the fix was a streaming frame *reader* on [`Conn`]
+/// to match what the writer here already does (see [`DownloadStream`], which
+/// never buffers a file). That reader exists —
+/// [`Conn::read_frame_streaming`], [`Conn::read_frame_to`] and
+/// [`Conn::read_frame_streaming_padded`] — and [`Download::stream_to`] is the
+/// download built on it: one 64 KiB buffer, flat in the file size. What the
+/// cap still is, and all it ever was, is the largest frame this link will
+/// accept from the peer.
+pub fn download_payload_cap(size: u64, double_encrypt: bool) -> u32 {
+    // `round16` is what a peer may legitimately have declared, not what this
+    // end declares; `download_frame_len` is the declaration and refuses the
+    // same ceiling by returning `None`.
+    let widest = if double_encrypt { round16(size) } else { Some(size) };
+    widest
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(u32::MAX)
+        .max(TRANSFER_CONTROL_FLOOR)
+}
+
+/// The 414 data run as **one frame**, built from a size known before a byte of
+/// the file is read and handed to the socket in slices (§7.4).
+///
+/// This exists because [`Conn::encode_message`] and [`Conn::encode_reply`]
+/// take a payload, and a payload is a `Vec` — which for the one-frame rule
+/// means holding the whole file in memory to send it. §7.4 says the split
+/// plainly: *"the frame length is known before a byte of the file is read — it
+/// is the size the 413 has already reported — so a sender builds the header
+/// from that size and then streams the body to the socket"*. A 3 GB file is
+/// one 3 GB frame on the wire and must not be one 3 GB buffer in memory. (The
+/// example is 3 GB rather than §7.4's old 5 GB because 5 GB does not fit a
+/// `u32be` length at all — see [`download_frame_len`], which refuses it, and
+/// [`FRAME_PAYLOAD_MAX`] for what a vendor server does above that ceiling,
+/// which is measured now rather than open.)
+///
+/// It is a frame-layer object living in the message layer on purpose: a 414 is
+/// the only message in this protocol whose payload is unbounded and whose
+/// length is known in advance, so there is exactly one caller and the shape of
+/// the API is §7.4's rather than §3's.
+///
+/// The header goes out first, then every byte the file gives, then
+/// [`DownloadStream::finish`] closes the frame. Nothing is buffered but the
+/// short final cipher block:
+///
+/// ```no_run
+/// # use std::fs::File;
+/// # use std::io::Read;
+/// # use kdx_net::conn::Conn;
+/// # use kdx_net::files::{DownloadStream, FileError, UPLOAD_SLICE};
+/// # fn go(conn: &mut Conn, file: &mut File, size: u64, reference: u32) -> Result<(), FileError> {
+/// let mut run = DownloadStream::new(conn.key(), reference, size, false)?;
+/// conn.write_all(run.header())?;
+/// let mut buf = vec![0u8; UPLOAD_SLICE];
+/// while run.remaining() > 0 {
+///     // Never more than the header promised: `body` refuses the rest.
+///     let want = usize::try_from(run.remaining()).unwrap_or(usize::MAX).min(buf.len());
+///     match file.read(&mut buf[..want]) {
+///         Ok(0) => break, // the file shrank under us; `finish` says so
+///         Ok(n) => conn.write_all(&run.body(&buf[..n])?)?,
+///         Err(_) => break,
+///     }
+/// }
+/// conn.write_all(&run.finish()?)?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// A 414 is always a **reply**: it echoes the 412's reference in `field0` and
+/// carries [`REPLY_COUNTER`] (§4's reply rule, §7.4), and the vendor client
+/// refuses a 414 under any other reference. That is not a parameter here
+/// because there is no other shape a data frame can have.
+///
+/// **The header declares the file's true size whether the second cipher layer
+/// is on or off, and the body is a whole number of blocks either way.** With
+/// the layer on, `size` file bytes are followed by the zeros this pads the
+/// final short block with (see [`DownloadStream::finish`]), so the frame's
+/// §3.2 padding region is where the file cipher's last block lands — and the
+/// wire carries `round16(size)` payload bytes under a header that says `size`.
+/// That is the vendor's shape, measured
+/// (`captures/414-double-truesize-probe.log`); see [`download_frame_len`] for
+/// the numbers and for what this port used to declare instead.
+pub struct DownloadStream {
+    /// The transfer link's key. A clone of ~4 KB, taken once per transfer, so
+    /// that the caller can go on using its [`Conn`] mutably while this holds
+    /// it — `conn.key()` borrows the connection every write would need.
+    key: ExpandedKey,
+    /// Echoed in `field0` and, because [`kdx_proto::frame::encode`] seeds the
+    /// §3.2 padding LCG from `field0`, the seed of the frame's tail padding.
+    reference: u32,
+    double_encrypt: bool,
+    /// The enciphered header, ready for the wire.
+    header: [u8; HEADER_LEN],
+    /// What that header declared, which is what the reader will count.
+    payload_len: u32,
+    /// File bytes still expected.
+    remaining: u64,
+    size: u64,
+    /// File bytes accepted but not yet a whole cipher block. A fixed block
+    /// rather than a `Vec`: it is never longer than one, and the encoder must
+    /// not allocate per call on a 5 GB file.
+    carry: [u8; BLOCK_LEN],
+    carry_len: usize,
+}
+
+impl fmt::Debug for DownloadStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The key is not printed: a debug line is the easiest place to leak
+        // one into a log.
+        f.debug_struct("DownloadStream")
+            .field("reference", &self.reference)
+            .field("payload_len", &self.payload_len)
+            .field("remaining", &self.remaining)
+            .field("double_encrypt", &self.double_encrypt)
+            .finish()
+    }
+}
+
+impl DownloadStream {
+    /// Frame the header for a file of `size` on a link keyed by `key`.
+    ///
+    /// [`FileError::Unframeable`] for a file too large for the frame header's
+    /// `u32be` length — see [`download_frame_len`]. Nothing is allocated for
+    /// the body, here or ever: `size` is a counter.
+    pub fn new(
+        key: &ExpandedKey,
+        reference: u32,
+        size: u64,
+        double_encrypt: bool,
+    ) -> Result<Self, FileError> {
+        // The declared length is the size, with the flag and without it: the
+        // padding is the frame layer's business and §3.1's field counts the
+        // payload before it (§7.4, and `download_frame_len`).
+        let payload_len = download_frame_len(size).ok_or(FileError::Unframeable { size })?;
+        let plain = Header {
+            field0: reference,
+            msgtype: op::DOWNLOAD_D,
+            counter: REPLY_COUNTER,
+            length: payload_len,
+        }
+        .to_bytes();
+        // The same two steps `frame::encode` does to a header, in the same
+        // order: the keyless §3.2 obfuscation underneath, the block cipher on
+        // top. Doing it here rather than calling `encode` with an empty
+        // payload is the whole point — `encode` would write `length: 0`.
+        Ok(Self {
+            key: key.clone(),
+            reference,
+            double_encrypt,
+            header: encrypt_block(key, &header::encode(&plain)),
+            payload_len,
+            remaining: size,
+            size,
+            carry: [0u8; BLOCK_LEN],
+            carry_len: 0,
+        })
+    }
+
+    /// The enciphered 16-byte frame header. Write it once, before any body.
+    pub fn header(&self) -> &[u8; HEADER_LEN] {
+        &self.header
+    }
+
+    /// The payload length that header declared.
+    pub fn payload_len(&self) -> u32 {
+        self.payload_len
+    }
+
+    /// File bytes still owed to the frame.
+    pub fn remaining(&self) -> u64 {
+        self.remaining
+    }
+
+    /// Encipher the next `chunk` of file bytes and return the wire bytes for
+    /// it.
+    ///
+    /// Returns fewer bytes than it was given whenever the chunk does not end
+    /// on a cipher block: up to 15 bytes are held back until the next call or
+    /// [`DownloadStream::finish`]. Feeding it one byte at a time and feeding
+    /// it [`UPLOAD_SLICE`] at a time produce the same wire bytes.
+    ///
+    /// [`FileError::Overrun`] if the caller offers more than the header
+    /// declared. The length is on the wire already, so writing the extra bytes
+    /// would desynchronise the reader exactly the way a second data frame
+    /// does — which is the bug this type exists to make impossible.
+    pub fn body(&mut self, chunk: &[u8]) -> Result<Vec<u8>, FileError> {
+        let n = chunk.len() as u64;
+        if n > self.remaining {
+            return Err(FileError::Overrun {
+                extra: n - self.remaining,
+            });
+        }
+        self.remaining -= n;
+        let mut out = Vec::with_capacity(chunk.len() + BLOCK_LEN);
+        let mut rest = chunk;
+        if self.carry_len > 0 {
+            let take = (BLOCK_LEN - self.carry_len).min(rest.len());
+            self.carry[self.carry_len..self.carry_len + take].copy_from_slice(&rest[..take]);
+            self.carry_len += take;
+            rest = &rest[take..];
+            if self.carry_len == BLOCK_LEN {
+                let block = self.carry;
+                self.carry_len = 0;
+                out.extend_from_slice(&self.seal(&block)?);
+            }
+        }
+        let whole = rest.len() - rest.len() % BLOCK_LEN;
+        if whole > 0 {
+            out.extend_from_slice(&self.seal(&rest[..whole])?);
+        }
+        // **Appended, not assigned.** A chunk that the carry swallowed whole
+        // leaves `rest` empty, and writing `carry_len = tail.len()` there
+        // throws away the bytes just accepted: fed one byte at a time, a
+        // 15-byte file came out as a different frame from the same 15 bytes
+        // fed at once. Either the branch above emptied the carry or it
+        // consumed everything, so this cannot overflow the block.
+        let tail = &rest[whole..];
+        self.carry[self.carry_len..self.carry_len + tail.len()].copy_from_slice(tail);
+        self.carry_len += tail.len();
+        Ok(out)
+    }
+
+    /// Close the frame: the short final block, its padding, and nothing else.
+    ///
+    /// At most 16 bytes come back, and they are the frame's padding region
+    /// either way: the declared length is the file's true size with the flag
+    /// set and clear, so these bytes are never counted in it. What differs is
+    /// what they *are*. Without `double_encrypt` they are §3.2's own fill,
+    /// drawn from the `rand()` LCG seeded on the frame reference, so that what
+    /// this sends is byte-identical to what the vendor sends. With it they are
+    /// **zeros run through the file's cipher layer** — added to the plaintext
+    /// before the layer, which is what makes the last short block of the file
+    /// recoverable at all, since a reader can only undo the layer a whole block
+    /// at a time.
+    ///
+    /// That is measured and not assumed: a flagged fetch of a 34-byte file from
+    /// a stock vendor server, re-enciphered whole, is the 34 file bytes
+    /// followed by exactly 14 zero bytes
+    /// (`captures/414-double-truesize-probe.log`). The vendor pads the same way
+    /// and puts the same block in the same place.
+    ///
+    /// [`FileError::Truncated`] if the file came up short. The header promised
+    /// a length and the reader is counting to it, so there is no correct
+    /// recovery inside the frame: the caller must close the link. Zero-filling
+    /// the difference is worse than it looks — the shortfall can be gigabytes,
+    /// and the client would silently store a file that is mostly zeros with no
+    /// diagnostic anywhere.
+    pub fn finish(mut self) -> Result<Vec<u8>, FileError> {
+        if self.remaining > 0 {
+            return Err(FileError::Truncated {
+                got: self.size - self.remaining,
+                want: self.size,
+            });
+        }
+        if self.carry_len == 0 {
+            // The payload landed on a block boundary, so §3.2 asks for no
+            // padding at all and the frame is already complete — with the
+            // cipher layer on as much as off, since the layer pads to the same
+            // boundary and there is nothing left to pad.
+            return Ok(Vec::new());
+        }
+        let pad = BLOCK_LEN - self.carry_len;
+        if self.double_encrypt {
+            // Zeros, before the layer. A client trims to the 413's size and so
+            // never looks at them, and zeros are what `impl/kdxsrv` writes and
+            // what the vendor was measured writing
+            // (`captures/414-double-truesize-probe.log`).
+            self.carry[self.carry_len..].fill(0);
+        } else {
+            self.carry[self.carry_len..].copy_from_slice(&lcg_pad(self.reference, pad));
+        }
+        let block = self.carry;
+        self.seal(&block)
+    }
+
+    /// One or more whole plaintext blocks, enciphered for the wire.
+    ///
+    /// With `double_encrypt` the file bytes go through the cipher's *decrypt*
+    /// direction first and the frame cipher on top — the layering §7.4
+    /// describes, which [`Download::next_chunk`] undoes in the other order.
+    /// The two cancel, because both layers use this link's one key, and the
+    /// cancellation is deliberately **not** shortcut here: the day the layers
+    /// take different keys, code that skipped the round trip is silently wrong
+    /// and this is silently slow.
+    ///
+    /// Both `None` arms are unreachable — every caller passes whole blocks —
+    /// and are refusals rather than `unwrap`s because "unreachable" is a claim
+    /// about this file and not about the next edit of it.
+    fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, FileError> {
+        let payload = if self.double_encrypt {
+            ecb_decrypt(&self.key, plain).ok_or(FileError::Malformed(
+                "a 414 body is enciphered a whole block at a time, and this is not one",
+            ))?
+        } else {
+            plain.to_vec()
+        };
+        ecb_encrypt(&self.key, &payload).ok_or(FileError::Malformed(
+            "a 414 body is enciphered a whole block at a time, and this is not one",
+        ))
+    }
 }
 
 /// A transfer link that has been opened, has sent its 412 and has read its
@@ -1034,16 +1738,54 @@ impl Download {
     /// repeated, which is ECB with a constant input, and that block is
     /// `D_k(0…0)` for this session's transfer key.
     ///
-    /// A payload whose length is not a block multiple is a hostile or broken
-    /// peer, since a real server always pads: it becomes
-    /// [`FileError::Malformed`] and never a panic. A server sending more bytes
-    /// than the 413 promised is trimmed rather than trusted; one sending fewer
-    /// ends the run with [`Download::complete`] false.
+    /// **What the flag costs a reader, now that the declared length is the
+    /// file's true size** (see [`download_frame_len`]): a payload of `size`
+    /// bytes is short of the layer's final block by `16 - size % 16` bytes.
+    /// Those bytes are on the wire — they are the frame's §3.2 padding region,
+    /// which under this flag is the file cipher's own last block — and
+    /// [`Conn::read_frame`] reads them, deciphers them and then drops them,
+    /// because §3.1 says a payload ends at the declared length. So a file whose
+    /// size *is* a whole number of blocks decodes here, and one whose size is
+    /// not cannot: the last `size % 16` file bytes are inside a cipher block
+    /// this end no longer holds. Refused rather than half-recovered, because
+    /// handing back a block that could not be undone is silent corruption of
+    /// the end of every such file.
+    ///
+    /// Reading the vendor's shape at *every* size needs a frame reader that
+    /// keeps the padding. That reader now exists —
+    /// [`Conn::read_frame_streaming_padded`] — and [`Download::stream_to`] is
+    /// the method built on it, so **a client that wants the vendor's shape at
+    /// any size should use `stream_to`**, which also happens to be the one
+    /// that does not hold the file. This method is left as it is rather than
+    /// rebuilt on the padded reader: it answers with a `Vec`, so it can only
+    /// serve a caller that wants the whole payload resident, and that caller
+    /// is better served by `stream_to` for a different reason as well.
+    /// Measured with a stock vendor server:
+    /// `captures/414-double-truesize-probe.log`, a 34-byte file whose 414
+    /// declares 34 and whose 48 wire bytes re-encipher to the file and 14
+    /// zeros. A peer that declares the **padded** length instead sends a whole
+    /// number of blocks and reads correctly here; `impl/kdxsrv` does that
+    /// today, and this port's own server did until the vendor was measured.
+    ///
+    /// A server sending more bytes than the 413 promised is trimmed rather
+    /// than trusted; one sending fewer ends the run with
+    /// [`Download::complete`] false.
+    ///
+    /// **One frame is the normal case, however large the file.** §7.4 is
+    /// `CONFIRMED` that a 414 is never chunked, so a 5,000,003-byte file
+    /// arrives as one 5,000,003-byte frame and this returns it in one call.
+    /// The loop is kept because the rule is about what a *server* may send and
+    /// not about what a client may read: a chunked run still decodes, ends on
+    /// the size, and costs nothing to accept. What must **not** be inherited
+    /// here is the message payload cap — see [`download_payload_cap`], which
+    /// [`start_download`] sets on the link, and [`FileError::Oversized`],
+    /// which is what a frame claiming more than the 413 announced becomes.
     pub fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, FileError> {
         if self.done >= self.meta.size {
             return Ok(None);
         }
-        let (hdr, payload) = read_expecting(&mut self.conn, op::DOWNLOAD_D)?;
+        let (hdr, payload) =
+            read_expecting(&mut self.conn, op::DOWNLOAD_D).map_err(|e| self.oversized(e))?;
         if hdr.field0 != self.reference {
             return Err(FileError::WrongReference {
                 expected: self.reference,
@@ -1055,10 +1797,33 @@ impl Download {
             // where it should have.
             return Ok(None);
         }
+        // The header's length and the payload the frame layer handed over are
+        // the same number or this frame is not readable. `Conn::read_frame`
+        // makes them the same — it reads `round16(length)` bytes and trims to
+        // `length` — so this cannot fire through it today; it stays because
+        // the alternative is picking one of two numbers that disagree, and
+        // both choices are wrong. Believing the header over a shorter body
+        // walks the file counter past the end of the frame; believing the body
+        // over the header hides a peer that contradicts itself, and a data run
+        // cannot be resynchronised past either (§3.1, §7.4).
+        if payload.len() as u64 != u64::from(hdr.length) {
+            return Err(FileError::Malformed(
+                "a 414's declared length and the payload its frame carried disagree, and a data \
+                 run cannot be resynchronised past that (§3.1)",
+            ));
+        }
         let mut chunk = if self.double_encrypt {
+            // Whole blocks only. Under the vendor's true-size declaration a
+            // ragged payload is not a broken peer — it is the last block of
+            // the file's own cipher layer, half of it in the frame padding
+            // this reader never sees. See this method's doc comment; it is
+            // refused rather than truncated into looking right.
             ecb_encrypt(self.conn.key(), &payload).ok_or(FileError::Malformed(
-                "a double-encrypted 414 payload is a whole number of 16-byte blocks, and this \
-                 one is not - a real server pads the chunk before applying the layer (§7.4)",
+                "a double-encrypted 414 whose declared length is the file's true size leaves the \
+                 last block of the file's cipher layer in the frame padding, and a payload \
+                 trimmed to that length is not a whole number of 16-byte blocks - use \
+                 Download::stream_to, which reads the padding and undoes the layer as it \
+                 streams (§7.4)",
             ))?
         } else {
             payload
@@ -1072,6 +1837,170 @@ impl Download {
         }
         self.done += chunk.len() as u64;
         Ok(Some(chunk))
+    }
+
+    /// The whole download, poured into `sink`, holding **one 64 KiB buffer**
+    /// however large the file is (§7.4).
+    ///
+    /// [`Download::next_chunk`] answers with a `Vec`, and §7.4 is `CONFIRMED`
+    /// that a 414 is never chunked, so "one chunk" and "the whole file" are the
+    /// same thing: fetching a 3 GB file through `next_chunk` means holding 3 GB.
+    /// Measured before this existed — `kdx files get` of a 1 GiB file peaked at
+    /// 1,075,511,296 bytes of RSS, and the same fetch through this method peaks
+    /// at about 1.7 MB and is *faster*, because the file is never copied.
+    ///
+    /// What it does that a bare [`Conn::read_frame_to`] would not:
+    ///
+    /// * **Checks the frame before a byte reaches `sink`.** The message type
+    ///   and field0 are read off the header, so a 414 under somebody else's
+    ///   reference never lands in the caller's file (§7.4, §4's reply rule).
+    /// * **Steps over a type-1 `0/0`.** §7.10's success acknowledgement can
+    ///   arrive ahead of the data and is not a failure; a type-1 that *is* a
+    ///   failure becomes [`FileError::Refused`], the same as in `next_chunk`.
+    ///   Its payload is drained into a fixed 32-byte buffer — a vendor error is
+    ///   24 bytes and an ack 8 — and never into the sink.
+    /// * **Undoes the second cipher layer as it streams.** See below.
+    /// * **Trims to the size the 413 promised**, so a server sending more than
+    ///   it announced writes no more than it announced.
+    ///
+    /// **`double_encrypt` streams too, and it is the reason
+    /// [`Conn::read_frame_streaming_padded`] exists.** The layer is ECB, so a
+    /// block can be undone alone and the whole payload never has to be
+    /// resident; what a naive stream cannot do is reach the layer's *final*
+    /// block, which under the vendor's true-size declaration lies half past the
+    /// declared length, inside the frame's §3.2 padding. The padded reader
+    /// hands that region over, all `round16(size)` bytes are ECB-**encrypted**
+    /// as they pass, and the trim to `meta.size` at the end is what drops the
+    /// zero fill. That closes a real hole: before it, this client could not
+    /// finish an encrypted download from a stock vendor server of *any* file
+    /// whose size is not a multiple of 16.
+    ///
+    /// A block that a socket read split is carried across calls rather than
+    /// assumed away, because "the reader always returns whole blocks" is a
+    /// claim about `conn.rs` today and not about its next edit.
+    ///
+    /// [`Download::complete`] still says whether the run ended where it should
+    /// have; a short run is not an error here, for the reason
+    /// [`FileError::Truncated`] gives.
+    pub fn stream_to<W: Write + ?Sized>(&mut self, sink: &mut W) -> Result<(), FileError> {
+        // Cloned once per download, and only when it is going to be used: the
+        // frame body borrows the connection for as long as it lives, so the
+        // key cannot be read off it while the bytes it protects are moving.
+        // ~4 KB, against a file measured in gigabytes.
+        let ek = self.double_encrypt.then(|| self.conn.key().clone());
+        let mut buf = vec![0u8; STREAM_SLICE];
+        // Carried between `read_chunk` calls under `double_encrypt` only: a
+        // socket read stops where it likes and ECB does not.
+        let mut carry = [0u8; BLOCK_LEN];
+        let mut carry_len = 0usize;
+
+        while self.done < self.meta.size {
+            let mut body = if self.double_encrypt {
+                self.conn.read_frame_streaming_padded()
+            } else {
+                self.conn.read_frame_streaming()
+            }
+            .map_err(|e| as_oversized(FileError::Conn(e)))?;
+            let hdr = *body.header();
+
+            if hdr.msgtype == crate::messages::op::ERROR {
+                // Drained, not sunk, and drained *completely*: a body left
+                // half-read poisons the connection (see [`FrameBody`]), and a
+                // 0/0 ack is the one frame here that the run is expected to
+                // carry on past. Eight bytes is §7.10's ack and twenty-four is
+                // what a vendor error measures; the fixed buffer keeps the
+                // first thirty-two, which is every type-1 either end has ever
+                // sent, and reads any surplus to the floor rather than
+                // believing a length that says a type-1 is longer than that.
+                let mut err = [0u8; 32];
+                let mut got = 0usize;
+                loop {
+                    let n = if got < err.len() {
+                        body.read_chunk(&mut err[got..])?
+                    } else {
+                        body.read_chunk(&mut buf)?
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    got += n;
+                }
+                let got = got.min(err.len());
+                match parse_error(&err[..got]) {
+                    Some(e) if !e.failed() => continue,
+                    Some(e) => return Err(FileError::Refused(e)),
+                    None => {
+                        return Err(FileError::Malformed(
+                            "a type-1 error is eight bytes - major, minor and the opcode \
+                             answered (§7.10) - and this one is shorter",
+                        ))
+                    }
+                }
+            }
+            if hdr.msgtype != op::DOWNLOAD_D {
+                return Err(FileError::Unexpected {
+                    expected: op::DOWNLOAD_D,
+                    got: hdr.msgtype,
+                });
+            }
+            if hdr.field0 != self.reference {
+                return Err(FileError::WrongReference {
+                    expected: self.reference,
+                    got: hdr.field0,
+                });
+            }
+            if hdr.length == 0 {
+                // The terminator (§7.4). `complete()` judges it.
+                return Ok(());
+            }
+
+            loop {
+                let n = body.read_chunk(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                let Some(ek) = ek.as_ref() else {
+                    emit(sink, &mut self.done, self.meta.size, &buf[..n])?;
+                    continue;
+                };
+                let mut pos = 0;
+                if carry_len > 0 {
+                    let take = (BLOCK_LEN - carry_len).min(n);
+                    carry[carry_len..carry_len + take].copy_from_slice(&buf[..take]);
+                    carry_len += take;
+                    pos = take;
+                    if carry_len == BLOCK_LEN {
+                        let plain = encrypt_block(ek, &carry);
+                        emit(sink, &mut self.done, self.meta.size, &plain)?;
+                        carry_len = 0;
+                    }
+                }
+                let rest = &mut buf[pos..n];
+                let whole = rest.len() - rest.len() % BLOCK_LEN;
+                for block in rest[..whole].chunks_exact_mut(BLOCK_LEN) {
+                    let plain = encrypt_block(ek, block);
+                    block.copy_from_slice(&plain);
+                }
+                emit(sink, &mut self.done, self.meta.size, &rest[..whole])?;
+                if whole < rest.len() {
+                    carry_len = rest.len() - whole;
+                    carry[..carry_len].copy_from_slice(&rest[whole..]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Say what a refused frame length means **here**.
+    ///
+    /// [`Conn`] refuses an over-long frame before it sizes an allocation from
+    /// it, which is the check that matters, but it can only say "the peer
+    /// claimed more than the limit". On a transfer link that limit is the file
+    /// itself, and the sentence a reader needs is §7.4's — so the generic
+    /// refusal is re-said in the terms of this exchange and every other error
+    /// is passed through untouched.
+    fn oversized(&self, e: FileError) -> FileError {
+        as_oversized(e)
     }
 
     /// File bytes handed out so far.
@@ -1118,12 +2047,26 @@ pub fn start_download<S: AsRef<str>>(
 ) -> Result<Download, FileError> {
     let request = build_download_request(path, double_encrypt)?;
     let mut conn = Conn::connect_transfer(host, port, transfer_master, user_id)?;
+    // Nothing but the 413 may arrive before the size is known, and a 413 is at
+    // most `0x4c + 255 + 255` bytes because both its string lengths are `u8`
+    // (§7.4). Until this exchange has agreed on a size there is no reason to
+    // let a peer size a 64 MiB allocation, so the link starts at the control
+    // floor and is opened to the file below.
+    conn.set_max_payload(TRANSFER_CONTROL_FLOOR);
     conn.send_message(op::DOWNLOAD, &request)?;
     let (hdr, payload) = read_expecting(&mut conn, op::DOWNLOAD_R)?;
     let meta = parse_download_reply(&payload).ok_or(FileError::Malformed(
         "a 413 is a 0x4c-byte header and two declared strings (§7.4), and this payload is \
          shorter than the lengths it declares",
     ))?;
+    // §7.4: **the payload cap does not apply in the data direction.** The whole
+    // file comes in one 414 however large it is, so a cap sized for control
+    // messages refuses the vendor's own shape — and a link with no cap at all
+    // lets a peer's `u32` size a `Vec`. The bound is the size this 413 just
+    // announced, which is the number both ends have already agreed on, widened
+    // by one cipher block under the flag for a peer that declares the padded
+    // length (`download_payload_cap`).
+    conn.set_max_payload(download_payload_cap(meta.size, double_encrypt));
     Ok(Download {
         conn,
         meta,
@@ -1141,6 +2084,47 @@ pub fn start_download<S: AsRef<str>>(
 /// name, and throwing that away sends the reader off to debug our framing when
 /// the answer was in the frame (§7.10). A type-1 that did **not** fail is the
 /// 0/0 ack every request receives, and is stepped over.
+/// [`Download::oversized`] as a plain function, because a streamed read holds
+/// the connection borrowed and so cannot also borrow `self` to re-say its
+/// error. It never needed `self`: the rewrite is a `match` on the error alone.
+fn as_oversized(e: FileError) -> FileError {
+    match e {
+        FileError::Conn(ConnError::FrameTooLarge { length, max }) => {
+            FileError::Oversized { length, cap: max }
+        }
+        other => other,
+    }
+}
+
+/// Write file bytes to a download's sink, trimmed to what the 413 promised.
+///
+/// The trim is the same rule [`Download::next_chunk`] applies and for the same
+/// reason: a peer sending more than it announced is trimmed rather than
+/// believed, so no server can make a client write a file bigger than the one it
+/// agreed to fetch (§7.4). A sink failure — a full disk — surfaces as
+/// [`ConnError::Io`], which is how [`Conn::read_frame_to`] reports the same
+/// thing.
+fn emit<W: Write + ?Sized>(
+    sink: &mut W,
+    done: &mut u64,
+    size: u64,
+    bytes: &[u8],
+) -> Result<(), FileError> {
+    if *done >= size {
+        return Ok(());
+    }
+    let room = size - *done;
+    let take = if bytes.len() as u64 > room {
+        room as usize
+    } else {
+        bytes.len()
+    };
+    sink.write_all(&bytes[..take])
+        .map_err(|e| FileError::Conn(ConnError::Io(e)))?;
+    *done += take as u64;
+    Ok(())
+}
+
 fn read_expecting(conn: &mut Conn, expected: u32) -> Result<(Header, Vec<u8>), FileError> {
     loop {
         let (hdr, payload) = conn.read_frame()?;
@@ -1431,7 +2415,7 @@ mod tests {
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
 
-    use kdx_proto::cipher::{ecb_decrypt, ExpandedKey};
+    use kdx_proto::cipher::{decrypt_block, ecb_decrypt, ExpandedKey};
     use kdx_proto::frame;
     use kdx_proto::keyderive::master_key;
     use kdx_proto::keysched::expand;
@@ -1599,7 +2583,11 @@ mod tests {
                 "hello.txt"
             ]
         );
-        // A listing carries no type string, on files as well as folders.
+        // No type string anywhere in *this* listing - which is where §7.3's
+        // "a listing carries no type string" came from. Its one file is
+        // `hello.txt`, text, and a file the server has a kind for carries no
+        // string 2; §6.3's binaries and the vendor's `blob.bin` do. See
+        // `a_listing_sends_both_of_the_vendors_file_subtypes`.
         assert!(list.items.iter().all(|i| i.type_tag.is_empty()));
         assert!(list.items.iter().all(|i| i.extra.is_empty()));
 
@@ -1987,7 +2975,11 @@ mod tests {
     }
 
     fn download_of(size: u64, double_encrypt: bool) -> (Download, TcpStream, ExpandedKey) {
-        let (conn, far, ek) = pair();
+        let (mut conn, far, ek) = pair();
+        // What `start_download` does the moment the 413 parses, done here too
+        // so that these tests read the wire under the same limit the real
+        // client does rather than under `Conn`'s message default.
+        conn.set_max_payload(download_payload_cap(size, double_encrypt));
         let meta = DownloadReply {
             size,
             created: HELLO_TIME,
@@ -2076,13 +3068,304 @@ mod tests {
     #[test]
     fn a_double_encrypted_payload_that_is_not_a_block_multiple_is_refused() {
         let (mut dl, mut far, ek) = download_of(40, true);
-        // A real server always pads, so this is a hostile or broken peer -
-        // and ecb_encrypt returning None must never become an unwrap.
+        // Either a broken peer or the vendor's true-size declaration of a file
+        // whose size is not a multiple of 16 - the test below separates the
+        // two - and in both cases `ecb_encrypt` returning None must never
+        // become an unwrap.
         put(&mut far, &ek, op::DOWNLOAD_D, 0x1234, &[0u8; 24]);
         assert!(matches!(
             dl.next_chunk(),
             Err(FileError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn the_double_encrypted_414_declares_the_true_size_the_way_the_vendor_does() {
+        // Measured against a stock KDXServer.lexe on a local container, one
+        // flagged fetch each, the 414 header read decrypted off the transfer
+        // link (`captures/414-double-truesize-probe.log`):
+        //
+        //   34-byte file       414 declares 34     (0x22),     48 wire bytes
+        //   200,003-byte file  414 declares 200003 (0x30d43), 200,016 wire
+        //
+        // This port declared `round16` of both - 48 and 200,016 - and a test
+        // in this module pinned that as intended. The body never moved: what
+        // changed is one field, and the two files below are the vendor's own
+        // two sizes.
+        assert_eq!(download_frame_len(34), Some(34));
+        assert_eq!(download_frame_len(200_003), Some(200_003));
+
+        let ek = expand(&master_key(b"transfer"));
+        let reference = 0x1234u32;
+        let file = ramp(34);
+        let mut run = DownloadStream::new(&ek, reference, 34, true).expect("framable");
+        assert_eq!(run.payload_len(), 34, "the vendor's number, not round16");
+        let flagged_header = *run.header();
+        let mut wire = flagged_header.to_vec();
+        wire.extend_from_slice(&run.body(&file).expect("the whole file"));
+        wire.extend_from_slice(&run.finish().expect("the run is complete"));
+        // 48 bytes of body under a header that says 34: `round16` is
+        // idempotent, so this is the same byte count the padded declaration
+        // laid down and the stream stays in sync under either number. That is
+        // exactly why every passing transfer test missed the difference.
+        assert_eq!(wire.len(), HEADER_LEN + 48);
+
+        let mut head = [0u8; HEADER_LEN];
+        head.copy_from_slice(&wire[..HEADER_LEN]);
+        let hdr = Header::from_bytes(&header::decode(&decrypt_block(&ek, &head)));
+        assert_eq!(hdr.msgtype, op::DOWNLOAD_D);
+        assert_eq!(hdr.field0, reference);
+        assert_eq!(hdr.length, 34, "the file's true size (§7.4)");
+
+        // The body, undone the way §7.4 says a client undoes it: the frame
+        // layer first, the file's own layer over **all 48** bytes, and only
+        // then the trim. The 14 bytes past the file are zeros, which is what
+        // the vendor's own 48 bytes recovered to.
+        let inner = ecb_decrypt(&ek, &wire[HEADER_LEN..]).expect("a block multiple");
+        let recovered = ecb_encrypt(&ek, &inner).expect("a block multiple");
+        assert_eq!(&recovered[..34], &file[..]);
+        assert_eq!(&recovered[34..], &[0u8; 14]);
+
+        // And the header is the same 16 bytes with the flag clear. That is the
+        // whole of the fix: the flag changes who pads, not what the length
+        // field means (§3.1).
+        let plain = DownloadStream::new(&ek, reference, 34, false).expect("framable");
+        assert_eq!(plain.header(), &flagged_header);
+    }
+
+    #[test]
+    fn a_true_size_414_is_refused_rather_than_half_undone_and_a_padded_one_still_reads() {
+        // Two shapes reach a client under this flag and differ only in the
+        // header's length field: the vendor's `size`, which is what
+        // `DownloadStream` now writes, and `round16(size)`, which
+        // `impl/kdxsrv` still writes and this port's own server wrote until
+        // the vendor was measured.
+        //
+        // A file that is a whole number of blocks is the same frame under
+        // both. A file that is not leaves the last block of the file's own
+        // cipher layer half in the payload and half in the frame padding, and
+        // `Conn::read_frame` drops the padding - so this end can read the
+        // padded shape and refuses the true one instead of handing back a
+        // block it could not undo. That is `next_chunk`'s limit and it is
+        // deliberate; the way to read the vendor's shape at any size is
+        // `Download::stream_to`, which is built on the padded frame reader and
+        // is pinned by
+        // `stream_to_reads_the_vendors_double_encrypted_414_that_next_chunk_cannot`
+        // below. This test stays because the refusal must remain a refusal:
+        // handing back a block that could not be undone would be silent
+        // corruption of the end of every such file.
+
+        // 32 bytes: a whole number of blocks, so our own writer and our own
+        // reader meet in the middle.
+        let (mut dl, mut far, ek) = download_of(32, true);
+        let body = ramp(32);
+        let mut run = DownloadStream::new(&ek, 0x1234, 32, true).expect("framable");
+        let mut wire = run.header().to_vec();
+        wire.extend_from_slice(&run.body(&body).expect("the whole file"));
+        wire.extend_from_slice(&run.finish().expect("the run is complete"));
+        far.write_all(&wire).expect("loopback write");
+        assert_eq!(dl.next_chunk().expect("one 414"), Some(body.clone()));
+        assert!(dl.complete());
+
+        // 34 bytes: the vendor's shape, and the one this end cannot undo. The
+        // refusal names the cause rather than blaming the peer for not
+        // padding, which is what it used to say.
+        let (mut dl, mut far, ek) = download_of(34, true);
+        let body = ramp(34);
+        let mut run = DownloadStream::new(&ek, 0x1234, 34, true).expect("framable");
+        let mut wire = run.header().to_vec();
+        wire.extend_from_slice(&run.body(&body).expect("the whole file"));
+        wire.extend_from_slice(&run.finish().expect("the run is complete"));
+        far.write_all(&wire).expect("loopback write");
+        match dl.next_chunk() {
+            Err(FileError::Malformed(m)) => {
+                assert!(m.contains("frame padding"), "{m}");
+                assert_eq!(dl.done(), 0, "nothing half-undone was handed over");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+
+        // The same 34 bytes under the padded declaration still read, trimmed
+        // by the 413's size. That is the shape our client has always been able
+        // to read, and it must go on working while `impl/kdxsrv` sends it.
+        let (mut dl, mut far, ek) = download_of(34, true);
+        let payload = ecb_decrypt(&ek, &pad16(&body)).expect("a block multiple");
+        assert_eq!(payload.len(), 48);
+        put(&mut far, &ek, op::DOWNLOAD_D, 0x1234, &payload);
+        assert_eq!(dl.next_chunk().expect("one 414"), Some(body));
+        assert!(dl.complete());
+    }
+
+    #[test]
+    fn stream_to_moves_the_same_bytes_next_chunk_does_without_holding_them() {
+        // The sink form has to agree with the buffered one frame for frame, or
+        // the CLI quietly writes a different file than the tests check.
+        for &(size, double) in &[
+            (0u64, false),
+            (1, false),
+            (32, false),
+            (34, false),
+            (4096, false),
+            // Whole blocks: the one flagged shape `next_chunk` can also read,
+            // so both forms are checked against each other here.
+            (32, true),
+        ] {
+            let body = ramp(size as usize);
+
+            let (mut want, mut far, ek) = download_of(size, double);
+            if size > 0 {
+                let mut run = DownloadStream::new(&ek, 0x1234, size, double).expect("framable");
+                let mut wire = run.header().to_vec();
+                wire.extend_from_slice(&run.body(&body).expect("the whole file"));
+                wire.extend_from_slice(&run.finish().expect("complete"));
+                far.write_all(&wire).expect("loopback write");
+            }
+            let mut buffered = Vec::new();
+            while let Some(c) = want.next_chunk().expect("a chunk") {
+                buffered.extend_from_slice(&c);
+            }
+            assert_eq!(buffered, body, "next_chunk, size {size} double {double}");
+
+            let (mut dl, mut far, ek) = download_of(size, double);
+            if size > 0 {
+                let mut run = DownloadStream::new(&ek, 0x1234, size, double).expect("framable");
+                let mut wire = run.header().to_vec();
+                wire.extend_from_slice(&run.body(&body).expect("the whole file"));
+                wire.extend_from_slice(&run.finish().expect("complete"));
+                far.write_all(&wire).expect("loopback write");
+            }
+            let mut streamed = Vec::new();
+            dl.stream_to(&mut streamed).expect("the run");
+            assert_eq!(streamed, body, "stream_to, size {size} double {double}");
+            assert_eq!(dl.done(), size);
+            assert!(dl.complete(), "size {size} double {double}");
+        }
+    }
+
+    #[test]
+    fn stream_to_reads_the_vendors_double_encrypted_414_that_next_chunk_cannot() {
+        // The hole this closes, and the whole reason
+        // `Conn::read_frame_streaming_padded` exists. A stock server declares
+        // the file's true size and writes `round16(size)` bytes; for any size
+        // that is not a multiple of 16 the file cipher's final block straddles
+        // the declared length, so a reader that drops the §3.2 padding cannot
+        // undo it. `next_chunk` refuses such a frame - the assertion two tests
+        // up still pins that - and this end used to have no way to read one at
+        // all. Measured shape: `captures/414-double-truesize-probe.log`, a
+        // 34-byte file whose 414 declares 34, carries 48 bytes, and
+        // re-enciphers to the file followed by fourteen zeros.
+        for size in [1u64, 15, 17, 34, 200, 4095] {
+            let body = ramp(size as usize);
+            let (mut dl, mut far, ek) = download_of(size, true);
+            let mut run = DownloadStream::new(&ek, 0x1234, size, true).expect("framable");
+            assert_eq!(
+                u64::from(run.payload_len()),
+                size,
+                "the vendor declares the true size (§7.4)"
+            );
+            let mut wire = run.header().to_vec();
+            wire.extend_from_slice(&run.body(&body).expect("the whole file"));
+            wire.extend_from_slice(&run.finish().expect("complete"));
+            // More bytes on the wire than the header declares, which is the
+            // point: the surplus is the last block of the file's own layer.
+            assert_eq!(wire.len(), HEADER_LEN + round16(size).unwrap() as usize);
+            far.write_all(&wire).expect("loopback write");
+
+            let mut got = Vec::new();
+            dl.stream_to(&mut got).expect("the run");
+            assert_eq!(got, body, "size {size}");
+            assert_eq!(dl.done(), size);
+            assert!(dl.complete(), "size {size}");
+        }
+
+        // And the padded declaration `impl/kdxsrv` still sends keeps working
+        // through the same path: there the frame carries no surplus at all, so
+        // the padded reader has nothing extra to hand over and the trim to the
+        // 413's size is what drops the fill.
+        let body = ramp(34);
+        let (mut dl, mut far, ek) = download_of(34, true);
+        let payload = ecb_decrypt(&ek, &pad16(&body)).expect("a block multiple");
+        assert_eq!(payload.len(), 48);
+        put(&mut far, &ek, op::DOWNLOAD_D, 0x1234, &payload);
+        let mut got = Vec::new();
+        dl.stream_to(&mut got).expect("the run");
+        assert_eq!(got, body);
+    }
+
+    #[test]
+    fn stream_to_checks_the_frame_before_a_byte_reaches_the_sink() {
+        // A 0/0 is §7.10's success acknowledgement and may arrive ahead of the
+        // data; reading it as a failure concludes the opposite of the truth,
+        // which this tree has done before. It is stepped over, and its payload
+        // must not land in the caller's file.
+        let body = ramp(40);
+        let (mut dl, mut far, ek) = download_of(40, false);
+        put(
+            &mut far,
+            &ek,
+            crate::messages::op::ERROR,
+            0x1234,
+            &crate::messages::build_error(0, 0, op::DOWNLOAD),
+        );
+        put(&mut far, &ek, op::DOWNLOAD_D, 0x1234, &body);
+        let mut got = Vec::new();
+        dl.stream_to(&mut got).expect("the run");
+        assert_eq!(got, body, "the ack's eight bytes are not file content");
+
+        // A type-1 that did fail names its cause.
+        let (mut dl, mut far, ek) = download_of(40, false);
+        put(
+            &mut far,
+            &ek,
+            crate::messages::op::ERROR,
+            0x1234,
+            &crate::messages::build_error(1, 20, op::DOWNLOAD),
+        );
+        let mut got = Vec::new();
+        match dl.stream_to(&mut got) {
+            Err(FileError::Refused(e)) => assert_eq!((e.major, e.minor, e.opcode), (1, 20, 412)),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(got.is_empty());
+
+        // A 414 under somebody else's reference is not this transfer's data and
+        // must not be written (§7.4, §4's reply rule).
+        let (mut dl, mut far, ek) = download_of(40, false);
+        put(&mut far, &ek, op::DOWNLOAD_D, 0x9999, &body);
+        let mut got = Vec::new();
+        assert!(matches!(
+            dl.stream_to(&mut got),
+            Err(FileError::WrongReference {
+                expected: 0x1234,
+                got: 0x9999
+            })
+        ));
+        assert!(got.is_empty(), "nothing reached the sink");
+
+        // A frame of another type stops the run rather than being sunk.
+        let (mut dl, mut far, ek) = download_of(40, false);
+        put(&mut far, &ek, op::FILE_LIST, 0x1234, &[0u8; 4]);
+        let mut got = Vec::new();
+        assert!(matches!(
+            dl.stream_to(&mut got),
+            Err(FileError::Unexpected {
+                expected: 414,
+                got: 401
+            })
+        ));
+        assert!(got.is_empty());
+
+        // A server sending more than the 413 promised is trimmed, not trusted -
+        // the same rule `next_chunk` applies, so a streamed fetch cannot be
+        // made to write a bigger file than the one that was agreed.
+        let (mut dl, mut far, ek) = download_of(40, false);
+        let mut over = body.clone();
+        over.extend_from_slice(&[0xaa; 24]);
+        put(&mut far, &ek, op::DOWNLOAD_D, 0x1234, &over);
+        let mut got = Vec::new();
+        dl.stream_to(&mut got).expect("the run");
+        assert_eq!(got, body);
+        assert_eq!(dl.done(), 40);
     }
 
     #[test]
@@ -2129,6 +3412,256 @@ mod tests {
         ));
     }
 
+    // -- the one 414 (§7.4) -------------------------------------------------
+
+    /// A chunk zero-padded up to a whole number of cipher blocks, which is
+    /// what a server does to the data *before* the second cipher layer.
+    fn pad16(b: &[u8]) -> Vec<u8> {
+        let mut v = b.to_vec();
+        let n = v.len().div_ceil(BLOCK_LEN) * BLOCK_LEN;
+        v.resize(n, 0);
+        v
+    }
+
+    fn ramp(size: usize) -> Vec<u8> {
+        // 251 is prime and coprime with 16, so no cipher block repeats and a
+        // chunk pasted back at the wrong offset cannot look right.
+        (0..size).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn a_65537_byte_download_is_one_frame_and_not_two() {
+        // The row that proved the bug against the vendor client: 65,536 bytes
+        // in one frame finishes, 65,537 in two gives "Error. 0/64.0K". The
+        // frame here is built the way a server must build it — header from the
+        // size, body handed over in UPLOAD_SLICE writes — and read back
+        // through the real client loop.
+        let body = ramp(65537);
+        let (mut dl, far, ek) = download_of(65537, false);
+        assert_eq!(dl.conn.max_payload(), 65537, "the cap is the file, §7.4");
+
+        let mut run = DownloadStream::new(&ek, 0x1234, 65537, false).expect("65537 fits a u32");
+        let mut wire = run.header().to_vec();
+        for part in body.chunks(UPLOAD_SLICE) {
+            wire.extend_from_slice(&run.body(part).expect("a body slice"));
+        }
+        wire.extend_from_slice(&run.finish().expect("the run is complete"));
+        // One header and one padded payload: 16 + round16(65537). Two frames
+        // would be 32 bytes of header and are what the vendor client refuses.
+        assert_eq!(wire.len(), HEADER_LEN + 65552);
+
+        // 64 KiB does not fit a loopback socket buffer and this test is
+        // single-threaded, so the writer gets a thread of its own.
+        let mut far = far;
+        let writer = std::thread::spawn(move || {
+            far.write_all(&wire).expect("loopback write");
+            far
+        });
+        let chunk = dl
+            .next_chunk()
+            .expect("one 414")
+            .expect("carrying the whole file");
+        assert_eq!(chunk.len(), 65537, "one frame carried all of it");
+        assert_eq!(chunk, body);
+        assert!(dl.complete());
+        // And the run ends on the size without a second frame existing at all.
+        assert_eq!(dl.next_chunk().expect("the end"), None);
+        let _far = writer.join().expect("the writer thread");
+    }
+
+    #[test]
+    fn the_streamed_frame_is_byte_for_byte_the_frame_the_encoder_would_have_built() {
+        // The point of DownloadStream is that it never holds the file, not
+        // that it produces different bytes: whatever slices the caller happens
+        // to write in, the wire form is exactly what `Conn::encode_reply`
+        // would have produced from the whole payload at once - the §3.2
+        // padding included, which is seeded from the reference and is the part
+        // a hand-rolled encoder gets wrong.
+        let ek = expand(&master_key(b"transfer"));
+        let reference = 0x00be_ef00u32;
+        for size in [0usize, 1, 15, 16, 17, 4096, 65536, 65537, 200_003] {
+            let body = ramp(size);
+            for double in [false, true] {
+                // With the flag the payload bytes are D_k(pad16(file)), which
+                // is `round16(size)` of them; without it they are the file and
+                // §3.2 pads the frame. **The header declares `size` either
+                // way** (§7.4), which is why the flagged arm cannot go through
+                // `frame::encode`: that declares `payload.len()`, and for the
+                // flagged payload that is the padded number this port used to
+                // send. So the flagged arm is built by hand from the same two
+                // steps `frame::encode` takes.
+                let payload = if double {
+                    ecb_decrypt(&ek, &pad16(&body)).expect("a block multiple")
+                } else {
+                    body.clone()
+                };
+                let want = if double {
+                    let head = Header {
+                        field0: reference,
+                        msgtype: op::DOWNLOAD_D,
+                        counter: REPLY_COUNTER,
+                        length: size as u32,
+                    };
+                    let mut w = encrypt_block(&ek, &header::encode(&head.to_bytes())).to_vec();
+                    w.extend_from_slice(&ecb_encrypt(&ek, &payload).expect("a block multiple"));
+                    w
+                } else {
+                    frame::encode(&ek, op::DOWNLOAD_D, &payload, reference, REPLY_COUNTER)
+                };
+                let slices: &[usize] = if size <= 4096 {
+                    &[1, 3, 15, 16, 17, 4096, UPLOAD_SLICE]
+                } else {
+                    &[4096, UPLOAD_SLICE, usize::MAX]
+                };
+                for &slice in slices {
+                    let mut run = DownloadStream::new(&ek, reference, size as u64, double)
+                        .expect("these all fit a u32");
+                    // The declared length is the file's size, not the
+                    // payload's length: those differ by up to 15 bytes under
+                    // the flag, and it is the vendor's number.
+                    assert_eq!(run.payload_len() as usize, size);
+                    let mut got = run.header().to_vec();
+                    // `chunks` panics on 0, and an empty body yields nothing
+                    // whatever the slice.
+                    for part in body.chunks(slice.min(body.len().max(1))) {
+                        got.extend_from_slice(&run.body(part).expect("a body slice"));
+                    }
+                    assert_eq!(run.remaining(), 0);
+                    got.extend_from_slice(&run.finish().expect("the run is complete"));
+                    assert_eq!(got, want, "size {size}, double {double}, slice {slice}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_414_claiming_more_than_the_413_announced_is_refused() {
+        // The other half of "the payload cap does not apply here": a transfer
+        // link is not a message link, but nor is it unbounded. The 413 has
+        // already named the only number a data frame may claim.
+        let (mut dl, mut far, ek) = download_of(200_003, false);
+        assert_eq!(dl.conn.max_payload(), 200_003);
+        // Only a header goes on the wire. The refusal has to happen before the
+        // length sizes an allocation, so the 300,000 bytes it claims never
+        // have to exist - which is exactly what makes an unbounded reader a
+        // memory bomb rather than a slow download.
+        let liar = DownloadStream::new(&ek, 0x1234, 300_000, false).expect("300000 fits a u32");
+        far.write_all(liar.header()).expect("loopback write");
+        match dl.next_chunk() {
+            Err(FileError::Oversized { length, cap }) => {
+                assert_eq!((length, cap), (300_000, 200_003));
+            }
+            other => panic!("expected an oversize refusal, got {other:?}"),
+        }
+        let e = FileError::Oversized {
+            length: 300_000,
+            cap: 200_003,
+        };
+        assert!(e.to_string().contains("413"), "{e}");
+
+        // A small file still hears a type-1: the cap has a floor under it so
+        // that an eight-byte refusal is not itself refused (§7.10).
+        assert_eq!(download_payload_cap(3, false), TRANSFER_CONTROL_FLOOR);
+        let (mut dl, mut far, ek) = download_of(3, false);
+        put(
+            &mut far,
+            &ek,
+            crate::messages::op::ERROR,
+            0x1234,
+            &crate::messages::build_error(1, 20, op::DOWNLOAD),
+        );
+        assert!(matches!(dl.next_chunk(), Err(FileError::Refused(_))));
+    }
+
+    #[test]
+    fn the_data_direction_is_bounded_by_the_413_and_not_by_the_message_cap() {
+        // 5,000,003 bytes is one frame of 5,000,003 (§7.4) and is larger than
+        // any cap sized for control messages - 1 MiB in this project's own
+        // server. A reader that inherits the message cap refuses the vendor's
+        // own shape; this is the number it must use instead.
+        assert_eq!(download_payload_cap(5_000_003, false), 5_000_003);
+        assert!(u64::from(download_payload_cap(5_000_003, false)) > (1 << 20));
+        // Nor is `Conn`'s own default a ceiling here: it is 64 MiB, chosen for
+        // messages, and a 200 MiB file is still one frame of 200 MiB.
+        assert!(download_payload_cap(200 << 20, false) > crate::conn::DEFAULT_MAX_PAYLOAD);
+        // What this end DECLARES is the file's true size, with the second
+        // cipher layer and without it - the vendor's rule (§7.4). This test
+        // used to assert the other thing here: `download_frame_len(200_003,
+        // true)` was `Some(200_016)`, the `round16` padded length, and the
+        // doc comment above it called that deliberate.
+        assert_eq!(download_frame_len(200_003), Some(200_003));
+        // What it ACCEPTS is one cipher block wider under the flag, so a peer
+        // that still declares the padded length - `impl/kdxsrv` today, and
+        // this project's server until the vendor was measured - is read
+        // instead of refused over 13 bytes.
+        assert_eq!(download_payload_cap(200_003, false), 200_003);
+        assert_eq!(download_payload_cap(200_003, true), 200_016);
+        assert_eq!(download_payload_cap(5_000_003, true), 5_000_016);
+        // Small files sit on the control floor, and nothing saturates or wraps
+        // at the top.
+        assert_eq!(download_payload_cap(0, false), TRANSFER_CONTROL_FLOOR);
+        assert_eq!(download_payload_cap(u64::MAX, false), u32::MAX);
+        assert_eq!(download_payload_cap(u64::MAX, true), u32::MAX);
+    }
+
+    #[test]
+    fn a_file_too_large_for_one_frames_length_field_is_refused_not_truncated() {
+        // §3.1 gives a frame's payload length a u32be, so the one-frame rule
+        // has a ceiling that §7.4's "a 5 GB file is one 5 GB frame" is already
+        // over. A stock vendor server truncates the field to `size mod 2**32`
+        // and streams the file anyway - measured on a sparse 4 GiB + 1 file,
+        // captures/414-over-4gib-vendor-probe.log - which leaves a length on
+        // the wire that disagrees with the 413 by exactly 4 GiB. No reader
+        // that believes frame lengths can follow that, and chunking is the bug
+        // this module exists not to have, so it is refused and said so.
+        let ek = expand(&master_key(b"transfer"));
+        assert_eq!(download_frame_len(FRAME_PAYLOAD_MAX), Some(u32::MAX));
+        assert_eq!(download_frame_len(FRAME_PAYLOAD_MAX + 1), None);
+        // The flag no longer moves this ceiling. It used to: the declaration
+        // was `round16(size)`, which overflows the field one block early, so
+        // `FRAME_PAYLOAD_MAX` with the flag was `None` and a file 15 bytes
+        // under the ceiling was refused for a length that never went on the
+        // wire. The padding is outside the declared number now.
+        assert!(DownloadStream::new(&ek, 1, FRAME_PAYLOAD_MAX, true).is_ok());
+        let five_gb = 5_000_000_000u64;
+        match DownloadStream::new(&ek, 1, five_gb, false) {
+            Err(FileError::Unframeable { size }) => assert_eq!(size, five_gb),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(FileError::Unframeable { size: five_gb }
+            .to_string()
+            .contains("u32be"));
+
+        // Just under the ceiling the header is framed from the size alone and
+        // nothing is allocated for the body - which is the whole point: a
+        // 4 GB download is a 4 GB frame and a 16-byte object.
+        let run = DownloadStream::new(&ek, 1, 4_000_000_000, false).expect("under the ceiling");
+        assert_eq!(run.payload_len(), 4_000_000_000);
+        assert_eq!(run.remaining(), 4_000_000_000);
+    }
+
+    #[test]
+    fn a_streamed_body_that_disagrees_with_its_header_is_refused() {
+        let ek = expand(&master_key(b"transfer"));
+        // More than the header declared. The length is already on the wire and
+        // the reader is counting to it, so the extra bytes are the same desync
+        // a second data frame causes.
+        let mut run = DownloadStream::new(&ek, 1, 40, false).expect("framable");
+        run.body(&[0u8; 24]).expect("the first 24");
+        assert!(matches!(
+            run.body(&[0u8; 24]),
+            Err(FileError::Overrun { extra: 8 })
+        ));
+        // Fewer, which is a file that shrank under the sender: the frame
+        // cannot be closed and the caller must close the link.
+        let mut run = DownloadStream::new(&ek, 1, 40, false).expect("framable");
+        run.body(&[0u8; 24]).expect("the first 24");
+        match run.finish() {
+            Err(FileError::Truncated { got, want }) => assert_eq!((got, want), (24, 40)),
+            other => panic!("expected a truncation, got {other:?}"),
+        }
+    }
+
     #[test]
     fn errors_say_which_field_refused_the_value() {
         assert!(PathError::ComponentTooLong { index: 1, len: 300 }
@@ -2156,5 +3689,183 @@ mod tests {
         }
         .to_string()
         .contains("field0"));
+    }
+
+    // --- the three additions the server port needed -----------------------
+
+    #[test]
+    fn the_412_parse_is_the_inverse_of_the_412_build() {
+        let path = ["Uploads [UL]".to_string(), "hello.txt".to_string()];
+        for double in [false, true] {
+            let wire = build_download_request(&path, double).expect("encodes");
+            let req = parse_download_request(&wire).expect("parses");
+            assert_eq!(req.double_encrypt, double);
+            assert_eq!(req.path.components, path);
+            assert!(req.path.desync.is_none());
+        }
+    }
+
+    #[test]
+    fn a_412_without_its_header_is_dropped_rather_than_refused() {
+        // §7.4: under 24 bytes the vendor answers nothing at all, so the parse
+        // has to be able to say "there was no request here" distinctly from
+        // "the request was bad".
+        for n in 0..DOWNLOAD_HEADER_LEN {
+            assert_eq!(parse_download_request(&vec![0u8; n]), None, "{n} bytes");
+        }
+        // Exactly 24 is a legal request naming the root, which resolves to a
+        // folder and is refused later as "no such file" — not here.
+        let req = parse_download_request(&[0u8; DOWNLOAD_HEADER_LEN]).expect("parses");
+        assert!(req.path.components.is_empty());
+    }
+
+    #[test]
+    fn only_bit_0_of_the_412_flag_byte_acts() {
+        let mut wire = build_download_request(&["a".to_string()], false).expect("encodes");
+        wire[DOWNLOAD_FLAG_OFF] = 0xFE;
+        let req = parse_download_request(&wire).expect("parses");
+        assert_eq!(req.flags, 0xFE);
+        assert!(!req.double_encrypt, "bits 1-7 change nothing (§7.4)");
+        wire[DOWNLOAD_FLAG_OFF] = 0xFF;
+        assert!(parse_download_request(&wire).expect("parses").double_encrypt);
+    }
+
+    #[test]
+    fn the_tagged_record_reproduces_the_292_byte_walk_of_63() {
+        // §6.3's capture: four entries, 292 of 292 bytes consumed. The
+        // arithmetic only closes with string 2 present on the two files that
+        // have a settled type, which is what `build_file_record_tagged` sends
+        // and what `build_file_record` suppresses.
+        let file = |name: &str, tag: &str, size: u64| FileItem {
+            size,
+            kind_word: KIND_FILE,
+            subtype: SUBTYPE_FILE,
+            name: name.to_string(),
+            type_tag: tag.to_string(),
+            ..FileItem::default()
+        };
+        let items = vec![
+            file("small.bin", "exttype/bin", 3),
+            file("mid.bin", "exttype/bin", 1234),
+            file("big.bin.prt", "", 0),
+            FileItem {
+                kind_word: KIND_FOLDER,
+                subtype: SUBTYPE_PLAIN_FOLDER,
+                name: "ProbeFolder".to_string(),
+                // A caller may well have "folder" here for a 410; a listing
+                // must still not carry it.
+                type_tag: "folder".to_string(),
+                ..FileItem::default()
+            },
+        ];
+        let payload = build_file_list_tagged(&items);
+        assert_eq!(payload.len(), 292, "§6.3 walked 292 of 292 bytes");
+        assert_eq!(build_file_list(&items).len(), 272, "the tagless form is 272");
+
+        // And it parses back to what went in, with the tag on the two files.
+        let back = parse_file_list(&payload);
+        assert!(back.desync.is_none(), "{:?}", back.desync);
+        assert_eq!(back.count, 4);
+        let tags: Vec<&str> = back.items.iter().map(|i| i.type_tag.as_str()).collect();
+        assert_eq!(tags, ["exttype/bin", "exttype/bin", "", ""]);
+        assert_eq!(back.items[3].size, FOLDER_SIZE);
+    }
+
+    #[test]
+    fn a_listing_sends_both_of_the_vendors_file_subtypes() {
+        // Read off a stock vendor server listing two files in one 401:
+        //
+        //   blob.bin    kind=00000001 +0x30=0000 +0x34=00 tag "exttype/bin"
+        //   readme.txt  kind=00000001 +0x30=0000 +0x34=10 no tag
+        //
+        // Both bytes in one reply, which is what settles §6.3's "0 on files"
+        // against §7.3's `0x10`: neither table is stale, the byte is the kind
+        // the server settled on. Ours sent `0x10` for both, because the encoder
+        // read a subtype of 0 as "the caller said nothing" - so the client drew
+        // a text document where the vendor draws a blank sheet, and its Kind
+        // column was empty because the tag went out with it.
+        //
+        // Timestamps are left at zero so the vector is about `+0x20`, `+0x30`,
+        // `+0x34` and the two strings and nothing else. `0x00` is spelled as a
+        // literal here on purpose: `kdx-server` owns the name for it
+        // (`SUBTYPE_UNTYPED_FILE`) together with the rule for which files get
+        // it, and this module only has to be able to send the byte.
+        let blob = FileItem {
+            size: 3,
+            kind_word: KIND_FILE,
+            subtype: 0x00,
+            name: "blob.bin".to_string(),
+            type_tag: "exttype/bin".to_string(),
+            ..FileItem::default()
+        };
+        let readme = FileItem {
+            size: 5,
+            kind_word: KIND_FILE,
+            subtype: SUBTYPE_FILE,
+            name: "readme.txt".to_string(),
+            // A file the server has a kind for carries no string 2.
+            type_tag: String::new(),
+            ..FileItem::default()
+        };
+        let payload = build_file_list_tagged(&[blob.clone(), readme.clone()]);
+        assert_eq!(
+            hexs(&payload),
+            concat!(
+                "0000000200000000000000030000000000000000000000000000000000000000",
+                "00000000000000010000000000000000000000000000000000080b00626c6f62",
+                "2e62696e657874747970652f62696e0000000000000000050000000000000000",
+                "0000000000000000000000000000000000000001000000000000000000000000",
+                "00000000100a0000726561646d652e7478740000",
+            )
+        );
+
+        // The four pinned facts, named rather than left inside the hex: the
+        // records are at 4 and 4+round4(0x38+8+11).
+        let (blob_rec, readme_rec) = (&payload[4..4 + 0x4c], &payload[4 + 0x4c..]);
+        for rec in [blob_rec, readme_rec] {
+            assert_eq!(hexs(&rec[0x20..0x24]), "00000001", "kind");
+            assert_eq!(hexs(&rec[0x30..0x32]), "0000", "item id");
+        }
+        assert_eq!(blob_rec[0x34], 0x00, "a file with no settled kind");
+        assert_eq!(readme_rec[0x34], SUBTYPE_FILE, "a file with one");
+
+        // And it walks back to what went in, tag and all.
+        let back = parse_file_list(&payload);
+        assert_eq!(back.desync, None, "the walk must land on the end");
+        assert_eq!(back.items, vec![blob.clone(), readme.clone()]);
+
+        // The tag is copied through and never derived: a tag this port could
+        // not have guessed survives, and one that is empty stays empty.
+        let odd = FileItem {
+            type_tag: "exttype/made-up".to_string(),
+            ..blob.clone()
+        };
+        assert_eq!(
+            parse_file_info(&build_file_record_tagged(&odd))
+                .expect("our own record parses")
+                .type_tag,
+            "exttype/made-up"
+        );
+
+        // Nothing else moves. A caller that fills nothing in still gets the
+        // subtype it got before this change...
+        let unsaid = FileItem {
+            kind_word: KIND_FILE,
+            name: "quiet.bin".to_string(),
+            ..FileItem::default()
+        };
+        assert_eq!(build_file_record_tagged(&unsaid)[0x34], SUBTYPE_FILE);
+        assert_eq!(build_file_record(&unsaid)[0x34], SUBTYPE_FILE);
+        // ...and a 410 for the same binary keeps `0x10` and its tag, which is
+        // the half of the vendor's shape that was already right.
+        let info = build_file_info(&FileItem {
+            subtype: SUBTYPE_FILE,
+            ..blob
+        });
+        assert_eq!(info[0x34], SUBTYPE_FILE);
+        assert_eq!(
+            parse_file_info(&info).expect("our own 410 parses").type_tag,
+            "exttype/bin"
+        );
     }
 }

@@ -19,6 +19,7 @@
 
 use kdx_net::handshake as hs;
 use kdx_net::messages as msg;
+use kdx_net::news;
 use kdx_proto::keysched;
 use std::collections::BTreeMap;
 
@@ -115,8 +116,10 @@ fn every_vector_is_covered() {
         "departedparse", "error", "errorname", "errorparse", "frame",
         "frame_refused", "frametoken", "greeting", "hexrgb", "icon", "iconbad",
         "iconbuild_refused", "icondec", "iconenc", "joinchat", "kdxtime",
-        "kdxtime_decode", "leavechat", "opener", "opener_refused", "openerkind",
-        "rgbhex", "round4", "serverinfo", "serverinfoparse", "setident", "story",
+        "kdxtime_decode", "leavechat", "newsgroup", "newsnotice", "newsrecord",
+        "opener",
+        "opener_refused",
+        "openerkind", "rgbhex", "round4", "serverinfo", "serverinfoparse", "setident", "story",
         "storylen", "storysha", "textdec", "token", "tokinput", "typename",
         "typename_none", "userlist", "userlistparse", "userparse", "userrec",
         "wire",
@@ -730,5 +733,199 @@ fn greetings_match() {
     for rec in of("greeting") {
         let got = msg::build_greeting(&utext(&field(&rec, 1)));
         assert_eq!(hex(&got), field(&rec, 2), "107 payload");
+    }
+}
+
+// === newsgroups — protocol.md §7.6 =========================================
+
+/// The 0x40-byte record 600 Create, 604 Set and 603 Info all carry.
+///
+/// This record went a long time with no vector while its two access masks were
+/// being decoded wrongly — as 8-byte bitmaps at `+0x18`/`+0x20` rather than two
+/// `u32be` words at `+0x18`/`+0x1c` — and because nothing checked the Rust
+/// against the Python, both sides held the same mistake and agreed with each
+/// other perfectly. That is what this section is for.
+///
+/// The masks travel as **class-id lists**, not as words: a vector then says
+/// which classes it means, and a bit-order slip cannot be written identically
+/// The 12-byte 613 / 614 news notification (§7.6).
+///
+/// Both implementations shipped a 4-byte 613 and an 8-byte 614, sent as replies,
+/// for as long as they had news at all — and agreed with each other the whole
+/// time, which is exactly why a round-trip test never caught it. A stock server
+/// pushes twelve bytes: group id, message id, and the group's message count
+/// *after* the change.
+///
+/// Every row gives the three words distinct values, so a builder that wrote the
+/// group id twice or swapped the message id and the count fails here rather than
+/// passing on a coincidence.
+#[test]
+fn news_notice_records_match() {
+    for rec in of("newsnotice") {
+        let group_id: u32 = num(&rec, 1);
+        let message_id: u32 = num(&rec, 2);
+        let count: u32 = num(&rec, 3);
+        let want = unhex(&field(&rec, 4));
+
+        assert_eq!(want.len(), news::NEWS_NOTICE_LEN, "a notice is twelve bytes");
+        // 613 and 614 share one payload, so both builders must produce it.
+        assert_eq!(news::build_news_posted(group_id, message_id, count), *want);
+        assert_eq!(news::build_news_deleted(group_id, message_id, count), *want);
+
+        let got = news::parse_news_notice(&want).expect("a twelve-byte notice parses");
+        assert_eq!(got.group_id, group_id);
+        assert_eq!(got.message_id, message_id);
+        assert_eq!(got.count, count);
+    }
+}
+
+/// The news message record — the unit **both** 608 and 610 are built from
+/// (§7.2, §7.6).
+///
+/// The record this round got wrong, in both implementations at once, in two
+/// ways that hid each other. `+0x08` was written as a literal 1 by both
+/// builders, and every capture that "confirmed" the constant came from group
+/// id 1, where a constant 1 and the group id are the same four bytes. On top of
+/// that our server wrapped its 610 in a 0x10-byte 608 header while our client
+/// parsed a 610 with the 608 parser, so the wrong writer and the wrong reader
+/// agreed and every round-trip test in both languages passed. Nothing compared
+/// the Rust against the Python at the byte level, because this record had no
+/// vector — which is the same hole, and the same fix, as the newsgroup record
+/// above.
+///
+/// The vector carries the **bare record**. Both carriers are checked against
+/// that one set of bytes: the 610 must be the record alone, and the 608 must be
+/// a 0x10 header in front of it. A vector that pinned only one of the two would
+/// leave the divergence that broke a vendor client's News window expressible.
+#[test]
+fn news_message_records_match() {
+    for rec in of("newsrecord") {
+        let group_id: u32 = num(&rec, 1);
+        let id: u32 = num(&rec, 2);
+        let timestamp: u64 = num(&rec, 3);
+        let from = utext(&field(&rec, 4));
+        let login = utext(&field(&rec, 5));
+        let title = utext(&field(&rec, 6));
+        let body = utext(&field(&rec, 7));
+        let want = unhex(&field(&rec, 8));
+
+        let msg = news::NewsMessage {
+            id,
+            timestamp,
+            // A builder never reads this field — it writes its own argument at
+            // `+0x08`. It is set to a value that is *not* the group on purpose:
+            // if a builder ever started reading it, these vectors would fail
+            // rather than pass on the two agreeing.
+            group_id: 0xdead_beef,
+            from: from.clone(),
+            login: login.clone(),
+            title: title.clone(),
+            body: body.clone(),
+        };
+
+        // The 610 is the bare record and nothing else.
+        assert_eq!(
+            news::build_news_message(group_id, &msg),
+            *want,
+            "the 610 for group {group_id} message {id} is the bare record"
+        );
+        // The 608 is a 0x10 header, then the same record byte for byte.
+        let mut framed = vec![0u8; news::MESSAGES_HEADER_LEN];
+        framed[0x00..0x04].copy_from_slice(&group_id.to_be_bytes());
+        framed[0x04..0x08].copy_from_slice(&news::MESSAGES_HEADER_WORD.to_be_bytes());
+        framed[0x0c..0x10].copy_from_slice(&1u32.to_be_bytes());
+        framed.extend_from_slice(&want);
+        assert_eq!(news::build_news_messages(group_id, &[msg]), framed);
+
+        // `+0x08` is the group, in the bytes themselves. This is the assertion
+        // the old code could not have made.
+        assert_eq!(want[0x08..0x0c], group_id.to_be_bytes());
+        assert_eq!(want.len() % 4, 0, "a record is padded to four");
+
+        // And it reads back, from the bare record, with the group recovered
+        // from `+0x08` — the only place a 610 names its group.
+        let got = news::parse_news_message(&want).expect("a bare record parses");
+        assert_eq!(got.group_id, group_id);
+        assert_eq!(got.id, id);
+        assert_eq!(got.timestamp, timestamp);
+        assert_eq!(got.from, from);
+        assert_eq!(got.login, login);
+        assert_eq!(got.title, title);
+        assert_eq!(got.body, body);
+
+        // The list parser must find the same one message under the header.
+        let list = news::parse_news_messages(&framed);
+        assert_eq!(list.group_id, group_id);
+        assert_eq!(list.messages.len(), 1);
+        assert_eq!(list.messages[0].group_id, group_id);
+        assert_eq!(list.messages[0].body, body);
+        assert!(list.desync.is_none(), "one record must walk cleanly");
+
+        // A 610 is one record: the list shape must be refused outright rather
+        // than read as a record with empty strings, which is what the framed
+        // bytes parse as at offset 0 if the length check is dropped.
+        assert!(
+            news::parse_news_message(&framed).is_none(),
+            "a 608 is not a 610"
+        );
+    }
+}
+
+/// into both implementations and pass. `Edges` carries classes 0, 1 and 31, so
+/// both ends of the word are pinned and a mask built low-bit-first would fail.
+#[test]
+fn newsgroup_records_match() {
+    for rec in of("newsgroup") {
+        let group_id: u32 = num(&rec, 1);
+        let archive_kb: u32 = num(&rec, 2);
+        let read: Vec<u32> = csv(&field(&rec, 3));
+        let post: Vec<u32> = csv(&field(&rec, 4));
+        let name = utext(&field(&rec, 5));
+        let description = utext(&field(&rec, 6));
+        let want = unhex(&field(&rec, 7));
+
+        let ids = |v: &[u32]| v.iter().map(|&c| c as u8).collect::<Vec<u8>>();
+        let read_mask = news::class_mask(&ids(&read));
+        let post_mask = news::class_mask(&ids(&post));
+
+        let built = news::build_newsgroup(&news::NewsgroupSpec {
+            group_id,
+            name: name.clone(),
+            description: description.clone(),
+            archive_kb,
+            read_mask,
+            post_mask,
+            unknown_30: 0,
+        });
+        assert_eq!(hex(&built), hex(&want), "600/604 record for {name:?}");
+
+        // And back: the masks must survive the round trip as the same class
+        // lists, which is the half a builder alone cannot prove.
+        let got = news::parse_newsgroup_info(&built).expect("a 0x40-byte record");
+        assert_eq!(got.group_id, group_id, "group id for {name:?}");
+        assert_eq!(got.read_mask, read_mask, "read mask for {name:?}");
+        assert_eq!(got.post_mask, post_mask, "post mask for {name:?}");
+        assert_eq!(
+            news::mask_classes(got.read_mask),
+            ids(&read),
+            "read classes"
+        );
+        assert_eq!(
+            news::mask_classes(got.post_mask),
+            ids(&post),
+            "post classes"
+        );
+        assert_eq!(got.name, name, "name");
+        assert_eq!(got.description, description, "description");
+        // The archive size is clamped on the way out, not echoed (§7.6).
+        assert_eq!(
+            u32::from(got.archive_kb),
+            archive_kb.min(u32::from(news::ARCHIVE_MAX_KB)),
+            "archive for {name:?}"
+        );
+        // `+0x20` is OPEN and we write the vendor client's zeroes there. If a
+        // future finding gives those eight bytes a meaning, this is the line
+        // that will need revisiting rather than quietly disagreeing.
+        assert_eq!(&built[0x20..0x28], &[0u8; 8], "the open eight for {name:?}");
     }
 }
