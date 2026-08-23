@@ -585,23 +585,30 @@ fn escape_cancels_the_connect_box_and_return_connects() {
     assert_eq!(c.servers()[0].host, "127.0.0.1");
 }
 
-/// The deferred sidebar buttons say what they are. They stay in the bar because
-/// the bar is the look, and a button that does nothing at all is worse than one
-/// that says why.
+/// The sidebar buttons that used to say `"a later slice"` open their windows.
+///
+/// **This test was the other way round in slice 6**, and the change is the
+/// slice: the ten buttons stayed in the bar because the bar is the look, and
+/// four of them said what they were instead of doing it. `menu::DEFERRED` still
+/// carries the ones that have not landed — they are menu items now, not
+/// buttons, which is why the bar has none left to check.
 #[test]
 fn a_deferred_sidebar_button_says_so() {
     home("a_deferred_sidebar_button_says_so");
     let mut ui = ui();
     let mut c = client(&mut ui);
-    let btn = abs_rect(&ui, ids::SIDEBAR_WIN, ids::sb_item(4)); // File Transfers
-    click(&mut c, &mut ui, Point::new(btn.x + 40, btn.y + 9));
-    let w = ui.desktop().window(ids::SIDEBAR_WIN).unwrap();
-    let status = find(&w.content, ids::SB_STATUS)
-        .unwrap()
-        .as_any()
-        .downcast_ref::<kdx_ui::widgets::Label>()
-        .unwrap();
-    assert_eq!(status.text(), "File Transfers: a later slice");
+    // File Transfers and News are the two that need no connection at all: the
+    // transfers window lists every server's and the news tree has a node per
+    // connection, so both are meaningful with none.
+    for (i, win) in [(4usize, kdx_gui::xferwin::WIN), (7, kdx_gui::news::WIN)] {
+        let btn = abs_rect(&ui, ids::SIDEBAR_WIN, ids::sb_item(i));
+        click(&mut c, &mut ui, Point::new(btn.x + 40, btn.y + 9));
+        assert!(
+            ui.desktop().window(win).is_some(),
+            "{} did not open its window",
+            ids::SIDEBAR_ITEMS[i]
+        );
+    }
 }
 
 /// **The lamp.** With nothing alerting, a drawn desktop is not asking to be
@@ -645,15 +652,12 @@ fn the_lamp_does_not_eat_the_click_meant_for_the_button_beneath_it() {
     );
 
     click(&mut c, &mut ui, p);
-    let w = ui.desktop().window(ids::SIDEBAR_WIN).unwrap();
-    let status = find(&w.content, ids::SB_STATUS)
-        .unwrap()
-        .as_any()
-        .downcast_ref::<kdx_ui::widgets::Label>()
-        .unwrap();
-    assert_eq!(
-        status.text(),
-        "Messages: a later slice",
+    // What proves the click arrived is what the button does. In slice 6 that
+    // was a status line saying "a later slice"; it is the inbox now, and the
+    // property under test — a widget six pixels over a button must not eat its
+    // click — is the same one either way.
+    assert!(
+        kdx_gui::pm::is_inbox_open(&ui),
         "the click did not reach the button under the lamp"
     );
 }
@@ -812,7 +816,11 @@ fn golden_menu() {
     click(&mut c, &mut ui, Point::new(btn.x + 40, btn.y + 9));
     assert!(ui.desktop().menu_open(), "the Commands menu did not open");
     let buf = ui.render_once(None);
-    assert_golden("gui-menu", &buf, 0x40eb0ee686745fc1);
+    // Re-blessed for slice 7, having looked at the picture: Messages…, File
+    // Browser…, File Transfers…, News… and Settings… are drawn live instead of
+    // grey, and History…, Appearance… and Voice Controls… are still grey. That
+    // change IS the slice.
+    assert_golden("gui-menu", &buf, 0x1b7ec6c6a58d6832);
 }
 
 /// The whole client drawn twice as big: a doubled buffer at `set_scale(2.0)`,

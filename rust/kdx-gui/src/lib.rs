@@ -34,6 +34,7 @@
 //!   menu       every popup the client can open, and what a pick means.
 //!    ^
 //!   serverwin  the server window   connect  the connect box   book  the book
+//!   files news newspost pm transfer xferwin icon identity   slice 7's windows
 //!    ^
 //!   shell      Client: the desktop, the sidebar, the registry, on_frame
 //! ```
@@ -46,15 +47,23 @@ use std::path::PathBuf;
 
 pub mod book;
 pub mod connect;
+pub mod files;
+pub mod icon;
+pub mod identity;
 pub mod ids;
 pub mod markdown;
 pub mod menu;
+pub mod news;
+pub mod newspost;
+pub mod pm;
 pub mod serverwin;
 pub mod session;
 pub mod shell;
 pub mod state;
 pub mod store;
 pub mod text;
+pub mod transfer;
+pub mod xferwin;
 
 // =============================================================================
 // What a command line amounts to

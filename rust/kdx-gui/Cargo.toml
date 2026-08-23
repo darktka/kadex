@@ -25,3 +25,52 @@ path = "src/main.rs"
 kdx-ui = { path = "../kdx-ui" }
 kdx-net = { path = "../kdx-net" }
 kdx-proto = { path = "../kdx-proto" }
+
+# -----------------------------------------------------------------------------
+# The ONE new dependency in slice 7 — the PNG decoder behind the user icon
+# -----------------------------------------------------------------------------
+#
+# `impl/kdxui/imageload.py` never owned a decoder: it asked Tk, which reads PNG,
+# GIF and PPM itself. There is no Tk here, so the icon picker either grows a
+# decoder or the feature does not exist. Hand-writing inflate was considered and
+# rejected: this parses a file the USER picked off their own disk, which is NOT
+# a trusted input — "a picture someone sent me" is the normal way one arrives —
+# and a fuzzed, memory-safe decoder is the safer thing to point at it.
+#
+# `png` (MIT OR Apache-2.0) over `zune-png` (MIT OR Apache-2.0 OR Zlib):
+#
+#  * It is the decoder image-rs uses, and it is continuously fuzzed by rust-fuzz
+#    (its own manifest carries `check-cfg = ["cfg(fuzzing)"]`). Of two
+#    memory-safe decoders, the more fuzzed one is the safer one.
+#  * `Decoder::set_limits(Limits { bytes })` is a first-class API. zune-png
+#    bounds width and height; it has no single budget on bytes allocated, and
+#    bytes is the number that actually matters against a bomb.
+#  * Pure Rust with no build script and no C compiler:
+#    png -> bitflags, crc32fast, fdeflate, flate2 -> miniz_oxide -> adler2.
+#    `flate2`'s default `rust_backend` is what resolves; VERIFIED with
+#    `cargo tree`, not assumed (captures/rust10/deps.txt has no `-sys` crate
+#    under it). If a future resolution pulls `libz-sys` or `zlib-rs` in, pin
+#    `flate2 = { version = "1", default-features = false,
+#    features = ["rust_backend"] }` here — a C dependency arriving under a
+#    picture decoder is a change to what this project ships, and it must never
+#    happen silently.
+#
+# `default-features = false` is written out even though png 0.17's default set
+# is empty (its only features are `benchmarks` and `unstable`): it is the line
+# that keeps a future default from arriving without anyone deciding to take it.
+#
+# WHAT `set_limits` DOES NOT DO, checked in the crate's source rather than taken
+# from its README: in 0.17.16 the budget is spent on the decoder's OWN
+# allocations — one unfiltered row (`decoder/mod.rs:364`) and the ancillary
+# chunk buffers (`decoder/stream.rs`) — and NOT on the frame buffer, which
+# `next_frame(&mut buf)` requires the CALLER to have already allocated. So the
+# limit stops a 600 MB iCCP chunk, and `icon.rs`'s own `output_buffer_size`
+# check is what stops the 16 GB image. That check is load-bearing, not
+# belt-and-braces, and `icon.rs` says so where it makes it.
+#
+# This is a BUILD-time crate that compiles into the binary: nothing for a user
+# to install, no system tool. The four std-only crates (kdx-proto, kdx-net,
+# kdx-cli, kdx-server) gain nothing — it is declared here and only here, and
+# `otool -L` on `kdx` and `kdxd` is byte-identical before and after
+# (captures/rust10/otool.txt).
+png = { version = "0.17", default-features = false }

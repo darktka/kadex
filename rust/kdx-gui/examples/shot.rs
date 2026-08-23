@@ -280,6 +280,22 @@ fn sample(th: &Theme, width: i32) -> ServerState {
         users,
         chats,
         status: "8 users online".to_string(),
+        // Slice 7's fields, all at their empty value: this example photographs
+        // the chat window, and a conversation, a listing or a board would not
+        // appear in the picture. `..ServerState::new(id, host, port)` would say
+        // it in one line and is deliberately not used — a struct literal that
+        // names every field is what makes the compiler point here when a field
+        // is added, which is exactly how this line came to be written.
+        pm_threads: Default::default(),
+        pm_unread: Default::default(),
+        pm_order: Vec::new(),
+        newsgroups: Vec::new(),
+        news_open: false,
+        news_msgs: Default::default(),
+        path: Vec::new(),
+        listing: Vec::new(),
+        listing_note: None,
+        transfer: None,
     }
 }
 

@@ -134,212 +134,190 @@ pub struct Deferred {
 
 /// Every command the menus show and the client cannot yet do.
 ///
+/// # One `static` each, and a list of references — not an array and an index
+///
+/// This was a `[Deferred; 25]` with a `later!(N)` macro that indexed it
+/// **positionally**, and `decode` found an entry by searching for its action.
+/// The two together were a trap with a fuse in it: deleting one entry
+/// renumbered every constant below it *silently*, so `NEWS` would go on
+/// compiling while pointing at `History…`, and the only symptom would be a
+/// greyed menu item with the wrong words in it. Slice 7 deletes six entries at
+/// once, which is exactly the change that would have sprung it.
+///
+/// So each command is its own `static` with its own name, and this is a list of
+/// references to them. Deleting a command is now deleting its `static` and its
+/// line below, and **nothing renumbers**, because there is no number: the array
+/// length is inferred and `every_action_is_its_own` proves the actions are
+/// distinct rather than trusting the arithmetic that assigns them.
+///
 /// `static`, not `const`: [`decode`] hands out `&'static Deferred`, and a
-/// `const` array has no address to borrow.
-pub static DEFERRED: [Deferred; 25] = [
-    Deferred {
-        action: LATER_BASE,
-        label: "Messages…",
-        name: "Messages",
-        seam: "301 arrives as NetEvent::Frame; a new state::apply arm, \
-               ServerState::pm_threads, and Light::set_alert on SB_LAMP",
-    },
-    Deferred {
-        action: LATER_BASE + 1,
-        label: "File Browser…",
-        name: "File Browser",
-        seam: "400/401 over NetCmd::Raw with kdx_net::files; Role::Files(ServerId) \
-               and slots +0x10.. in the same id block",
-    },
-    Deferred {
-        action: LATER_BASE + 2,
-        label: "File Transfers…",
-        name: "File Transfers",
-        seam: "412/416; a thread and a Conn of its own per transfer, as the \
-               Python's are, and deliberately not per-server",
-    },
-    Deferred {
-        action: LATER_BASE + 3,
-        label: "News…",
-        name: "News",
-        seam: "605/606/607/608/610/613; a window in the global id block because \
-               the news tree spans servers",
-    },
-    Deferred {
-        action: LATER_BASE + 4,
-        label: "History…",
-        name: "History",
-        seam: "store::Log::tail and ::all are written and tested by this slice; \
-               the window only has to read them",
-    },
-    Deferred {
-        action: LATER_BASE + 5,
-        label: "Settings…",
-        name: "Settings",
-        seam: "store::Settings is written by this slice; the window edits it and \
-               calls Ui::set_scale",
-    },
-    Deferred {
-        action: LATER_BASE + 6,
-        label: "Appearance…",
-        name: "Appearance",
-        seam: "hap::list_appearances + hap::to_theme + retheme over every window; \
-               Client::set_theme is the one function to add",
-    },
-    Deferred {
-        action: LATER_BASE + 7,
-        label: "Voice Controls…",
-        name: "Voice",
-        seam: "a peer connection and a listener, not a session; not in this crate \
-               at all yet",
-    },
-    Deferred {
-        action: LATER_BASE + 8,
-        label: "All Servers…",
-        name: "All Servers",
-        seam: "one window over the servers vector; the picker above already does \
-               the switching this slice needs",
-    },
-    Deferred {
-        action: LATER_BASE + 9,
-        label: "Broadcast…",
-        name: "Broadcast",
-        seam: "155 over NetCmd::Raw",
-    },
-    Deferred {
-        action: LATER_BASE + 10,
-        label: "Accounts…",
-        name: "Accounts",
-        seam: "the account opcodes over NetCmd::Raw, read back from NetEvent::Frame",
-    },
-    Deferred {
-        action: LATER_BASE + 11,
-        label: "Folder Access…",
-        name: "Folder Access",
-        seam: "§7.8's ACL over NetCmd::Raw",
-    },
-    Deferred {
-        action: LATER_BASE + 12,
-        label: "Server Settings…",
-        name: "Server Settings",
-        seam: "NetCmd::Raw / NetEvent::Frame",
-    },
-    Deferred {
-        action: LATER_BASE + 13,
-        label: "Connection Monitor…",
-        name: "Connection Monitor",
-        seam: "NetCmd::Raw / NetEvent::Frame",
-    },
-    Deferred {
-        action: LATER_BASE + 14,
-        label: "Process Monitor…",
-        name: "Process Monitor",
-        seam: "NetCmd::Raw / NetEvent::Frame",
-    },
-    Deferred {
-        action: LATER_BASE + 15,
-        label: "Change Password…",
-        name: "Change Password",
-        seam: "NetCmd::Raw",
-    },
-    Deferred {
-        action: LATER_BASE + 16,
-        label: "Empty Trash",
-        name: "Empty Trash",
-        seam: "NetCmd::Raw",
-    },
-    Deferred {
-        action: LATER_BASE + 17,
-        label: "Copy All",
-        name: "Copy All",
-        seam: "no clipboard reaches this tree yet — winit's is behind a feature \
-               this workspace has not taken. Copy Line has the same problem and \
-               is the seam both will use",
-    },
-    Deferred {
-        action: LATER_BASE + 18,
-        label: "Open URL",
-        name: "Open URL",
-        seam: "kdx_gui.py::URL_RE over a chat row, plus a platform opener; \
-               `open`/`xdg-open` is a process spawn, which is a decision of its own",
-    },
-    Deferred {
-        action: LATER_BASE + 19,
-        label: "Invite To Chat",
-        name: "Invite To Chat",
-        seam: "200/202/214/215/216; ChatRoom is already keyed by chat id and \
-               state::apply already handles 203/205/206 for any id",
-    },
-    Deferred {
-        action: LATER_BASE + 20,
-        label: "Get Info",
-        name: "Get Info",
-        seam: "152 over NetCmd::Raw; the user list's ContextRequested already \
-               routes a second-click with a row index",
-    },
-    Deferred {
-        action: LATER_BASE + 21,
-        label: "Send Message…",
-        name: "Send Message",
-        seam: "301, the same seam the Messages inbox hangs off",
-    },
-    Deferred {
-        action: LATER_BASE + 22,
-        label: "Copy Description",
-        name: "Copy Description",
-        seam: "the clipboard seam, as Copy All",
-    },
-    Deferred {
-        action: LATER_BASE + 23,
-        label: "Kick / Ban…",
-        name: "Kick / Ban",
-        seam: "150 over NetCmd::Raw",
-    },
-    Deferred {
-        action: LATER_BASE + 24,
-        label: "Refresh User List",
-        name: "Refresh User List",
-        seam: "108 over NetCmd::Raw; 101 comes back through the arm that already \
-               exists",
-    },
+/// `const` has no address to borrow.
+pub static DEFERRED: [&Deferred; 19] = [
+    &HISTORY,
+    &APPEARANCE,
+    &VOICE,
+    &ALL_SERVERS,
+    &BROADCAST,
+    &ACCOUNTS,
+    &FOLDER_ACCESS,
+    &SERVER_SETTINGS,
+    &CONN_MONITOR,
+    &PROC_MONITOR,
+    &CHANGE_PASSWORD,
+    &EMPTY_TRASH,
+    &COPY_ALL,
+    &OPEN_URL,
+    &INVITE,
+    &GET_INFO,
+    &COPY_DESCRIPTION,
+    &KICK_BAN,
+    &REFRESH_USERS,
 ];
 
-/// Index into [`DEFERRED`], by name rather than by number.
-///
-/// A `const fn` over the table would be nicer, but a linear search over
-/// twenty-five entries at build time is not worth the machinery: these are
-/// resolved once per menu open, against a menu a person is about to read.
-macro_rules! later {
-    ($n:literal) => {
-        &DEFERRED[$n]
-    };
-}
+static HISTORY: Deferred = Deferred {
+    action: LATER_BASE,
+    label: "History…",
+    name: "History",
+    seam: "store::Log::tail and ::all are written and tested; the window only \
+           has to read them",
+};
 
-const MESSAGES: &Deferred = later!(0);
-const FILE_BROWSER: &Deferred = later!(1);
-const TRANSFERS: &Deferred = later!(2);
-const NEWS: &Deferred = later!(3);
-const HISTORY: &Deferred = later!(4);
-const SETTINGS: &Deferred = later!(5);
-const APPEARANCE: &Deferred = later!(6);
-const VOICE: &Deferred = later!(7);
-const ALL_SERVERS: &Deferred = later!(8);
-const BROADCAST: &Deferred = later!(9);
-const ACCOUNTS: &Deferred = later!(10);
-const FOLDER_ACCESS: &Deferred = later!(11);
-const SERVER_SETTINGS: &Deferred = later!(12);
-const CONN_MONITOR: &Deferred = later!(13);
-const PROC_MONITOR: &Deferred = later!(14);
-const CHANGE_PASSWORD: &Deferred = later!(15);
-const EMPTY_TRASH: &Deferred = later!(16);
-const COPY_ALL: &Deferred = later!(17);
-const OPEN_URL: &Deferred = later!(18);
-const INVITE: &Deferred = later!(19);
-const GET_INFO: &Deferred = later!(20);
-const SEND_MESSAGE: &Deferred = later!(21);
-const COPY_DESCRIPTION: &Deferred = later!(22);
-const KICK_BAN: &Deferred = later!(23);
-const REFRESH_USERS: &Deferred = later!(24);
+static APPEARANCE: Deferred = Deferred {
+    action: LATER_BASE + 1,
+    label: "Appearance…",
+    name: "Appearance",
+    seam: "hap::list_appearances + hap::to_theme + retheme over every window; \
+           Client::set_theme is the one function to add",
+};
+
+static VOICE: Deferred = Deferred {
+    action: LATER_BASE + 2,
+    label: "Voice Controls…",
+    name: "Voice",
+    seam: "a peer connection and a listener, not a session; not in this crate \
+           at all, and impl/kdxui/sounds.py must never enter kdx-ui",
+};
+
+static ALL_SERVERS: Deferred = Deferred {
+    action: LATER_BASE + 3,
+    label: "All Servers…",
+    name: "All Servers",
+    seam: "one window over the servers vector; the picker above already does \
+           the switching",
+};
+
+static BROADCAST: Deferred = Deferred {
+    action: LATER_BASE + 4,
+    label: "Broadcast…",
+    name: "Broadcast",
+    seam: "155 over NetCmd::Raw",
+};
+
+static ACCOUNTS: Deferred = Deferred {
+    action: LATER_BASE + 5,
+    label: "Accounts…",
+    name: "Accounts",
+    seam: "the account opcodes over NetCmd::Raw, read back from NetEvent::Frame; \
+           a different audience, and a later slice",
+};
+
+static FOLDER_ACCESS: Deferred = Deferred {
+    action: LATER_BASE + 6,
+    label: "Folder Access…",
+    name: "Folder Access",
+    seam: "§7.8's ACL over NetCmd::Raw; the grid is CheckBoxes, which the \
+           toolkit already has",
+};
+
+static SERVER_SETTINGS: Deferred = Deferred {
+    action: LATER_BASE + 7,
+    label: "Server Settings…",
+    name: "Server Settings",
+    seam: "NetCmd::Raw / NetEvent::Frame",
+};
+
+static CONN_MONITOR: Deferred = Deferred {
+    action: LATER_BASE + 8,
+    label: "Connection Monitor…",
+    name: "Connection Monitor",
+    seam: "NetCmd::Raw / NetEvent::Frame; one ListView refreshed on a push",
+};
+
+static PROC_MONITOR: Deferred = Deferred {
+    action: LATER_BASE + 9,
+    label: "Process Monitor…",
+    name: "Process Monitor",
+    seam: "NetCmd::Raw / NetEvent::Frame; one ListView refreshed on a push",
+};
+
+static CHANGE_PASSWORD: Deferred = Deferred {
+    action: LATER_BASE + 10,
+    label: "Change Password…",
+    name: "Change Password",
+    seam: "NetCmd::Raw",
+};
+
+static EMPTY_TRASH: Deferred = Deferred {
+    action: LATER_BASE + 11,
+    label: "Empty Trash",
+    name: "Empty Trash",
+    seam: "NetCmd::Raw",
+};
+
+static COPY_ALL: Deferred = Deferred {
+    action: LATER_BASE + 12,
+    label: "Copy All",
+    name: "Copy All",
+    seam: "no clipboard reaches this tree — winit's is behind a feature this \
+           workspace has not taken. shell::copy_line's \"put it in the entry \
+           box\" stands in, and is the seam all three will use",
+};
+
+static OPEN_URL: Deferred = Deferred {
+    action: LATER_BASE + 13,
+    label: "Open URL",
+    name: "Open URL",
+    seam: "kdx_gui.py::URL_RE over a chat row, plus a platform opener; \
+           `open`/`xdg-open` is a process spawn, which is a decision of its own",
+};
+
+static INVITE: Deferred = Deferred {
+    action: LATER_BASE + 14,
+    label: "Invite To Chat",
+    name: "Invite To Chat",
+    seam: "200/202/214/215/216; ChatRoom is already keyed by chat id and \
+           state::apply already handles 203/205/206 for any id",
+};
+
+static GET_INFO: Deferred = Deferred {
+    action: LATER_BASE + 15,
+    label: "Get Info",
+    name: "Get Info",
+    seam: "152 for a user, 409->410 for a file — and a 410 is what fills in the \
+           file browser's Kind column properly (§5.1)",
+};
+
+static COPY_DESCRIPTION: Deferred = Deferred {
+    action: LATER_BASE + 16,
+    label: "Copy Description",
+    name: "Copy Description",
+    seam: "the clipboard seam, as Copy All",
+};
+
+static KICK_BAN: Deferred = Deferred {
+    action: LATER_BASE + 17,
+    label: "Kick / Ban…",
+    name: "Kick / Ban",
+    seam: "150 over NetCmd::Raw",
+};
+
+static REFRESH_USERS: Deferred = Deferred {
+    action: LATER_BASE + 18,
+    label: "Refresh User List",
+    name: "Refresh User List",
+    seam: "108 over NetCmd::Raw; 101 comes back through the arm that already \
+           exists",
+};
 
 /// A deferred command, greyed, under its own label.
 fn later(d: &Deferred, icon: MenuIcon) -> MenuItem {
@@ -388,6 +366,30 @@ pub enum Command {
     /// `act::PICK_SERVER + n` is defined: the menu was built from the same
     /// slice the shell holds, in the same order, in the same tick.
     PickServer(usize),
+
+    // -------------------------------------------------------------------------
+    // Slice 7: the six that stopped being `Later`
+    // -------------------------------------------------------------------------
+    //
+    // Five of them carry nothing, because the window they open is either global
+    // or keyed by the server the sidebar is already acting on. `SendMessage` is
+    // the exception and it is the reason `shell::Context` exists: a menu pick
+    // arrives with the POPUP's id in it, not the widget the popup was asked
+    // for, so which person the second-click landed on has to have been
+    // remembered when the menu was opened.
+
+    /// The inbox: every conversation, on every server.
+    Messages,
+    /// The active server's file browser.
+    FileBrowser,
+    /// The transfers window.
+    Transfers,
+    /// The news window.
+    News,
+    /// Our own name, colours and icon — the vendor's `Settings…`.
+    Identity,
+    /// Write to whoever the user list's context menu was opened on.
+    SendMessage,
     /// A command that is in the menu to say it is not built. Unreachable by
     /// clicking — [`kdx_ui::widgets::Menu`] does not emit a pick for a disabled
     /// item — and decodable anyway, so a sidebar button can share the table and
@@ -415,6 +417,12 @@ pub fn decode(action: u32) -> Option<Command> {
         act::SHOW_GREETING => Some(Command::ShowGreeting),
         act::COPY_LINE => Some(Command::CopyLine),
         act::CLEAR_CHAT => Some(Command::ClearChat),
+        act::MESSAGES => Some(Command::Messages),
+        act::FILE_BROWSER => Some(Command::FileBrowser),
+        act::TRANSFERS => Some(Command::Transfers),
+        act::NEWS => Some(Command::News),
+        act::IDENTITY => Some(Command::Identity),
+        act::SEND_MESSAGE => Some(Command::SendMessage),
         NOTICE => Some(Command::Notice),
         a if (act::SCALE..SCALE_END).contains(&a) => {
             Some(Command::Scale(act::SCALES[(a - act::SCALE) as usize]))
@@ -422,7 +430,9 @@ pub fn decode(action: u32) -> Option<Command> {
         a if (act::PICK_SERVER..PICK_END).contains(&a) => {
             Some(Command::PickServer((a - act::PICK_SERVER) as usize))
         }
-        a => DEFERRED.iter().find(|d| d.action == a).map(Command::Later),
+        // `.copied()` because `DEFERRED` now holds references: the entry
+        // itself is the `static`, and the array is a list of pointers to them.
+        a => DEFERRED.iter().find(|d| d.action == a).copied().map(Command::Later),
     }
 }
 
@@ -558,15 +568,21 @@ pub fn commands_menu(f: &Facts) -> Vec<MenuItem> {
         MenuItem::new("Connect…", act::CONNECT).icon(MenuIcon::Connect),
         MenuItem::new("Address Book…", act::ADDRESS_BOOK).icon(MenuIcon::Server),
         MenuItem::separator(),
-        later(MESSAGES, MenuIcon::Chat),
-        later(FILE_BROWSER, MenuIcon::File),
-        later(TRANSFERS, MenuIcon::Down),
-        later(NEWS, MenuIcon::News),
-        later(HISTORY, MenuIcon::Info),
+        MenuItem::new("Messages…", act::MESSAGES).icon(MenuIcon::Chat),
+        // The one per-server command on this menu, so it is the one that can
+        // be unavailable: `Role::Files` is keyed by connection (§5.1), and a
+        // browser with no server to browse would open on an empty listing and
+        // a path of nothing.
+        browser_item(f),
+        MenuItem::new("File Transfers…", act::TRANSFERS).icon(MenuIcon::Down),
+        MenuItem::new("News…", act::NEWS).icon(MenuIcon::News),
+        later(&HISTORY, MenuIcon::Info),
         MenuItem::separator(),
-        later(SETTINGS, MenuIcon::Gear),
-        later(APPEARANCE, MenuIcon::Gear),
-        later(VOICE, MenuIcon::Chat),
+        // The vendor's own wording for the window that edits the identity —
+        // name, colours, icon — which is what `Role::Identity` is.
+        MenuItem::new("Settings…", act::IDENTITY).icon(MenuIcon::Gear),
+        later(&APPEARANCE, MenuIcon::Gear),
+        later(&VOICE, MenuIcon::Chat),
         MenuItem::separator(),
     ];
     items.extend(scale_items(f));
@@ -584,6 +600,21 @@ pub fn commands_menu(f: &Facts) -> Vec<MenuItem> {
     items.push(disconnect_item(f));
     items.push(MenuItem::new("Exit", act::QUIT).icon(MenuIcon::Delete));
     items
+}
+
+/// `File Browser…`, greyed when there is no connection to browse.
+///
+/// Its own function for `disconnect_item`'s reason: the rule is "shown and
+/// disabled, never absent" — a menu whose length changes with the connection
+/// state is a menu whose items move under the pointer — and a rule written
+/// twice is a rule that gets applied once.
+fn browser_item(f: &Facts) -> MenuItem {
+    let it = MenuItem::new("File Browser…", act::FILE_BROWSER).icon(MenuIcon::File);
+    if f.active_row().is_some() {
+        it
+    } else {
+        it.disabled()
+    }
 }
 
 /// `Disconnect <label>`, or a grey `Disconnect` when there is nothing to hang
@@ -696,10 +727,10 @@ pub fn server_menu(f: &Facts) -> Vec<MenuItem> {
 /// `All Servers…` row rather than dropped silently.
 fn server_tail(f: &Facts, hidden: usize) -> Vec<MenuItem> {
     let all = if hidden == 0 {
-        later(ALL_SERVERS, MenuIcon::Server)
+        later(&ALL_SERVERS, MenuIcon::Server)
     } else {
         later_as(
-            ALL_SERVERS,
+            &ALL_SERVERS,
             &format!("All Servers… ({hidden} not shown)"),
             MenuIcon::Server,
         )
@@ -710,14 +741,14 @@ fn server_tail(f: &Facts, hidden: usize) -> Vec<MenuItem> {
         MenuItem::separator(),
         // The vendor's per-server submenu, in its own order: what you do to
         // people, then what an administrator does to the server.
-        later(BROADCAST, MenuIcon::Chat),
-        later(ACCOUNTS, MenuIcon::User),
-        later(FOLDER_ACCESS, MenuIcon::File),
-        later(SERVER_SETTINGS, MenuIcon::Gear),
-        later(CONN_MONITOR, MenuIcon::Info),
-        later(PROC_MONITOR, MenuIcon::Gear),
-        later(CHANGE_PASSWORD, MenuIcon::Gear),
-        later(EMPTY_TRASH, MenuIcon::Delete),
+        later(&BROADCAST, MenuIcon::Chat),
+        later(&ACCOUNTS, MenuIcon::User),
+        later(&FOLDER_ACCESS, MenuIcon::File),
+        later(&SERVER_SETTINGS, MenuIcon::Gear),
+        later(&CONN_MONITOR, MenuIcon::Info),
+        later(&PROC_MONITOR, MenuIcon::Gear),
+        later(&CHANGE_PASSWORD, MenuIcon::Gear),
+        later(&EMPTY_TRASH, MenuIcon::Delete),
         MenuItem::separator(),
         // Last, because wanting another server is the usual reason for opening
         // this menu — `kdx_gui.py::server_menu`'s own docstring.
@@ -778,8 +809,8 @@ pub fn chat_context_menu(row: Option<usize>) -> Vec<MenuItem> {
     let copy = MenuItem::new("Copy Line", act::COPY_LINE).icon(MenuIcon::File);
     vec![
         if row.is_some() { copy } else { copy.disabled() },
-        later(COPY_ALL, MenuIcon::File),
-        later(OPEN_URL, MenuIcon::Connect),
+        later(&COPY_ALL, MenuIcon::File),
+        later(&OPEN_URL, MenuIcon::Connect),
         MenuItem::separator(),
         // The vendor's own wording, and its own purpose: "remove the contents
         // of the transcript text box — for example, to remove sensitive
@@ -801,16 +832,16 @@ pub fn user_context_menu(row: Option<usize>) -> Vec<MenuItem> {
     let mut items = Vec::new();
     if row.is_some() {
         items.extend([
-            later(GET_INFO, MenuIcon::Info),
-            later(SEND_MESSAGE, MenuIcon::Chat),
-            later(COPY_DESCRIPTION, MenuIcon::File),
-            later(INVITE, MenuIcon::User),
+            later(&GET_INFO, MenuIcon::Info),
+            MenuItem::new("Send Message…", act::SEND_MESSAGE).icon(MenuIcon::Chat),
+            later(&COPY_DESCRIPTION, MenuIcon::File),
+            later(&INVITE, MenuIcon::User),
             MenuItem::separator(),
-            later(KICK_BAN, MenuIcon::Delete),
+            later(&KICK_BAN, MenuIcon::Delete),
             MenuItem::separator(),
         ]);
     }
-    items.push(later(REFRESH_USERS, MenuIcon::Gear));
+    items.push(later(&REFRESH_USERS, MenuIcon::Gear));
     items
 }
 
@@ -827,9 +858,14 @@ pub fn user_context_menu(row: Option<usize>) -> Vec<MenuItem> {
 /// the vendor's window-menu wording.
 pub fn server_window_menu() -> Vec<MenuItem> {
     vec![
-        later_as(FILE_BROWSER, "Show Files", MenuIcon::File),
-        later_as(NEWS, "Show News", MenuIcon::News),
-        later_as(INVITE, "Invite Users To This Chat", MenuIcon::User),
+        // The same two commands as the sidebar's, under the vendor's
+        // window-menu wording: one feature, one action number, two labels.
+        // Both act on the ACTIVE server, and that is correct rather than
+        // merely convenient — `Desktop` raises a window before it opens its
+        // window menu, so the window whose menu this is is the active one.
+        MenuItem::new("Show Files", act::FILE_BROWSER).icon(MenuIcon::File),
+        MenuItem::new("Show News", act::NEWS).icon(MenuIcon::News),
+        later_as(&INVITE, "Invite Users To This Chat", MenuIcon::User),
         MenuItem::new("Clear Text", act::CLEAR_CHAT).icon(MenuIcon::Delete),
     ]
 }
@@ -1172,15 +1208,77 @@ mod tests {
         assert!(labels(&user_context_menu(Some(3))).contains(&"Kick / Ban…"));
     }
 
+    /// Slice 7 turned two of these on. `Invite Users To This Chat` is the one
+    /// still deferred, and it must stay visibly present rather than vanish.
     #[test]
-    fn the_server_windows_menu_offers_clear_text_and_nothing_else_that_works() {
+    fn the_server_windows_menu_shows_files_news_and_clear_text() {
         let items = server_window_menu();
         let live: Vec<&str> = items
             .iter()
             .filter(|i| i.enabled && !i.is_separator())
             .map(|i| i.label.as_str())
             .collect();
-        assert_eq!(live, vec!["Clear Text"]);
+        assert_eq!(live, vec!["Show Files", "Show News", "Clear Text"]);
+        assert!(labels(&items).contains(&"Invite Users To This Chat"));
+        // One feature, two labels, one action number: `Show Files` and the
+        // sidebar's `File Browser…` must not drift into two commands.
+        assert_eq!(
+            decode(find(&items, "Show Files").action),
+            Some(Command::FileBrowser)
+        );
+        assert_eq!(decode(find(&items, "Show News").action), Some(Command::News));
+    }
+
+    /// The six commands that stopped being `Later`: every one decodes to its
+    /// own `Command`, and none of them decodes as deferred any more.
+    ///
+    /// This is the test that would have caught the `later!(N)` footgun the
+    /// table was rebuilt to remove — six entries left at once, and a
+    /// positional index would have re-pointed eighteen constants silently.
+    #[test]
+    fn the_six_enabled_commands_decode_to_themselves() {
+        for (a, want) in [
+            (act::MESSAGES, Command::Messages),
+            (act::FILE_BROWSER, Command::FileBrowser),
+            (act::TRANSFERS, Command::Transfers),
+            (act::NEWS, Command::News),
+            (act::IDENTITY, Command::Identity),
+            (act::SEND_MESSAGE, Command::SendMessage),
+        ] {
+            assert_eq!(decode(a), Some(want), "{a:#x}");
+        }
+        // And nothing left in the table claims one of their names.
+        for d in DEFERRED {
+            assert!(
+                !matches!(
+                    d.name,
+                    "Messages" | "File Browser" | "File Transfers" | "News"
+                        | "Settings" | "Send Message"
+                ),
+                "{} is enabled and still deferred",
+                d.name
+            );
+        }
+    }
+
+    /// The one per-server command on the Commands menu is grey with nothing
+    /// connected and live with a connection — `disconnect_item`'s rule,
+    /// applied to the browser.
+    #[test]
+    fn the_file_browser_needs_a_connection() {
+        let rows = rows(&[("a:1", 2, true)]);
+        let up = commands_menu(&facts(&rows, Some(0)));
+        assert!(find(&up, "File Browser").enabled);
+        let none = commands_menu(&facts(&[], None));
+        assert!(!find(&none, "File Browser").enabled);
+        // Present in both, because a menu whose length changes with the
+        // connection state is a menu whose items move under the pointer.
+        assert!(labels(&none).contains(&"File Browser…"));
+        // The four global ones are live with nothing connected at all: a
+        // conversation, a transfer and a newsgroup all outlive their link.
+        for l in ["Messages…", "File Transfers…", "News…", "Settings…"] {
+            assert!(find(&none, l).enabled, "{l} should not need a server");
+        }
     }
 
     // --- height, which is the one thing a popup cannot recover from ----------

@@ -198,6 +198,13 @@ fn describe(ev: &NetEvent) -> String {
             text,
         } => format!("Chat {chat_id} from {sender}: {text:?}"),
         NetEvent::Error { opcode, text } => format!("Error answering {opcode}: {text}"),
+        // Slice 7's two. `TransferReady` names no secret on purpose: the whole
+        // reason `Secret32` writes its own `Debug` is that this line is one of
+        // the places a derived one would put the master key on a screen.
+        NetEvent::Pm { from, text } => format!("Pm from {from}: {text:?}"),
+        NetEvent::TransferReady { user_id, .. } => {
+            format!("TransferReady for user {user_id}")
+        }
         NetEvent::Frame { msgtype, payload } => {
             format!("Frame {msgtype} len={}", payload.len())
         }

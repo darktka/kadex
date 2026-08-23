@@ -55,6 +55,14 @@ mod files_srv;
 mod session;
 mod state;
 
+/// End-to-end tests for the chat relay: a line this server accepts is a line
+/// every member of the room receives. Test-only, and it lives beside `main`
+/// rather than inside `session` because it drives the *whole* daemon — the
+/// listener, the handshake and the fan-out — through the same entry points
+/// `run` uses.
+#[cfg(test)]
+mod chatflow;
+
 use std::fmt;
 use std::io::{self, BufRead, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -1764,6 +1772,21 @@ fn console(state: &Arc<State>, stop: &Arc<Stop>) {
                     state.bans().len(),
                     GATE.in_flight(),
                     PER_IP.sources()
+                ));
+                // **A limiter nobody can see is indistinguishable from a
+                // server that loses messages.** That is not a hypothetical: the
+                // reported defect *"kdx-server drops relayed chat under
+                // load"* was this server answering `4/119` to 220 of 250 chat
+                // lines, correctly and on the wire, while its own operator's
+                // only view of it was a single history line written when the
+                // run began. Both counters are printed every time, including
+                // when they are zero — a zero is the answer to "is the
+                // limiter eating my chat?", and a line that appears only when
+                // something is wrong is a line nobody learns to look for.
+                note(&format!(
+                    "  flood budget: {} request(s) refused, {} fan-out(s) refused (4/119)",
+                    session::refused_by_budget(),
+                    session::refused_by_fanout()
                 ));
             }
             "users" => {

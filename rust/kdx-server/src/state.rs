@@ -4748,7 +4748,29 @@ impl State {
     /// closes, so the reader thread reaps it; [`State::reap_dead`] sweeps the
     /// rest.
     pub fn push(&self, to: Audience, msgtype: u32, payload: &[u8]) -> usize {
-        let targets = self.recipients(to);
+        self.push_to(&self.recipients(to), msgtype, payload)
+    }
+
+    /// The same fan-out to an audience that has **already been resolved**.
+    ///
+    /// The reason this exists is [`crate::session`]'s fan-out budget: that
+    /// budget charges a 207 for what it is about to cost, which is the payload
+    /// times the number of people who will receive it, so the handler has to
+    /// know the size of the audience *before* it decides to send. Resolving it
+    /// twice — once to count and once to deliver — would be two walks of the
+    /// roster under two separate lock acquisitions, and the two answers can
+    /// differ: somebody joins the room in between and is charged for by
+    /// nobody, or leaves and is charged for twice. One resolution, counted and
+    /// then delivered, cannot disagree with itself.
+    ///
+    /// Handles are `Arc`s and the roster lock is **not** held here, which is
+    /// the same rule [`State::push`] has always kept (§6.9, §1.3).
+    pub fn push_to(
+        &self,
+        targets: &[(UserId, Arc<Handle>)],
+        msgtype: u32,
+        payload: &[u8],
+    ) -> usize {
         let mut sent = 0usize;
         for (_, h) in targets {
             if h.push(msgtype, payload).is_ok() {

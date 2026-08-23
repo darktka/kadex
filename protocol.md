@@ -4673,6 +4673,55 @@ The vendor's nearest equivalent is the automatic `4/119` flooding ban above, and
 it is a different mechanism: a ban by address on connection *rate*, not a cap on
 concurrent sessions.
 
+#### Flood policy — ours, not the vendor's
+
+Also *implementation policy*. The only part of it a client can observe is the
+error code, and the code is the vendor's: `4/119`. The **shape** of the limit,
+the numbers in it and which opcodes it covers are ours, derived from what each
+request costs this server and not measured from a stock one.
+
+Two independent token buckets per connection. Neither is a ban; we do not
+actually ban, and a refused request may simply be sent again later.
+
+| Bucket | Opcodes | Denominated in | Burst | Refill |
+|---|---|---|---|---|
+| conversation | 207 Send Chat Text, 300 Send Private Message | bytes fanned out | 1 MiB | 256 KiB/s |
+| work | 100, 400, 507, 508, 511, 512, 600, 601, 604, 611, 612 | requests | 24 | 6/s |
+
+A fan-out is charged `recipients x max(payload, 512)` — the payload times the
+number of people who will actually receive it, with a floor per delivery
+because a §3 frame costs a header, block padding, an AES pass and a `write`
+however short it is. A request whose charge exceeds the whole burst is admitted
+when the bucket is full and the charge then taken in full, so a legitimate
+full-size line into a large room goes out late rather than never.
+
+Three properties are asserted by `rust/kdx-server/src/chatflow.rs` and are the
+whole of what this policy promises:
+
+1. **Every 207 is answered.** `0/0` means the line is being delivered to every
+   member of the room; `4/119` means it was refused by the conversation bucket;
+   `1/20` means the sender may not speak there. There is no fourth outcome and
+   no silent discard.
+2. **An accepted line reaches every member of the room.** The audience is
+   resolved once, charged for, and then written to.
+3. **The two buckets are independent.** Browsing a share, reading the account
+   list or posting news cannot make a person unable to speak.
+
+*Why two buckets and not one.* One bucket over both is what this server shipped
+first, and it had 220 of 250 chat lines paced 3 ms apart refused, while a client
+that had just opened the File Browser was told it was banned for flooding for
+the first line it typed. A bucket that counts requests charges a 34-byte line
+into a two-person room the same as a 64 KiB line into a 256-user room — half a
+million times the work — so a single rate cannot be right for both, and the one
+chosen was right for the second. The evidence, before and after, is in
+`captures/rust10/chat-relay-EVIDENCE.txt`.
+
+*Note on the code.* `4/119` reads *Banned for flooding* and no ban is imposed.
+It is used anyway because it is the code the vendor's own server sends for this
+condition and the code a vendor client is built to understand; a client that
+showed "you may not do that" for a refusal that clears in a second would be
+worse. A client of ours should say *the server is asking you to slow down*.
+
 ### 7.11 Remaining chat and file operations
 
 `CONFIRMED` — verified live:

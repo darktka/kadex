@@ -75,6 +75,7 @@
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -268,11 +269,48 @@ pub const ACCOUNT_CHANGED: u32 = 514;
 /// *"Operation: Unknown!"*.
 pub const GET_SERVER_GREETING: u32 = 112;
 
-/// How many fan-out requests one connection may make in a burst, and how fast
+/// How many *work* requests one connection may make in a burst, and how fast
 /// the allowance comes back. See [`Budget`].
 const BUDGET_BURST: f32 = 24.0;
 /// Refill rate, per second.
 const BUDGET_REFILL: f32 = 6.0;
+
+/// How long a run of refusals goes unreported before it is mentioned again.
+///
+/// The first refusal of a run is logged immediately; after that, at most one
+/// line a minute per connection. See [`WarnRun`].
+const WARN_EVERY: Duration = Duration::from_secs(60);
+
+/// The floor charged to [`Fanout`] for delivering one frame to one person,
+/// however short its payload is.
+///
+/// A §3 frame is not free at zero bytes: a header, the block padding, an AES
+/// pass and a `write` are spent on it whatever it carries, and a bucket that
+/// charged bytes alone would let a thousand four-byte lines a second through
+/// for almost nothing. Half a kilobyte is the order of what one minimal
+/// encrypted frame costs to build and ship; it is a floor and not a
+/// measurement, and it is the number to change if a profile ever says
+/// otherwise.
+const FANOUT_MIN_CHARGE: usize = 512;
+
+/// How many **fanned-out bytes** one connection may spend in a burst.
+///
+/// Tied deliberately to [`crate::state::OUTBOX_MAX_BYTES`], which is 2 MiB: a
+/// burst that this bucket allows can never on its own fill any one listener's
+/// outbound queue, so the speaker's budget refuses *before* the queue bound
+/// has to disconnect an innocent listener. Two limits pointed at the same
+/// hazard should not be able to fire in the wrong order.
+const FANOUT_BURST: f32 = (crate::state::OUTBOX_MAX_BYTES / 2) as f32;
+
+/// How many fanned-out bytes a connection earns back per second.
+///
+/// This is the whole policy in one number: **one connection may command a
+/// quarter of a megabyte a second of this server's outbound bandwidth by
+/// talking**, whatever the size of the room and whatever the size of its
+/// frames. In a two-person conversation that is hundreds of lines a second; in
+/// a full 256-user room it is a handful, which is right, because a line in a
+/// 256-user room genuinely costs 256 frames.
+const FANOUT_REFILL: f32 = (256 << 10) as f32;
 
 // ===========================================================================
 // errors
@@ -661,15 +699,35 @@ pub fn no_share() -> Arc<dyn FileService> {
 // Budget — a token bucket over the opcodes that fan out
 // ===========================================================================
 
-/// A token bucket over the opcodes one connection can make expensive: 100,
-/// 207, 300, 400, 600, 601, 604, 611, 612.
+/// A token bucket over the *work* one connection can ask for: 100, 400, 507,
+/// 508, 511, 512, 600, 601, 604, 611, 612.
 ///
-/// **Two different costs share one bucket.** Most of these turn one cheap
-/// inbound frame into a write to *every* other connection, an N× amplifier
-/// that costs the attacker almost nothing: a 2 KB 102 carrying a 256-colour
-/// icon pushed to N users for every 100, a 64 KiB 208 to the room for every
-/// 207, and a 613 to every client that may read the group for every 611.
-/// `MAX_CONTROL_PAYLOAD` bounds the size of each; this bounds the rate.
+/// # 207 and 300 are metered by [`Fanout`] instead, and that split is a fix
+///
+/// They used to share this bucket, and slice 6's verifier caught what that
+/// cost: a run of **250 chat lines paced three milliseconds apart had 220 of
+/// them refused**, because 24 tokens refilling at six a second is a rate for
+/// asking a server to do work and not a rate for a conversation
+/// (`captures/rust10/chat-relay-paced250.txt`, taken before the split). Worse
+/// than the number was the crosstalk: one bucket over both meant **a client
+/// walking the file browser could not speak in chat**, because twenty-four
+/// 400s spent the allowance a 207 needed, and the person saw `4/119` *Banned
+/// for flooding* for the first thing they typed
+/// (`captures/rust10/chat-crosstalk.txt`). Conversation and work are not the
+/// same resource and cannot share one allowance.
+///
+/// The banner below already said as much — *"Two different costs share one
+/// bucket"* — and the two are now two buckets.
+///
+/// **What is left here still has two costs in it.** Some of these turn one
+/// cheap inbound frame into a write to *every* other connection, an N×
+/// amplifier that costs the attacker almost nothing: a 2 KB 102 carrying a
+/// 256-colour icon pushed to N users for every 100, and a 613 to every client
+/// that may read the group for every 611. `MAX_CONTROL_PAYLOAD` bounds the
+/// size of each; this bounds the rate. None of them is *conversation*: nobody
+/// changes their identity or creates a newsgroup six times a second, so a rate
+/// in requests is the right shape for all of them and the calibration that was
+/// wrong for chat is not wrong for these.
 ///
 /// 400 Get File List is the other kind, and it was **not** metered at all. It
 /// fans out to nobody — but a 20-byte request is a `readdir` plus a `stat` per
@@ -679,7 +737,8 @@ pub fn no_share() -> Arc<dyn FileService> {
 /// `files_srv::MAX_LIST_ENTRIES` bounds how big one answer gets; only this
 /// bounds how many there are.
 ///
-/// The porting notes name 100, 207 and 300. 611 and 612 are added because
+/// The porting notes name 100, 207 and 300; 207 and 300 have since moved to
+/// [`Fanout`]. 611 and 612 are added because
 /// they reach every connected client that may read the group and write the
 /// store on the way. Both are *smaller* amplifiers than they were: each used
 /// to push the entire 606 newsgroup list to everyone, and the shape a vendor
@@ -700,14 +759,51 @@ pub fn no_share() -> Arc<dyn FileService> {
 pub struct Budget {
     tokens: f32,
     last: Instant,
-    /// Whether this run of refusals has already been written to the audit log.
-    ///
-    /// Without it the log is an amplifier of its own: `State::say` pushes a 183
-    /// to every history watcher, so a peer sending a thousand 207s a second
-    /// would have us fan a thousand audit lines out to the administrators
-    /// watching — turning a refused flood into a delivered one. One line per
-    /// run, cleared as soon as the bucket lets something through again.
-    warned: bool,
+    warn: WarnRun,
+}
+
+/// How often a continuing run of refusals may be written to the audit log.
+///
+/// Without a throttle the log is an amplifier of its own: `State::say` pushes a
+/// 183 to every history watcher, so a peer sending a thousand refused requests
+/// a second would have us fan a thousand audit lines out to the administrators
+/// watching — turning a refused flood into a delivered one.
+///
+/// It used to be one line per *run*, and a run has no end: a client that spent
+/// twenty minutes being refused said so once, at the start, and an operator
+/// who looked at the history after that saw a quiet server. That is half of why
+/// the reported defect looked like silent loss. Now the first refusal of a run
+/// is immediate and the run repeats itself at most once a
+/// [`WARN_EVERY`](crate::session::WARN_EVERY) per connection — bounded by the
+/// clock rather than by a flag, so a flood that lasts is a flood that keeps
+/// saying so.
+struct WarnRun {
+    at: Option<Instant>,
+}
+
+impl WarnRun {
+    const fn new() -> WarnRun {
+        WarnRun { at: None }
+    }
+
+    /// Should this refusal be logged?
+    fn should_warn(&mut self) -> bool {
+        let now = Instant::now();
+        match self.at {
+            // `duration_since` saturates; `Instant` is monotonic.
+            Some(t) if now.duration_since(t) < WARN_EVERY => false,
+            _ => {
+                self.at = Some(now);
+                true
+            }
+        }
+    }
+
+    /// The run is over: the next refusal starts a new one and is reported at
+    /// once.
+    fn clear(&mut self) {
+        self.at = None;
+    }
 }
 
 impl Budget {
@@ -715,11 +811,11 @@ impl Budget {
         Self {
             tokens: BUDGET_BURST,
             last: Instant::now(),
-            warned: false,
+            warn: WarnRun::new(),
         }
     }
 
-    /// False when the client is talking faster than the bucket refills.
+    /// False when the client is asking for work faster than the bucket refills.
     pub fn take(&mut self) -> bool {
         let now = Instant::now();
         // `Instant::duration_since` saturates rather than panicking on a clock
@@ -729,16 +825,16 @@ impl Budget {
         self.tokens = (self.tokens + elapsed * BUDGET_REFILL).min(BUDGET_BURST);
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
-            self.warned = false;
+            self.warn.clear();
             true
         } else {
             false
         }
     }
 
-    /// Should this refusal be logged? True once per run of refusals.
+    /// Should this refusal be logged? See [`WarnRun`].
     fn should_warn(&mut self) -> bool {
-        !std::mem::replace(&mut self.warned, true)
+        self.warn.should_warn()
     }
 }
 
@@ -746,6 +842,169 @@ impl Default for Budget {
     fn default() -> Self {
         Self::new()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Fanout — the conversation bucket, denominated in bytes actually delivered
+// ---------------------------------------------------------------------------
+
+/// A token bucket over 207 Send Chat Text and 300 Send Private Message,
+/// charged in **fanned-out bytes** rather than in requests.
+///
+/// # Why bytes times recipients, and not one token per frame
+///
+/// The hazard a chat limiter exists for is amplification, and amplification is
+/// not measured in requests. One 207 into a two-person room is 34 bytes of
+/// work; the same 207 at `MAX_CONTROL_PAYLOAD` into a full 256-user roster is
+/// 16 MiB of work — **half a million times more** — and a bucket that counts
+/// requests charges them the same. That is why the old shared bucket had to be
+/// set at six a second to be safe against the second case, and why six a second
+/// then refused 88% of an ordinary paced conversation.
+///
+/// Charging `recipients × max(len, MIN)` prices both correctly with one
+/// formula. A conversation is effectively unmetered; a peer shouting full-size
+/// frames at a full room is held to a few a second; and the constant that
+/// governs it, [`FANOUT_REFILL`], means something an operator can reason about
+/// — the outbound bandwidth one connection may command.
+///
+/// # A single request larger than the whole burst
+///
+/// 64 KiB to 256 people is 16 MiB and the burst is 1 MiB, so a bucket that
+/// required the full charge up front would refuse that line **for ever**: no
+/// amount of waiting makes a bucket that caps at 1 MiB hold 16. The queue in
+/// `state.rs` meets the same problem and answers it the same way — *"an empty
+/// queue always takes the frame, whatever its size: the cap is on the backlog"*
+/// ([`crate::state::Handle::enqueue`]). So admission needs only a **full**
+/// bucket, and the charge is then taken in full and allowed to go negative,
+/// floored at `-FANOUT_BURST` so the lockout that follows is bounded at
+/// `FANOUT_BURST / FANOUT_REFILL` — four seconds — rather than unbounded.
+/// A legitimate large line goes out, late; a peer that does it repeatedly pays
+/// for every one of them.
+pub struct Fanout {
+    /// Bytes. May be negative — see the banner.
+    tokens: f32,
+    last: Instant,
+    warn: WarnRun,
+}
+
+impl Fanout {
+    pub fn new() -> Fanout {
+        Fanout {
+            tokens: FANOUT_BURST,
+            last: Instant::now(),
+            warn: WarnRun::new(),
+        }
+    }
+
+    /// What one fan-out costs: the payload, floored per delivery, times the
+    /// number of people who will receive it.
+    ///
+    /// Pure and `pub` so that a test can state the price without a socket, and
+    /// so that the number in an audit line is the same number that was charged.
+    /// Saturating throughout: `u32::MAX` recipients is not reachable, and an
+    /// arithmetic overflow inside a rate limiter is a rate limiter that stops
+    /// limiting.
+    pub fn cost(payload_len: usize, recipients: usize) -> usize {
+        payload_len
+            .max(FANOUT_MIN_CHARGE)
+            .saturating_mul(recipients)
+    }
+
+    /// Advance the bucket to now. Idempotent; every entry point starts here.
+    fn refill(&mut self) {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last).as_secs_f32();
+        self.last = now;
+        self.tokens = (self.tokens + elapsed * FANOUT_REFILL).min(FANOUT_BURST);
+    }
+
+    /// Could this connection afford **any** fan-out at all, however small?
+    ///
+    /// A peek: nothing is spent. Its only job is to let a handler refuse a
+    /// flooder *before* the room is resolved, and that is not a
+    /// micro-optimisation. Pricing a fan-out needs its audience, and getting
+    /// the audience is [`crate::state::State::recipients`] — a walk of the
+    /// whole roster under the roster's lock, with an `Arc` clone per member.
+    /// A refused request that still costs that walk is a refusal the attacker
+    /// is *amplifying*, and it contends with every other session on the one
+    /// lock this server most needs to keep free. Below the floor, no fan-out
+    /// can be affordable, so nothing is lost by answering here.
+    pub fn can_afford_anything(&mut self) -> bool {
+        self.refill();
+        self.tokens >= FANOUT_MIN_CHARGE as f32
+    }
+
+    /// Charge one delivery's floor for a fan-out that was priced and then
+    /// refused.
+    ///
+    /// The gap [`Fanout::can_afford_anything`] leaves: a peer whose bucket
+    /// sits between the floor and the price of the room it is shouting into
+    /// passes the cheap gate every time, and would otherwise force a roster
+    /// walk per frame for ever without ever paying for one. Charging the floor
+    /// puts it under the gate within a few frames, after which the cheap path
+    /// answers everything. A legitimate client that runs into this pays 512
+    /// bytes of budget for a line it was going to be refused anyway.
+    pub fn penalise(&mut self) {
+        self.refill();
+        self.tokens = (self.tokens - FANOUT_MIN_CHARGE as f32).max(-FANOUT_BURST);
+    }
+
+    /// False when this fan-out is more than the connection has earned.
+    pub fn take(&mut self, cost: usize) -> bool {
+        self.refill();
+        // Admission needs a full bucket for anything at or above the burst;
+        // below it, the usual test. See the banner for why these differ.
+        let cost = cost as f32;
+        if self.tokens < cost.min(FANOUT_BURST) {
+            return false;
+        }
+        self.tokens = (self.tokens - cost).max(-FANOUT_BURST);
+        self.warn.clear();
+        true
+    }
+
+    /// Should this refusal be logged? See [`WarnRun`].
+    fn should_warn(&mut self) -> bool {
+        self.warn.should_warn()
+    }
+}
+
+impl Default for Fanout {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// How many requests the flood budget has refused since this daemon started.
+///
+/// A limiter that refuses without leaving a trace is indistinguishable, from
+/// the operator's chair, from a server that loses messages — which is exactly
+/// the confusion this counter was added to end. Slice 6's verifier watched
+/// 220 of 250 paced chat lines fail to arrive and reported *"kdx-server drops
+/// relayed chat under load"*; the server had answered every one of them with
+/// `4/119` on the wire, and nothing on the server side had said so out loud.
+///
+/// Server-wide and `Relaxed`: it is a diagnostic, read by the console's
+/// `status` line and by `crate::chatflow`, and no decision is taken on it. A
+/// per-session count would be a nicer number and would vanish with the session
+/// that earned it.
+static REFUSED_BY_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// How many fan-outs the conversation budget has refused since this daemon
+/// started. The companion to [`REFUSED_BY_BUDGET`]; the two are kept apart
+/// because they mean different things to an operator — one says *somebody is
+/// hammering this server*, the other says *somebody is being cut off
+/// mid-conversation*, and the second is the one that is usually our fault.
+static REFUSED_BY_FANOUT: AtomicU64 = AtomicU64::new(0);
+
+/// The running total of [`REFUSED_BY_BUDGET`].
+pub fn refused_by_budget() -> u64 {
+    REFUSED_BY_BUDGET.load(Ordering::Relaxed)
+}
+
+/// The running total of [`REFUSED_BY_FANOUT`].
+pub fn refused_by_fanout() -> u64 {
+    REFUSED_BY_FANOUT.load(Ordering::Relaxed)
 }
 
 // ===========================================================================
@@ -780,8 +1039,13 @@ pub struct Session {
     /// its own copy for the file area's benefit (`State::note_listed`), and
     /// that one *is* cleaned up by `State::remove`.
     pub last_listed: Vec<String>,
-    /// Flood budget for the opcodes that fan out.
+    /// Flood budget for the opcodes that ask this server to do work.
     pub budget: Budget,
+    /// Flood budget for the two opcodes that are a *conversation* — 207 and
+    /// 300 — charged in fanned-out bytes. Separate from [`Session::budget`]
+    /// because browsing files must never be able to silence somebody in chat;
+    /// see [`Fanout`].
+    pub fanout: Fanout,
     /// Whether this connection has opened the Connection Monitor (§7.7).
     ///
     /// Per session and **closed until a 140 opens it**, which is measured and
@@ -894,9 +1158,69 @@ impl Session {
         if self.budget.take() {
             return Ok(true);
         }
+        REFUSED_BY_BUDGET.fetch_add(1, Ordering::Relaxed);
         if self.budget.should_warn() {
             self.state.say(format!(
                 "{} is sending {} faster than the budget refills; answering 4/119",
+                log_safe(&self.login, 32),
+                r.msgtype()
+            ));
+        }
+        r.flooding()?;
+        Ok(false)
+    }
+
+    /// The cheap half of the conversation budget, taken **before** a handler
+    /// does any work: if the bucket cannot afford the smallest fan-out there
+    /// is, this request is refused now and the roster is never touched.
+    ///
+    /// Returns whether the caller may proceed. See
+    /// [`Fanout::can_afford_anything`] for why a handler that prices its
+    /// fan-out still needs a gate it can reach without pricing it.
+    fn fanout_gate(&mut self, r: &mut Responder<'_>) -> Result<bool, SessionError> {
+        if self.fanout.can_afford_anything() {
+            return Ok(true);
+        }
+        REFUSED_BY_FANOUT.fetch_add(1, Ordering::Relaxed);
+        if self.fanout.should_warn() {
+            self.state.say(format!(
+                "{} is fanning {} out faster than the budget refills; answering 4/119",
+                log_safe(&self.login, 32),
+                r.msgtype()
+            ));
+        }
+        r.flooding()?;
+        Ok(false)
+    }
+
+    /// Spend a fan-out's worth of [`Fanout`], or answer `4/119`.
+    ///
+    /// `recipients` is the audience **as already resolved by the caller** —
+    /// see [`crate::state::State::push_to`] — so the number charged for and the
+    /// number written to cannot disagree.
+    ///
+    /// The audit line names the price and the room size rather than just the
+    /// opcode, because *"207 too fast"* is what an operator was told before and
+    /// it did not distinguish a spammer from a busy room. A refusal that does
+    /// not say what it cost cannot be argued with.
+    fn spend_fanout(
+        &mut self,
+        r: &mut Responder<'_>,
+        payload_len: usize,
+        recipients: usize,
+    ) -> Result<bool, SessionError> {
+        let cost = Fanout::cost(payload_len, recipients);
+        if self.fanout.take(cost) {
+            return Ok(true);
+        }
+        // Priced, and declined: the walk that priced it has been paid for by
+        // this server, so it is charged for. See [`Fanout::penalise`].
+        self.fanout.penalise();
+        REFUSED_BY_FANOUT.fetch_add(1, Ordering::Relaxed);
+        if self.fanout.should_warn() {
+            self.state.say(format!(
+                "{} is fanning {} out faster than the budget refills \
+                 ({payload_len} bytes to {recipients} recipient(s) = {cost}); answering 4/119",
                 log_safe(&self.login, 32),
                 r.msgtype()
             ));
@@ -1100,6 +1424,7 @@ pub fn serve(
         files,
         last_listed: Vec::new(),
         budget: Budget::new(),
+        fanout: Fanout::new(),
         monitor_open: false,
     };
 
@@ -1479,9 +1804,25 @@ fn on_207_send_chat_text(
     body: &[u8],
     r: &mut Responder<'_>,
 ) -> Result<(), SessionError> {
-    if !sess.spend(r)? {
+    // The cheap half of the conversation budget, here at the top where the old
+    // shared `spend` used to be: a connection that cannot afford *any* fan-out
+    // is refused before this handler touches the roster at all.
+    if !sess.fanout_gate(r)? {
         return Ok(());
     }
+    // **The rest of the budget is spent at the bottom of this function**, and
+    // that is the one thing about it worth reading twice. [`Fanout`] charges a
+    // line for what it is about to cost — its payload times the number of
+    // people in the room — and neither of those is known until the payload has
+    // been parsed and the room resolved. The checks between here and there are
+    // two roster reads and no writes; a refused line pays for them, which is
+    // cheaper than the frame that carried it was to decrypt.
+    //
+    // The permission and membership refusals therefore come *before* the flood
+    // refusal, which is also the right order for a second reason: a `4/119`
+    // that arrived only for rooms you are actually in would tell a stranger
+    // which chat ids exist (§6.6).
+    //
     // `+0x00` chat id, `+0x04` sender, `+0x08` flags, then the text. §6.5
     // records **no length cap** for 207/208 and none has ever been measured,
     // so none is invented here — but `MAX_CONTROL_PAYLOAD` bounds it at
@@ -1539,8 +1880,19 @@ fn on_207_send_chat_text(
     }
 
     let out = forward_chat_text(body, chat_id, sess.user_id);
+    // Resolved once, charged for, then written to (§6.5: the room **including**
+    // the sender). `push_to` exists so that the audience the budget priced and
+    // the audience the frame reaches are the same list.
+    let targets = sess.state.recipients(Audience::Chat(chat_id));
+    if !sess.spend_fanout(r, out.len(), targets.len())? {
+        return Ok(());
+    }
+    // The ack goes out **before** the fan-out and only once the line has been
+    // accepted, so `0/0` on a 207 means exactly one thing: this line is being
+    // delivered. Every other outcome is a type 1 that says which
+    // (`crate::chatflow`).
     r.ack()?;
-    sess.state.push(Audience::Chat(chat_id), op::RECV_CHAT_TEXT, &out);
+    sess.state.push_to(&targets, op::RECV_CHAT_TEXT, &out);
 
     sess.state.say(format!(
         "<{}> {}",
@@ -1569,9 +1921,13 @@ fn on_300_send_private_message(
     body: &[u8],
     r: &mut Responder<'_>,
 ) -> Result<(), SessionError> {
-    if !sess.spend(r)? {
+    if !sess.fanout_gate(r)? {
         return Ok(());
     }
+    // Metered by [`Fanout`] at the bottom, with 207 and for the same reasons: a
+    // private message is a conversation, and a conversation must not be
+    // rationed by a bucket that a file browser can empty.
+    //
     // 17 bytes is the vendor's own minimum payload (§7.7).
     if body.len() < 0x11 {
         return r.malformed();
@@ -1601,6 +1957,12 @@ fn on_300_send_private_message(
     // `own=True`, so the 301 can go out framed as a reply to whatever the
     // *recipient* last asked for. With `Peer::push` as the only way across a
     // connection boundary the bug is not expressible.
+    // One recipient, so the price is one delivery. A private message is the
+    // cheapest fan-out there is and is charged as such — which is the point of
+    // pricing by cost rather than by request.
+    if !sess.spend_fanout(r, out.len(), 1)? {
+        return Ok(());
+    }
     let _ = target.push(records::op::RECV_PM, &out);
     r.ack()
 }
@@ -3994,6 +4356,7 @@ mod tests {
             files: no_share(),
             last_listed: Vec::new(),
             budget: Budget::new(),
+        fanout: Fanout::new(),
             monitor_open: false,
         }
     }
@@ -4652,6 +5015,165 @@ mod tests {
         assert!(b.should_warn());
     }
 
+    /// A run of refusals that **lasts** says so again, at most once a minute.
+    ///
+    /// It used to say so exactly once, at the start, however long it went on —
+    /// so an operator who looked at the history five minutes into a client
+    /// being cut off saw a quiet server. That is half of why the reported
+    /// defect read as silent loss.
+    #[test]
+    fn a_run_of_refusals_that_lasts_reports_itself_again() {
+        let mut w = WarnRun::new();
+        assert!(w.should_warn(), "the first refusal");
+        assert!(!w.should_warn(), "and not the second");
+        w.at = Some(Instant::now() - WARN_EVERY - Duration::from_secs(1));
+        assert!(w.should_warn(), "a minute later the run is mentioned again");
+        assert!(!w.should_warn());
+    }
+
+    // -- the conversation budget --------------------------------------------
+
+    /// The price of a fan-out is what it will cost to deliver: the payload,
+    /// floored per delivery, times the size of the audience.
+    #[test]
+    fn a_fanouts_price_is_its_payload_times_its_audience() {
+        // A short line to two people is two floors, not two bytes.
+        assert_eq!(Fanout::cost(34, 2), FANOUT_MIN_CHARGE * 2);
+        // A big line to two people is its real size, twice.
+        assert_eq!(Fanout::cost(64 << 10, 2), (64 << 10) * 2);
+        // Nobody in the room is free, which is right: `push_to` writes nothing.
+        assert_eq!(Fanout::cost(64 << 10, 0), 0);
+    }
+
+    /// The calibration the split exists for, stated as an assertion rather
+    /// than as a comment: an ordinary conversation is not rationed.
+    ///
+    /// 250 lines of ordinary chat into a two-person room, back to back, with
+    /// no time passing at all — the exact run that had 220 of 250 refused
+    /// before the split.
+    #[test]
+    fn an_ordinary_conversation_never_runs_out_of_budget() {
+        let mut f = Fanout::new();
+        // No refill: the clock is not advanced, so this is the burst alone.
+        for i in 0..250 {
+            assert!(f.take(Fanout::cost(34, 2)), "line {i} was refused");
+        }
+    }
+
+    /// And a peer shouting full-size frames at a full room is not.
+    #[test]
+    fn a_shouted_full_size_line_to_a_full_room_is_rationed() {
+        let mut f = Fanout::new();
+        let cost = Fanout::cost(64 << 10, 256); // 16 MiB, past the whole burst
+        assert!(f.take(cost), "a full bucket admits it however large it is");
+        assert!(
+            !f.take(cost),
+            "and the next one waits: the bucket is now well below zero"
+        );
+        // Bounded, not unbounded: the lockout is BURST/REFILL and not
+        // (16 MiB - burst)/REFILL. See `Fanout`'s banner.
+        f.last = Instant::now() - Duration::from_secs(9);
+        assert!(f.take(cost), "the lockout a huge line costs is bounded");
+    }
+
+    /// The cheap gate refuses without ever asking who is in the room.
+    ///
+    /// The property is about *work done on a refused frame*, not about the
+    /// answer: both paths answer `4/119`. A peer being refused must not be
+    /// able to make this server walk its roster once per frame, and the gate
+    /// is what stops it — including for a peer parked between the floor and
+    /// the price of its room, which [`Fanout::penalise`] pushes under the
+    /// gate within a few frames.
+    #[test]
+    fn a_refused_fanout_is_answered_without_pricing_the_room() {
+        let mut f = Fanout::new();
+        f.tokens = 0.0;
+        assert!(!f.can_afford_anything(), "nothing is affordable at zero");
+
+        // Parked above the floor and shouting into a room it cannot afford.
+        f.tokens = FANOUT_MIN_CHARGE as f32 * 4.0;
+        let mut walks = 0;
+        for _ in 0..100 {
+            if !f.can_afford_anything() {
+                break;
+            }
+            walks += 1;
+            // Priced — this is the roster walk — and declined.
+            assert!(!f.take(Fanout::cost(64 << 10, 256)));
+            f.penalise();
+        }
+        assert!(
+            walks <= 4,
+            "{walks} roster walks before the gate closed; the penalty is not landing"
+        );
+    }
+
+    /// **The crosstalk that made this a bug rather than a threshold.** Twenty
+    /// four 400s — one file browser walking a share — used to spend the whole
+    /// allowance a 207 needed, so the next thing the person typed came back
+    /// `4/119` *Banned for flooding*.
+    #[test]
+    fn browsing_files_does_not_silence_you_in_chat() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid, _) = state
+            .admit(entry(&h, "tester", privileges::STOCK_USER))
+            .expect("admit");
+        let mut sess = session(&state, &h, uid);
+
+        // Empty the work bucket the way a file browser does. Each 400 answers
+        // with exactly one frame, so the reader is drained by the same count.
+        let browsed = BUDGET_BURST as usize + 8;
+        for _ in 0..browsed {
+            let hdr = header(files::op::GET_FILE_LIST, REF);
+            let mut r = Responder::new(&h, &hdr);
+            dispatch(&mut sess, &hdr, &[], &mut r).expect("dispatch");
+        }
+        for _ in 0..browsed {
+            rd.read_frame().expect("one answer per 400");
+        }
+
+        let mut body = PUBLIC_CHAT.to_be_bytes().to_vec();
+        body.extend_from_slice(&uid.to_be_bytes());
+        body.extend_from_slice(&0u32.to_be_bytes());
+        body.extend_from_slice(b"hello");
+        let hdr = header(op::SEND_CHAT_TEXT, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(&mut sess, &hdr, &body, &mut r).expect("dispatch");
+
+        // The ack and the speaker's own 208, in whichever order they land.
+        let mut acked = None;
+        for _ in 0..2 {
+            let (got, payload) = rd.read_frame().expect("a frame");
+            if got.msgtype == op::ERROR {
+                acked = Some(payload);
+            }
+        }
+        assert_eq!(
+            acked.expect("a type 1 came back"),
+            messages::build_error(0, 0, op::SEND_CHAT_TEXT).to_vec(),
+            "an emptied work bucket must not refuse a chat line"
+        );
+        // **And the proof that this test is not vacuous.** A pass here means
+        // nothing unless the browse actually emptied the bucket a 207 used to
+        // be metered against — otherwise it asserts that a full bucket lets a
+        // line through, which was never in doubt. The work bucket is empty, so
+        // this same chat line, on this server before the split, was refused
+        // `4/119`. That is the claim `captures/rust10/chat-crosstalk.txt`
+        // makes about the past, stated here as something a test can keep true.
+        assert!(
+            !sess.budget.take(),
+            "the browse was supposed to empty the work bucket"
+        );
+    }
+
+    /// A 207 past the **conversation** budget is refused with `4/119`, not
+    /// dropped. The bucket emptied here is [`Fanout`] and not [`Budget`]: since
+    /// the split, a 207 does not touch the work bucket at all, and a test that
+    /// emptied the work bucket and still saw a refusal would be passing for the
+    /// wrong reason.
     #[test]
     fn a_flood_is_answered_4_119_rather_than_dropped() {
         let (client, server) = pair();
@@ -4662,11 +5184,11 @@ mod tests {
             .admit(entry(&h, "tester", privileges::STOCK_USER))
             .expect("admit");
         let mut sess = session(&state, &h, uid);
-        sess.budget.tokens = 0.0;
-        sess.budget.last = Instant::now();
+        sess.fanout.tokens = 0.0;
+        sess.fanout.last = Instant::now();
         // The audit line is written once per run of refusals, not once per
-        // refused frame — see `Budget::should_warn`.
-        sess.budget.warned = true;
+        // refused frame — see `WarnRun`.
+        sess.fanout.warn.at = Some(Instant::now());
 
         let body = vec![0u8; 12];
         let hdr = header(op::SEND_CHAT_TEXT, REF);
@@ -5244,7 +5766,7 @@ mod tests {
         let mut sess = session(&state, &h, uid);
         sess.budget.tokens = 0.0;
         sess.budget.last = Instant::now();
-        sess.budget.warned = true;
+        sess.budget.warn.at = Some(Instant::now());
 
         let hdr = header(files::op::GET_FILE_LIST, REF);
         let mut r = Responder::new(&h, &hdr);

@@ -61,6 +61,45 @@ pub const BOOK_WIN: WidgetId = 0x0003_0000;
 /// The one-entry editor the book opens over itself.
 pub const BOOK_EDIT_WIN: WidgetId = 0x0004_0000;
 
+// -----------------------------------------------------------------------------
+// The global windows slice 7 adds
+// -----------------------------------------------------------------------------
+//
+// GLOBAL means "not keyed by a connection", and each of these is global for a
+// reason of its own rather than by default:
+//
+//   * Transfers spans servers because a transfer must outlive the control
+//     window it was started from, and because one list of everything moving is
+//     the thing a person opens the window to see.
+//   * News spans servers because THE TREE IS WHAT FOR: one node per connection,
+//     its groups under it. A per-server news window would be driven by whichever
+//     server happened to be in front, which `news_refresh` says out loud is
+//     wrong.
+//   * Messages spans servers because a conversation is with a PERSON, and the
+//     inbox is the one place a message that arrived for a background server can
+//     be seen at all. That failure — a 301 for a server with no window silently
+//     dropped — is the bug this whole feature exists to make impossible.
+//   * NewsCompose is global because there is exactly one draft: two drafts with
+//     one Post button between them is a way to send the wrong one.
+//   * Identity is global because it is *our* name, colours and icon, which are
+//     re-sent to every live session at once.
+//
+// The file browser and the upload dialog are deliberately NOT here: they are
+// per-server, in the server's own block, and §5.1 gives the reason — the Python
+// has one `self.path` for every connection, so a 401 from a background server
+// overwrites the folder you are looking at.
+
+/// Every transfer, up and down, on every server.
+pub const TRANSFERS_WIN: WidgetId = 0x0005_0000;
+/// The newsgroup tree, the post list and the reading pane.
+pub const NEWS_WIN: WidgetId = 0x0006_0000;
+/// The one draft — a new post or a reply.
+pub const NEWS_COMPOSE_WIN: WidgetId = 0x0007_0000;
+/// The inbox: one row per conversation, across every server.
+pub const MESSAGES_WIN: WidgetId = 0x0008_0000;
+/// Our own name, colours and icon.
+pub const IDENTITY_WIN: WidgetId = 0x0009_0000;
+
 // =============================================================================
 // The sidebar's buttons
 // =============================================================================
@@ -158,6 +197,208 @@ pub fn srv_status(s: ServerId) -> WidgetId {
     server_win(s) + 0x05
 }
 
+// -----------------------------------------------------------------------------
+// Slot blocks inside one connection's 0x10000 ids
+// -----------------------------------------------------------------------------
+//
+// The room [`SERVER_STRIDE`] left over is spent here, in blocks rather than one
+// slot at a time, so that [`slot_of`] alone routes an event to the module that
+// owns it (app contract §3.4) without any module having to enumerate its
+// siblings' ids:
+//
+//   0x0000..0x00FF   the server window itself   -> `serverwin`
+//   0x0100..0x01FF   the file browser           -> `files::on_event`
+//   0x0200..0x02FF   the upload dialog          -> `files::on_upload_event`
+//   0x8000..0x9FFF   the private conversations  -> `pm::on_event`
+//
+// A block and not a packed run because the alternative is renumbering every
+// window below whenever one of them grows a widget, and a renumbered id is a
+// window quietly receiving somebody else's events.
+
+/// The first slot of the file browser's block.
+pub const FILES_SLOT: WidgetId = 0x0100;
+/// One past the last. Half-open, like every other range in this file.
+pub const FILES_SLOT_END: WidgetId = 0x0200;
+/// The first slot of the upload dialog's block.
+pub const UPLOAD_SLOT: WidgetId = 0x0200;
+/// One past the last.
+pub const UPLOAD_SLOT_END: WidgetId = 0x0300;
+
+/// The file browser for one connection.
+pub fn files_win(s: ServerId) -> WidgetId {
+    server_win(s) + FILES_SLOT
+}
+
+/// Its four-column listing.
+pub fn files_list(s: ServerId) -> WidgetId {
+    files_win(s) + 0x01
+}
+
+/// The `/a/b/c` line above the listing.
+pub fn files_path(s: ServerId) -> WidgetId {
+    files_win(s) + 0x02
+}
+
+/// Its own status line — where a 401's `desync` note is said rather than
+/// swallowed.
+pub fn files_status(s: ServerId) -> WidgetId {
+    files_win(s) + 0x03
+}
+
+/// The browser's one row of buttons, in order.
+///
+/// The list is here rather than in `files.rs` because the ids are derived from
+/// its length: a button added to the array is a button with an id, and the two
+/// can never be one apart. New Folder / Rename / Delete / Move / Alias / Launch
+/// / Search are NOT here — §9 defers them, because they are writes we have not
+/// measured against a vendor server and the read-only rule makes them
+/// untestable anywhere but `kdxd`.
+pub const FILE_BUTTONS: [&str; 5] = ["Up", "Refresh", "Open", "Download", "Upload"];
+
+/// Where the browser's buttons start, `+ i` for the `i`-th.
+///
+/// 0x10 above the window rather than immediately after the status line, so that
+/// a fifth non-button widget does not have to push every button's id along.
+pub const FILES_BTN: WidgetId = 0x0110;
+
+/// The id of the `i`-th button of `s`'s browser.
+///
+/// # Panics
+///
+/// Past [`FILE_BUTTONS`], for [`server_win`]'s reason at a smaller scale: an id
+/// past the block's end is another window's.
+pub fn files_btn(s: ServerId, i: usize) -> WidgetId {
+    assert!(
+        i < FILE_BUTTONS.len(),
+        "file browser button {i} does not exist"
+    );
+    server_win(s) + FILES_BTN + i as WidgetId
+}
+
+/// Which browser button, if this is one.
+pub fn files_btn_of(id: WidgetId) -> Option<usize> {
+    server_of(id)?;
+    let n = slot_of(id).checked_sub(FILES_BTN)? as usize;
+    (n < FILE_BUTTONS.len()).then_some(n)
+}
+
+/// The upload dialog for one connection.
+pub fn upload_win(s: ServerId) -> WidgetId {
+    server_win(s) + UPLOAD_SLOT
+}
+
+/// The path of the local file to send.
+pub fn upload_local(s: ServerId) -> WidgetId {
+    upload_win(s) + 0x01
+}
+
+/// Which server folder it lands in — a label, because the folder is wherever
+/// the browser is standing and is not typed.
+pub fn upload_dest(s: ServerId) -> WidgetId {
+    upload_win(s) + 0x02
+}
+
+/// Where `check_upload_size`'s refusal is read.
+pub fn upload_msg(s: ServerId) -> WidgetId {
+    upload_win(s) + 0x03
+}
+
+/// Send it.
+pub fn upload_btn(s: ServerId) -> WidgetId {
+    upload_win(s) + 0x04
+}
+
+/// Do not.
+pub fn upload_cancel(s: ServerId) -> WidgetId {
+    upload_win(s) + 0x05
+}
+
+// -----------------------------------------------------------------------------
+// Private conversations — a strided block of their own
+// -----------------------------------------------------------------------------
+
+/// Where the conversation windows begin inside a connection's block.
+pub const PM_SLOT_BASE: WidgetId = 0x8000;
+/// Six widgets each, rounded up to 0x40 for the same reason [`SERVER_STRIDE`]
+/// is 0x10000: room to grow without renumbering.
+pub const PM_SLOT_STRIDE: WidgetId = 0x40;
+/// How many conversations one connection may have open windows for in one run.
+///
+/// A *slot* is allocated on first open and **never reused within a run**, the
+/// same rule as [`ServerId`] and for the same reason: a window must not quietly
+/// become somebody else's conversation because the first person left. So this
+/// is a count of conversations *started*, not of windows on screen, and 128 of
+/// them is a busy evening.
+pub const MAX_PM_WINDOWS: usize = 128;
+
+/// The conversation window at `slot` on server `s`.
+///
+/// The slot is **not** a user id and **not** an index into the current user
+/// list: it comes from `ServerState::pm_slot_alloc`, which hands one out per
+/// correspondent per run in first-open order.
+///
+/// # Panics
+///
+/// Above [`MAX_PM_WINDOWS`] — the same judgement [`server_win`] makes. An id
+/// that folded past the block's end is a window quietly receiving somebody
+/// else's private messages, which is worse than a stop.
+pub fn pm_win(s: ServerId, slot: usize) -> WidgetId {
+    assert!(
+        slot < MAX_PM_WINDOWS,
+        "conversation slot {slot} is past the {MAX_PM_WINDOWS} the id block holds"
+    );
+    server_win(s) + PM_SLOT_BASE + slot as WidgetId * PM_SLOT_STRIDE
+}
+
+/// Which conversation slot a widget belongs to, if it belongs to one.
+///
+/// Total, like [`slot_of`], and `None` for every id outside a server block —
+/// which is what lets the shell ask this question of any event at all.
+pub fn pm_slot_of(id: WidgetId) -> Option<usize> {
+    server_of(id)?;
+    let n = slot_of(id).checked_sub(PM_SLOT_BASE)?;
+    let slot = (n / PM_SLOT_STRIDE) as usize;
+    (slot < MAX_PM_WINDOWS).then_some(slot)
+}
+
+/// Which module owns an event inside a connection's block.
+///
+/// The app contract's §3.4 routing table, written once as a function rather
+/// than four times as a range test in `shell::on_server_block`. `None` means
+/// the id is not a per-server widget at all.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Block {
+    /// The chat window: `serverwin`.
+    Server,
+    /// The file browser: `files::on_event`.
+    Files,
+    /// The upload dialog: `files::on_upload_event`.
+    Upload,
+    /// One private conversation: `pm::on_event`, with this slot.
+    Pm(usize),
+}
+
+/// Route one widget id. See [`Block`].
+pub fn block_of(id: WidgetId) -> Option<(ServerId, Block)> {
+    let s = server_of(id)?;
+    let slot = slot_of(id);
+    let what = if let Some(p) = pm_slot_of(id) {
+        Block::Pm(p)
+    } else if (FILES_SLOT..FILES_SLOT_END).contains(&slot) {
+        Block::Files
+    } else if (UPLOAD_SLOT..UPLOAD_SLOT_END).contains(&slot) {
+        Block::Upload
+    } else if slot < FILES_SLOT {
+        Block::Server
+    } else {
+        // Inside a server's block and inside none of its windows. Deliberately
+        // not `Block::Server`: a fall-through to the chat window is how a
+        // stray id comes to press Send.
+        return None;
+    };
+    Some((s, what))
+}
+
 /// Which server a widget belongs to, if it belongs to one.
 ///
 /// This is the whole of the client's event routing: a click anywhere inside
@@ -224,6 +465,33 @@ pub mod act {
 
     /// `SCALE + i` picks [`SCALES`]`[i]`.
     pub const SCALE: u32 = APP_BASE + 0x10;
+    // -------------------------------------------------------------------------
+    // Slice 7: the five windows that stopped being deferred
+    // -------------------------------------------------------------------------
+    //
+    // At `APP_BASE + 0x20`, above `SCALE`'s six and below `PICK_SERVER`'s open
+    // block. Turning one of these on was, per `menu.rs`'s own doc, "deleting a
+    // `.disabled()` call and adding an arm to the shell's `on_menu`" — plus a
+    // number here, which is the part that has to be a constant rather than a
+    // literal so `decode` and the menu builder cannot drift apart.
+
+    /// Open (or raise) the inbox — every conversation, on every server.
+    pub const MESSAGES: u32 = APP_BASE + 0x20;
+    /// Open (or raise) the ACTIVE server's file browser. Per-server, so it is
+    /// the one command here that does nothing without a connection.
+    pub const FILE_BROWSER: u32 = APP_BASE + 0x21;
+    /// Open (or raise) the transfers window.
+    pub const TRANSFERS: u32 = APP_BASE + 0x22;
+    /// Open (or raise) the news window.
+    pub const NEWS: u32 = APP_BASE + 0x23;
+    /// Open (or raise) the identity window — our name, colours and icon.
+    /// Labelled `Settings…`, which is what the vendor client calls it.
+    pub const IDENTITY: u32 = APP_BASE + 0x24;
+    /// Write to the user the context menu was opened on. The user is NOT in
+    /// the action number: `EventKind::MenuPicked` carries the popup's id, so
+    /// the shell has to have remembered who — see `shell::Context`.
+    pub const SEND_MESSAGE: u32 = APP_BASE + 0x25;
+
     /// `PICK_SERVER + n` makes `servers[n]` the active one — an INDEX into the
     /// slice the menu was built from, not a [`crate::session::ServerId`].
     pub const PICK_SERVER: u32 = APP_BASE + 0x100;
@@ -242,6 +510,25 @@ pub mod act {
 // arithmetic that says so is cheap enough to do at compile time.
 const _: () = assert!(SERVER_BASE + (MAX_SERVERS + 1) * SERVER_STRIDE < RESERVED_ID_BASE);
 const _: () = assert!(BOOK_EDIT_WIN < SERVER_BASE);
+const _: () = assert!(IDENTITY_WIN < SERVER_BASE);
+// Every global window has a 0x10000 block, so they must be a stride apart and
+// in order. Written as arithmetic because "they look spaced out" is how two
+// windows come to share a range after one of them is edited.
+const _: () = assert!(TRANSFERS_WIN == BOOK_EDIT_WIN + SERVER_STRIDE);
+const _: () = assert!(NEWS_WIN == TRANSFERS_WIN + SERVER_STRIDE);
+const _: () = assert!(NEWS_COMPOSE_WIN == NEWS_WIN + SERVER_STRIDE);
+const _: () = assert!(MESSAGES_WIN == NEWS_COMPOSE_WIN + SERVER_STRIDE);
+const _: () = assert!(IDENTITY_WIN == MESSAGES_WIN + SERVER_STRIDE);
+// The per-server blocks must not meet, and the conversations must fit inside
+// the connection's stride with the last slot's six widgets to spare.
+const _: () = assert!(FILES_SLOT_END <= UPLOAD_SLOT);
+const _: () = assert!(FILES_BTN >= FILES_SLOT);
+const _: () = assert!(FILES_BTN + (FILE_BUTTONS.len() as u32) < FILES_SLOT_END);
+const _: () = assert!(UPLOAD_SLOT_END <= PM_SLOT_BASE);
+const _: () = assert!(PM_SLOT_BASE + (MAX_PM_WINDOWS as u32) * PM_SLOT_STRIDE <= SERVER_STRIDE);
+// And the new actions must be inside the gap the two existing blocks leave.
+const _: () = assert!(act::MESSAGES > act::SCALE + SCALES_LEN);
+const _: () = assert!(act::SEND_MESSAGE < act::PICK_SERVER);
 const _: () = assert!(act::CONNECT >= menu_action::APP_BASE);
 const _: () = assert!(act::SCALE + SCALES_LEN <= act::PICK_SERVER);
 const SCALES_LEN: u32 = act::SCALES.len() as u32;
@@ -378,6 +665,162 @@ mod tests {
         for a in all {
             assert!(a >= menu_action::APP_BASE, "{a:#x} is the Desktop's");
             assert!(seen.insert(a), "{a:#x} means two things");
+        }
+    }
+
+    /// The five windows slice 7 turned on are clear of each other, of every
+    /// connection's block, and of the toolkit's reserved range.
+    #[test]
+    fn the_global_windows_are_clear_of_everything_else() {
+        let globals = [
+            TRANSFERS_WIN,
+            NEWS_WIN,
+            NEWS_COMPOSE_WIN,
+            MESSAGES_WIN,
+            IDENTITY_WIN,
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for w in globals {
+            assert!(seen.insert(w), "{w:#x} was handed out twice");
+            assert!(server_of(w).is_none(), "{w:#x} decoded as a server");
+            // Two statements and not one `&&`: the bases are ordered, so
+            // clippy can see that the second half of a conjunction is implied
+            // by the first and refuses it. Both bounds are still stated,
+            // because both are the point.
+            assert!(w < SERVER_BASE, "{w:#x} is inside the per-server blocks");
+            assert!(w < RESERVED_ID_BASE, "{w:#x} is inside the reserved ids");
+            assert!(block_of(w).is_none(), "a global window is not in a block");
+            // A whole 0x10000 each, so a window's children cannot reach the
+            // next window's base however many it grows.
+            for off in [0x01u32, 0x40, 0x1000, 0xFFFF] {
+                assert!(!globals.iter().any(|g| *g == w + off), "{w:#x}+{off:#x}");
+            }
+        }
+    }
+
+    /// Every per-server widget routes to exactly one window, and an id in the
+    /// gaps routes to none — a fall-through to the chat window is how a stray
+    /// id comes to press Send.
+    #[test]
+    fn every_per_server_widget_routes_to_one_window() {
+        for s in [0u32, 1, 9, MAX_SERVERS] {
+            for (id, want) in [
+                (server_win(s), Block::Server),
+                (chat_entry(s), Block::Server),
+                (srv_status(s), Block::Server),
+                (files_win(s), Block::Files),
+                (files_list(s), Block::Files),
+                (files_status(s), Block::Files),
+                (files_btn(s, 0), Block::Files),
+                (files_btn(s, FILE_BUTTONS.len() - 1), Block::Files),
+                (upload_win(s), Block::Upload),
+                (upload_cancel(s), Block::Upload),
+                (pm_win(s, 0), Block::Pm(0)),
+                (pm_win(s, 1) + 0x05, Block::Pm(1)),
+                (pm_win(s, MAX_PM_WINDOWS - 1), Block::Pm(MAX_PM_WINDOWS - 1)),
+            ] {
+                assert_eq!(block_of(id), Some((s, want)), "{id:#x}");
+            }
+            // The gap between the upload dialog and the conversations belongs
+            // to nobody, and must keep belonging to nobody.
+            assert_eq!(block_of(server_win(s) + 0x0400), None);
+            assert_eq!(block_of(server_win(s) + PM_SLOT_BASE - 1), None);
+        }
+        // And nothing outside a connection routes at all.
+        for id in [0, SIDEBAR_WIN, CONNECT_WIN, MESSAGES_WIN, IDENTITY_WIN] {
+            assert_eq!(block_of(id), None, "{id:#x}");
+        }
+    }
+
+    /// A conversation's ids are its own: not another slot's, not another
+    /// server's, and not the chat window's.
+    #[test]
+    fn no_two_conversations_share_an_id() {
+        let mut seen = std::collections::HashSet::new();
+        for s in 0..3 {
+            for slot in 0..MAX_PM_WINDOWS {
+                let w = pm_win(s, slot);
+                for off in 0..6 {
+                    assert!(seen.insert(w + off), "{:#x} twice", w + off);
+                    assert_eq!(server_of(w + off), Some(s));
+                    assert_eq!(pm_slot_of(w + off), Some(slot));
+                }
+            }
+            // The last conversation's block still ends inside this server's.
+            assert!(pm_win(s, MAX_PM_WINDOWS - 1) + 0x3F < server_win(s + 1));
+        }
+    }
+
+    /// `pm_slot_of` is total and refuses everything that is not a
+    /// conversation, which is what lets the shell ask it of any event.
+    #[test]
+    fn pm_slot_of_refuses_everything_that_is_not_a_conversation() {
+        for id in [
+            0,
+            SIDEBAR_WIN,
+            MESSAGES_WIN,
+            server_win(1),
+            chat_log(1),
+            files_win(1),
+            upload_win(1),
+            server_win(1) + PM_SLOT_BASE - 1,
+        ] {
+            assert_eq!(pm_slot_of(id), None, "{id:#x}");
+        }
+    }
+
+    /// Past the last slot must stop rather than fold into the next server.
+    #[test]
+    #[should_panic(expected = "id block holds")]
+    fn a_conversation_past_the_cap_stops() {
+        pm_win(1, MAX_PM_WINDOWS);
+    }
+
+    /// The buttons and their ids are one thing: `files_btn_of` reads back
+    /// every button and nothing else.
+    #[test]
+    fn the_browser_buttons_read_back() {
+        for i in 0..FILE_BUTTONS.len() {
+            assert_eq!(files_btn_of(files_btn(3, i)), Some(i));
+        }
+        assert_eq!(files_btn_of(files_win(3)), None);
+        assert_eq!(files_btn_of(files_status(3)), None);
+        assert_eq!(files_btn_of(SIDEBAR_WIN), None);
+        assert!(!FILE_BUTTONS.is_empty());
+    }
+
+    /// The six new actions are in the applications range, distinct from each
+    /// other and from everything slice 6 had, and inside the gap the scale and
+    /// picker blocks leave.
+    #[test]
+    fn the_new_actions_are_distinct_and_in_range() {
+        let new = [
+            act::MESSAGES,
+            act::FILE_BROWSER,
+            act::TRANSFERS,
+            act::NEWS,
+            act::IDENTITY,
+            act::SEND_MESSAGE,
+        ];
+        let old = [
+            act::CONNECT,
+            act::ADDRESS_BOOK,
+            act::DISCONNECT,
+            act::QUIT,
+            act::SHOW_GREETING,
+            act::COPY_LINE,
+            act::CLEAR_CHAT,
+            act::SCALE,
+            act::PICK_SERVER,
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for a in new.iter().chain(old.iter()) {
+            assert!(*a >= menu_action::APP_BASE, "{a:#x} is the Desktop's");
+            assert!(seen.insert(*a), "{a:#x} means two things");
+        }
+        for a in new {
+            assert!(a > act::SCALE + act::SCALES.len() as u32);
+            assert!(a < act::PICK_SERVER);
         }
     }
 

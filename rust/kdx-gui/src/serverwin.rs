@@ -61,6 +61,7 @@ use crate::ids;
 use crate::menu;
 use crate::session::{LinkState, ServerId};
 use crate::state::{Change, ServerState};
+use crate::text::{self, CLIP_CELL};
 
 // =============================================================================
 // The layout
@@ -375,11 +376,20 @@ fn set_user_rows(content: &mut Panel, st: &ServerState) {
 /// bug rather than like a person. `ServerState::user_name`'s "user 41" fallback
 /// already exists for chat lines and says the same thing; this is that fallback
 /// applied one place further.
+/// **Clipped.** A nickname is a `u16be` string (§6.1) — 65,535 bytes — and
+/// `ListView::fit_text` measures a whole cell before it bisects, on **every
+/// paint**. Measured with one such user in the list: `render_once` went from
+/// 8 ms to 58 ms and stayed there for as long as that user was on the server
+/// (`captures/rust10/pm-huge-nickname.txt`). One peer, no message sent, six
+/// times the cost of every frame the client draws — the same class of defect as
+/// the slice-6 wrapper, found by looking at `captures/rust10/gui-pm.png`.
+/// App contract §4.1: no peer string reaches a measuring function at its wire
+/// length.
 fn display_name(u: &UserRecord) -> String {
     if u.name.is_empty() {
         format!("user {}", u.user_id)
     } else {
-        u.name.clone()
+        text::clip(&u.name, CLIP_CELL)
     }
 }
 
@@ -777,6 +787,11 @@ mod tests {
             ],
             chats,
             status: "2 users online".into(),
+            // Everything slice 7 added — the conversations, the browser's path,
+            // the newsgroups, the transfer credentials — comes from `new`, so
+            // this fixture does not have to be edited every time a feature
+            // gives `ServerState` another field.
+            ..ServerState::new(1, "127.0.0.1", 10600)
         }
     }
 

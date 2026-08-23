@@ -74,6 +74,7 @@ use std::{fmt, io};
 
 use kdx_net::conn::{self, Conn, ConnError, Dir, Trace};
 use kdx_net::messages::{self, op, UserRecord, PUBLIC_CHAT};
+use kdx_proto::keyderive::MASTER_LEN;
 use kdx_ui::app::Waker;
 
 // --- constants -------------------------------------------------------------
@@ -179,6 +180,44 @@ pub enum NetCmd {
     Close,
 }
 
+// =============================================================================
+// The transfer key
+// =============================================================================
+
+/// The 32 bytes §7.4 keys a transfer link with.
+///
+/// A newtype and not a `[u8; 32]`, for exactly one reason: **`Debug`.** This
+/// value is carried by [`NetEvent::TransferReady`], which is `#[derive(Debug)]`,
+/// stored in [`crate::state::Creds`], which is too, and reachable from every
+/// `ServerState` the shell holds. A derived `Debug` anywhere on that chain puts
+/// the master key into a status line, a `--trace` file or a panic message, and
+/// a key in any of those is a key on a disk. So the formatter is written by
+/// hand and prints a fixed string; the bytes come out only through
+/// [`Secret32::expose`], which is named so that a reader can see where they go.
+///
+/// There is no `Display`, no `Serialize` and no `PartialEq` — a constant-time
+/// comparison is not needed here (nothing compares two of these) and an
+/// ordinary one would be a footgun to leave lying about.
+#[derive(Clone)]
+pub struct Secret32([u8; MASTER_LEN]);
+
+impl Secret32 {
+    pub fn new(b: [u8; MASTER_LEN]) -> Secret32 {
+        Secret32(b)
+    }
+
+    /// The bytes, for the one caller that opens a §7.4 link with them.
+    pub fn expose(&self) -> &[u8; MASTER_LEN] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret32 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<transfer key>")
+    }
+}
+
 /// worker -> UI. One inbound message, decoded where `kdx-net` can decode it and
 /// raw where this slice does not yet care.
 ///
@@ -219,6 +258,14 @@ pub enum NetEvent {
         sender: u32,
         text: String,
     },
+    /// 301 Incoming Private Message (§7.7), read as who wrote and what they
+    /// said.
+    ///
+    /// Delivered for **every** server, on screen or not: `state::apply` is what
+    /// takes it, and the message this variant carries is the one
+    /// `kdx_gui.py::on_private_message` used to drop when its server's window
+    /// was behind another one.
+    Pm { from: u32, text: String },
     /// A type 1 with a **real failure** in it (§7.10).
     ///
     /// `0/0` is the acknowledgement every request receives and is never sent as
@@ -230,6 +277,20 @@ pub enum NetEvent {
     /// Anything that had no arm above, verbatim. Deferred features read these
     /// (§9), and a message type nobody has decoded yet still reaches the app.
     Frame { msgtype: u32, payload: Vec<u8> },
+    /// The credentials a §7.4 transfer link needs, lifted off the [`Conn`].
+    ///
+    /// Emitted from [`pump`] and **not** from [`decode`], immediately after the
+    /// [`NetEvent::ServerInfo`] for the 105 that produced it: `decode` is a
+    /// free function with a payload and no `Conn`, so it cannot ask, and the
+    /// two values are snooped by the connection rather than carried by the
+    /// message. Re-emitted on every 105 and the newest wins — the key is
+    /// per-login and a server may re-push its info at any time.
+    ///
+    /// Until this has arrived, Download and Upload are disabled and say so.
+    /// That is `kdx-cli::do_files_get`'s own check, ported: without the 105 the
+    /// transfer handshake is refused with the blanket `0x01`, which names no
+    /// cause and reads exactly like a wrong password.
+    TransferReady { master: Secret32, user_id: u32 },
     /// The link is finished. An **empty** `why` means "you asked for this".
     Closed { why: String },
 }
@@ -658,7 +719,24 @@ pub(crate) fn pump<W: Wake>(mut conn: Conn, cmds: &Receiver<NetCmd>, out: &mut O
         }
         match conn.read_frame() {
             Ok((hdr, payload)) => {
+                // The 105's own arm is in `decode`, which has no `Conn`. The
+                // transfer key and our user id live on the connection, so they
+                // are lifted here — AFTER the `ServerInfo`, so that a shell
+                // handling them in order sees the server named before it sees
+                // the credentials for it.
+                let was_info = hdr.msgtype == op::SERVER_INFO;
                 out.send(decode(hdr.msgtype, payload));
+                if was_info {
+                    if let (Some(m), Ok(uid)) =
+                        (conn.transfer_master().copied(), conn.transfer_user_id())
+                    {
+                        out.send(NetEvent::TransferReady {
+                            master: Secret32::new(m),
+                            user_id: uid,
+                        });
+                        burst += 1;
+                    }
+                }
                 burst += 1;
                 if burst >= MAX_BURST {
                     out.flush();
@@ -766,6 +844,16 @@ fn peek(s: &TcpStream) -> Peek {
     }
 }
 
+
+// --- 300/301, until `kdx_net::messages::op` has them (§8.2) -------------------
+
+/// 300 Send Private Message (§7.7). Sent as [`NetCmd::Raw`]; the payload is
+/// built by [`crate::state::build_private_message`].
+pub const SEND_PRIVATE_MESSAGE: u32 = 300;
+
+/// 301 Incoming Private Message (§7.7).
+pub const PRIVATE_MESSAGE_IN: u32 = 301;
+
 /// One inbound frame as the event the UI reads.
 ///
 /// The `_ =>` arm is not a hole: it is [`NetEvent::Frame`], which carries the
@@ -833,6 +921,13 @@ pub(crate) fn decode(msgtype: u32, payload: Vec<u8>) -> NetEvent {
                 sender: c.sender_id,
                 text: c.text,
             },
+            None => NetEvent::Frame { msgtype, payload },
+        },
+        // 301 (§7.7). The codec is on loan in `state.rs` until `kdx-net` grows
+        // it (§8.2). A payload that refuses to parse goes through as a frame
+        // rather than as nothing — the rule this whole `match` is written to.
+        PRIVATE_MESSAGE_IN => match crate::state::parse_private_message(&payload) {
+            Some((from, text)) => NetEvent::Pm { from, text },
             None => NetEvent::Frame { msgtype, payload },
         },
         // `0/0` is the acknowledgement *every* request receives (§7.10) and is

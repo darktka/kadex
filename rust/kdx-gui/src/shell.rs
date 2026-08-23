@@ -36,9 +36,16 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use kdx_net::messages::PUBLIC_CHAT;
+use kdx_net::messages::{self as wiremsg, PUBLIC_CHAT};
+// `wirenews`, because `crate::news` is the window and `kdx_net::news` is the
+// wire — `netfiles` below is the same distinction for the same reason.
+use kdx_net::news as wirenews;
+// `netfiles`, because `crate::files` is the window and `kdx_net::files` is the
+// wire. Two modules called `files` in one file is how a 400 comes to be built
+// by the thing that draws it.
+use kdx_net::files as netfiles;
 use kdx_ui::app::{Next, Ui, Waker};
-use kdx_ui::list::RowStyle;
+use kdx_ui::list::{Cell, RowStyle};
 use kdx_ui::theme::Theme;
 use kdx_ui::widgets::{widget_mut, Button, Event, EventKind, Label, Light, Panel, WidgetId};
 use kdx_ui::window::Window;
@@ -46,7 +53,11 @@ use kdx_ui::{Anchor, Point, Rect, Widget};
 
 use crate::state::{self, Change, Compose, ServerState};
 use crate::store::{self, LogKind};
-use crate::{book, connect, ids, menu, serverwin, session, text, Args};
+use crate::transfer::{self, Transfer, TransferId, XferMsg};
+use crate::{
+    book, connect, files, identity, ids, menu, news, newspost, pm, serverwin, session, text,
+    xferwin, Args,
+};
 
 use crate::session::{Inbound, LinkState, NetCmd, NetEvent, ServerId, SessionHandle};
 
@@ -71,6 +82,23 @@ const MAX_SECONDARY_PASSES: usize = 8;
 /// opens. `kdx_gui.py::HISTORY_REPLAY`.
 const HISTORY_REPLAY: usize = 40;
 
+/// 300 Send Private Message (§7.7).
+///
+/// A number here rather than in `kdx-net` because `kdx-net` has no 300/301 at
+/// all — app contract §8.2 names that gap and asks for
+/// `messages::op::SEND_PRIVATE_MESSAGE` plus the two codec functions. When they
+/// land, this constant and `state.rs`'s banner block are deleted together.
+const OP_SEND_PRIVATE_MESSAGE: u32 = 300;
+
+/// What a transfer is refused with before the server's 105 has arrived.
+///
+/// Without the §7.4 master key the transfer handshake is refused with the
+/// blanket `0x01`, which names no cause and reads exactly like a wrong
+/// password — `kdx-cli::do_files_get` checks the same thing before it opens a
+/// socket. The same words as `files::refresh`'s own note, so the browser's
+/// status line and a refused Download do not say it two ways.
+const NO_CREDS_YET: &str = "waiting for the server's 105";
+
 // =============================================================================
 // The registry
 // =============================================================================
@@ -84,6 +112,33 @@ pub enum Role {
     /// side. §9's deferred per-room windows are `Chat(ServerId, u32)`, a
     /// variant added here and a slot block added in `ids.rs`.
     Server(ServerId),
+
+    // -- keyed by connection, because the state they show is ----------------
+    /// That server's file browser. **Per server and not global**: the Python
+    /// has one `self.path` and one `self.listing` for every connection, so a
+    /// 401 from a background server overwrites the folder you are looking at.
+    /// Keyed by server, that question cannot be asked.
+    Files(ServerId),
+    /// That server's upload dialog. One at a time per connection, because the
+    /// folder it uploads into is wherever that browser is standing.
+    Upload(ServerId),
+    /// One conversation, keyed by **correspondent**. Not by conversation slot:
+    /// the slot is an id-space detail (`ids::pm_win`) and the thing a person
+    /// asks for is a person.
+    Pm(ServerId, u32),
+
+    // -- global, and each for a reason of its own (see `ids.rs`) ------------
+    /// The inbox — every conversation, on every server.
+    Messages,
+    /// Every transfer, up and down, on every server.
+    Transfers,
+    /// The newsgroup tree, which spans servers because that is what a tree is
+    /// for.
+    News,
+    /// The one draft: a post or a reply, never both.
+    NewsCompose,
+    /// Our own name, colours and icon.
+    Identity,
 }
 
 /// Role -> window id, checked against the desktop on every read.
@@ -184,17 +239,93 @@ pub struct Client {
     trace: Option<std::path::PathBuf>,
     /// Which rooms have had their history replayed this run. `self._replayed`.
     replayed: HashSet<(ServerId, u32)>,
+    /// The same for conversations, keyed by **correspondent**.
+    ///
+    /// A second set and not a second use of [`Client::replayed`]: that one is
+    /// keyed by `(server, chat_id)` and this by `(server, user_id)`, and the
+    /// two id spaces overlap — `PUBLIC_CHAT` is 1 and so is the first user a
+    /// server hands out. One set would make opening the public room suppress
+    /// the history of your conversation with user 1, once, mysteriously.
+    pm_replayed: HashSet<(ServerId, u32)>,
     /// How many server windows have been opened, for `_make_chat_window`'s
     /// stagger. It counts openings and not live windows, so re-opening a closed
     /// one does not land it exactly on top of another.
     opened: usize,
+    /// How many conversation windows have been opened this run, for the
+    /// stagger. Separate from [`Client::opened`] because the two windows are
+    /// different sizes and staggering them together would put a conversation
+    /// exactly on a server window's title bar.
+    pm_opened: usize,
+
+    // -------------------------------------------------------------------------
+    // Transfers
+    // -------------------------------------------------------------------------
+    /// Every transfer this run, running or finished, on every server.
+    ///
+    /// **Here and not in `ServerState`**, and the app contract's §2.1 gives the
+    /// three reasons: the transfers window lists every server's, so the table
+    /// has to live here regardless; a transfer must survive its control window
+    /// being closed; and nothing may be able to stall `session::pump`'s read
+    /// loop. The session worker's only job in a transfer is handing the
+    /// credentials up.
+    transfers: Vec<Transfer>,
+    /// Monotone, never reused — the same rule as [`ServerId`], for the same
+    /// reason: a `XferMsg` that raced its own teardown must not land on
+    /// somebody else's row.
+    next_transfer: TransferId,
+    /// Cloned into each transfer thread.
+    xfer_tx: Sender<XferMsg>,
+    /// **A second channel and not a `NetEvent` variant**, because
+    /// `TransferEvent::Started` carries a `TcpStream`, which is not `Clone`,
+    /// and `NetEvent` is `#[derive(Clone)]`. Transfers are also not events on
+    /// the control link, so putting them there would be a lie about where they
+    /// came from.
+    xfer_rx: Receiver<XferMsg>,
+    /// The rows the transfers window is currently showing.
+    ///
+    /// This is the whole no-repaint-per-block mechanism: `poll_transfers`
+    /// recomputes the rows, which hold a WHOLE percent and a human size, and
+    /// draws only when they differ. A 3 GB download therefore costs ~100
+    /// repaints in total and zero with the window shut. `_transfer_progress`'s
+    /// "only a whole percent gets through", moved from the producer to the
+    /// consumer — which is strictly better, because the producer no longer pays
+    /// a channel send or a wake at all.
+    xfer_shown: Vec<(Vec<Cell>, RowStyle)>,
+
     /// What a context menu was opened on.
     ///
     /// [`EventKind::MenuPicked`] carries the **popup's** id, not the widget the
-    /// popup was asked for, so `Copy Line` and `Clear Text` arrive with no
-    /// server and no row in them. Without this a second-click in one server's
-    /// window could clear another's.
-    context: Option<(ServerId, Option<String>)>,
+    /// popup was asked for, so `Copy Line`, `Clear Text` and `Send Message…`
+    /// arrive with no server, no row and no person in them. Without this a
+    /// second-click in one server's window could clear another's — or write to
+    /// somebody else.
+    context: Option<Context>,
+}
+
+/// What a context menu was opened on. See [`Client::context`].
+///
+/// Two variants and not one struct with two `Option`s: a chat line and a user
+/// row are asked for by different widgets and read by different commands, and
+/// a shape that let `Copy Line` see a user id would be a shape that let it copy
+/// one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Context {
+    /// A second-click on the transcript. `line` is `None` past the last row.
+    Chat {
+        server: ServerId,
+        line: Option<String>,
+    },
+    /// A second-click on the user list. `user` is `None` past the last row.
+    User { server: ServerId, user: Option<u32> },
+}
+
+impl Context {
+    /// Which connection the menu was opened over, whichever kind it is.
+    fn server(&self) -> ServerId {
+        match *self {
+            Context::Chat { server, .. } | Context::User { server, .. } => server,
+        }
+    }
 }
 
 impl Client {
@@ -217,6 +348,7 @@ impl Client {
         ui.set_scale(scale);
 
         let (tx, rx) = mpsc::channel();
+        let (xfer_tx, xfer_rx) = mpsc::channel();
         let mut c = Client {
             servers: Vec::new(),
             links: Vec::new(),
@@ -232,7 +364,14 @@ impl Client {
             quit: false,
             trace: args.trace.clone(),
             replayed: HashSet::new(),
+            pm_replayed: HashSet::new(),
             opened: 0,
+            pm_opened: 0,
+            transfers: Vec::new(),
+            next_transfer: 1,
+            xfer_tx,
+            xfer_rx,
+            xfer_shown: Vec::new(),
             context: None,
         };
 
@@ -283,6 +422,10 @@ impl Client {
     /// One tick. Everything the client does happens here and nowhere else.
     pub fn on_frame(&mut self, ui: &mut Ui, events: &[Event]) -> Next {
         let mut any = self.drain_net(ui);
+        // Beside `drain_net` and with the same bound and the same `Waker`: a
+        // transfer's TERMINAL events travel on a channel, its progress does
+        // not. See `poll_transfers` at the foot of this function.
+        any |= self.drain_xfer(ui);
 
         for e in events {
             any |= self.on_event(ui, e);
@@ -302,6 +445,10 @@ impl Client {
         }
         self.scratch.clear();
 
+        // After everything else and before the dirty check, because it is the
+        // only thing in the tick that reads a value no event announced.
+        any |= self.poll_transfers(ui);
+
         if any {
             ui.desktop_mut().mark_dirty();
         }
@@ -319,6 +466,9 @@ impl Client {
         let mut n = 0;
         let mut closed: Vec<ServerId> = Vec::new();
         let mut failed: Vec<(ServerId, String)> = Vec::new();
+        // News is not in `Change`: it is not one server's window, it is the one
+        // global tree, and `Change`'s four flags are `serverwin::refresh`'s.
+        let mut news_touched = false;
 
         while n < MAX_EVENTS_PER_TICK {
             let Ok(msg) = self.rx.try_recv() else { break };
@@ -351,6 +501,33 @@ impl Client {
             };
             let ch = state::apply(st, &msg.ev, &mut w);
 
+            // The one family of frames `state::apply` deliberately does not
+            // decode. 606 and 608 are records and could have gone there; a 613
+            // could not, because answering one means **sending a 609** and
+            // nothing in `state.rs` may send anything (§7.6, and `news.rs`'s
+            // own module comment). Keeping all four together is what makes the
+            // three cases of `news::notice_action` readable as one decision
+            // rather than as two halves in two files.
+            if let NetEvent::Frame { msgtype, payload } = &msg.ev {
+                let (changed, ask) = self.apply_news_frame(msg.server, *msgtype, payload);
+                news_touched |= changed;
+                if let Some((op, p)) = ask {
+                    self.send_raw(msg.server, op, p);
+                }
+            }
+
+            // A 301 arrived. **Nothing is opened by it** — *"a window appearing
+            // over whatever you were doing, because someone else typed, is the
+            // kind of thing that makes a messenger unpleasant to leave
+            // running"* — so the only sign is the lamp, the inbox row and this:
+            // a flash on the most specific window of ours that is already on
+            // screen, and the sidebar when none is. `on_private_message`'s own
+            // loop, and `pm::flash` is all of it.
+            if let NetEvent::Pm { from, .. } = &msg.ev {
+                let slot = self.server(msg.server).and_then(|st| st.pm_slot(*from));
+                pm::flash(ui, msg.server, slot);
+            }
+
             if let NetEvent::Opened { .. } = &msg.ev {
                 // The window is opened on the first success and not before: a
                 // dial that fails leaves nothing on screen to close. The
@@ -366,6 +543,7 @@ impl Client {
             *e = e.merge(ch);
         }
 
+        let ids: Vec<ServerId> = touched.keys().copied().collect();
         for (id, ch) in &touched {
             self.refresh(ui, *id, *ch);
             // The sidebar's one line belongs to whichever server the sidebar
@@ -376,6 +554,24 @@ impl Client {
                     self.status(ui, &line);
                 }
             }
+        }
+        // The other windows that show ONE server's state. Each of these ends in
+        // the module's own `window_mut`, which stays the only "is it on screen"
+        // test in the client — so a server with no browser open costs a lookup
+        // and nothing else.
+        for id in ids {
+            self.refresh_files(ui, id);
+            self.refresh_pms(ui, id);
+        }
+        // And the three that span servers, once, if anything at all changed.
+        if touched.values().any(|c| c.any()) {
+            self.refresh_globals(ui);
+        }
+        // Separately, and for the reason `news_touched` is declared: a 606 for
+        // a server nobody is looking at changes no `Change` flag and still has
+        // to reach the tree.
+        if news_touched {
+            self.refresh_news(ui);
         }
         for id in closed {
             self.on_closed(ui, id);
@@ -403,6 +599,133 @@ impl Client {
         // so this needs no clone.
         let st: &ServerState = st;
         serverwin::refresh(ui, win, st, what);
+    }
+
+
+    /// Copy one server's browser state onto its window, if it has one.
+    fn refresh_files(&mut self, ui: &mut Ui, id: ServerId) {
+        let Some(win) = self.registry.win(ui, Role::Files(id)) else {
+            return;
+        };
+        let Some(st) = self.servers.iter().find(|s| s.id == id) else {
+            return;
+        };
+        files::refresh(ui, win, st);
+    }
+
+    /// The same for every conversation of one server that is on screen.
+    ///
+    /// Every conversation, not the active one: a 301 for a background server
+    /// lands in its thread whether or not anything is open (§5.4), and the
+    /// window that *is* open must show it.
+    fn refresh_pms(&mut self, ui: &mut Ui, id: ServerId) {
+        let Some(i) = self.servers.iter().position(|s| s.id == id) else {
+            return;
+        };
+        let open: Vec<(u32, WidgetId)> = self.servers[i]
+            .pm_order
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, uid)| {
+                self.registry
+                    .win(ui, Role::Pm(id, *uid))
+                    .map(|w| (slot as u32, w))
+            })
+            .collect();
+        for (slot, win) in open {
+            pm::refresh(ui, win, &self.servers[i], slot as usize);
+        }
+    }
+
+    /// The three windows that span servers, plus the lamp.
+    ///
+    /// One call for all of them rather than one per touched server: they show
+    /// *every* connection, so refreshing them once per inbound batch is right
+    /// and refreshing them once per server would be the same work N times.
+    fn refresh_globals(&mut self, ui: &mut Ui) {
+        self.refresh_news(ui);
+        if pm::is_inbox_open(ui) {
+            pm::refresh_inbox(ui, &self.servers);
+        }
+        if let Some(w) = self.registry.win(ui, Role::Transfers) {
+            xferwin::refresh(ui, w, &self.transfers);
+            self.xfer_shown = xferwin::rows(&self.transfers);
+        }
+        // The first thing this lamp has ever done. Summed over EVERY server,
+        // which is the whole point: a conversation on a connection whose window
+        // is shut is exactly the one a person would otherwise never see.
+        pm::set_light(ui, pm::unread_total(&self.servers));
+    }
+
+    /// The news window, from every server at once.
+    fn refresh_news(&mut self, ui: &mut Ui) {
+        let Some(w) = self.registry.win(ui, Role::News) else {
+            return;
+        };
+        let view: Vec<&ServerState> = self.servers.iter().collect();
+        news::refresh(ui, w, &view);
+    }
+
+    // -------------------------------------------------------------------------
+    // Transfers: the two halves of the seam
+    // -------------------------------------------------------------------------
+
+    /// Take the transfer threads' TERMINAL events. Progress does not come this
+    /// way — see [`Client::poll_transfers`].
+    fn drain_xfer(&mut self, ui: &mut Ui) -> bool {
+        let mut n = 0;
+        let mut note = None;
+        while n < MAX_EVENTS_PER_TICK {
+            let Ok(m) = self.xfer_rx.try_recv() else { break };
+            n += 1;
+            // A message whose transfer is not in the table is dropped for
+            // `drain_net`'s reason: ids are never reused, so it can only be a
+            // thread that raced a Clear.
+            let Some(t) = self.transfers.iter_mut().find(|t| t.id == m.id) else {
+                continue;
+            };
+            t.apply(m.what);
+            note = Some(xferwin::note_for(t));
+        }
+        if n == 0 {
+            return false;
+        }
+        if let Some(w) = self.registry.win(ui, Role::Transfers) {
+            xferwin::refresh(ui, w, &self.transfers);
+            self.xfer_shown = xferwin::rows(&self.transfers);
+            if let Some(note) = note.as_deref() {
+                xferwin::set_status(ui, w, note);
+            }
+        } else if let Some(note) = note.as_deref() {
+            // The window is shut, so the one line the client always has says
+            // it instead. A transfer that finished while nobody was looking is
+            // still worth one sentence.
+            self.status(ui, note);
+        }
+        true
+    }
+
+    /// Move the progress bars, and **only when a visible number changed**.
+    ///
+    /// Zero work when the window is shut: the atomics keep advancing, so
+    /// opening it mid-transfer shows the truth on the very first paint. The
+    /// comparison is against the rows the window is already showing, computed
+    /// by the same function that draws them — so "did anything visible change"
+    /// and "what is drawn" cannot drift apart.
+    fn poll_transfers(&mut self, ui: &mut Ui) -> bool {
+        let Some(win) = self.registry.win(ui, Role::Transfers) else {
+            return false;
+        };
+        if !self.transfers.iter().any(|t| t.running()) {
+            return false;
+        }
+        let rows = xferwin::rows(&self.transfers);
+        if xferwin::rows_eq(&rows, &self.xfer_shown) {
+            return false;
+        }
+        self.xfer_shown = rows.clone();
+        xferwin::set_rows(ui, win, rows);
+        true
     }
 
     /// The link is finished. **The window and the state stay.**
@@ -455,9 +778,28 @@ impl Client {
                 self.on_menu(ui, *a);
                 true
             }
-            (EventKind::WindowClosed, id) => self.registry.forget(id),
+            // The registry entry goes, and then the module hears about it.
+            // Both, and in that order: a module that keeps view state outside
+            // the widget tree — the news window's selection, the compose
+            // window's target — has to forget it, or a second opening restores
+            // a selection into a tree that has changed under it.
+            (EventKind::WindowClosed, id) => {
+                let known = self.registry.forget(id);
+                self.on_window_closed(ui, e, id);
+                known
+            }
+            // One window per module, and `serverwin::relayout` for the wrong
+            // one would move widgets that are not there. `ids::block_of` is
+            // the routing table (§3.4), written once.
             (EventKind::WindowResized, id) if ids::server_of(id).is_some() => {
-                serverwin::relayout(ui, id);
+                match ids::block_of(id) {
+                    Some((_, ids::Block::Server)) => serverwin::relayout(ui, id),
+                    Some((_, ids::Block::Files)) => files::relayout(ui, id),
+                    Some((_, ids::Block::Pm(_))) => pm::relayout(ui, id),
+                    // The upload dialog is fixed-size, and an id in the gaps
+                    // belongs to nobody.
+                    _ => {}
+                }
                 true
             }
             // Which window the person is looking at is which server the
@@ -485,7 +827,35 @@ impl Client {
                 self.on_book_action(ui, act);
                 true
             }
-            (_, id) if ids::server_of(id).is_some() => self.on_server_event(ui, e),
+            // The global windows, beside `connect::owns` and `book::owns` and
+            // guarded the same way.
+            (_, id) if xferwin::owns(id) => {
+                let act = xferwin::on_event(ui, &self.transfers, e);
+                self.on_xfer_action(ui, act);
+                true
+            }
+            (_, id) if news::owns(id) => {
+                let view: Vec<&ServerState> = self.servers.iter().collect();
+                let act = news::on_event(ui, &view, e);
+                self.on_news_action(ui, act);
+                true
+            }
+            (_, id) if newspost::owns(id) => {
+                let act = newspost::on_event(ui, e);
+                self.on_compose_action(ui, act);
+                true
+            }
+            (_, id) if pm::owns(id) => {
+                let act = pm::on_inbox_event(ui, &self.servers, e);
+                self.on_pm_action(ui, act);
+                true
+            }
+            (_, id) if identity::owns(id) => {
+                let act = identity::on_event(ui, e);
+                self.on_identity_action(ui, act);
+                true
+            }
+            (_, id) if ids::server_of(id).is_some() => self.on_server_block(ui, e),
             (EventKind::Clicked, ids::SB_SERVER) => {
                 self.open_server_menu(ui);
                 true
@@ -501,14 +871,41 @@ impl Client {
         }
     }
 
-    /// An event inside a server window.
-    fn on_server_event(&mut self, ui: &mut Ui, e: &Event) -> bool {
-        let Some(s) = ids::server_of(e.id) else {
+    /// An event inside one connection's block of ids.
+    ///
+    /// `ids::block_of` says which of that connection's four windows it belongs
+    /// to (§3.4). A stray id inside the block and inside none of them routes
+    /// nowhere at all, deliberately: a fall-through to the chat window is how
+    /// an id nobody owns comes to press Send.
+    fn on_server_block(&mut self, ui: &mut Ui, e: &Event) -> bool {
+        let Some((s, what)) = ids::block_of(e.id) else {
             return false;
         };
         let Some(i) = self.servers.iter().position(|x| x.id == s) else {
             return false;
         };
+        match what {
+            ids::Block::Server => self.on_server_event(ui, e, s, i),
+            ids::Block::Files => {
+                let act = files::on_event(ui, &self.servers[i], e);
+                self.on_files_action(ui, s, act);
+                true
+            }
+            ids::Block::Upload => {
+                let act = files::on_upload_event(ui, &self.servers[i], e);
+                self.on_upload_action(ui, s, act);
+                true
+            }
+            ids::Block::Pm(slot) => {
+                let act = pm::on_event(ui, &self.servers[i], slot, e);
+                self.on_pm_action(ui, act);
+                true
+            }
+        }
+    }
+
+    /// An event inside a server's chat window.
+    fn on_server_event(&mut self, ui: &mut Ui, e: &Event, s: ServerId, i: usize) -> bool {
         let act = serverwin::handle(ui, &self.servers[i], e);
         match act {
             Some(serverwin::Action::Send(body)) => {
@@ -516,12 +913,18 @@ impl Client {
                 true
             }
             Some(serverwin::Action::ChatContext { at, row, line }) => {
-                self.context = Some((s, line));
+                self.context = Some(Context::Chat { server: s, line });
                 ui.desktop_mut().open_menu(at, menu::chat_context_menu(row));
                 true
             }
             Some(serverwin::Action::UserContext { at, row, .. }) => {
-                self.context = Some((s, None));
+                // WHO, not which row: rows move as people come and go, and
+                // `Send Message…` is picked a moment after the menu opened.
+                // The user list is sorted for display, so `row` is an index
+                // into what is drawn — which is what `serverwin` hands back,
+                // and why the id is resolved here and now rather than later.
+                let user = row.and_then(|r| self.servers[i].users.get(r)).map(|u| u.user_id);
+                self.context = Some(Context::User { server: s, user });
                 ui.desktop_mut().open_menu(at, menu::user_context_menu(row));
                 true
             }
@@ -629,8 +1032,17 @@ impl Client {
                 Some(s) => self.raise_server(ui, s),
                 None => self.status(ui, "not connected"),
             },
-            // The deferred four. They stay in the bar because the bar is the
-            // look, and pressing one says what it is rather than doing nothing.
+            // The four that used to say "a later slice". They are the same
+            // commands as the Commands menu's, so they go through the same
+            // functions and cannot drift apart from it.
+            "Messages" => self.open_messages(ui),
+            "File Transfers" => self.open_transfers(ui),
+            "File Browser" => self.open_files(ui),
+            "News" => self.open_news(ui),
+            // Nothing reaches this any more — every name in `SIDEBAR_ITEMS` is
+            // matched above. It stays because the bar is a table and a table
+            // grows: a button added without a handler should say what it is
+            // rather than do nothing at all.
             other => {
                 let seam = menu::DEFERRED
                     .iter()
@@ -754,6 +1166,12 @@ impl Client {
             // Unreachable by clicking — `Menu` does not emit a pick for a
             // disabled item — and decoded anyway so nothing in a menu is a
             // number with no meaning.
+            Command::Messages => self.open_messages(ui),
+            Command::FileBrowser => self.open_files(ui),
+            Command::Transfers => self.open_transfers(ui),
+            Command::News => self.open_news(ui),
+            Command::Identity => self.open_identity(ui),
+            Command::SendMessage => self.send_message_from_context(ui),
             Command::Later(d) => self.status(ui, &format!("{}: a later slice", d.name)),
             Command::Notice => {}
         }
@@ -884,7 +1302,7 @@ impl Client {
     /// entry is filled and left alone. A real system clipboard is the seam
     /// (`kdx-ui` would grow it, not this file).
     fn copy_line(&mut self, ui: &mut Ui) {
-        let Some((s, line)) = self.context.clone() else {
+        let Some(Context::Chat { server: s, line }) = self.context.clone() else {
             return;
         };
         let Some(line) = line else {
@@ -909,7 +1327,7 @@ impl Client {
         // `Desktop::on_context` raises the window under the pointer before it
         // opens its menu, so the window whose menu you are looking at is the
         // active one.
-        let Some(s) = self.context.as_ref().map(|(s, _)| *s).or(self.active) else {
+        let Some(s) = self.context.as_ref().map(Context::server).or(self.active) else {
             return;
         };
         if let Some(i) = self.servers.iter().position(|x| x.id == s) {
@@ -1030,6 +1448,944 @@ impl Client {
     }
 
     // -------------------------------------------------------------------------
+    // Raise or build, written once
+    // -------------------------------------------------------------------------
+
+    /// Show the window for `role`: **raise it if it is there, build it if it is
+    /// not**, and remember what was built.
+    ///
+    /// App contract §3.2/§3.3, and the reason every window module's `open` says
+    /// *"never registers itself"*: raise-or-build is one decision, it is wrong
+    /// in three different ways when it is written seven times, and one of those
+    /// ways is adding a second window with the same id — which gives the
+    /// desktop two windows that one `window_of` search can find.
+    ///
+    /// `build` takes `&mut Client` rather than capturing one, because a closure
+    /// that borrowed `self` could not be handed to a method of `self`. What it
+    /// captures instead is the plain `Copy` data a builder needs — a
+    /// `ServerId`, a slot — and it reads the rest off the `Client` it is given.
+    fn show<F>(&mut self, ui: &mut Ui, role: Role, build: F) -> WidgetId
+    where
+        F: FnOnce(&mut Client, &mut Ui, &mut Vec<Event>) -> WidgetId,
+    {
+        // The registry is a hint and the desktop is the authority — `win` asks
+        // it, so a window the person shut a moment ago is rebuilt rather than
+        // raised from an id that has gone.
+        if let Some(win) = self.registry.win(ui, role) {
+            let mut ev = Vec::new();
+            ui.desktop_mut().raise_window(win, &mut ev);
+            self.scratch.append(&mut ev);
+            return win;
+        }
+        let mut ev = Vec::new();
+        let win = build(self, ui, &mut ev);
+        self.scratch.append(&mut ev);
+        self.registry.remember(role, win);
+        win
+    }
+
+    /// Close a window and let the events it produced back through dispatch, so
+    /// the registry entry goes with it.
+    fn close_window(&mut self, ui: &mut Ui, id: WidgetId) {
+        let mut ev = Vec::new();
+        ui.desktop_mut().close_window(id, &mut ev);
+        self.scratch.append(&mut ev);
+    }
+
+    /// A window has gone. The registry has already let go of it (see
+    /// `on_event`); this is the other half — telling the module that keeps view
+    /// state **outside** the widget tree to forget it.
+    ///
+    /// The event is routed rather than the module's `forget` being called
+    /// directly, because each of them has a guard of its own about *when* to
+    /// forget: `newspost::open` closes the previous draft before building the
+    /// new one, so the `WindowClosed` that produces arrives AFTER the new
+    /// window and its target are in place, and a bare `forget()` here would
+    /// wipe the draft that had just replaced it.
+    fn on_window_closed(&mut self, ui: &mut Ui, e: &Event, id: WidgetId) {
+        if news::owns(id) {
+            let view: Vec<&ServerState> = self.servers.iter().collect();
+            let _ = news::on_event(ui, &view, e);
+        } else if newspost::owns(id) {
+            let _ = newspost::on_event(ui, e);
+        } else if identity::owns(id) {
+            let _ = identity::on_event(ui, e);
+        } else if xferwin::owns(id) {
+            // What the transfers window was showing is not what the next one
+            // will be built with, and `poll_transfers` compares against this.
+            // A stale belief here would let a bar that had moved while the
+            // window was shut be skipped as "no visible change".
+            self.xfer_shown.clear();
+        }
+        // A conversation, a browser and a server window need nothing: **all of
+        // their state is in `ServerState` and none of it is freed on close**
+        // (app contract §3.3 step 4). `files::open` drops its own row hash when
+        // it rebuilds, which is the one thing that could go stale.
+    }
+
+    // -------------------------------------------------------------------------
+    // The wire, from the shell's side
+    // -------------------------------------------------------------------------
+
+    /// Put one built payload on a server's link. `false` when there is no link.
+    ///
+    /// Every deferred feature goes out this way (`NetCmd::Raw`) and the payload
+    /// is always built by the module that decided to ask — `news::Action::request`,
+    /// `newspost::Action::request`, `identity::set_identity_payload`. The shell
+    /// chooses *whether* and *to whom*; it never chooses the bytes.
+    fn send_raw(&mut self, s: ServerId, msgtype: u32, payload: Vec<u8>) -> bool {
+        self.link(s)
+            .is_some_and(|l| l.send(NetCmd::Raw { msgtype, payload }))
+    }
+
+    /// Every server whose link is up, in connect order.
+    fn live(&self) -> Vec<ServerId> {
+        self.servers
+            .iter()
+            .filter(|s| matches!(s.link, LinkState::Up))
+            .map(|s| s.id)
+            .collect()
+    }
+
+    /// `"1 server"` / `"3 servers"`. One place, because four status lines in
+    /// this file say it.
+    fn servers_word(n: usize) -> String {
+        format!("{n} server{}", if n == 1 { "" } else { "s" })
+    }
+
+    // -------------------------------------------------------------------------
+    // News: the frames, and what a click meant
+    // -------------------------------------------------------------------------
+
+    /// Fold one news frame into a server's state, and say whether the tree has
+    /// to be redrawn and what has to be asked for next.
+    ///
+    /// The request is returned rather than sent here so that this function
+    /// stays a fold: it takes a frame and a state and produces the next state,
+    /// and the one thing it cannot do — put bytes on a socket — is the
+    /// caller's. `news.rs` owns every decision below; what is here is the
+    /// plumbing between it and `ServerState`.
+    fn apply_news_frame(
+        &mut self,
+        s: ServerId,
+        msgtype: u32,
+        payload: &[u8],
+    ) -> (bool, Option<(u32, Vec<u8>)>) {
+        let Some(i) = self.servers.iter().position(|x| x.id == s) else {
+            return (false, None);
+        };
+        match msgtype {
+            // 606. The declared count never sizes anything and a walk that
+            // desynchronised still lists what it read — `files::listing_from_401`'s
+            // rule, and for the same reason: the disagreement is the diagnostic.
+            wirenews::op::NEWSGROUP_LIST => {
+                self.servers[i].newsgroups = wirenews::parse_newsgroup_list(payload).groups;
+                (true, None)
+            }
+            // 608. Oldest first on the wire; `news::order` is what turns that
+            // into newest-first for display, and it does it per paint rather
+            // than by re-sorting what arrived.
+            wirenews::op::NEWS_MESSAGES => {
+                let got = wirenews::parse_news_messages(payload);
+                self.servers[i].news_msgs.insert(got.group_id, got.messages);
+                (true, None)
+            }
+            // 610, a **bare** record: its `+0x08` is the only place it names
+            // its group, which is exactly what a client answering a 613 with a
+            // 609 needs in order to know which board the reply belongs in.
+            //
+            // Merged into a board that is already loaded and **never creating
+            // one**: an unsolicited 610 for a group nobody has read would
+            // otherwise leave a one-post board that `needs_reread` then asks
+            // the server to fill in, which is a 607 nobody asked for.
+            wirenews::op::NEWS_MESSAGE => {
+                let Some(m) = wirenews::parse_news_message(payload) else {
+                    return (false, None);
+                };
+                let g = m.group_id;
+                let Some(board) = self.servers[i].news_msgs.get_mut(&g) else {
+                    return (false, None);
+                };
+                news::merge_post(board, m);
+                let have = board.len();
+                // *"The 613 already told us how many posts the group holds now.
+                // If one message did not make the board add up — we were away,
+                // or several posts landed while this one was in flight — the
+                // single fetch was not enough."*
+                let ask = news::needs_reread(&self.servers[i].newsgroups, g, have).then(|| {
+                    (
+                        wirenews::op::GET_NEWS_MESSAGES,
+                        wirenews::build_get_news_messages(g).to_vec(),
+                    )
+                });
+                (true, ask)
+            }
+            // 613 and 614: twelve bytes pushed to every connected client, not
+            // a reply to anything. `news::notice_action` is the whole decision.
+            wirenews::op::NEWS_MESSAGE_POSTED | wirenews::op::NEWS_MESSAGE_DELETED => {
+                let Some(n) = wirenews::parse_news_notice(payload) else {
+                    return (false, None);
+                };
+                let what = news::notice_action(&self.servers[i], msgtype, &n);
+                let mut changed = news::set_count(&mut self.servers[i].newsgroups, n.group_id, n.count);
+                if let news::Notice::Drop {
+                    group_id,
+                    message_id,
+                } = what
+                {
+                    if let Some(board) = self.servers[i].news_msgs.get_mut(&group_id) {
+                        changed |= news::drop_post(board, message_id);
+                    }
+                }
+                (changed, what.request())
+            }
+            _ => (false, None),
+        }
+    }
+
+    /// What a click in the News window meant.
+    fn on_news_action(&mut self, ui: &mut Ui, act: news::Action) {
+        // Taken before `act` is consumed by the match: the frame an action
+        // wants belongs to the action, and the shell decides only who gets it.
+        let req = act.request();
+        let mut note: Option<String> = None;
+        match act {
+            // `Show` is the board that is already right — the window has drawn
+            // it and there is nothing to ask for.
+            news::Action::None | news::Action::Show { .. } => {}
+            news::Action::Close => {
+                self.close_window(ui, news::WIN);
+                return;
+            }
+            // 605 to every live server at once. This is the tree's own refresh
+            // and it is also what opening the window does.
+            news::Action::RefreshAll => {
+                let Some((op, payload)) = req else { return };
+                let mut n = 0;
+                for s in self.live() {
+                    if self.send_raw(s, op, payload.clone()) {
+                        n += 1;
+                    }
+                }
+                note = Some(match n {
+                    0 => "not connected to anything".to_string(),
+                    n => format!("asked {} for their newsgroups", Client::servers_word(n)),
+                });
+            }
+            // `open` is carried rather than toggled here because `news.rs`
+            // holds a `&`. The shell is the only thing that may write it.
+            news::Action::Expand {
+                server,
+                open,
+                fetch,
+            } => {
+                if let Some(st) = self.servers.iter_mut().find(|x| x.id == server) {
+                    st.news_open = open;
+                }
+                if fetch {
+                    if let Some((op, p)) = req {
+                        if !self.send_raw(server, op, p) {
+                            note = Some("not connected to that server".to_string());
+                        }
+                    }
+                }
+            }
+            news::Action::Load { server, .. } => {
+                if let Some((op, p)) = req {
+                    if !self.send_raw(server, op, p) {
+                        note = Some("not connected to that server".to_string());
+                    }
+                }
+            }
+            news::Action::Compose { server, group } => self.open_compose(ui, server, group, None),
+            news::Action::Reply {
+                server,
+                group,
+                message,
+            } => self.open_compose(ui, server, group, Some(message)),
+        }
+        // The window first and the line afterwards, because `news::refresh`
+        // writes that same label from state and would overwrite this.
+        self.refresh_news(ui);
+        if let Some(note) = note {
+            news::set_status(ui, news::WIN, &note);
+        }
+    }
+
+    /// Open a draft on a group, empty or as a reply to one post.
+    ///
+    /// **Not through [`Client::show`]**, and that is the one deliberate
+    /// exception to it: a draft is *built for its target*, so raising the one
+    /// that is already up would answer "reply to this" with somebody else's
+    /// post in the box. `newspost::open` closes the previous draft itself.
+    fn open_compose(&mut self, ui: &mut Ui, s: ServerId, group: u32, reply_to: Option<u32>) {
+        let Some(i) = self.servers.iter().position(|x| x.id == s) else {
+            return;
+        };
+        let name = self.servers[i]
+            .newsgroups
+            .iter()
+            .find(|g| g.group_id == group)
+            .map(|g| g.name.clone())
+            .unwrap_or_default();
+        // Cloned, because `newspost::open` is given `&mut Ui` and the post it
+        // quotes lives inside the same `Client`. One post, capped at
+        // `text::CLIP_PROSE` by the time it was parsed — not a board.
+        let quoted = reply_to.and_then(|id| {
+            self.servers[i]
+                .news_msgs
+                .get(&group)
+                .and_then(|board| board.iter().find(|m| m.id == id))
+                .cloned()
+        });
+        let mut ev = Vec::new();
+        let win = newspost::open(ui, s, group, &name, quoted.as_ref(), &mut ev);
+        self.scratch.append(&mut ev);
+        self.registry.remember(Role::NewsCompose, win);
+    }
+
+    /// What the Post button meant.
+    fn on_compose_action(&mut self, ui: &mut Ui, act: newspost::Action) {
+        let req = act.request();
+        match act {
+            newspost::Action::None => {}
+            newspost::Action::Close => self.close_window(ui, newspost::WIN),
+            newspost::Action::Post { server, .. } => {
+                let Some((op, payload)) = req else { return };
+                if !self.send_raw(server, op, payload) {
+                    newspost::set_status(ui, newspost::WIN, "not connected to that server");
+                    return;
+                }
+                // Read BEFORE the window is closed: `posted_note` reads the
+                // draft's own target and closing it is what makes the module
+                // forget one.
+                let note = newspost::posted_note();
+                self.close_window(ui, newspost::WIN);
+                news::set_status(ui, news::WIN, &note);
+                // AND NOTHING ELSE IS SCHEDULED. The server's own 613 moves the
+                // Count and brings the post back with a 609 (§7.6); a 607 fired
+                // here would race that push and re-read a whole group to learn
+                // one message. `newspost::Action::Post` says so in as many
+                // words.
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Private messages
+    // -------------------------------------------------------------------------
+
+    /// Unread private messages on **every** server. What the lamp is, and what
+    /// `tests/pm_and_icons.rs` asks the client for.
+    pub fn unread_messages(&self) -> usize {
+        pm::unread_total(&self.servers)
+    }
+
+    /// What a click in the inbox or in a conversation meant.
+    fn on_pm_action(&mut self, ui: &mut Ui, act: pm::Action) {
+        match act {
+            pm::Action::None => {}
+            pm::Action::Open { server, user } => self.open_pm(ui, server, user),
+            // `pm_compose_window`'s own fallback: with nobody named, the
+            // selected row of the User List is who you meant.
+            pm::Action::New => {
+                let Some(s) = self.active else {
+                    pm::set_inbox_status(ui, "not connected");
+                    return;
+                };
+                let me = self.me(s);
+                let Some(st) = self.server(s) else { return };
+                match pm::new_target(ui, st, me) {
+                    Ok(uid) => self.open_pm(ui, s, uid),
+                    Err(why) => pm::set_inbox_status(ui, &why),
+                }
+            }
+            pm::Action::Send {
+                server,
+                user,
+                text: body,
+            } => self.send_pm(ui, server, user, &body),
+            pm::Action::Close(win) => self.close_window(ui, win),
+            pm::Action::Status(t) => self.status(ui, &t),
+        }
+    }
+
+    /// Our own user id on one server, when the 105 has said what it is.
+    ///
+    /// `Creds::user_id` is the only place this client is told: it is what §7.4
+    /// keys a transfer link with, and the 105 that carries the master key
+    /// carries it too. Before that it is `None`, and `pm::choose_target`'s
+    /// "that row is you" check simply does not fire — which is the right
+    /// failure, because the server will deliver a 300 addressed to yourself.
+    fn me(&self, s: ServerId) -> Option<u32> {
+        self.server(s).and_then(|st| st.transfer.as_ref().map(|c| c.user_id))
+    }
+
+    /// Open — or raise — the conversation with `user` on `server`.
+    ///
+    /// **The unread count is cleared first.** `pm_open_thread` pops it before
+    /// the window is built, so a conversation you are looking at never keeps a
+    /// lamp lit behind it; `pm::Action::Open` says so in its own doc comment.
+    fn open_pm(&mut self, ui: &mut Ui, s: ServerId, uid: u32) {
+        let Some(i) = self.servers.iter().position(|x| x.id == s) else {
+            return;
+        };
+        pm::mark_read(&mut self.servers[i], uid);
+        // The slot is allocated once per correspondent per run and never
+        // reused, exactly as a `ServerId` is: a conversation must survive the
+        // other person leaving the server, and reopening it must land in the
+        // same window.
+        let Some(slot) = self.servers[i].pm_slot_alloc(uid) else {
+            self.status(ui, "too many conversations open with that server");
+            return;
+        };
+        let win = self.show(ui, Role::Pm(s, uid), move |c, ui, ev| {
+            let nth = c.pm_opened;
+            c.pm_opened += 1;
+            // `i` is still this server's row: nothing between the lookup above
+            // and here removes a server, and ids are never reused.
+            pm::open(ui, &c.servers[i], uid, slot, nth, ev)
+        });
+        // After the window, not before: `pm::log_width` reads the transcript's
+        // own column, so a replay composed first would be wrapped to the design
+        // width and re-wrapped by nothing.
+        self.replay_pm(ui, s, uid, slot);
+        if let Some(st) = self.server(s) {
+            pm::refresh(ui, win, st, slot);
+        }
+        // The inbox loses the "N new" and the lamp goes out, both of which are
+        // sums over every server.
+        self.refresh_globals(ui);
+    }
+
+    /// Put the tail of one correspondent's history in FRONT of what has arrived
+    /// this run, once per correspondent per run.
+    ///
+    /// `kdx_gui.py::replay_pm`, ported. The rows are dimmed and a rule under
+    /// them says where the history stops — *"a line from last week that looks
+    /// exactly like a line from now is worse than no history."*
+    fn replay_pm(&mut self, ui: &mut Ui, s: ServerId, uid: u32, slot: usize) {
+        if !self.settings.history || !self.pm_replayed.insert((s, uid)) {
+            return;
+        }
+        let Some(i) = self.servers.iter().position(|x| x.id == s) else {
+            return;
+        };
+        // Clipped before it names a file, for `pm::log_target`'s reason: a
+        // nickname is a `u16be` string (§6.1) and this one is about to be
+        // measured, wrapped and turned into a path.
+        let who = text::clip(&self.servers[i].user_name(uid), text::CLIP_CELL);
+        let key = store::history_key(&self.servers[i].host, self.servers[i].port);
+        let entries =
+            store::Log::new(&store::history_dir(), &key, &pm::log_target(&who)).tail(HISTORY_REPLAY);
+        if entries.is_empty() {
+            return;
+        }
+        let th = ui.theme().clone();
+        let width = pm::log_width(ui, s, Some(slot));
+        let rows = pm::replay_rows(&mut self.measure, &th, &entries, width);
+        let thread = self.servers[i].pm_threads.entry(uid).or_default();
+        let mut merged = rows;
+        merged.append(thread);
+        // `_pm_append`'s own cap, applied to the joined transcript: `del
+        // self.pm_lines[:-500]` keeps the LAST 500, so a long history in front
+        // of a long conversation loses the oldest of the history rather than
+        // the newest of the conversation.
+        if merged.len() > state::PM_MAX_ROWS {
+            let drop = merged.len() - state::PM_MAX_ROWS;
+            merged.drain(..drop);
+        }
+        *thread = merged;
+    }
+
+    /// Send a 300 (§7.7) and keep our own copy.
+    ///
+    /// **This one does echo locally, and `send_chat` deliberately does not.**
+    /// The contrast is the one place the two look inconsistent and are not: a
+    /// server echoes chat back as a 208 and does not echo a private message at
+    /// all, so echoing chat would show every line twice and not echoing this
+    /// would show a conversation with half of itself missing.
+    fn send_pm(&mut self, ui: &mut Ui, s: ServerId, uid: u32, body: &str) {
+        let body = body.trim();
+        if body.is_empty() {
+            return;
+        }
+        let Some(i) = self.servers.iter().position(|x| x.id == s) else {
+            return;
+        };
+        let slot = self.servers[i].pm_slot(uid);
+        if !self.send_raw(
+            s,
+            OP_SEND_PRIVATE_MESSAGE,
+            state::build_private_message(uid, body),
+        ) {
+            if let Some(slot) = slot {
+                pm::set_status(ui, ids::pm_win(s, slot), "not connected");
+            }
+            return;
+        }
+        // The same composer the inbound side uses, so our own line is wrapped,
+        // styled, logged and capped by exactly one path.
+        let th = ui.theme().clone();
+        let width = pm::log_width(ui, s, slot);
+        let log_dir = self.settings.history.then(store::history_dir);
+        let m = &mut self.measure;
+        let st = &mut self.servers[i];
+        let who = text::clip(&st.user_name(uid), text::CLIP_CELL);
+        let mut w = Writer {
+            m,
+            th: &th,
+            width,
+            log_dir,
+            key: store::history_key(&st.host, st.port),
+        };
+        // `"me"`, which is `log_pm(user_id, "me", …)` and `_pm_append(user_id,
+        // "me", …)` verbatim. The FILE is the correspondent's — a conversation
+        // is one file with both halves in it — and only the byline is ours.
+        w.log(&pm::log_target(&who), LogKind::Msg, "me", body);
+        st.pm_append(uid, "me", body, &mut w);
+        self.refresh_pms(ui, s);
+        self.refresh_globals(ui);
+    }
+
+    // -------------------------------------------------------------------------
+    // Files
+    // -------------------------------------------------------------------------
+
+    /// What a click in the file browser meant.
+    fn on_files_action(&mut self, ui: &mut Ui, s: ServerId, act: files::Action) {
+        match act {
+            files::Action::None => {}
+            files::Action::Browse(path) => self.browse(ui, s, path),
+            files::Action::Download { item } => self.download(ui, s, item),
+            files::Action::OpenUpload => {
+                self.show(ui, Role::Upload(s), |c, ui, ev| {
+                    // `i` is looked up inside because the dialog is opened from
+                    // a menu as well as from a button, and the table can have
+                    // changed between the two.
+                    match c.servers.iter().position(|x| x.id == s) {
+                        Some(i) => files::open_upload(ui, &c.servers[i], ev),
+                        // Unreachable: the browser this came from belongs to a
+                        // server that is in the table. An id inside the block
+                        // is still better than a panic.
+                        None => ids::upload_win(s),
+                    }
+                });
+            }
+            files::Action::Status(t) => files::set_status(ui, ids::files_win(s), &t),
+        }
+    }
+
+    /// Ask for a folder, and stand in it.
+    ///
+    /// The path is written to state **when the 400 goes out** and not when the
+    /// 401 comes back, which is `kdx_gui.py`'s own order (`self.path = path;
+    /// self.request_file_list(path)`). It is what makes `[ up ]` appear at the
+    /// moment you descend rather than a round trip later, and a 401 that never
+    /// arrives leaves the browser saying which folder it is waiting for.
+    fn browse(&mut self, ui: &mut Ui, s: ServerId, path: Vec<String>) {
+        let win = ids::files_win(s);
+        let payload = match netfiles::build_get_file_list(&path) {
+            Ok(p) => p,
+            // §7.3 declares a component with a `u8`, so a name off a hostile
+            // listing can be one this client cannot ask for again. Said rather
+            // than swallowed.
+            Err(e) => {
+                files::set_status(ui, win, &format!("that folder cannot be asked for: {e}"));
+                return;
+            }
+        };
+        if !self.send_raw(s, netfiles::op::GET_FILE_LIST, payload) {
+            files::set_status(ui, win, "not connected");
+            return;
+        }
+        if let Some(st) = self.servers.iter_mut().find(|x| x.id == s) {
+            st.path = path;
+            // The note belonged to the listing that is about to be replaced.
+            st.listing_note = None;
+        }
+        self.refresh_files(ui, s);
+        // After the refresh, which writes this same label from state.
+        files::set_status(ui, win, "reading…");
+    }
+
+    /// Start a download of one item of the listing on screen.
+    fn download(&mut self, ui: &mut Ui, s: ServerId, item: usize) {
+        let win = ids::files_win(s);
+        let Some(st) = self.server(s) else { return };
+        let Some(it) = st.listing.get(item) else {
+            files::set_status(ui, win, "that file is no longer in the listing");
+            return;
+        };
+        if st.transfer.is_none() {
+            files::set_status(ui, win, NO_CREDS_YET);
+            return;
+        }
+        // The WIRE name, unclipped: the path that goes out has to name the file
+        // the server has. `Transfer::name` is the clipped one, because that is
+        // the one that gets drawn.
+        let leaf = it.name.clone();
+        let size = it.size;
+        let mut remote = st.path.clone();
+        remote.push(leaf.clone());
+        // **Never from the 413.** A hostile or broken server can answer with
+        // any name it likes, and joining that onto a directory is how a
+        // downloader writes outside it (§7.3's `../../.ssh/authorized_keys`).
+        let dir = transfer::downloads_dir();
+        let local = match transfer::download_target(&dir, &leaf) {
+            Ok(p) => p,
+            Err(why) => {
+                files::set_status(ui, win, &why);
+                return;
+            }
+        };
+        let shown = text::clip(&leaf, text::CLIP_CELL);
+        let id = self.next_transfer;
+        self.next_transfer += 1;
+        self.transfers.push(Transfer::new(
+            id,
+            s,
+            transfer::Dir::Down,
+            shown.clone(),
+            remote,
+            local,
+            size,
+        ));
+        let at = self.transfers.len() - 1;
+        match self.spawn_at(at) {
+            Ok(()) => {
+                files::set_status(ui, win, &format!("downloading {shown} to {}", dir.display()));
+                // Opened because the person just asked for this: a transfer
+                // with no window is a progress bar nobody can see. Nothing
+                // *arriving* ever opens a window — see `pm.rs` — and this is
+                // not an arrival.
+                self.open_transfers(ui);
+            }
+            Err(why) => files::set_status(ui, win, &why),
+        }
+    }
+
+    /// What the upload dialog meant.
+    fn on_upload_action(&mut self, ui: &mut Ui, s: ServerId, act: files::UploadAction) {
+        match act {
+            files::UploadAction::None => {}
+            files::UploadAction::Close => self.close_window(ui, ids::upload_win(s)),
+            files::UploadAction::Start { local, dest, size } => {
+                // The ceiling is applied here and its sentence goes back to the
+                // dialog: §7.4 sends a file as one frame and this build holds
+                // it twice, which is a fact about this client and not about the
+                // person's file.
+                if let Err(why) = transfer::check_upload_size(size) {
+                    files::set_upload_message(ui, s, &why);
+                    return;
+                }
+                if !self.server(s).is_some_and(|st| st.transfer.is_some()) {
+                    files::set_upload_message(ui, s, NO_CREDS_YET);
+                    return;
+                }
+                let shown = text::clip(
+                    &local
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| local.display().to_string()),
+                    text::CLIP_CELL,
+                );
+                let id = self.next_transfer;
+                self.next_transfer += 1;
+                self.transfers.push(Transfer::new(
+                    id,
+                    s,
+                    transfer::Dir::Up,
+                    shown.clone(),
+                    dest,
+                    local,
+                    size,
+                ));
+                let at = self.transfers.len() - 1;
+                match self.spawn_at(at) {
+                    Ok(()) => {
+                        self.close_window(ui, ids::upload_win(s));
+                        files::set_status(ui, ids::files_win(s), &format!("uploading {shown}"));
+                        self.open_transfers(ui);
+                    }
+                    // The dialog stays open on a failure, because the path in
+                    // it is usually the thing that needs one character changed.
+                    Err(why) => files::set_upload_message(ui, s, &why),
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Transfers
+    // -------------------------------------------------------------------------
+
+    /// Spawn the transfer at `i` — a first attempt and a Retry take the same
+    /// road, so the two cannot come to disagree about which link a resumed
+    /// upload opens.
+    ///
+    /// `Err` is the sentence to show. A spawn failure has already been reported
+    /// on the channel as a `Failed` by the time this returns one, so the row
+    /// says it too; this is for the window the person is looking at.
+    fn spawn_at(&mut self, i: usize) -> Result<(), String> {
+        let Some(t) = self.transfers.get(i) else {
+            return Err("that transfer is no longer in the list".to_string());
+        };
+        let (id, server, dir) = (t.id, t.server, t.dir);
+        let remote = t.remote.clone();
+        let local = t.local.clone();
+        let done = t.counter();
+        let cancel = t.cancel_flag();
+        let Some(creds) = self.server(server).and_then(|st| st.transfer.clone()) else {
+            return Err(NO_CREDS_YET.to_string());
+        };
+        let out = self.xfer_tx.clone();
+        let waker = self.waker.clone();
+        let started = match dir {
+            // `double_encrypt: false`, which is `kdx-cli::do_files_get`'s own
+            // choice: the flag asks the server for a second cipher layer inside
+            // the frame encryption it already has, and nothing is gained by
+            // paying for it.
+            transfer::Dir::Down => transfer::spawn_download(
+                id, server, &creds, remote, local, false, done, cancel, out, waker,
+            ),
+            transfer::Dir::Up => {
+                transfer::spawn_upload(id, server, &creds, remote, local, done, cancel, out, waker)
+            }
+        };
+        started.map_err(|e| format!("could not start it: {e}"))
+    }
+
+    /// What a click in the transfers window meant.
+    fn on_xfer_action(&mut self, ui: &mut Ui, act: xferwin::Action) {
+        let win = xferwin::WIN;
+        let mut note: Option<String> = None;
+        match act {
+            xferwin::Action::None => {}
+            xferwin::Action::Close => {
+                self.close_window(ui, win);
+                return;
+            }
+            xferwin::Action::Status(t) => {
+                xferwin::set_status(ui, win, &t);
+                return;
+            }
+            // Both halves of the stop, and the phase, are `Transfer::cancel`'s.
+            xferwin::Action::Cancel(i) => match self.transfers.get_mut(i) {
+                Some(t) => {
+                    t.cancel();
+                    note = Some(format!("cancelled {}", t.name));
+                }
+                None => note = Some("that transfer has gone".to_string()),
+            },
+            xferwin::Action::Retry(i) => {
+                let resume = match self.transfers.get_mut(i) {
+                    Some(t) => {
+                        // The two `Arc`s are REPLACED here, not reset — a
+                        // thread from the previous attempt may still be winding
+                        // down and holding the old ones.
+                        t.restart();
+                        Some((t.name.clone(), t.resume_note()))
+                    }
+                    None => None,
+                };
+                note = Some(match resume {
+                    None => "that transfer has gone".to_string(),
+                    Some((name, how)) => match self.spawn_at(i) {
+                        Ok(()) => format!("{name}: {how}"),
+                        Err(why) => why,
+                    },
+                });
+            }
+            // Only what has finished: `xferwin::clear` keeps the running ones,
+            // because a Clear that stopped a download would be a Cancel.
+            xferwin::Action::Clear => {
+                let n = xferwin::clear(&mut self.transfers);
+                note = Some(match n {
+                    0 => "nothing finished to clear".to_string(),
+                    1 => "cleared 1 finished transfer".to_string(),
+                    n => format!("cleared {n} finished transfers"),
+                });
+            }
+        }
+        xferwin::refresh(ui, win, &self.transfers);
+        self.xfer_shown = xferwin::rows(&self.transfers);
+        if let Some(note) = note {
+            xferwin::set_status(ui, win, &note);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Identity
+    // -------------------------------------------------------------------------
+
+    /// What the settings file currently says about us, for the window to show.
+    fn chosen(&self) -> identity::Chosen {
+        identity::Chosen {
+            name: self.settings.name.clone(),
+            description: self.settings.description.clone(),
+            foreground: self.settings.foreground,
+            background: self.settings.background,
+            // The window reads the picked picture out of its own module; this
+            // field is what a `Chosen` carries on the way *back*.
+            icon: None,
+        }
+    }
+
+    /// What Apply, Save or the history box meant.
+    fn on_identity_action(&mut self, ui: &mut Ui, act: identity::Action) {
+        match act {
+            identity::Action::None => {}
+            identity::Action::Close => self.close_window(ui, identity::WIN),
+            identity::Action::History(on) => {
+                self.settings.history = on;
+                let said = match self.settings.save() {
+                    Err(e) => format!("settings save failed: {e}"),
+                    Ok(()) if on => format!(
+                        "conversations are kept in {}",
+                        store::history_dir().display()
+                    ),
+                    Ok(()) => "conversations are no longer kept".to_string(),
+                };
+                identity::set_status(ui, &said);
+            }
+            identity::Action::Apply { chosen, close } => {
+                self.settings.name = chosen.name.clone();
+                self.settings.description = chosen.description.clone();
+                self.settings.foreground = chosen.foreground;
+                self.settings.background = chosen.background;
+                // Written on change, not at exit — `set_scale`'s reason: a
+                // client that is killed must not lose what somebody just typed.
+                let failed = self.settings.save().err();
+                // **Every live session at once.** That is what makes this
+                // window global (`ids.rs`): there is one of us, and a name
+                // changed on one connection and not the others is a person who
+                // appears to be two people.
+                let payload = identity::set_identity_payload(&chosen);
+                let mut n = 0;
+                for s in self.live() {
+                    if self.send_raw(s, wiremsg::op::SET_IDENTITY, payload.clone()) {
+                        n += 1;
+                    }
+                }
+                // The failure wins the line if there was one: "saved" over the
+                // top of "could not save" is the worse of the two lies.
+                identity::set_status(
+                    ui,
+                    &match failed {
+                        Some(e) => format!("settings save failed: {e}"),
+                        None => format!("saved; sent to {}", Client::servers_word(n)),
+                    },
+                );
+                if close {
+                    self.close_window(ui, identity::WIN);
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // The six windows the sidebar and the Commands menu open
+    // -------------------------------------------------------------------------
+
+    /// The inbox: every conversation, on every server.
+    fn open_messages(&mut self, ui: &mut Ui) {
+        self.show(ui, Role::Messages, |c, ui, ev| {
+            pm::open_inbox(ui, &c.servers, ev)
+        });
+    }
+
+    /// Every transfer, up and down, on every server.
+    fn open_transfers(&mut self, ui: &mut Ui) {
+        self.show(ui, Role::Transfers, |c, ui, ev| {
+            xferwin::open(ui, &c.transfers, ev)
+        });
+        // What the window is now showing, so `poll_transfers` compares against
+        // the truth from its very first tick.
+        self.xfer_shown = xferwin::rows(&self.transfers);
+    }
+
+    /// The active server's file browser — per server, because the Python's one
+    /// `self.path` for every connection is how a 401 from a background server
+    /// overwrites the folder you are looking at (§5.1).
+    fn open_files(&mut self, ui: &mut Ui) {
+        let Some(s) = self.active else {
+            self.status(ui, "not connected");
+            return;
+        };
+        if self.server(s).is_none() {
+            self.status(ui, "not connected");
+            return;
+        }
+        self.show(ui, Role::Files(s), |c, ui, ev| {
+            match c.servers.iter().position(|x| x.id == s) {
+                Some(i) => files::open(ui, &c.servers[i], ev),
+                // Unreachable — checked a line above — and an id in the right
+                // block is still better than a panic.
+                None => ids::files_win(s),
+            }
+        });
+        // A browser that opens showing nothing until you press Refresh is a
+        // browser that looks broken. The folder is whichever one this server
+        // was standing in, which is empty on the first open and is where you
+        // left it on the second.
+        let path = self.server(s).map(|st| st.path.clone()).unwrap_or_default();
+        self.browse(ui, s, path);
+    }
+
+    /// The newsgroup tree, which spans servers because that is what a tree is
+    /// for.
+    fn open_news(&mut self, ui: &mut Ui) {
+        let fresh = self.registry.win(ui, Role::News).is_none();
+        self.show(ui, Role::News, |c, ui, ev| {
+            let view: Vec<&ServerState> = c.servers.iter().collect();
+            news::open(ui, &view, ev)
+        });
+        if fresh {
+            // *"605 to every live server — the Refresh button, and the window's
+            // opening."* Only on a fresh open: raising a window that is already
+            // up must not re-ask every server on the desktop.
+            self.on_news_action(ui, news::Action::RefreshAll);
+        } else {
+            self.refresh_news(ui);
+        }
+    }
+
+    /// Our own name, colours and icon.
+    fn open_identity(&mut self, ui: &mut Ui) {
+        self.show(ui, Role::Identity, |c, ui, ev| {
+            let now = c.chosen();
+            let history = c.settings.history;
+            identity::open(ui, &now, history, ev)
+        });
+    }
+
+    /// `Send Message…` from the user list's context menu.
+    ///
+    /// The person is read out of [`Client::context`] and not out of the event:
+    /// `EventKind::MenuPicked` carries the **popup's** id, so by the time this
+    /// runs there is no user, no row and no server in the event at all. That is
+    /// the whole reason `Context` exists.
+    fn send_message_from_context(&mut self, ui: &mut Ui) {
+        let Some(Context::User { server, user }) = self.context.clone() else {
+            self.status(ui, "open that menu over a name in the user list");
+            return;
+        };
+        let Some(uid) = user else {
+            serverwin::set_status(ui, server, "no user under the pointer to write to");
+            return;
+        };
+        // A server will happily deliver a 300 addressed to your own id and the
+        // reply arrives from you — `pm::choose_target`'s `others` filter, at
+        // the other door into the same window.
+        if self.me(server) == Some(uid) {
+            serverwin::set_status(ui, server, "that row is you — pick somebody else to write to");
+            return;
+        }
+        self.open_pm(ui, server, uid);
+    }
+
+    // -------------------------------------------------------------------------
     // Small accessors
     // -------------------------------------------------------------------------
 
@@ -1089,6 +2445,7 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::Receiver;
 
     fn ui() -> Ui {
         let mut ui = Ui::new(1024, 768);
@@ -1184,6 +2541,387 @@ mod tests {
         assert_eq!(c.settings.name, "from-the-command-line");
         // The measurer moved with it — a width measured at 1.0 is wrong at 1.5.
         assert_eq!(c.measure.scale(), ui.scale());
+    }
+
+
+    // -------------------------------------------------------------------------
+    // Slice 7's glue: the frames `state::apply` does not decode, and the two
+    // windows that write to every server at once
+    // -------------------------------------------------------------------------
+    //
+    // Everything that needs a click is in `tests/` — `pm_and_icons.rs`,
+    // `files_window.rs`, `news_window.rs`. What is here is the part of the
+    // shell no window can be clicked to reach: the inbound news path, and
+    // "sent to every live session".
+
+    /// A live-looking session whose worker is this test, and no window at all.
+    fn attached(c: &mut Client, id: ServerId) -> Receiver<NetCmd> {
+        let (link, rx) = session::fake_link(id);
+        let mut st = ServerState::new(id, "127.0.0.1", 10600 + id as u16);
+        st.link = LinkState::Up;
+        c.attach_for_test(st, link);
+        rx
+    }
+
+    fn raws(rx: &Receiver<NetCmd>) -> Vec<(u32, Vec<u8>)> {
+        rx.try_iter()
+            .filter_map(|c| match c {
+                NetCmd::Raw { msgtype, payload } => Some((msgtype, payload)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn group(id: u32, name: &str, messages: u16) -> kdx_net::news::Newsgroup {
+        kdx_net::news::Newsgroup {
+            group_id: id,
+            timestamp: 0,
+            messages,
+            name: name.to_string(),
+            description: String::new(),
+        }
+    }
+
+    fn post(id: u32, group_id: u32, title: &str) -> kdx_net::news::NewsMessage {
+        kdx_net::news::NewsMessage {
+            id,
+            timestamp: 0,
+            group_id,
+            from: "wren".into(),
+            login: "wren".into(),
+            title: title.to_string(),
+            body: "body".into(),
+        }
+    }
+
+    /// **A 606 for a server with no window on screen still lands.** The same
+    /// correction as `pm_and_icons.rs`'s mandatory test, at the other door:
+    /// `state.rs` takes no `Ui` and neither does this path.
+    #[test]
+    fn a_newsgroup_list_lands_with_no_window_anywhere() {
+        home("a_newsgroup_list_lands_with_no_window_anywhere");
+        let mut ui = ui();
+        let mut c = Client::new_headless(&mut ui, Args::default());
+        let _rx = attached(&mut c, 1);
+        assert!(ui.desktop().window(news::WIN).is_none());
+
+        c.sender()
+            .send(Inbound {
+                server: 1,
+                ev: NetEvent::Frame {
+                    msgtype: wirenews::op::NEWSGROUP_LIST,
+                    payload: wirenews::build_newsgroup_list(&[
+                        group(1, "General News", 2),
+                        group(2, "Announcements", 0),
+                    ]),
+                },
+            })
+            .unwrap();
+        c.on_frame(&mut ui, &[]);
+
+        let names: Vec<&str> = c.server(1).unwrap().newsgroups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, vec!["General News", "Announcements"]);
+    }
+
+    /// A 613 for a board that is **loaded** moves the Count and asks for the one
+    /// post it names — 609, not 607. *"That is what the vendor 1.620 client
+    /// does; a 607 would re-read the whole group to learn one message."*
+    #[test]
+    fn a_613_moves_the_count_and_asks_for_that_one_post() {
+        home("a_613_moves_the_count_and_asks_for_that_one_post");
+        let mut ui = ui();
+        let mut c = Client::new_headless(&mut ui, Args::default());
+        let rx = attached(&mut c, 1);
+        let tx = c.sender();
+
+        // The board, and the tree beside it.
+        tx.send(Inbound {
+            server: 1,
+            ev: NetEvent::Frame {
+                msgtype: wirenews::op::NEWSGROUP_LIST,
+                payload: wirenews::build_newsgroup_list(&[group(7, "Fresh", 1)]),
+            },
+        })
+        .unwrap();
+        tx.send(Inbound {
+            server: 1,
+            ev: NetEvent::Frame {
+                msgtype: wirenews::op::NEWS_MESSAGES,
+                payload: wirenews::build_news_messages(7, &[post(2, 7, "first")]),
+            },
+        })
+        .unwrap();
+        c.on_frame(&mut ui, &[]);
+        let _ = raws(&rx);
+        assert_eq!(c.server(1).unwrap().news_msgs[&7].len(), 1);
+
+        // The push. **`message_id` is an id and not a second count**: this is a
+        // fresh group, so post two is id 3 in a group of 2.
+        tx.send(Inbound {
+            server: 1,
+            ev: NetEvent::Frame {
+                msgtype: wirenews::op::NEWS_MESSAGE_POSTED,
+                payload: wirenews::build_news_posted(7, 3, 2).to_vec(),
+            },
+        })
+        .unwrap();
+        c.on_frame(&mut ui, &[]);
+
+        assert_eq!(c.server(1).unwrap().newsgroups[0].messages, 2, "the Count did not move");
+        assert_eq!(
+            raws(&rx),
+            vec![(
+                wirenews::op::GET_NEWS_MESSAGE,
+                wirenews::build_get_news_message(7, 3).to_vec()
+            )],
+            "a 613 must be answered with a 609 for the post it named"
+        );
+
+        // And the 610 that answers it merges into the board rather than
+        // replacing it. The board then adds up to the Count, so no 607 follows.
+        tx.send(Inbound {
+            server: 1,
+            ev: NetEvent::Frame {
+                msgtype: wirenews::op::NEWS_MESSAGE,
+                payload: wirenews::build_news_message(7, &post(3, 7, "second")),
+            },
+        })
+        .unwrap();
+        c.on_frame(&mut ui, &[]);
+        let board = &c.server(1).unwrap().news_msgs[&7];
+        assert_eq!(
+            board.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![2, 3],
+            "the 610 replaced the board instead of merging into it"
+        );
+        assert!(raws(&rx).is_empty(), "a board that adds up must not be re-read");
+    }
+
+    /// A 614 drops the row and needs no 609 — *"a 614 carries everything a
+    /// client needs to drop a row"*.
+    #[test]
+    fn a_614_drops_the_post_and_asks_for_nothing() {
+        home("a_614_drops_the_post_and_asks_for_nothing");
+        let mut ui = ui();
+        let mut c = Client::new_headless(&mut ui, Args::default());
+        let rx = attached(&mut c, 1);
+        let tx = c.sender();
+        for ev in [
+            NetEvent::Frame {
+                msgtype: wirenews::op::NEWSGROUP_LIST,
+                payload: wirenews::build_newsgroup_list(&[group(7, "Fresh", 2)]),
+            },
+            NetEvent::Frame {
+                msgtype: wirenews::op::NEWS_MESSAGES,
+                payload: wirenews::build_news_messages(7, &[post(2, 7, "a"), post(3, 7, "b")]),
+            },
+        ] {
+            tx.send(Inbound { server: 1, ev }).unwrap();
+        }
+        c.on_frame(&mut ui, &[]);
+        let _ = raws(&rx);
+
+        tx.send(Inbound {
+            server: 1,
+            ev: NetEvent::Frame {
+                msgtype: wirenews::op::NEWS_MESSAGE_DELETED,
+                payload: wirenews::build_news_deleted(7, 3, 1).to_vec(),
+            },
+        })
+        .unwrap();
+        c.on_frame(&mut ui, &[]);
+
+        assert_eq!(
+            c.server(1).unwrap().news_msgs[&7].iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert_eq!(c.server(1).unwrap().newsgroups[0].messages, 1);
+        assert!(raws(&rx).is_empty(), "a 614 needs no round trip");
+    }
+
+    /// A 613 for a group whose board is **not** loaded moves the Count and asks
+    /// for nothing: `NewsNotice::count` is authoritative for the Count alone.
+    #[test]
+    fn a_613_for_an_unread_group_only_moves_the_count() {
+        home("a_613_for_an_unread_group_only_moves_the_count");
+        let mut ui = ui();
+        let mut c = Client::new_headless(&mut ui, Args::default());
+        let rx = attached(&mut c, 1);
+        let tx = c.sender();
+        tx.send(Inbound {
+            server: 1,
+            ev: NetEvent::Frame {
+                msgtype: wirenews::op::NEWSGROUP_LIST,
+                payload: wirenews::build_newsgroup_list(&[group(7, "Fresh", 1)]),
+            },
+        })
+        .unwrap();
+        c.on_frame(&mut ui, &[]);
+        let _ = raws(&rx);
+
+        tx.send(Inbound {
+            server: 1,
+            ev: NetEvent::Frame {
+                msgtype: wirenews::op::NEWS_MESSAGE_POSTED,
+                payload: wirenews::build_news_posted(7, 3, 2).to_vec(),
+            },
+        })
+        .unwrap();
+        c.on_frame(&mut ui, &[]);
+        assert_eq!(c.server(1).unwrap().newsgroups[0].messages, 2);
+        assert!(c.server(1).unwrap().news_msgs.is_empty());
+        assert!(raws(&rx).is_empty(), "nothing was loaded, so nothing to fetch");
+    }
+
+    /// Opening the News window asks **every live server** for its newsgroups,
+    /// and raising it again does not ask them a second time.
+    #[test]
+    fn opening_the_news_window_asks_every_live_server_once() {
+        home("opening_the_news_window_asks_every_live_server_once");
+        let mut ui = ui();
+        let mut c = Client::new_headless(&mut ui, Args::default());
+        let a = attached(&mut c, 1);
+        let b = attached(&mut c, 2);
+
+        c.open_news(&mut ui);
+        assert!(ui.desktop().window(news::WIN).is_some());
+        let want = (
+            wirenews::op::GET_NEWSGROUP_LIST,
+            wirenews::GET_NEWSGROUP_LIST_PAYLOAD.to_vec(),
+        );
+        assert_eq!(raws(&a), vec![want.clone()]);
+        assert_eq!(raws(&b), vec![want]);
+
+        // Raising it must not re-ask: the tree is already there and a person
+        // who wants it again has a Refresh button.
+        c.open_news(&mut ui);
+        assert!(raws(&a).is_empty());
+        assert!(raws(&b).is_empty());
+    }
+
+    /// Apply in the identity window writes the settings file and puts one 100
+    /// on **every** live link. That is what makes the window global: a name
+    /// changed on one connection and not the others is a person who appears to
+    /// be two people.
+    #[test]
+    fn applying_an_identity_writes_it_and_sends_it_to_every_server() {
+        home("applying_an_identity_writes_it_and_sends_it_to_every_server");
+        let mut ui = ui();
+        let mut c = Client::new_headless(&mut ui, Args::default());
+        let a = attached(&mut c, 1);
+        let b = attached(&mut c, 2);
+        c.open_identity(&mut ui);
+
+        c.on_identity_action(
+            &mut ui,
+            identity::Action::Apply {
+                chosen: Box::new(identity::Chosen {
+                    name: "a new name".into(),
+                    description: "and a note".into(),
+                    foreground: kdx_ui::theme::Color(0x0011_2233),
+                    background: kdx_ui::theme::Color(0x0044_5566),
+                    icon: None,
+                }),
+                close: false,
+            },
+        );
+
+        assert_eq!(c.settings.name, "a new name");
+        // On the DISK, not only in the struct: written on change and not at
+        // exit, so a client that is killed does not lose it.
+        assert_eq!(store::Settings::load().name, "a new name");
+
+        for rx in [&a, &b] {
+            let sent = raws(rx);
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert_eq!(sent[0].0, wiremsg::op::SET_IDENTITY);
+            let rec = wiremsg::parse_user_record(&sent[0].1, 0).expect("a §6.1 record").0;
+            assert_eq!(rec.name, "a new name");
+            assert_eq!(rec.foreground, [0x11, 0x22, 0x33]);
+            assert_eq!(rec.background, [0x44, 0x55, 0x66]);
+        }
+        // The window stays: `close: false` is Apply, and Save is the one that
+        // shuts it.
+        assert!(identity::is_open(&ui));
+    }
+
+    /// The registry is the client's, so a global window opened twice is one
+    /// window — raised, not built again beside itself.
+    #[test]
+    fn a_global_window_opened_twice_is_one_window() {
+        home("a_global_window_opened_twice_is_one_window");
+        let mut ui = ui();
+        let mut c = Client::new_headless(&mut ui, Args::default());
+        for _ in 0..3 {
+            c.open_messages(&mut ui);
+            c.open_transfers(&mut ui);
+            c.open_identity(&mut ui);
+        }
+        for id in [pm::WIN, xferwin::WIN, identity::WIN] {
+            assert_eq!(
+                ui.desktop().windows().filter(|w| w.id() == id).count(),
+                1,
+                "{id:#x}"
+            );
+        }
+    }
+
+    /// A picture of the desktop with slice 7's windows on it, **put there by
+    /// the shell** rather than by each module's own shot.
+    ///
+    /// Every module has an example that photographs its window alone; none of
+    /// them can show what this shows — four windows opened through
+    /// [`Client::show`], side by side, at the sizes and origins the shell gives
+    /// them. *Every overflow in this project has been found by a person looking
+    /// at a screen*, and two windows landing exactly on top of each other is an
+    /// overflow no single-window picture has.
+    #[test]
+    fn shot_the_slice_7_desktop() {
+        home("shot_the_slice_7_desktop");
+        let mut ui = ui();
+        let mut c = Client::new_headless(&mut ui, Args::default());
+        let _a = attached(&mut c, 1);
+        let mut ev = Vec::new();
+        connect::close(&mut ui, &mut ev);
+        c.sender()
+            .send(Inbound {
+                server: 1,
+                ev: NetEvent::Frame {
+                    msgtype: wirenews::op::NEWSGROUP_LIST,
+                    payload: wirenews::build_newsgroup_list(&[
+                        group(1, "General News", 2),
+                        group(2, "Announcements", 0),
+                    ]),
+                },
+            })
+            .unwrap();
+        c.on_frame(&mut ui, &[]);
+        c.open_news(&mut ui);
+        c.open_transfers(&mut ui);
+        c.open_messages(&mut ui);
+        c.open_identity(&mut ui);
+        c.on_frame(&mut ui, &[]);
+
+        // All four are up, and no two of them landed on the same spot: a
+        // window exactly on top of another is indistinguishable from a window
+        // that did not open, and the four origins are four constants in four
+        // files that nothing else compares.
+        let mut seen: Vec<(i32, i32)> = Vec::new();
+        for id in [news::WIN, xferwin::WIN, pm::WIN, identity::WIN] {
+            let r = ui
+                .desktop()
+                .window(id)
+                .unwrap_or_else(|| panic!("{id:#x} did not open"))
+                .rect();
+            assert!(!seen.contains(&(r.x, r.y)), "{id:#x} landed on another window");
+            seen.push((r.x, r.y));
+        }
+        // The 606 reached the tree that was opened after it, which is the
+        // whole of "state first, and windows are drawn from state".
+        assert_eq!(c.server(1).unwrap().newsgroups.len(), 2);
+
+        let out = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/slice7.png");
+        ui.render_once(Some(&out));
     }
 
     /// An `Inbound` for a server nobody has heard of changes nothing at all.

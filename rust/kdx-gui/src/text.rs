@@ -54,6 +54,104 @@ pub const INDENT: &str = "    ";
 const MIN_WIDTH: i32 = 24;
 
 // =============================================================================
+// The peer-text funnel
+// =============================================================================
+//
+// THE RULE, from the slice-7 app contract §4.1, and it has no exceptions:
+//
+//   Any string that came off a socket goes through `clip` before it is put in
+//   a `Cell`, a `Label`, a `Window::title`, a history-log line, or handed to
+//   `chat_rows`. The cap is a named constant at the call site. No peer string
+//   reaches a measuring function at its wire length -- INCLUDING strings the
+//   protocol already bounds, because a bound in a document is not a bound in a
+//   parser.
+//
+// This exists because slice 6 shipped a cubic wrapper that any peer could
+// freeze the UI thread with (see `prefix_fitting` below for the measurements).
+// The wrapper is fixed. The CLASS of bug is not: this slice adds file names,
+// newsgroup names, subjects, bylines and message bodies, every one of them
+// peer-supplied and every one of them measured or wrapped. The cheapest way to
+// keep the class shut is to make the input small before it is measured at all.
+
+/// The one gate every peer string passes through before it is drawn.
+///
+/// * every [`char::is_control`] becomes a space -- a `\n` in a nickname makes
+///   one row look like two, and a `\t` measures like nothing on screen;
+/// * at most `max_chars` **characters**, never bytes: `&s[..n]` inside a
+///   multi-byte character panics, and an accented nickname is exactly where;
+/// * one `'…'` appended when it truncated, so the row says it was cut.
+///
+/// # Cost, which is the whole point
+///
+/// O(`max_chars`), **not** O(`s`). [`str::chars`] is a lazy decoder and
+/// [`Iterator::take`] short-circuits, so a 50 000-character nickname clipped to
+/// [`CLIP_CELL`] decodes 257 characters and touches none of the other 49 743.
+/// The capacity is reserved from `s.len()` -- an O(1) read -- so there is one
+/// allocation and no growth. Nothing here measures a glyph.
+///
+/// That property is asserted, not assumed: `clip_is_linear_in_what_it_keeps`
+/// clips 50 000 characters and requires it to cost no more than a small
+/// multiple of clipping 500, which a per-character scan of the input could not
+/// do.
+pub fn clip(s: &str, max_chars: usize) -> String {
+    // 4 is the widest a `char` encodes to; `min` with the real byte length
+    // stops `CLIP_PROSE` from reserving 32 KiB for a two-word subject.
+    let cap = s.len().min(max_chars.saturating_mul(4)) + ELLIPSIS.len_utf8();
+    let mut out = String::with_capacity(cap);
+    let mut rest = s.chars();
+    for _ in 0..max_chars {
+        match rest.next() {
+            // A control character is replaced rather than dropped: dropping it
+            // would silently join two words, and `"a\nb"` reading as `"ab"` is
+            // a nickname impersonating another one.
+            Some(c) => out.push(if c.is_control() { ' ' } else { c }),
+            None => return out,
+        }
+    }
+    if rest.next().is_some() {
+        out.push(ELLIPSIS);
+    }
+    out
+}
+
+/// What [`clip`] marks a truncation with. One character, so the caps below are
+/// "characters kept", not "characters drawn".
+const ELLIPSIS: char = '…';
+
+/// Any [`kdx_ui::list::ListView`] cell: a name, a nickname, a subject, a byline.
+///
+/// A cell is at most ~700 logical pixels, which is ~110 characters at the theme
+/// font, so 256 is already more than one can show. The number matters because
+/// `fit_text`'s **first act is `text_width` on the whole string**: an uncapped
+/// cell is O(n) glyph advances per row per paint, and the wire lets a nickname
+/// be 65 535 bytes (§6.1's `u16be`).
+pub const CLIP_CELL: usize = 256;
+
+/// Any [`kdx_ui::window::Window`] title.
+///
+/// Smaller than [`CLIP_CELL`] because a title bar is one line that also has to
+/// hold the close button, and because a title too long to fit is the one place
+/// the toolkit cannot scroll.
+pub const CLIP_TITLE: usize = 96;
+
+/// Anything handed to [`chat_rows`] or [`wrap`] -- chat text, a private
+/// message, a news body.
+///
+/// This is the cap that bounds the wrapper's work. At the fixed wrapper's
+/// measured rate (1 MB -> 429 ms) 8 192 characters cost about 3.4 ms, which is
+/// under a frame. The wire bounds none of the three: 208 and 301 carry their
+/// text as the frame's tail, and a news body is a `u16be`.
+pub const CLIP_PROSE: usize = 8192;
+
+/// How many posts of one newsgroup the reading list draws.
+///
+/// Lives here beside the other caps because it is the same decision in another
+/// unit: a 10 000-post group would otherwise be 10 000 `fit_text` calls per
+/// paint. 500 rows is more than anyone scrolls, and the board is newest-first
+/// so the 500 that are kept are the ones being read.
+pub const NEWS_POSTS_MAX: usize = 500;
+
+// =============================================================================
 // Measuring
 // =============================================================================
 
@@ -236,13 +334,32 @@ fn wrap_widths(
         // inside a multi-byte character panics, and a nickname or a URL with an
         // accent in it is exactly where that would happen.
         let mut rest = word;
-        while m.width(rest, font) > width(&out) {
+        // How much of the word is left, counted ONCE. Both this and the
+        // `m.width(rest)` that used to be this loop's condition are O(len), and
+        // a loop that breaks a fixed number of characters off the front on each
+        // pass therefore cost O(len^2/row) — measured at 7 ms for a
+        // 500-character word, 498 ms at 8,192 and 1.25 s at 16,384, against
+        // 16 ms for the same 8,192 characters written as ordinary words
+        // (`captures/rust10/pm-wrap-scaling.txt`).
+        //
+        // Peer text reaches here: a private message body is capped at
+        // `CLIP_PROSE` (8,192) and nothing says a peer must put spaces in it,
+        // so that was half a second of frozen UI per message and a hundred
+        // seconds to replay a conversation. `longest_prefix_within` probes
+        // upward from one character and never measures more than about twice
+        // what it returns, so asking IT whether the remainder fits — instead of
+        // measuring the remainder — makes the whole loop linear.
+        let mut left = rest.chars().count();
+        loop {
             let w = width(&out);
-            let n = rest.chars().count();
-            let cut = longest_prefix_within(m, rest, n, w, font);
+            let cut = longest_prefix_within(m, rest, left, w, font);
+            if cut >= left {
+                break;
+            }
             let head = prefix_chars(rest, cut);
             out.push(head.to_string());
             rest = &rest[head.len()..];
+            left -= cut;
         }
         cur = rest.to_string();
     }
@@ -429,11 +546,22 @@ mod wrap_cost_tests {
     /// The threshold is deliberately loose — a hundred times slower than
     /// measured and this still passes — because the point is to catch a return
     /// to quadratic or worse, not to police milliseconds on a busy machine.
+    ///
+    /// **Slice 7 widened the range, and it earned it.** Bisection fixed the
+    /// SEARCH and left the LOOP around it quadratic: the mid-word break
+    /// re-measured the whole remainder — `m.width(rest)` and
+    /// `rest.chars().count()`, both O(len) — once per row it broke off. At the
+    /// 6 400 this test stopped at, that is ~0.3 s and passes; at `CLIP_PROSE`
+    /// (8 192, the cap a private message body arrives under) it was 498 ms per
+    /// message, and 1.25 s at 16 384 — one peer, one word, no spaces
+    /// (`captures/rust10/pm-wrap-scaling.txt`). It was found by opening a
+    /// conversation whose history held a 65 535-byte nickname: 19.1 s.
+    /// Doubling twice more is what makes the bound bite.
     #[test]
     fn the_wrap_search_is_not_cubic() {
         let mut m = Measurer::new(1.0);
         let font = Theme::default().font;
-        for n in [800usize, 1600, 3200, 6400] {
+        for n in [800usize, 1600, 3200, 6400, 12_800, 25_600] {
             let word = "x".repeat(n);
             let t = Instant::now();
             let rows = wrap(&mut m, &word, 200, font);
@@ -709,5 +837,117 @@ mod tests {
         assert_eq!(iso(951_782_400), "2000-02-29T00:00:00Z");
         // 1900 was not a leap year; 2000 was.
         assert_eq!(iso(-2_208_988_800), "1900-01-01T00:00:00Z");
+    }
+}
+
+#[cfg(test)]
+mod clip_tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// The four caps have to be ordered the way the windows use them, or a
+    /// title would be allowed to be longer than a cell.
+    #[test]
+    fn the_caps_are_ordered_the_way_the_windows_use_them() {
+        assert!(CLIP_TITLE < CLIP_CELL);
+        assert!(CLIP_CELL < CLIP_PROSE);
+        assert!(NEWS_POSTS_MAX > 0);
+    }
+
+    /// A string under the cap comes back as itself: this is on the path of
+    /// every nickname in every list, and a client that ellipsised `"tim"`
+    /// would be visibly wrong before it was ever slow.
+    #[test]
+    fn a_short_string_is_untouched() {
+        assert_eq!(clip("tim", CLIP_CELL), "tim");
+        assert_eq!(clip("", CLIP_CELL), "");
+        assert_eq!(clip("exactly", 7), "exactly");
+    }
+
+    /// One character over is a truncation, and it says so.
+    #[test]
+    fn one_character_over_is_marked() {
+        assert_eq!(clip("exactly!", 7), "exactly…");
+        assert_eq!(clip("abc", 0), "…");
+        assert_eq!(clip("", 0), "");
+    }
+
+    /// Characters, never bytes. `&s[..n]` on any of these panics, and an
+    /// accented nickname is exactly where a byte cap would be found.
+    #[test]
+    fn the_cap_counts_characters_and_never_bytes() {
+        for s in ["ééééé", "日本語のなまえ", "\u{1D11E}\u{1D11E}\u{1D11E}", "e\u{301}e\u{301}"] {
+            for n in 0..s.chars().count() + 2 {
+                let out = clip(s, n);
+                let kept = out.chars().count() - usize::from(out.ends_with(ELLIPSIS));
+                assert_eq!(kept, n.min(s.chars().count()), "{s:?} at {n}");
+            }
+        }
+    }
+
+    /// A `\n` in a nickname would make one row look like two and a `\t`
+    /// measures like nothing, so both become a space -- replaced, not dropped,
+    /// because dropping joins two words and lets one name impersonate another.
+    #[test]
+    fn control_characters_become_spaces() {
+        assert_eq!(clip("a\nb\tc\rd\0e", CLIP_CELL), "a b c d e");
+        // DEL is Cc as well, which a hand-rolled `< 0x20` test would miss.
+        assert_eq!(clip("a\u{7f}b", CLIP_CELL), "a b");
+        // A control character still costs one of the budgeted characters.
+        assert_eq!(clip("a\nb", 2), "a …");
+        assert!(!clip("x\u{0}y", CLIP_CELL).contains('\u{0}'));
+    }
+
+    /// THE property this function exists for.
+    ///
+    /// §6.1 lets a nickname be a `u16be` -- 65 535 bytes -- and 208 and 301
+    /// bound their text with nothing at all. `clip` must cost what it KEEPS,
+    /// not what it is handed, or it is one more place a peer can spend this
+    /// client's frame budget for it.
+    ///
+    /// The ratio is the assertion rather than a wall-clock number: 100x the
+    /// work for 100x the input is a per-character scan, which is what a
+    /// `s.chars().count()` or a `s.replace(..)` first would reintroduce.
+    #[test]
+    fn clip_is_linear_in_what_it_keeps() {
+        let short = "x".repeat(500);
+        let long = "x".repeat(50_000);
+
+        // Warm the allocator so the first call is not the slow one.
+        for _ in 0..100 {
+            std::hint::black_box(clip(&long, CLIP_CELL));
+        }
+        let t = Instant::now();
+        for _ in 0..1000 {
+            std::hint::black_box(clip(&short, CLIP_CELL));
+        }
+        let small = t.elapsed().as_nanos().max(1);
+        let t = Instant::now();
+        for _ in 0..1000 {
+            std::hint::black_box(clip(&long, CLIP_CELL));
+        }
+        let big = t.elapsed().as_nanos().max(1);
+
+        assert_eq!(clip(&long, CLIP_CELL).chars().count(), CLIP_CELL + 1);
+        assert!(
+            big < small * 8,
+            "clipping 50 000 characters cost {big} ns against {small} ns for \
+             500 -- `clip` is walking the input it throws away"
+        );
+    }
+
+    /// And the same input through the funnel is something the wrapper can
+    /// take. This is the composition the rule is really about: 50 000
+    /// characters do not reach `wrap`, 8 192 do.
+    #[test]
+    fn a_hostile_line_is_small_by_the_time_it_is_measured() {
+        let mut m = Measurer::new(1.0);
+        let font = Theme::default().font;
+        let hostile = "x".repeat(200_000);
+        let t = Instant::now();
+        let rows = wrap(&mut m, &clip(&hostile, CLIP_PROSE), 200, font);
+        let ms = t.elapsed().as_millis();
+        assert!(!rows.is_empty());
+        assert!(ms < 2000, "the funnel plus the wrapper took {ms} ms");
     }
 }

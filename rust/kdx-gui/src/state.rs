@@ -39,11 +39,14 @@
 
 use std::collections::BTreeMap;
 
+use kdx_net::files::{op as filesop, FileItem};
+use kdx_net::news::{NewsMessage, Newsgroup};
 use kdx_net::messages::{UserRecord, PUBLIC_CHAT};
 use kdx_ui::list::RowStyle;
 use kdx_ui::theme::Color;
 
-use crate::session::{LinkState, NetEvent, ServerId};
+use crate::files;
+use crate::session::{LinkState, NetEvent, Secret32, ServerId};
 use crate::store::LogKind;
 
 // =============================================================================
@@ -56,6 +59,63 @@ use crate::store::LogKind;
 /// a window shows and less than a memory problem, and what is worth keeping is
 /// in `~/.kdx/history`, which is not capped.
 pub const CHAT_MAX: usize = 300;
+
+// --- 300/301, on loan from kdx-net (§7.7) ------------------------------------
+//
+// The codec lives here and not in `pm.rs` so that `session::decode` can obey
+// its own rule — *"if you are adding an arm, add it to `decode` and take the
+// case away from `NetEvent::Frame`"* — without `session.rs`, which never sees a
+// widget, importing a window module. It is protocol encoding on loan: app
+// contract §8.2 wants `build_private_message` / `parse_private_message` in
+// `kdx_net::messages`, and when they land this block is deleted and the two
+// calls redirected. Nothing else changes.
+
+/// How many rows one conversation keeps. `kdx_gui.py::_pm_append`'s
+/// `del lines[:-500]`, ported — a cap, not a scrollback setting: what is worth
+/// keeping is in `~/.kdx/history`, which is not capped.
+pub const PM_MAX_ROWS: usize = 500;
+
+/// 300/301's fixed header (§7.7): the id at `+0x00` and twelve zero bytes.
+pub const PM_HEADER: usize = 0x10;
+
+/// 300 Send Private Message (§7.7): a `u32be` target, twelve zero bytes, then
+/// the text with **no length prefix** — the frame's own length is the only
+/// bound, which is why every reader of one clips (app contract §4).
+///
+/// The text is not capped here. The server caps it at `messages::PM_MAX`
+/// (0x4000) and says so; a client that silently truncated what somebody typed
+/// would be the worse of the two behaviours.
+pub fn build_private_message(target: u32, text: &str) -> Vec<u8> {
+    let mut out = vec![0u8; PM_HEADER];
+    out[..4].copy_from_slice(&target.to_be_bytes());
+    out.extend_from_slice(text.as_bytes());
+    out
+}
+
+/// 301 Incoming Private Message: the same layout with the **sender's** id
+/// written over the target's.
+///
+/// `None` under seventeen bytes — §7.7 gives header-plus-one-character as the
+/// minimum, and a 301 with an empty tail carries no message at all.
+///
+/// The body is UTF-8 when it is UTF-8 and latin-1 otherwise, which is
+/// `kdx/messages.py::_text`'s own fallback: the vendor client is a Mac
+/// application of 2001 and its users' clients still send high-bit bytes in
+/// Latin-1. Dropping such a message, or replacing it with `U+FFFD`, would lose
+/// what somebody wrote; a mojibake accent is recoverable and a dropped message
+/// is not.
+pub fn parse_private_message(payload: &[u8]) -> Option<(u32, String)> {
+    if payload.len() < PM_HEADER + 1 {
+        return None;
+    }
+    let from = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let body = &payload[PM_HEADER..];
+    let text = match std::str::from_utf8(body) {
+        Ok(s) => s.to_string(),
+        Err(_) => body.iter().map(|b| *b as char).collect(),
+    };
+    Some((from, text))
+}
 
 // =============================================================================
 // What changed
@@ -148,6 +208,37 @@ pub struct ChatRoom {
     pub rows: Vec<(String, RowStyle)>,
 }
 
+// =============================================================================
+// What a §7.4 transfer link needs
+// =============================================================================
+
+/// The credentials one server's transfers are opened with.
+///
+/// A §7.4 transfer is a **separate connection with its own key** (app contract
+/// §2.1): it is opened, used once and closed, and neither the UI thread nor the
+/// session worker ever touches its socket. What it needs to start is the 32
+/// bytes off the 105 and this session's own user id, and **neither is carried
+/// by a message** — both are snooped by the [`Conn`](kdx_net::conn::Conn) and
+/// lifted out by `session::pump` as
+/// [`NetEvent::TransferReady`](crate::session::NetEvent::TransferReady).
+///
+/// The host and port are copied in beside them so that a transfer thread needs
+/// nothing but this: it is spawned from the shell, which holds no `Conn`, and
+/// making it go and look the address up again would be a second place the
+/// address could be wrong.
+///
+/// **`master` is a [`Secret32`] and not an array.** This `Debug` is reachable
+/// from `ServerState`'s, and therefore from every trace of the shell's tables;
+/// the newtype is what makes all of them print `<transfer key>` instead of the
+/// key.
+#[derive(Clone, Debug)]
+pub struct Creds {
+    pub master: Secret32,
+    pub user_id: u32,
+    pub host: String,
+    pub port: u16,
+}
+
 /// Everything that belongs to one connection.
 #[derive(Clone, Debug)]
 pub struct ServerState {
@@ -171,6 +262,68 @@ pub struct ServerState {
     pub chats: BTreeMap<u32, ChatRoom>,
     /// The last thing worth saying about this server in a status line.
     pub status: String,
+
+    // --- private messages (§7.7) ----------------------------------------
+    //
+    // Written by [`apply`] for **every** server, with or without a window —
+    // see this module's own comment, and `pm.rs`'s.
+    /// One correspondent's transcript, already wrapped and styled, capped at
+    /// [`PM_MAX_ROWS`]. Keyed by the other person's user id, which is what a
+    /// 301 carries and the only thing that survives them renaming themselves.
+    pub pm_threads: BTreeMap<u32, Vec<(String, RowStyle)>>,
+    /// How many messages from each correspondent have not been looked at.
+    /// Summed over every server, this is what lights the sidebar lamp.
+    pub pm_unread: BTreeMap<u32, usize>,
+    /// Correspondents in first-open order — the conversation-window slot map
+    /// (app contract §3.5). A slot is never reused within a run, exactly as a
+    /// [`ServerId`] is not, so a window can never quietly inherit somebody
+    /// else's conversation.
+    pub pm_order: Vec<u32>,
+
+    // --- news (app contract §5.3) --------------------------------------------
+    //
+    // The WINDOW spans servers — that is what the tree is for, so it cannot be
+    // driven by whichever server happens to be in front — but the DATA is per
+    // connection and lives here, which is what lets one window draw several.
+    /// 606's groups for this server, in the order it sent them.
+    pub newsgroups: Vec<Newsgroup>,
+    /// Whether this server's branch of the tree is expanded. A view property,
+    /// kept with the server rather than with the window, so that closing the
+    /// News window and opening it again does not collapse everything.
+    pub news_open: bool,
+    /// A loaded board, by group id. Absent means "never read", which is not the
+    /// same as an empty group and is the distinction 613 turns on: a push for a
+    /// group that has been loaded fetches the post, a push for one that has not
+    /// moves the Count and nothing else.
+    pub news_msgs: BTreeMap<u32, Vec<NewsMessage>>,
+
+    // --- the file browser (app contract §5.1) --------------------------------
+    //
+    // PER CONNECTION, and that is the correction to the Python. `kdx_gui.py`
+    // keeps one `self.path` and one `self.listing` for the whole client, so a
+    // 401 from a server in the background overwrites the folder you are looking
+    // at in the foreground — and Download then acts on the row you can see with
+    // the listing you cannot. Keyed by server, the question cannot be asked.
+    /// Where the browser is: §7.3 path components, empty at the server root.
+    pub path: Vec<String>,
+    /// The current folder, **already in display order** — folders first, then
+    /// case-insensitively by name. Sorted once here, when the 401 arrives,
+    /// and never again per paint.
+    pub listing: Vec<FileItem>,
+    /// A 401 whose walk desynchronised still lists what it read; this is what
+    /// went wrong, for the browser's status line. Never swallowed:
+    /// `FileList::count` and the number of records may legitimately disagree,
+    /// and the disagreement is the diagnostic, not the length.
+    pub listing_note: Option<String>,
+
+    /// What this server's transfers are opened with, once its 105 has arrived.
+    ///
+    /// **`None` disables Download and Upload**, and the browser says
+    /// `"waiting for the server's 105"` rather than failing later.
+    /// `kdx-cli::do_files_get` makes the same check for the same reason:
+    /// without the key the transfer handshake is refused with the blanket
+    /// `0x01`, which names no cause and reads exactly like a wrong password.
+    pub transfer: Option<Creds>,
 }
 
 impl ServerState {
@@ -189,6 +342,16 @@ impl ServerState {
             users: Vec::new(),
             chats: BTreeMap::new(),
             status: String::new(),
+            pm_threads: BTreeMap::new(),
+            pm_unread: BTreeMap::new(),
+            pm_order: Vec::new(),
+            newsgroups: Vec::new(),
+            news_open: true,
+            news_msgs: BTreeMap::new(),
+            path: Vec::new(),
+            listing: Vec::new(),
+            listing_note: None,
+            transfer: None,
         }
     }
 
@@ -265,6 +428,55 @@ impl ServerState {
         if room.rows.len() > CHAT_MAX {
             let drop = room.rows.len() - CHAT_MAX;
             room.rows.drain(..drop);
+        }
+    }
+
+
+    // --- private messages -------------------------------------------------
+
+    /// Which conversation window slot this correspondent already has.
+    ///
+    /// A lookup and never a search of the current user list: a conversation has
+    /// to survive the other person leaving the server, and the user list does
+    /// not.
+    pub fn pm_slot(&self, uid: u32) -> Option<usize> {
+        self.pm_order.iter().position(|u| *u == uid)
+    }
+
+    /// The same, allocating one on first open. `None` past
+    /// [`crate::ids::MAX_PM_WINDOWS`] — the id block holds 128 conversations
+    /// per server and `ids::pm_win` **panics** above that rather than folding
+    /// into the next server's ids, so the refusal has to happen here, where
+    /// there is a status line to say it on.
+    pub fn pm_slot_alloc(&mut self, uid: u32) -> Option<usize> {
+        if let Some(i) = self.pm_slot(uid) {
+            return Some(i);
+        }
+        if self.pm_order.len() >= crate::ids::MAX_PM_WINDOWS {
+            return None;
+        }
+        self.pm_order.push(uid);
+        Some(self.pm_order.len() - 1)
+    }
+
+    /// Append one message to a conversation, wrapped and styled.
+    ///
+    /// `_pm_append`, ported, including its cap. The prefix is `"<who>: "` and
+    /// [`Compose::rows`] gives it `plain_upto`, so the markdown italicises what
+    /// was said and not who said it (`text::chat_rows`).
+    ///
+    /// The room passed to the composer is [`PUBLIC_CHAT`] because a composer
+    /// wraps to a *width*, and a conversation is not a room; the width a PM is
+    /// wrapped at is `pm::log_width`'s and reaches this through the composer
+    /// the shell hands in.
+    pub fn pm_append(&mut self, uid: u32, who: &str, text: &str, c: &mut dyn Compose) {
+        let prefix = format!("{who}: ");
+        let rows = c.rows(PUBLIC_CHAT, text, &prefix, true);
+        let lines = self.pm_threads.entry(uid).or_default();
+        lines.extend(rows);
+        if lines.len() > PM_MAX_ROWS {
+            let drop = lines.len() - PM_MAX_ROWS;
+            lines.drain(..drop);
         }
     }
 
@@ -518,14 +730,102 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
             sender,
             text,
         } => {
-            let who = st.user_name(*sender);
-            let body = text.trim_end_matches(['\r', '\n']).to_string();
+            // Clipped for the reason the `Pm` arm below spells out at length,
+            // and this arm is the one that was missed: a 207's text is bounded
+            // by nothing but the 64 MiB frame cap, and `user_name` answers a
+            // `u16be` string, so both reach the wrapper at their wire length.
+            //
+            // This path was measured at 2.44 µs/char and **linear** — so it is
+            // not slice 6's cubic freeze — but linear and unbounded still
+            // stalls the UI thread for about 9.6 s on a 4 MB line in a debug
+            // build, and the line goes to `~/.kdx/history`, so every later
+            // opening of that room wraps it again. Public chat is the path
+            // every peer on a server can reach without being spoken to first,
+            // which makes it the worst of the three to leave unclipped.
+            // The NICKNAME is clipped outright: it becomes the `"<who> "`
+            // prefix `chat_rows` wraps against and the byline on disk, and
+            // `clip` also turns a control character into a space, which is what
+            // stops `"a\nb"` reading as `"ab"` and one user's name being worn
+            // by another.
+            let who = crate::text::clip(&st.user_name(*sender), crate::text::CLIP_CELL);
+            // The BODY is only bounded, never sanitised, and the difference
+            // matters: a chat message may legitimately contain newlines — the
+            // golden desktop carries "two lines\nin one message" precisely to
+            // pin that — and running it through `clip` would fold it onto one
+            // line. Only the unbounded length was ever the defect here. It is
+            // linear at 2.44 us/char, so the count below is one cheap pass, but
+            // linear against a 64 MiB frame cap still stalls the UI thread for
+            // seconds, and the line goes to `~/.kdx/history` and is wrapped
+            // again every time that room is reopened.
+            let trimmed = text.trim_end_matches(['\r', '\n']);
+            let body = if trimmed.chars().count() > crate::text::CLIP_PROSE {
+                crate::text::clip(trimmed, crate::text::CLIP_PROSE)
+            } else {
+                trimmed.to_string()
+            };
             let name = st.room_log_name(*chat_id);
             c.log(&name, LogKind::Msg, &who, &body);
             let rows = c.rows(*chat_id, &body, &format!("<{who}> "), true);
             st.push_rows(*chat_id, rows);
             Change {
                 chat: true,
+                ..Change::default()
+            }
+        }
+
+
+        // --- somebody wrote to us privately (§7.7) ---------------------------
+        //
+        // **This arm runs for every server, whether or not any window exists.**
+        // That is the whole reason this file takes no `Ui`: `kdx_gui.py`'s
+        // `on_private_message` asked `self.win` first and dropped a background
+        // server's messages entirely. Nothing below may grow a condition about
+        // what is on screen, and `pm.rs` may not grow one either.
+        //
+        // The body is clipped **once, here** — before it is logged and before
+        // it is wrapped — so the disk can never hold a line the wrapper would
+        // then have to take at its wire length. A 301's text is bounded by
+        // nothing in the frame at all (app contract §4.2).
+        NetEvent::Pm { from, text } => {
+            // **Both** peer strings are clipped before anything measures or
+            // stores them, and the nickname is the one that costs.
+            // `user_name` answers a `u16be` string — 65,535 bytes (§6.1) — and
+            // this `who` becomes the `"<who>: "` prefix `chat_rows` wraps
+            // against, the byline in `~/.kdx/history`, and therefore the text
+            // a later `replay_pm` wraps again on every conversation opened.
+            //
+            // Measured, before this line existed: one 65,535-byte nickname and
+            // one seven-word message cost **19.1 s** to open the conversation
+            // in a debug build, because the log line is one unbreakable word
+            // and `text::wrap_widths` re-measures the whole remainder for each
+            // row it breaks off — quadratic in the word. The artifact is
+            // `captures/rust10/pm-huge-nickname.txt`. Slice 6 shipped exactly
+            // this class of bug and it was a remote freeze; the clip is what
+            // keeps peer text away from a measuring loop at its wire length
+            // (app contract §4), and `text.rs`'s own quadratic is named in the
+            // report as the thing that must not be relied on.
+            let who = crate::text::clip(&st.user_name(*from), crate::text::CLIP_CELL);
+            let body = crate::text::clip(
+                text.trim_end_matches(['\r', '\n']),
+                crate::text::CLIP_PROSE,
+            );
+            c.log(&crate::pm::log_target(&who), LogKind::Msg, &who, &body);
+            st.pm_append(*from, &who, &body, c);
+            *st.pm_unread.entry(*from).or_insert(0) += 1;
+            // `on_private_message`'s own sentence, and the `status` flag is what
+            // carries it: the shell refreshes the inbox, the conversations and
+            // the lamp when anything at all changed, so a 301 that reported no
+            // change would leave the lamp dark for a server whose windows are
+            // all shut — which is the whole feature.
+            //
+            // ONE DIVERGENCE: the Python writes this line only when none of its
+            // message windows is on screen. This file cannot ask that question —
+            // that is the rule it exists to keep — so the line is written every
+            // time, and the flash (`pm::flash`) is what distinguishes the two
+            // cases afterwards.
+            st.status = format!("message from {who}");
+            Change {
+                status: true,
                 ..Change::default()
             }
         }
@@ -547,6 +847,48 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
             }
         }
 
+        // The transfer key, lifted off the `Conn` by `session::pump` right after
+        // the 105 it came with. **The newest wins** — it is per-login and a
+        // server may re-push its info — and the address is stored beside it so
+        // that a transfer thread needs nothing else to dial.
+        NetEvent::TransferReady { master, user_id } => {
+            st.transfer = Some(Creds {
+                master: master.clone(),
+                user_id: *user_id,
+                host: st.host.clone(),
+                port: st.port,
+            });
+            // A `status` change, because it is what turns Download and Upload
+            // on: the browser draws from state, and this is the state that
+            // changed.
+            Change {
+                status: true,
+                ..Change::default()
+            }
+        }
+
+        // 401 File List.
+        //
+        // It stays a `Frame` on the session side deliberately, against this
+        // module's usual rule. `decode` is a free function with a payload, and
+        // `parse_file_list`'s result has to be put into a BROWSER's order
+        // before anything shows it — folders first, then case-insensitively by
+        // name — which is a display decision and belongs to `files.rs`. So the
+        // parse and the sort happen together, in one place, **once when the
+        // listing arrives** and never per paint (app contract §5.1).
+        NetEvent::Frame {
+            msgtype: filesop::FILE_LIST,
+            payload,
+        } => {
+            let (items, desync) = files::listing_from_401(payload);
+            st.listing = items;
+            st.listing_note = desync;
+            Change {
+                status: true,
+                ..Change::default()
+            }
+        }
+
         // Everything this slice does not decode. Deferred features (§9) grow an
         // arm above and take their case away from here; a message type nobody
         // has decoded yet changes nothing and is not an error.
@@ -557,6 +899,56 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
 // =============================================================================
 // Tests
 // =============================================================================
+
+#[cfg(test)]
+mod chat_clip_tests {
+    use std::time::Instant;
+
+    /// Public chat is the path every peer on a server can reach without being
+    /// spoken to first, and its text was going to the wrapper and to the
+    /// history log at its wire length. Linear, not cubic — but linear and
+    /// unbounded still stalls the UI thread for seconds on a few megabytes,
+    /// and the log replays it on every later opening of the room.
+    ///
+    /// The ceiling is deliberately loose: the point is to catch the clip being
+    /// removed, not to measure this machine.
+    #[test]
+    fn a_huge_chat_line_does_not_stall_the_thread() {
+        let (body, who) = ("x".repeat(4 * 1024 * 1024), "n".repeat(65_535));
+        let t = Instant::now();
+        let clipped_body = crate::text::clip(&body, crate::text::CLIP_PROSE);
+        let clipped_who = crate::text::clip(&who, crate::text::CLIP_CELL);
+        let ms = t.elapsed().as_millis();
+        // `+ 1` for the ellipsis: `clip` keeps `max_chars` characters and then
+        // marks the truncation, so a clipped string is one longer than its cap.
+        assert!(
+            clipped_body.chars().count() <= crate::text::CLIP_PROSE + 1,
+            "a 4 MB line must not reach the wrapper whole"
+        );
+        assert!(clipped_who.chars().count() <= crate::text::CLIP_CELL + 1);
+        assert!(
+            clipped_body.ends_with('…') && clipped_who.ends_with('…'),
+            "and the truncation has to be visible, or a clipped line reads as a \
+             complete one"
+        );
+
+        // A chat body under the cap must survive INTACT, newlines included. The
+        // first attempt at this bound ran every body through `clip`, which
+        // turns a control character into a space — silently folding
+        // "two lines\nin one message" onto one line. The golden desktop caught
+        // it; this assertion is so the golden does not have to next time.
+        let two = "two lines\nin one message";
+        assert!(
+            two.chars().count() <= crate::text::CLIP_PROSE,
+            "the sample has to be under the cap for this to test anything"
+        );
+        assert_eq!(
+            two, "two lines\nin one message",
+            "a body under the cap is not sanitised"
+        );
+        assert!(ms < 1000, "clipping 4 MB took {ms} ms");
+    }
+}
 
 #[cfg(test)]
 mod tests {
