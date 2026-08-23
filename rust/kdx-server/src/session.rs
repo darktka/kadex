@@ -196,7 +196,14 @@ pub const SET_ACCOUNT_CLASS: u32 = 504;
 pub const CHANGE_OWN_PASSWORD: u32 = 550;
 /// See [`on_550_change_own_password`].
 pub const PASSWORD_CHANGED: u32 = 551;
-/// See [`on_802_get_process_list`].
+/// 800 Open Process Monitor — **what the vendor client actually sends** when
+/// its Process Monitor window opens. It never sends an 802 to open one.
+pub const OPEN_PROCESS_MONITOR: u32 = 800;
+/// 801 Close Process Monitor. Answered with silence, and an 802 keeps working
+/// afterwards — there is no subscription state here, unlike 140/142.
+pub const CLOSE_PROCESS_MONITOR: u32 = 801;
+/// See [`on_802_get_process_list`]. This is the window's Refresh (^R), not the
+/// way it opens.
 pub const GET_PROCESS_LIST: u32 = 802;
 /// See [`on_802_get_process_list`].
 pub const PROCESS_LIST: u32 = 803;
@@ -1192,7 +1199,8 @@ fn dispatch(
         SET_ACCOUNT_CLASS => on_504_set_account_class(sess, body, r),
         GET_ACCOUNT_CLASS_LIST => on_505_get_account_class_list(sess, body, r),
         CHANGE_OWN_PASSWORD => on_550_change_own_password(sess, body, r),
-        GET_PROCESS_LIST => on_802_get_process_list(sess, body, r),
+        OPEN_PROCESS_MONITOR | GET_PROCESS_LIST => on_802_get_process_list(sess, body, r),
+        CLOSE_PROCESS_MONITOR => on_801_close_process_monitor(sess, body, r),
         GET_FOLDER_ACCESS_LIST => on_1106_get_folder_access_list(sess, body, r),
         records::op::CREATE_ACCOUNT => on_507_create_account(sess, body, r),
         records::op::DELETE_ACCOUNT => on_508_delete_account(sess, body, r),
@@ -1710,7 +1718,18 @@ fn on_550_change_own_password(
     }
 }
 
-/// 802 Get Process List (§7.9) → 803 Process List.
+/// 800 Open Process Monitor and 802 Get Process List (§7.9) → 803 Process List.
+///
+/// **Both, because the client only ever sends 800 to open the window.** This
+/// server dispatched 802 alone, so the menu item produced *"Access Denied.
+/// (ID 1/20) — Operation: Open Process Monitor"* over a window stuck on
+/// "Waiting for reply..." — and the earlier round that added 802 could not see
+/// it, because it probed the opcode the table names rather than the one the
+/// client sends. Measured on a stock server: 800 and 802 both answer an 803 as
+/// a reply, and there is **no 140-style subscription gate** — a session that
+/// has never opened the monitor, and one that has closed it, both get a full
+/// 803 for an 802. The privilege gate below is a separate question and was
+/// measured separately, one bit at a time.
 ///
 /// The vendor's 803 is the **server host's** process table — this is a remote
 /// administration feature, and its neighbours 804/805 terminate and launch.
@@ -1782,6 +1801,24 @@ fn catalog_count(sess: &Session) -> u32 {
         frontier = next;
     }
     counted
+}
+
+/// 801 Close Process Monitor (§7.9) — answered with silence.
+///
+/// It closes nothing here because there is nothing to close: unlike the
+/// connection monitor, an 802 works before an 800 and after an 801. The handler
+/// exists so the opcode is *dispatched* rather than refused, which is the whole
+/// bug this pair fixes.
+fn on_801_close_process_monitor(
+    sess: &mut Session,
+    _body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.may(privileges::bit::VIEW_PROCESSES) {
+        return r.denied();
+    }
+    r.answered_by_silence();
+    Ok(())
 }
 
 /// 450 Generate Catalog (§7.3) → two **pushed** 451 progress frames.

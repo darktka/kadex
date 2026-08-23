@@ -1079,20 +1079,63 @@ pub mod records {
     /// One line of the 143 Connection Monitor payload.
     pub struct MonitorRow<'a> {
         pub user_id: UserId,
+        /// `+0x04`. Zero on every stock record captured — see
+        /// [`build_connection_monitor`] for why that is `LIKELY` and not
+        /// `CONFIRMED`.
+        pub task: u32,
+        /// `+0x08`, KDX milliseconds since 1900 (§6.3). The client's detail
+        /// pane draws this as the login time.
+        pub connected_at: u64,
+        /// `+0x10` and `+0x18`, both drawn as idle time.
+        pub last_active: u64,
         pub nickname: &'a str,
         pub login: &'a str,
         pub class_name: &'a str,
         pub address: &'a str,
     }
 
-    /// 143 Connection Monitor Info (§7.9): a 4-byte preamble, then a 0x64
-    /// header per connection with four `u8` lengths at `+0x5c` (nick), `+0x5d`
-    /// (login), `+0x5e` (class) and `+0x5f` (address), the strings from
-    /// `+0x64`, and **each record padded to 8**, not 4.
+    /// 143 Connection Monitor Info (§7.9): **no preamble**, then a `0x68`
+    /// header per connection —
+    ///
+    /// ```text
+    /// +0x00  u32be  connection id
+    /// +0x04  u32be  task; 0 on every stock record seen
+    /// +0x08  u64be  \
+    /// +0x10  u64be   > KDX timestamps; the detail pane draws two of them
+    /// +0x18  u64be  /
+    /// +0x60  4x u8  nickname, login, class, address lengths
+    /// +0x68         the strings, record padded to 4
+    /// ```
     ///
     /// There is no count field: the reader consumes the buffer.
+    ///
+    /// # The reading this replaces, and why it survived
+    ///
+    /// §7.9 said a 4-byte preamble, a `0x64` header, lengths at `+0x5c`,
+    /// strings at `+0x64`, padded to 8. That is **+4 on the record start and
+    /// −4 on the length offset**, and the two errors cancel: every string comes
+    /// out correct whenever the padding happens to land the same way under both
+    /// rules. They disagree only when the total string length leaves certain
+    /// residues, and every capture this project had taken landed on a safe one.
+    ///
+    /// What separates them is not the strings but whether the walk ends
+    /// **exactly** on the payload: the error accumulates nowhere else, so a
+    /// four-byte drift per record is visible at the end and nowhere before it
+    /// (`captures/rust8/analyse_143.py`). Under the old rule a stock server's
+    /// 143 overruns by 4 and only the rule above recovers its sequential
+    /// connection ids; against our own server the mirror image held, and the
+    /// vendor client drew **one** row where a stock server drew five.
+    ///
+    /// The comment that used to sit on the padding said getting it to 4
+    /// "desynchronises the vendor client's Connection Monitor". It is the other
+    /// way round, and it was written from the same cancelling pair.
+    ///
+    /// `LIKELY` on the task word and the three timestamps: every stock record
+    /// captured was a connection sitting in the main window, so no second task
+    /// code has been seen, and the timestamps are read from where the client
+    /// draws "Login time" and "Idle since".
     pub fn build_connection_monitor(rows: &[MonitorRow<'_>]) -> Vec<u8> {
-        let mut out = vec![0u8; 4];
+        let mut out = Vec::new();
         for r in rows {
             let parts = [
                 wire_capped(r.nickname, 255),
@@ -1100,18 +1143,26 @@ pub mod records {
                 wire_capped(r.class_name, 255),
                 wire_capped(r.address, 255),
             ];
-            let mut rec = vec![0u8; 0x64];
+            let mut rec = vec![0u8; 0x68];
+            // The connection id. A stock server's are sequential and are *not*
+            // its user ids; ours are the same series, because a user id here is
+            // already one per connection and monotonic (`reserve_user_id`
+            // refuses to wrap rather than aliasing a live user). Sending one
+            // number under two names would be worse.
             rec[0x00..0x04].copy_from_slice(&r.user_id.to_be_bytes());
-            for (slot, part) in [0x5c, 0x5d, 0x5e, 0x5f].iter().zip(parts.iter()) {
+            rec[0x04..0x08].copy_from_slice(&r.task.to_be_bytes());
+            rec[0x08..0x10].copy_from_slice(&r.connected_at.to_be_bytes());
+            rec[0x10..0x18].copy_from_slice(&r.last_active.to_be_bytes());
+            rec[0x18..0x20].copy_from_slice(&r.last_active.to_be_bytes());
+            for (slot, part) in [0x60, 0x61, 0x62, 0x63].iter().zip(parts.iter()) {
                 rec[*slot] = u8len(part);
             }
             for p in &parts {
                 rec.extend_from_slice(p);
             }
-            // Padded to 8. Getting this to 4 desynchronises the vendor
-            // client's Connection Monitor on the first record whose strings do
-            // not happen to land on an 8-byte boundary.
-            let padded = rec.len().saturating_add(7) & !7;
+            // To 4. See the doc comment: the 8 that used to be here was half of
+            // a pair of cancelling errors.
+            let padded = rec.len().saturating_add(3) & !3;
             rec.resize(padded, 0);
             out.extend_from_slice(&rec);
         }
@@ -1133,7 +1184,27 @@ pub mod records {
     /// unrelated processes on the machine, and the window is just as useful
     /// showing what the server itself is doing.
     pub fn build_process_list(processes: &[(&str, &str)]) -> Vec<u8> {
+        // The 0x20 preamble is **not filler**, which is what this server used
+        // to send there. Measured twice against a stock 1.620 server with three
+        // processes started in between (`captures/rust8/EVIDENCE.txt`):
+        //
+        //   +0x00  u64be  memory in use     3414204416 -> 3417038848  ("3.1G")
+        //   +0x08  u64be  memory total      6207385600, unchanged     ("5.7G")
+        //   +0x1c  u32be  process count     8 -> 12, exactly the record count
+        //
+        // The count is the field that matters: a client given 0x20 zero bytes
+        // draws **no rows at all** and a status bar reading "0, 0 processes",
+        // however many records follow. That is what the vendor client did
+        // against us, and it is why "our record shape is right" was not enough.
         let mut out = vec![0u8; 0x20];
+        let count = u32::try_from(processes.len()).unwrap_or(u32::MAX);
+        out[0x1c..0x20].copy_from_slice(&count.to_be_bytes());
+        // The two memory figures stay zero, and that is a decision rather than
+        // an omission: this server reports only itself (see
+        // `session::on_802_get_process_list`), so reporting the host's memory
+        // would disclose exactly what refusing to list the host's processes
+        // declines to. A client draws "0" there; it is not being told anything
+        // false.
         for (owner, command) in processes {
             let ob = wire_capped(owner, 255);
             let cb = wire_capped(command, 255);
@@ -4496,9 +4567,13 @@ impl State {
         let inner = self.inner();
         // The strings have to outlive the borrow the rows take of them, which
         // is why they are materialised first.
-        let owned: Vec<(UserId, String, String, String, String)> = inner
-            .users
-            .values()
+        // Sorted, because `users` is a map and its iteration order is not the
+        // order anything else in this server reports users in. A monitor whose
+        // rows shuffle between two refreshes is a monitor nobody can read.
+        let mut entries: Vec<&UserEntry> = inner.users.values().collect();
+        entries.sort_by_key(|u| u.handle.user_id);
+        let owned: Vec<(UserId, u64, u64, String, String, String, String)> = entries
+            .into_iter()
             .map(|u| {
                 let class_name = inner
                     .classes
@@ -4507,6 +4582,8 @@ impl State {
                     .unwrap_or_else(|| "Guest".to_string());
                 (
                     u.handle.user_id,
+                    u.connected_at,
+                    u.last_active,
                     u.name.clone(),
                     u.login.clone(),
                     class_name,
@@ -4516,13 +4593,21 @@ impl State {
             .collect();
         let rows: Vec<records::MonitorRow<'_>> = owned
             .iter()
-            .map(|(id, nick, login, class, addr)| records::MonitorRow {
-                user_id: *id,
-                nickname: nick,
-                login,
-                class_name: class,
-                address: addr,
-            })
+            .map(
+                |(id, connected_at, last_active, nick, login, class, addr)| records::MonitorRow {
+                    user_id: *id,
+                    // Zero, as every stock record carries. Inventing a task
+                    // code would be inventing the one field this record has
+                    // that no capture has ever shown non-zero.
+                    task: 0,
+                    connected_at: *connected_at,
+                    last_active: *last_active,
+                    nickname: nick,
+                    login,
+                    class_name: class,
+                    address: addr,
+                },
+            )
             .collect();
         records::build_connection_monitor(&rows)
     }
@@ -6286,19 +6371,96 @@ mod tests {
         assert_eq!(back, long);
     }
 
+    /// Replaces `the_connection_monitor_pads_to_eight`, which asserted a
+    /// 4-byte preamble, lengths at `+0x5c` and padding to 8 — the reading that
+    /// was **+4 on the record start and −4 on the length offset**, so it
+    /// extracted every string correctly and was wrong anyway. That test could
+    /// not have failed: it checked the two offsets under the same rule that
+    /// produced them.
     #[test]
-    fn the_connection_monitor_pads_to_eight() {
+    fn a_143_record_is_0x68_and_the_walk_closes_exactly() {
         let rows = [records::MonitorRow {
             user_id: 1,
+            task: 0,
+            connected_at: 0x0000_03a2_7c79_5a21,
+            last_active: 0x0000_03a2_7c79_5b00,
             nickname: "n",
             login: "l",
             class_name: "c",
             address: "127.0.0.1:1",
         }];
         let out = records::build_connection_monitor(&rows);
-        assert_eq!((out.len() - 4) % 8, 0, "each record is padded to 8, not 4");
-        assert_eq!(out[4 + 0x5c], 1);
-        assert_eq!(out[4 + 0x5f], 11);
+        assert_eq!(out.len() % 4, 0, "records pad to 4");
+        assert_eq!(&out[0x00..0x04], &1u32.to_be_bytes(), "connection id at +0x00");
+        assert_eq!(&out[0x04..0x08], &0u32.to_be_bytes(), "task at +0x04");
+        assert_eq!(&out[0x08..0x10], &0x0000_03a2_7c79_5a21u64.to_be_bytes());
+        assert_eq!(out[0x60], 1, "nickname length at +0x60");
+        assert_eq!(out[0x63], 11, "address length at +0x63");
+        assert_eq!(&out[0x68..0x69], b"n");
+    }
+
+    /// The property that actually separates the two readings, and the only one
+    /// that does: a walk of the payload must land **exactly** on its end. The
+    /// four-byte drift accumulates nowhere else, so it is invisible per record
+    /// and unmistakable at the end.
+    ///
+    /// The string lengths here are chosen to be a *divergent* residue — the
+    /// case every capture this project had taken happened to miss, and the case
+    /// where the vendor client drew one row instead of five.
+    #[test]
+    fn the_old_143_reading_overruns_where_the_new_one_closes() {
+        // Total string length 36: 36 % 8 == 4, which is exactly where the two
+        // rules disagree. Under the old rule the walk gains four bytes a record
+        // and never gives them back.
+        let rows = [
+            records::MonitorRow {
+                user_id: 7,
+                task: 0,
+                connected_at: 1,
+                last_active: 2,
+                nickname: "abcdefgh",
+                login: "ijklmnop",
+                class_name: "qrstuvwx",
+                address: "127.0.0.1:65000",
+            },
+            records::MonitorRow {
+                user_id: 8,
+                task: 0,
+                connected_at: 3,
+                last_active: 4,
+                nickname: "abcdefgh",
+                login: "ijklmnop",
+                class_name: "qrstuvwx",
+                address: "127.0.0.1:65000",
+            },
+        ];
+        let out = records::build_connection_monitor(&rows);
+
+        // Walk it the way a client does, and count what we find.
+        let mut off = 0usize;
+        let mut seen = Vec::new();
+        while off + 0x68 <= out.len() {
+            let total: usize = out[off + 0x60..off + 0x64].iter().map(|b| *b as usize).sum();
+            let id = u32::from_be_bytes(out[off..off + 4].try_into().unwrap());
+            seen.push(id);
+            off += (0x68 + total + 3) & !3;
+        }
+        assert_eq!(seen, vec![7, 8], "both records are found");
+        assert_eq!(off, out.len(), "and the walk ends exactly on the payload");
+
+        // And the old rule does not: same bytes, +4 start, −4 length offset.
+        let mut off = 4usize;
+        let mut records_found = 0;
+        while off + 0x64 <= out.len() {
+            let total: usize = out[off + 0x5c..off + 0x60].iter().map(|b| *b as usize).sum();
+            records_found += 1;
+            off += (0x64 + total + 7) & !7;
+        }
+        assert_ne!(
+            (records_found, off),
+            (2, out.len()),
+            "the superseded reading must NOT also close, or this test proves nothing"
+        );
     }
 
     #[test]
@@ -7080,9 +7242,11 @@ mod tests {
         assert_eq!(info[0x41], "Guest".len() as u8);
         assert!(s.user_info_payload(99).is_none());
 
+        // No preamble, 0x68 header, records padded to 4 — the shape measured
+        // in `captures/rust8/`, not the cancelling pair this used to assert.
         let mon = s.connection_monitor_payload();
-        assert_eq!((mon.len() - 4) % 8, 0);
-        assert_eq!(messages::be32(&mon, 4), Some(1));
+        assert_eq!(mon.len() % 4, 0);
+        assert_eq!(messages::be32(&mon, 0), Some(1), "connection id first");
 
         let chat = s.chat_info_payload(PUBLIC_CHAT).expect("stock room");
         let spec = records::parse_chat_spec(&chat).expect("round trip");

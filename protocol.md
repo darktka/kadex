@@ -4035,20 +4035,77 @@ size at +0x04, created/modified timestamps at +0x08/+0x10) followed by the file'
 **full path in the §7.3 path encoding**, 4-byte aligned. Verified: searching
 `txt` returned `Uploads [UL]/notes.txt` (5 bytes) and `Uploads [UL]/readme.txt`.
 
-**143 Connection Monitor Info** — `CONFIRMED`: a 4-byte preamble, then per
-connection a **0x64-byte header** whose last fields are four `u8` string lengths
-at **+0x5c** (nickname, login, account class, peer address) and a 4-byte pad,
-with the strings from +0x64; records are padded to an **8-byte** boundary. The
-leading dword is not a usable count, so parse until the buffer ends. Verified
-with two simultaneous logins:
-`AlphaOne / admin / Administrator / 127.0.0.1:40496` and
-`BetaTwo / guest / Guest / 127.0.0.1:40508`.
+**143 Connection Monitor Info** — `CONFIRMED`: **no preamble**, then per
+connection a **0x68-byte header**, with the strings from +0x68 and each record
+padded to a **4-byte** boundary. There is no count field, so parse until the
+buffer ends.
+
+```
++0x00  u32be  connection id — sequential, and NOT the user id
++0x04  u32be  task; 0 in every stock record captured        LIKELY
++0x08  u64be  \
++0x10  u64be   > KDX timestamps (§6.3); the detail pane draws
++0x18  u64be  /  two of them as "Login time" and "Idle since"  LIKELY
++0x60  4x u8  nickname, login, account class, peer address lengths
++0x68         the strings, record padded to 4
+```
+
+**This entry previously said a 4-byte preamble, a 0x64 header, lengths at +0x5c
+and padding to 8, and it carried `CONFIRMED`.** That reading is **+4 on the
+record start and −4 on the length offset**, and the two errors cancel: every
+string comes out correct whenever the padding happens to land the same way under
+both rules, which is most of the time. It was verified against two simultaneous
+logins whose string lengths happened to fall on a safe residue, and it stayed
+wrong for as long as every later capture did the same.
+
+What separates the two readings is not the strings but **whether the walk ends
+exactly on the payload**: the four bytes are gained once per record and never
+given back, so the drift is invisible per record and unmistakable at the end
+(`captures/rust8/analyse_143.py`). A stock server's 143 does not close under the
+old rule and does under the new one, and only the new one recovers the
+sequential connection ids. On a divergent residue the vendor client drew **one**
+row where a stock server drew five, with every row's task reading "Idle" instead
+of "Main" — the id and task fields being exactly one dword apart.
+
+This is the seventh entry in this document falsified by varying a condition the
+original run held fixed, and the first where the error was a **pair** that
+cancelled rather than a single wrong field. §1's rule covers it, but the shape
+is worth naming on its own: two mistakes that agree with each other reproduce
+every observation until the one case where they do not.
 
 **803 Process List** — `CONFIRMED`: a **0x20-byte preamble**, then per process a
 **0x3c-byte header** with the owner length at **+0x39** and the command-line
 length at **+0x3a**; the command line and then the owner follow at +0x3c, each
 record padded to a **4-byte** boundary. Verified against the container's real
 process table. The manual's Process Monitor can also terminate processes (804).
+
+`CONFIRMED` — **the 0x20 preamble is not filler.** Measured twice against a
+stock server with three processes started in between:
+
+```
++0x00  u64be  memory in use    3414204416 -> 3417038848   (the bar reads "3.1G")
++0x08  u64be  memory total     6207385600, unchanged      ("5.7G")
++0x1c  u32be  process count    8 -> 12, exactly the record count
+```
+
+The count is the field that matters to a client: given a zeroed preamble it
+draws **no rows at all** and a status bar reading "0, 0 processes", however many
+records follow it. A server whose record shape is right and whose preamble is
+zero therefore looks exactly like a server with no processes.
+
+`CONFIRMED` — **the client opens the Process Monitor with 800, never with 802.**
+A tap of the vendor client's own stream shows `800 Open Process Monitor` answered
+directly with an 803 reply; 802 appears nowhere in it. 802 is the window's
+Refresh (^R). A server that dispatches only 802 answers the menu item *"Access
+Denied. (ID 1/20) — Operation: Open Process Monitor"* over a window stuck on
+"Waiting for reply...", which is what this project's own server did — the round
+that added 802 probed the opcode this document names rather than the one the
+client sends.
+
+There is **no subscription gate** here, which is the opposite of the connection
+monitor's 140: a session that has never sent an 800, and one that has sent an
+801 Close, both get a full 803 for an 802. 801 is answered with silence. (The
+*privilege* gate is a separate question and is in §7.5's table: byte 10 `0x80`.)
 
 `CONFIRMED` (negative) — the **tracker opcodes (700–721) are not part of the
 KDX Server protocol at all.** They are silent on a stock server because the
