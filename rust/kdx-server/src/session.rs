@@ -89,8 +89,8 @@ use crate::accept::{same_login, Accepted, Identity, OsRandom};
 // [`FileService`] seam stays the only way this module reaches the filesystem.
 use crate::files_srv;
 use crate::state::{
-    class_allowed, privileges, records, AdmitError, Audience, ClassId, Handle, Post, SendError,
-    State, UserEntry, UserId,
+    class_allowed, privileges, records, Account, AccountError, AdmitError, Audience, ClassId,
+    Handle, Post, SendError, State, UserEntry, UserId,
 };
 
 /// Public Chat, re-exported rather than restated (§6.8).
@@ -173,6 +173,53 @@ pub const GET_CHAT_LIST: u32 = 214;
 /// Newsgroup dialog opens, to fill the permissions dropdown; Access Denied
 /// there is what stopped a newsgroup being created at all.
 pub const GET_ACCOUNT_CLASS_LIST: u32 = 505;
+
+/// 512 Get Account List (§7.5, §7.2's request table) → 513 Account List.
+///
+/// `records::op` names 513 — the *reply* — and 509, 510 and 511 either side of
+/// it, but not this request, so it is named here rather than written as a bare
+/// integer in the dispatch table. Same reasoning as [`GET_ACCOUNT_CLASS_LIST`].
+pub const GET_ACCOUNT_LIST: u32 = 512;
+
+/// 515 Account Deleted (§7.5) — the **push** that is the whole answer to a
+/// successful 508, payload = the deleted login as raw bytes with no length
+/// prefix.
+///
+/// `CONFIRMED` against a stock `KDXServer.lexe` 1.620
+/// (`captures/accounts/p2-delete.txt`): a successful 508 draws this frame and
+/// **no type-1 at all**, it carries the server's own reference with counter 0,
+/// and it reaches **only the session that issued the 508** — not other
+/// administrators, not a session that had asked 512, and not the other live
+/// sessions of the account being deleted. See [`on_508_delete_account`].
+pub const ACCOUNT_DELETED: u32 = 515;
+
+/// 514 Account Changed — named here so the number is written down once, and
+/// **deliberately never sent**.
+///
+/// The opcode sits in the gap between 513 and 515 and reads like the
+/// notification a client's Accounts window would want, which is exactly why it
+/// is worth naming and leaving unused: the next reader of this file should not
+/// have to re-derive that it was hunted for and not found.
+///
+/// The hunt (`captures/accounts/p7-514hunt.txt`): create, modify, rename, class
+/// change, delete, 504 Set Account Class and 550 Change Own Password were each
+/// performed with five clean-room sessions watching — an idle administrator, an
+/// administrator that had already asked 512, an account holding only *Can View
+/// Accounts*, an ordinary user, and the affected account's own live session —
+/// and none of them received anything. The vendor's own 1.620 client was then
+/// put on it with its Accounts window open: the window did not update when
+/// another administrator created, edited or deleted an account, and **it did
+/// not even show the account that same client had just created**
+/// (`p6-06-after-create.png`, `p6-07-after-edit-delete.png`). A KDX Accounts
+/// window is a snapshot that is refreshed by reopening it.
+///
+/// `GUESS`, and the honest shape of it: what was measured is that nothing
+/// reachable *from a client* provokes a 514, not that the frame is never sent.
+/// The one place left is the Windows/Mac server's own administration GUI
+/// editing an account locally, and the Linux `.lexe` this port is measured
+/// against has no such UI. If a capture ever shows one, this is the constant to
+/// use — and the handlers below are where the push would go.
+pub const ACCOUNT_CHANGED: u32 = 514;
 
 /// 112 Get Server Greeting, client to server, **empty payload** (§6.7a).
 ///
@@ -386,6 +433,56 @@ impl<'a> Responder<'a> {
     /// (§7.10). This server's answer to any payload it could not parse.
     pub fn malformed(&mut self) -> Result<(), SessionError> {
         self.refuse(1, 10)
+    }
+
+    /// `1/2` — **the record is not usable**, and it is not [`Responder::malformed`].
+    ///
+    /// `CONFIRMED` for the account requests specifically
+    /// (`captures/accounts/p1-create.txt`, `p1b-bounds.txt`): a stock server
+    /// answers `1/2` to a 507 or a 511 carrying an empty payload, a truncated
+    /// record, a declared string length longer than the payload, a login that
+    /// is empty or 64 bytes or longer, a login with a leading or trailing
+    /// space, a login containing tab, LF or CR, or a class id of 12 or more.
+    /// One code for "I read your record and it says something I will not
+    /// store", where [`Responder::malformed`]'s `1/10` is this server's answer
+    /// to a payload it could not parse *at all* in the file and folder-access
+    /// areas (§7.10).
+    ///
+    /// The two are kept apart rather than folded together because the account
+    /// area is the one where a real server has been measured and the file area
+    /// is not: `1/10` is an inference from a 409 and a 1100, `1/2` is what came
+    /// back from `KDXServer.lexe` twenty-odd times in one run.
+    pub fn bad_record(&mut self) -> Result<(), SessionError> {
+        self.refuse(1, 2)
+    }
+
+    /// `1/12` — **no account by that login**.
+    ///
+    /// `CONFIRMED`: a stock server answers `1/12` to a 508 or a 509 naming an
+    /// account that is absent, to an empty payload, and — the part that is easy
+    /// to get wrong — to a login that differs from a stored one only in **case**
+    /// (`captures/accounts/p2-delete.txt`, `p3-read.txt`). The login lookup on
+    /// these three requests is exact, unlike the handshake's, which §4.3 is
+    /// `CONFIRMED` to fold (see [`crate::state::State::account_folded`]). A 511
+    /// whose identifying third string is absent or names nobody gets the same
+    /// code.
+    pub fn no_such_account(&mut self) -> Result<(), SessionError> {
+        self.refuse(1, 12)
+    }
+
+    /// `1/13` — **that login is taken**.
+    ///
+    /// `CONFIRMED`: a 507 creating a login that already exists, and a 511
+    /// renaming an account onto one, both answer `1/13`
+    /// (`captures/accounts/p1-create.txt`, `p4-set.txt`). Note that the vendor's
+    /// uniqueness test here is **case-sensitive** — `BO` was created alongside
+    /// `bo` — and this server's is not: [`crate::state::State::create_account`]
+    /// refuses the pair, because §4.3's fold makes a store holding both of them
+    /// a store where which account a typed login resolves to is an accident of
+    /// iteration order. The divergence is deliberate and it is one-way: every
+    /// login the vendor refuses, we refuse.
+    pub fn login_taken(&mut self) -> Result<(), SessionError> {
+        self.refuse(1, 13)
     }
 
     /// `3/104` — **no newsgroup has that id** (§7.6's 601, 604 and 612).
@@ -699,6 +796,35 @@ impl Session {
         }
     }
 
+    /// Map an [`AccountError`] onto the code a stock server actually sends
+    /// (§7.5, §7.10).
+    ///
+    /// Every one of these was read off `KDXServer.lexe` 1.620 in one run
+    /// (`captures/accounts/EVIDENCE.txt`), which is why they are four different
+    /// codes and not four spellings of `1/20`: a client that cannot tell "that
+    /// login is taken" from "you may not do this" shows the operator the wrong
+    /// dialog, and `impl/kdxsrv` answers `1/20` for all of it.
+    ///
+    /// [`AccountError::Protected`] is one variant covering two different bits,
+    /// and that is deliberate: *Protected Account* (byte 0 `0x80`, which blocks
+    /// a delete only) and the unlabelled byte 6 `0x02` (which blocks a delete
+    /// **and** a modify) are `1/20` on the wire either way, so a client cannot
+    /// tell them apart and neither does this mapping.
+    fn refuse_account(
+        &self,
+        r: &mut Responder<'_>,
+        e: AccountError,
+    ) -> Result<(), SessionError> {
+        match e {
+            AccountError::NoSuchAccount => r.no_such_account(),
+            AccountError::Exists => r.login_taken(),
+            // A login the store will not take, and a class id past the list,
+            // are one code on the wire: `1/2` (`p1b-bounds.txt`).
+            AccountError::BadRecord | AccountError::ClassOutOfRange => r.bad_record(),
+            AccountError::Protected => r.denied(),
+        }
+    }
+
     /// Spend one token, or answer `4/119` and give up on this request.
     ///
     /// Returns whether the caller may proceed.
@@ -761,6 +887,20 @@ pub fn serve(
     // account that no longer exists gives it privileges nobody can revoke.
     let account = state.account(&login).ok_or(SessionError::NoSuchAccount)?;
 
+    // **The session's bitmap is composed, not copied.** An account record
+    // carries two bitmaps — the values at `+0x00` and the override mask at
+    // `+0x10` — and what the account may actually do is
+    // `(class & !mask) | (values & mask)` (`privileges::effective`, §7.5). §7.5
+    // used to call `+0x10` "the same bitmap again", so this line used to read
+    // `account.perms` and that was right for every account this server built
+    // itself, all of which carry a full mask. It is wrong for every account a
+    // real client creates: the vendor's stock `guest` ships with an all-zero
+    // **pair**, which under the real rule inherits the whole Guest class and
+    // under the old one meant an account that could not log in, chat, or read
+    // news. Composed once here, and again by `State::resync_perms` whenever a
+    // 511 edits the account under a live session ([`on_511_set_account`]).
+    let perms = state.effective_perms(&account);
+
     // §7.4: `SHA1(password)[0..16] || 16 fresh random bytes`. Minted before
     // anything is registered, because a failure here refuses the login.
     let mut rng = OsRandom::new();
@@ -814,7 +954,7 @@ pub fn serve(
         // every stock account out of Public Chat and make chat look broken.
         chats: [PUBLIC_CHAT].into_iter().collect(),
         transfer_key,
-        perms: account.perms,
+        perms,
         class_id: account.class_id,
         is_owner: account.is_owner,
     };
@@ -877,7 +1017,7 @@ pub fn serve(
     // §7.5's *Dont Show Greeting* bit (byte 7, `0x02`). Clear in all three
     // stock masks, so a stock account still gets the greeting; the Python has
     // no such gate at all.
-    let hushed = privileges::has_bit(&account.perms, privileges::bit::DONT_SHOW_GREETING);
+    let hushed = privileges::has_bit(&perms, privileges::bit::DONT_SHOW_GREETING);
     if !greeting.is_empty() && !hushed {
         peer.push(op::SERVER_GREETING, &messages::build_greeting(&greeting))?;
     }
@@ -989,6 +1129,11 @@ fn dispatch(
         files::op::GET_FILE_LIST => on_400_get_file_list(sess, body, r),
         files::op::GET_FILE_INFO => on_409_get_file_info(sess, body, r),
         GET_ACCOUNT_CLASS_LIST => on_505_get_account_class_list(sess, body, r),
+        records::op::CREATE_ACCOUNT => on_507_create_account(sess, body, r),
+        records::op::DELETE_ACCOUNT => on_508_delete_account(sess, body, r),
+        records::op::GET_ACCOUNT => on_509_get_account(sess, body, r),
+        records::op::SET_ACCOUNT => on_511_set_account(sess, body, r),
+        GET_ACCOUNT_LIST => on_512_get_account_list(sess, body, r),
         news::op::CREATE_NEWSGROUP => on_600_create_newsgroup(sess, body, r),
         news::op::DELETE_NEWSGROUP => on_601_delete_newsgroup(sess, body, r),
         news::op::GET_NEWSGROUP => on_602_get_newsgroup(sess, body, r),
@@ -1554,6 +1699,589 @@ fn on_505_get_account_class_list(
     r.reply(
         records::op::ACCOUNT_CLASS_LIST,
         &sess.state.class_list_payload(),
+    )
+}
+
+// ===========================================================================
+// accounts — 507, 508, 509, 511, 512 (§7.5)
+// ===========================================================================
+
+// `CONFIRMED` — **what the five account requests answer with**, read off a
+// stock `KDXServer.lexe` 1.620 rebuilt from its own first-run setup for each
+// probe, driven by the clean-room client and by the vendor's own 1.620 client
+// under a window manager. Index and re-run instructions in
+// `captures/accounts/EVIDENCE.txt`; 23 text artifacts and 15 screenshots beside
+// it.
+//
+// ```text
+// 507 Create Account   the 0x80 record + strings   -> type-1 0/0 REPLY, and NOTHING is pushed
+// 508 Delete Account   the raw login               -> a PUSHED 515, and NO type-1 at all
+// 509 Get Account      the raw login               -> 510 Account Info, key masked
+// 511 Set Account      the 0x80 record + strings   -> type-1 0/0 REPLY
+// 512 Get Account List  ignored                    -> 513 Account List
+// ```
+//
+// All five were falling through to `_ => r.denied()`, which is why `kdxd`
+// could create no account but the `--admin` owner and why §7.8's ACL matrix
+// was unreachable from the shipping binary. It is the same defect shape as 604
+// and 112 before them, and it reads the same way from the client: an
+// unimplemented opcode answered with a *permission* code is indistinguishable
+// from a permission bug.
+//
+// # The gate is the bitmap, and only the bitmap
+//
+// `CONFIRMED`, one bit at a time, with the actor fixed and a plain control
+// account beside it (`captures/accounts/p1c-classauth.txt`,
+// `p1d-getbitmaps.txt`):
+//
+// ```text
+// byte 6 0x20  Can View Accounts       gates 512 AND 509, and nothing else tried
+// byte 6 0x10  Can Create Accounts     gates 507 only
+// byte 6 0x08  Can Modify Accounts     gates 511 AND 508 -- there is no delete bit
+// byte 6 0x04  Can Change Own Password gates 550
+// ```
+//
+// There is no *is administrator* anywhere in this. `impl/kdxsrv` gates all five
+// of these handlers on `Account.admin`, a boolean the protocol does not have,
+// and its `may()` short-circuits to `True` for it; that is the model this port
+// exists to correct, and it is why every gate below is a
+// [`privileges::bit`] constant and why none of them consults `is_owner`.
+// One consequence worth stating: an administrator **can** create another
+// administrator over the wire, because the bits are in the record. The Python
+// hardcodes `admin=False` in its `on_507`, so an account created there can
+// never administer anything.
+//
+// # Two passive bits, and they are not the same bit
+//
+// `CONFIRMED` (`captures/accounts/p10-protected.txt`, one bit at a time on an
+// ordinary account with a second administrator as the actor):
+//
+// * **Protected Account**, byte 0 `0x80` — blocks **508 only**, and does so
+//   even for the built-in owner. It does **not** block a 511, and a 511 that
+//   clears it leaves the account deletable in the ordinary way. This is the bit
+//   §7.5 already names, and `State::delete_account` already enforces it.
+// * **byte 6 `0x02`** — unlabelled, and **not in §7.5's table at all**. An
+//   ordinary account carrying it can be neither deleted nor modified: 508 and
+//   511 both answer `1/20`. The built-in owner ships with exactly this bit plus
+//   *Protected Account*. See [`privileges::bit::UNNAMED_6_02`].
+//
+// # The record, and the four fields that were not in it a week ago
+//
+// The 0x80-byte record is parsed by `records::parse_account_record` and this
+// file does not parse it a second time. That parser was corrected in the same
+// round as these handlers, and the corrections are the reason a 507 from the
+// vendor's own client now produces the account the operator drew:
+//
+// * **`+0x10` is the privilege OVERRIDE MASK**, not §7.5's "same bitmap
+//   again". Effective access is `(class & !mask) | (values & mask)` —
+//   [`privileges::effective`]. A 1 takes the privilege from the record, a 0
+//   inherits it from the class, which is why an account whose record is
+//   entirely zero can still administer a stock server and why the built-in
+//   `admin` looked as though it held almost no privileges.
+// * **`+0x76` is the account CLASS ID**, the editor's *Account Class* popup,
+//   not a constant `0x02` "account-type flag". It read `0x02` in every earlier
+//   capture because every earlier capture created a **Guest**-class account,
+//   and `0x02` *is* Guest — the standing lesson of §1, one more time.
+// * **`+0x7c` is the COMMENTS length**, a fourth string the vendor client fills
+//   and round-trips. The order is login, real name, comments, trailing login;
+//   a parser that skipped the comments read the trailing login out of the
+//   comment text, so a Save from the vendor client on an account with a comment
+//   would have landed on `1/12`.
+// * **`+0x7d` is the LAST MODIFIER**, not the creator: the vendor's editor
+//   labels the field *Last Modified By*, and an edit by a second administrator
+//   moves it. `State::modify_account` takes the actor for that reason, and this
+//   file passes `sess.login` to it.
+//
+// Everything above is `state.rs`'s to hold and this module only routes it. The
+// one thing that would put a second implementation of the record in the tree is
+// reading a field out of `body` here; there is no such read below.
+
+/// Every live session logged in on `login`, by user id.
+///
+/// There is no roster index by login — the roster is keyed by user id and an
+/// account may hold several sessions at once (`ServerConfig::max_sessions_per_account`
+/// is 8) — so this walks it. Two lock acquisitions per user rather than one
+/// pass under a held lock, on purpose: the roster lock is not reentrant and
+/// nothing in this file calls back into `State` from inside a `with_user`
+/// closure. Account edits happen at human rates.
+fn sessions_on(state: &State, login: &str) -> Vec<UserId> {
+    state
+        .user_ids()
+        .into_iter()
+        .filter(|id| state.with_user(*id, |u| u.login == login).unwrap_or(false))
+        .collect()
+}
+
+/// 507 Create Account (§7.5) → a type-1 `0/0` **reply, and nothing else**.
+///
+/// `CONFIRMED` — a stock server answers a successful 507 with eight bytes,
+/// `00 00 00 00 00 00 01 fb`, and **pushes nothing to anybody**: not to other
+/// administrators, not to a session that had already asked 512, and not to the
+/// vendor's own client with its Accounts window open — that window did not even
+/// show the account the same client had just created
+/// (`captures/accounts/p1-create.txt`, `p6-06-after-create.png`). So there is no
+/// fan-out here and there must not be one; see [`ACCOUNT_CHANGED`].
+///
+/// The refusals, each measured on its own axis (`p1-create.txt`,
+/// `p1b-bounds.txt`):
+///
+/// | condition | code |
+/// |---|---|
+/// | duplicate login | `1/13` |
+/// | empty login, login ≥ 64 bytes, leading or trailing space, tab/LF/CR in the login, class id ≥ 12, truncated record, empty payload, a declared length past the payload | `1/2` |
+/// | no *Can Create Accounts* | `1/20` |
+///
+/// # Which logins a real server accepts, and which this one does
+///
+/// Measured one axis at a time: **1 to 63 bytes accepted, 64 and over refused**;
+/// only **tab, LF and CR** are illegal characters — NUL, `:`, an interior
+/// space, DEL and high-bit bytes are all accepted and stored verbatim — and a
+/// **leading or trailing** space is refused. Uniqueness is case-sensitive.
+///
+/// This server's rule is [`crate::state::validate_login`], which now carries
+/// the tab/LF/CR and edge-space refusals measured above and still differs on
+/// three points, all of them deliberately and all of them in the direction of
+/// refusing *more*:
+///
+/// * **Length: 3–31, not 1–63.** §4.1a is `CONFIRMED` that the handshake cannot
+///   carry a login outside 3–31 characters, so the vendor will happily create a
+///   1-character or 40-character account **that can never authenticate**.
+///   Refusing to create one is a divergence in the direction of not shipping a
+///   trap.
+/// * **NUL and `:` are refused**, where the vendor stores them verbatim.
+/// * **Uniqueness is case-insensitive**, where the vendor's is not. See
+///   [`Responder::login_taken`].
+///
+/// The rules live in `validate_login` and not here, and nothing in this handler
+/// second-guesses them: one rule must not have two spellings, and this file is
+/// not where the store decides what it will hold.
+fn on_507_create_account(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    // Metered with 600/601/604 rather than with 100/207: it fans out to nobody,
+    // and it takes the roster lock, inserts a whole account and marks the store
+    // dirty for the janitor to write. The vendor meters these too, by request
+    // rate and much more bluntly — 200 back-to-back requests drew two pushed
+    // 155 Broadcasts and then a closed connection (`p9-odds.txt`).
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+
+    // The privilege first, before the record is looked at. The vendor's order
+    // is unmeasured — the probes varied one thing at a time and never sent an
+    // invalid record from an unprivileged account — and this order is the one
+    // that cannot leak: an account with no rights here gets `1/20` for every
+    // 507 it sends, so it cannot learn from the difference between `1/13` and
+    // `1/2` whether a login exists.
+    if !sess.may(privileges::bit::CREATE_ACCOUNTS) {
+        return r.denied();
+    }
+
+    // `None` below 0x80 bytes, or if a declared string length runs past the
+    // payload. Both arrive from a socket, and both are `1/2` rather than this
+    // file's usual `1/10`: see [`Responder::bad_record`].
+    let Some(rec) = records::parse_account_record(body) else {
+        return r.bad_record();
+    };
+
+    // `Account::from_record` takes both bitmaps, the class id, the comments and
+    // the key exactly as they arrived, and stamps the *actor* into `+0x7d` —
+    // the field the vendor's editor labels *Last Modified By* and which a fresh
+    // account carries its creator in. The record's own fourth string is
+    // discarded here, which is what the vendor does: a 507 from its client
+    // sends it empty and the server fills it in.
+    //
+    // The key is taken **verbatim**, including the two degenerate values,
+    // because on a 507 neither of them means "leave it alone" — there is
+    // nothing to leave alone. `master_key("")` creates an account whose
+    // password is empty, which is what the editor's *Empty Password* tick box
+    // sends; 32 zeros creates one nothing can authenticate as, which
+    // `Account::can_authenticate` can then say out loud. A 511 reads the same
+    // field completely differently; see [`on_511_set_account`].
+    let account = Account::from_record(&rec, &sess.login);
+    let (login, class_id) = (account.login.clone(), account.class_id);
+    if let Err(e) = sess.state.create_account(account) {
+        return sess.refuse_account(r, e);
+    }
+
+    // Eight bytes, and the whole of what a 507 puts on the wire.
+    r.ack()?;
+
+    if let Err(e) = sess.state.autosave() {
+        sess.state
+            .say(format!("autosave failed after an account was created: {e}"));
+    }
+    sess.state.say(format!(
+        "{} created account {} in class {}",
+        log_safe(&sess.display_name(), 32),
+        log_safe(&login, 40),
+        sess.state.class_name_of(class_id)
+    ));
+    Ok(())
+}
+
+/// 508 Delete Account (§7.5) → a **pushed 515 Account Deleted, and no type-1 at
+/// all**.
+///
+/// The request is the raw login: no length prefix, the frame length delimits it.
+///
+/// # The framing is the finding
+///
+/// `CONFIRMED` (`captures/accounts/p2-delete.txt`). A successful 508 draws one
+/// frame and it is a push — the server's own reference, counter 0 — carrying
+/// the login with no length prefix:
+///
+/// ```text
+/// [A/admin] type=515  field0=0x1adc1910 counter=0 len=7
+///   6c 69 76 65 76 69 63                          |livevic|
+/// ```
+///
+/// and **no `0/0`** behind it. That makes 508 the second request in this file
+/// whose whole answer is a push, after [`on_112_get_server_greeting`], and the
+/// two are unrelated observations that happen to agree. The push reference is a
+/// per-session counter that advances by one per push and is *not* advanced by
+/// replies — four deletes down one link produced `0x1adc190d, 0e, 0f, 10`,
+/// which is [`crate::state::Handle::push`]'s behaviour exactly.
+///
+/// **The recipient is the actor and nobody else.** Not other administrators,
+/// not a session that had asked 512, and not the other live sessions of the
+/// account being deleted: `admin2` deleted itself from one of its two sessions
+/// and the other session got nothing. So this is `sess.peer.push`, never
+/// [`crate::state::State::push`] with an [`Audience`].
+///
+/// # What happens to a live session whose account was just deleted
+///
+/// `CONFIRMED`, and it is nothing: the session is not disconnected, it still
+/// answers a ping, and **it keeps its privileges** — `delpriv` answered a 512
+/// with a 513 *after* its account had been deleted (`p9-odds.txt` §2b). Only the
+/// next login is refused. That falls out of this server's shape for free, since
+/// [`crate::state::UserEntry`] carries its own copy of everything it needs, and
+/// it is written down so that nobody "fixes" it later.
+///
+/// # The refusals
+///
+/// Absent, empty, or a login differing only in case → `1/12`. *Protected
+/// Account* → `1/20`, **even from the built-in owner**. [`privileges::bit::UNNAMED_6_02`]
+/// → `1/20`. No *Can Modify Accounts* → `1/20`; 508 and 511 share byte 6 `0x08`
+/// and there is no separate delete bit.
+///
+/// # Two refusals this handler does **not** make
+///
+/// A sole administrator may delete itself, and so may an administrator with a
+/// second session of its own still connected. Both are the vendor's behaviour —
+/// `solead`, the only custom-bitmap administrator on its server, deleted itself
+/// and got its own 515 (`p2b-last.txt`); `admin2` deleted itself from one of
+/// its two sessions (`p2-delete.txt` 4b) — and `State::delete_account` used to
+/// refuse both. It no longer does. The consequence is real and is the vendor's:
+/// a server whose last administrator deletes itself needs its store hand-edited
+/// to get one back, and `kdxd --admin` is how that is done.
+///
+/// The one guard left that is not measured is `is_owner`, and it is
+/// `State::delete_account`'s to explain: whether the vendor's built-in owner
+/// can edit *itself* into a deletable state is unresolved, with three runs
+/// disagreeing and one of them answering `100/5` — an error class protocol.md
+/// does not cover.
+fn on_508_delete_account(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    // The same bit 511 needs. There is no delete bit (`p1d-getbitmaps.txt`).
+    if !sess.may(privileges::bit::MODIFY_ACCOUNTS) {
+        return r.denied();
+    }
+
+    // The whole payload is the login. An empty one is `1/12` and not `1/2`:
+    // measured, and it is the one place in this file where a zero-length body
+    // is a "no such thing" rather than a malformed request.
+    let login = messages::text(body);
+    if login.is_empty() {
+        return r.no_such_account();
+    }
+
+    // The lookup, the two passive-bit refusals and the removal are all
+    // `State::delete_account`'s: it matches the login **exactly** (§4.3's case
+    // fold belongs to the handshake — `LIVEVIC` against a stored `livevic` is
+    // `1/12` on a stock server), it refuses *Protected Account* and the
+    // unlabelled byte 6 `0x02` on the target's *effective* bitmap, and it hands
+    // back the account it removed.
+    let gone = match sess.state.delete_account(&login) {
+        Ok(a) => a,
+        Err(e) => return sess.refuse_account(r, e),
+    };
+
+    // The **stored** spelling, which is the requested one — the lookup is exact,
+    // so these cannot differ. Sending the store's copy rather than the wire's is
+    // the habit that matters if a lookup ever stops being exact.
+    sess.peer.push(ACCOUNT_DELETED, gone.login.as_bytes())?;
+    // Not `r.ack()`: this tells `pump` the request has been answered without
+    // writing a type-1 the vendor does not send.
+    r.answered_by_push();
+
+    if let Err(e) = sess.state.autosave() {
+        sess.state
+            .say(format!("autosave failed after an account was deleted: {e}"));
+    }
+    sess.state.say(format!(
+        "{} deleted account {}",
+        log_safe(&sess.display_name(), 32),
+        log_safe(&gone.login, 40)
+    ));
+    Ok(())
+}
+
+/// 509 Get Account (§7.5) → 510 Account Info, with the master key **masked**.
+///
+/// The request is the raw login, exactly as 508's is.
+///
+/// `CONFIRMED` — the key at `+0x20` is never the real one: a 510 shows `01`
+/// followed by 31 zeros when the account has a password and 32 zeros when its
+/// stored key is `master_key("")`, compared against a key the probe had
+/// derived itself (`captures/accounts/p3-read.txt` §2).
+/// `records::build_account_info` reproduces both: the 32 zeros for an account
+/// whose stored key is `master_key("")` and `records::MASKED_KEY_MARKER`
+/// otherwise. Neither is derivable from a password, which is the point.
+///
+/// **Echoing that mask back in a 511 destroys the password**, and it is worth
+/// knowing here because this is the request that hands the mask out. Measured
+/// twice: the account then authenticates with no password at all. The vendor
+/// client does not do it — its editor, saved with the password field untouched,
+/// sends 32 zero bytes. [`on_511_set_account`] carries the whole table.
+///
+/// Gated on *Can View Accounts*, byte 6 `0x20`, **with no exemption for one's
+/// own account**: an account without the bit gets `1/20` for a 509 naming
+/// itself. Absent, empty, wrong case or oversized → `1/12`.
+fn on_509_get_account(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    // Not metered. It clones one account rather than the whole table, which is
+    // the 409 kind of cheap; 512 next door is the one that needs the bucket.
+    if !sess.may(privileges::bit::VIEW_ACCOUNTS) {
+        return r.denied();
+    }
+    let login = messages::text(body);
+    if login.is_empty() {
+        return r.no_such_account();
+    }
+    // Exact, for the reason [`on_508_delete_account`] gives.
+    match sess.state.account_info_payload(&login) {
+        Some(payload) => r.reply(records::op::ACCOUNT_INFO, &payload),
+        None => r.no_such_account(),
+    }
+}
+
+/// 511 Set Account (§7.5) → a type-1 `0/0` reply, and — for a class change and
+/// nothing else — a 102 User Changed.
+///
+/// # The rename is the last string, and there is no fallback
+///
+/// `CONFIRMED` (`captures/accounts/p4-set.txt` 1b–1e). The account being edited
+/// is named **solely** by the record's fourth and last string, whose length is
+/// at `+0x7d`; the login at `+0x7a` is the **new** login, which is how a rename
+/// is expressed. A record whose login is `target2` with a trailing string of
+/// `target` renamed `target`→`target2` and preserved the created timestamp. Two
+/// negative controls carry the weight: **omitting that string is `1/12`** — it
+/// does *not* fall back to the record's own login — and one naming nobody is
+/// `1/12`. `State::modify_account` takes the identifying login as its own
+/// argument, so this handler only has to refuse the empty one before it gets
+/// there.
+///
+/// # The key field has four meanings and one of them is a trap
+///
+/// `CONFIRMED`, all four measured (`p4-set.txt` 2a, `p11-password.txt`):
+///
+/// | the 32 bytes at `+0x20` | effect |
+/// |---|---|
+/// | 32 zeros | password **unchanged** — this is what the vendor client sends |
+/// | `01` + 31 zeros (the 510 mask) | password **destroyed**: nothing authenticates |
+/// | `master_key(pw)` | the password becomes `pw` |
+/// | `master_key("")` | the password becomes empty, and `""` authenticates |
+///
+/// `AccountRecord::master_is_placeholder` treats **both** degenerate values as
+/// "leave it alone", so this server refuses to reproduce the destructive one.
+/// That is a deliberate one-way divergence: a client that echoes the mask back
+/// gets the vendor's *intent* rather than its behaviour, and no client can ask
+/// us to brick an account by accident. It also fixes the Python's version of
+/// the same test, which compares only the **first byte** against `0x01` — the
+/// first byte of a master key is the first byte of `SHA1(password)`, so one
+/// password in 256 set through a 511 is silently ignored there.
+///
+/// # What a 511 pushes
+///
+/// `CONFIRMED`, and the answer is almost always nothing. A real-name edit, a
+/// bitmap edit and a rename push nothing at all. **A class change pushes 102
+/// User Changed to every session** (`p9-odds.txt` §2), which is the only frame
+/// any 511 was ever observed to produce.
+///
+/// `GUESS` — *which* user that 102 describes. The measurement had the edited
+/// account logged in, so the reading taken here is "one 102 per live session of
+/// the edited account, to everyone", which is what the code does. The
+/// alternative reading — that a class change pushes something even when the
+/// account has no session — cannot be told apart from that run. The experiment
+/// that settles it: change the class of an account with **no** live session,
+/// with a second session watching, and see whether anything arrives. Note that
+/// our 102 is byte-identical to the one before the edit, because
+/// `UserRecord` carries no class: the vendor's user colours can come from the
+/// class (*Color Overrides Class*, byte 0 `0x10`), and ours do not yet.
+///
+/// # A live session's privileges change under it, immediately
+///
+/// `CONFIRMED` (`p4-set.txt` 5a): `mutant`'s 512 was `1/20`; after a 511
+/// granted it *Can View Accounts* the **same** session got a 513, with no push
+/// in between and no reconnect. A password change does not disconnect the
+/// session either. So [`crate::state::State::resync_perms`] is called here, and
+/// it is not optional: it is the vendor's behaviour rather than a courtesy.
+/// Note what it writes — the account's **effective** bitmap, composed the same
+/// way [`serve`] composes one at login, because the record's values are only
+/// half of the answer.
+///
+/// One case it does not cover: after a **rename**, the live session's
+/// `UserEntry.login` still holds the old login by design, so no session matches
+/// the new one and nothing is resynced. Whether the vendor resyncs across a
+/// rename is unmeasured — the run that measured the resync did not rename.
+///
+/// The refusals: absent or unknown trailing string `1/12`, duplicate new login
+/// `1/13`, an unusable new login or a class id past the list `1/2`, no *Can
+/// Modify Accounts* `1/20`, and [`privileges::bit::UNNAMED_6_02`] on the **target**
+/// `1/20`. *Protected Account* does **not** block a 511 — measured, and it is
+/// how an account gets out of being protected.
+fn on_511_set_account(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    if !sess.may(privileges::bit::MODIFY_ACCOUNTS) {
+        return r.denied();
+    }
+
+    let Some(rec) = records::parse_account_record(body) else {
+        return r.bad_record();
+    };
+
+    // The identifying trailing string, and no fallback to `rec.login`: a 511 that
+    // fell back would rename an account onto itself instead of failing where an
+    // operator can see it, and the vendor answers `1/12`.
+    if rec.identifies.is_empty() {
+        return r.no_such_account();
+    }
+    // Read before the edit, for two things: the class it is moving from, which
+    // decides the 102 below, and the login to fall back on when the record asks
+    // for no rename. The refusals for a **locked** target and for an
+    // out-of-range class are `State::modify_account`'s, which is where the same
+    // pair live for 508.
+    let Some(target) = sess.state.account(&rec.identifies) else {
+        return r.no_such_account();
+    };
+
+    // `AccountEdit::from_record` is the one place that decides what an absent
+    // field means: an empty login is "do not rename", an empty real name is
+    // "leave it", and a placeholder key is "leave the password alone".
+    let edit = crate::state::AccountEdit::from_record(&rec);
+    // Cloned out before the edit is moved into `modify_account`, so the audit
+    // line and the resync below can name the account by its *new* login.
+    let renamed = edit.login.clone();
+
+    // The actor, not the record's fourth string: that field is the account
+    // being edited on the way in and the last modifier on the way out, and
+    // echoing what a client sent would let it forge the audit trail.
+    if let Err(e) = sess.state.modify_account(&rec.identifies, edit, &sess.login) {
+        return sess.refuse_account(r, e);
+    }
+    let login = renamed.unwrap_or_else(|| target.login.clone());
+    let class_id = rec.class_id;
+
+    // The answer. Everything below this line is the class-change push and the
+    // bookkeeping; a stock server sends nothing else.
+    r.ack()?;
+
+    // Immediately, and with nothing said to the session it happens to.
+    let resynced = sess.state.resync_perms(&login);
+
+    if class_id != target.class_id {
+        // One 102 per live session of the edited account, to everyone. See the
+        // `GUESS` above: this is the reading of one measurement, not a second
+        // measurement.
+        for uid in sessions_on(&sess.state, &login) {
+            if let Some(payload) = sess.state.user_record_payload(uid) {
+                sess.state.push(Audience::All, op::USER_CHANGED, &payload);
+            }
+        }
+    }
+
+    if let Err(e) = sess.state.autosave() {
+        sess.state
+            .say(format!("autosave failed after an account was edited: {e}"));
+    }
+    sess.state.say(format!(
+        "{} edited account {} (class {}, {resynced} live session(s) resynced)",
+        log_safe(&sess.display_name(), 32),
+        log_safe(&login, 40),
+        sess.state.class_name_of(class_id)
+    ));
+    Ok(())
+}
+
+/// 512 Get Account List (§7.5) → 513 Account List.
+///
+/// The request's payload is **ignored**, not required to be empty: a non-empty
+/// one was answered normally by a stock server (`captures/accounts/p3-read.txt`).
+///
+/// Gated on *Can View Accounts*, byte 6 `0x20` — the same bit as 509 and, as
+/// far as one bit at a time could establish, nothing else.
+///
+/// # Two corrections to §7.1 and §7.5 live in the record this replies with
+///
+/// Both are `records::build_account_list`'s and both are made there. Measured
+/// at both extremes — a 63-character login, a 255-character real name,
+/// `consumed == len` (`p3-read.txt`):
+///
+/// ```text
+/// +0x00  u64be  MODIFIED       (not created: the two diverge after a 511)
+/// +0x08  u64be  last login     (0 until the first login; == 510's +0x50)
+/// +0x10  u64be  0 in every capture -- "always zero so far", not a constant
+/// +0x18  u32be  override indicator: 0 none, 1 "+", 2 "-", 3 "+/-"
+/// +0x20  u8     class id       +0x21 u8 0xff iff the class id is 0
+/// +0x24  u8     login length   +0x25 u8 real-name length   +0x26 u16 pad
+/// +0x28         login, real name; round4(0x28 + login + real)
+/// ```
+///
+/// The first correction is that `+0x00` is **modified**, not created — this
+/// server wrote created there, and the two diverge the moment a 511 lands. The
+/// second is that the record's second string is the **real name**, not the
+/// class: §7.1 says "class", and it only ever looked right because on a stock
+/// server `admin`'s real name is "Administrator";
+/// `caroline-mcdonald`/"Caroline Mcdonald The Third Of Her Name" in class *User*
+/// settles it. The order is by login, bytewise ascending, which
+/// `State::accounts_sorted` already gives.
+fn on_512_get_account_list(
+    sess: &mut Session,
+    _body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    // Metered. This is the 400 kind of expensive rather than the 207 kind: it
+    // fans out to nobody, and it clones **every account in the store** —
+    // including every master key — to build one payload. The vendor meters it
+    // too: 200 back-to-back 512s drew two pushed 155 Broadcasts warning about
+    // flooding and then a closed connection (`p9-odds.txt`).
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    if !sess.may(privileges::bit::VIEW_ACCOUNTS) {
+        return r.denied();
+    }
+    r.reply(
+        records::op::ACCOUNT_LIST,
+        &sess.state.account_list_payload(),
     )
 }
 
@@ -4594,6 +5322,775 @@ mod tests {
             messages::build_error(1, 20, news::op::DELETE_NEWS_MESSAGE).to_vec()
         );
         assert!(state.board(|b| b.message(gid, mine).is_some()));
+    }
+
+    // -- accounts (§7.5) ----------------------------------------------------
+    //
+    // Every code asserted below came off a stock `KDXServer.lexe` 1.620 in one
+    // run (`captures/accounts/EVIDENCE.txt`), so these tests assert the
+    // **numbers** and not merely that something went wrong. `1/2`, `1/12`,
+    // `1/13` and `1/20` are four different sentences to an operator, and
+    // `impl/kdxsrv` says the last one for all four.
+
+    /// The client's side of §7.5's 0x80-byte account record: both bitmaps, the
+    /// key, the class id at `+0x76`, four `u8` lengths and four string bodies
+    /// in the order login, real name, comments, identifying login.
+    ///
+    /// Written here rather than in `state.rs`'s `records` because this crate is
+    /// a server: the parser is the half that has to exist in it, and a builder
+    /// with no caller outside a test would be a second shape of one record.
+    #[allow(clippy::too_many_arguments)]
+    fn account_record_full(
+        values: [u8; privileges::PERM_LEN],
+        mask: [u8; privileges::PERM_LEN],
+        master: [u8; 32],
+        class_id: ClassId,
+        login: &str,
+        realname: &str,
+        comments: &str,
+        identifies: &str,
+    ) -> Vec<u8> {
+        let len = |s: &str| u8::try_from(s.len()).expect("test strings are short");
+        let mut rec = vec![0u8; 0x80];
+        rec[0x00..0x10].copy_from_slice(&values);
+        rec[0x10..0x20].copy_from_slice(&mask);
+        rec[0x20..0x40].copy_from_slice(&master);
+        rec[0x76] = class_id;
+        rec[0x7a] = len(login);
+        rec[0x7b] = len(realname);
+        rec[0x7c] = len(comments);
+        rec[0x7d] = len(identifies);
+        rec.extend_from_slice(login.as_bytes());
+        rec.extend_from_slice(realname.as_bytes());
+        rec.extend_from_slice(comments.as_bytes());
+        rec.extend_from_slice(identifies.as_bytes());
+        rec
+    }
+
+    /// The shape a real client sends: the same bytes in both bitmaps and no
+    /// comment. `(class & !X) | (X & X)` is `X` wherever `X` is what the class
+    /// holds, so these records mean what they say.
+    fn account_record(
+        perms: [u8; privileges::PERM_LEN],
+        master: [u8; 32],
+        class_id: ClassId,
+        login: &str,
+        realname: &str,
+        identifies: &str,
+    ) -> Vec<u8> {
+        account_record_full(perms, perms, master, class_id, login, realname, "", identifies)
+    }
+
+    fn seed_account(state: &State, login: &str, perms: [u8; privileges::PERM_LEN]) {
+        let mut a = Account::from_password(login, b"secret", login);
+        a.perms = perms;
+        state.create_account(a).expect("seed the account");
+    }
+
+    /// Dispatch one request and return the type-1 payload it was refused with.
+    fn refusal(
+        sess: &mut Session,
+        h: &Arc<Handle>,
+        rd: &mut Conn,
+        opcode: u32,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let hdr = header(opcode, REF);
+        let mut r = Responder::new(h, &hdr);
+        dispatch(sess, &hdr, body, &mut r).expect("a refusal is not a disconnect");
+        let (got, payload) = rd.read_frame().expect("a refusal came back");
+        assert_eq!(got.msgtype, op::ERROR, "a refusal is a type 1");
+        assert_eq!(got.field0, REF, "a reply echoes the reference (§8.1)");
+        assert_eq!(got.counter, 1, "a reply's header counter is 1");
+        payload
+    }
+
+    /// 507 was falling through to `_ => r.denied()`, so the only account a
+    /// `kdxd` could ever hold was the `--admin` owner.
+    ///
+    /// The success path asserts the silence as hard as the ack: a stock server
+    /// pushes **nothing** for a create, not even to the client that sent it
+    /// with its own Accounts window open.
+    #[test]
+    fn create_account_acks_for_the_bit_and_never_pushes() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid, _) = state
+            .admit(entry(&h, "tester", privileges::STOCK_ADMINISTRATOR))
+            .expect("admit");
+        let mut sess = session(&state, &h, uid);
+
+        // Guest bits, Guest class — and the class is the point: `+0x76` is the
+        // class id, not the constant `0x02` that `records::ACCOUNT_TYPE_FLAG`
+        // calls an account-type flag. `0x02` *is* Guest, which is why one
+        // reading fitted every earlier capture.
+        let body = account_record(
+            privileges::STOCK_GUEST,
+            [0x11; 32],
+            privileges::GUEST_CLASS,
+            "bobby",
+            "Bo Bar",
+            "",
+        );
+        let hdr = header(records::op::CREATE_ACCOUNT, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(&mut sess, &hdr, &body, &mut r).expect("dispatch");
+
+        let (got, payload) = rd.read_frame().expect("the ack came back");
+        assert_eq!(got.msgtype, op::ERROR);
+        assert_eq!(got.field0, REF);
+        assert_eq!(got.counter, 1);
+        assert_eq!(
+            payload,
+            messages::build_error(0, 0, records::op::CREATE_ACCOUNT).to_vec(),
+            "a successful 507 is eight bytes: 0/0 and the opcode"
+        );
+        quiet(&mut rd, "a 507 pushes nothing to anybody");
+
+        let made = state.account("bobby").expect("the account was stored");
+        assert_eq!(made.class_id, privileges::GUEST_CLASS, "+0x76 is the class id");
+        assert_eq!(made.perms, privileges::STOCK_GUEST);
+        assert_eq!(made.master, [0x11; 32], "a 507 takes the key verbatim");
+        assert_eq!(made.realname, "Bo Bar");
+        assert_eq!(made.perms_mask, privileges::STOCK_GUEST, "+0x10 is the override mask");
+        assert_eq!(
+            made.modified_by, "tester",
+            "the server fills the fourth string in with the actor, not the client's value"
+        );
+    }
+
+    /// The three refusals a 507 can draw, and they are three different codes.
+    #[test]
+    fn create_account_refuses_a_duplicate_1_13_a_bad_record_1_2_and_no_bit_1_20() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid, _) = state
+            .admit(entry(&h, "tester", privileges::STOCK_ADMINISTRATOR))
+            .expect("admit");
+        let mut sess = session(&state, &h, uid);
+        seed_account(&state, "taken", privileges::STOCK_USER);
+
+        let dup = account_record(
+            privileges::STOCK_USER,
+            [0x22; 32],
+            privileges::USER_CLASS,
+            "taken",
+            "",
+            "",
+        );
+        assert_eq!(
+            refusal(&mut sess, &h, &mut rd, records::op::CREATE_ACCOUNT, &dup),
+            messages::build_error(1, 13, records::op::CREATE_ACCOUNT).to_vec(),
+            "a duplicate login is 1/13, not 1/20"
+        );
+
+        // Class 12 on a stock server: the twelve classes are 0..=11, and the
+        // vendor refuses 12 and above with the same code as a bad login.
+        let bad_class = account_record(
+            privileges::STOCK_USER,
+            [0x22; 32],
+            12,
+            "fresh",
+            "",
+            "",
+        );
+        assert_eq!(
+            refusal(&mut sess, &h, &mut rd, records::op::CREATE_ACCOUNT, &bad_class),
+            messages::build_error(1, 2, records::op::CREATE_ACCOUNT).to_vec(),
+            "a class id past the list is 1/2"
+        );
+        assert!(state.account("fresh").is_none());
+
+        // An empty payload, and a record one byte short of the 0x80 header:
+        // both `1/2`, and neither is a disconnect.
+        for (body, why) in [
+            (Vec::new(), "an empty payload"),
+            (vec![0u8; 0x7f], "a truncated record"),
+        ] {
+            assert_eq!(
+                refusal(&mut sess, &h, &mut rd, records::op::CREATE_ACCOUNT, &body),
+                messages::build_error(1, 2, records::op::CREATE_ACCOUNT).to_vec(),
+                "{why} is 1/2"
+            );
+        }
+
+        // A record whose declared login runs past the payload. The parser sizes
+        // nothing from it; it refuses.
+        let mut overrun = account_record(
+            privileges::STOCK_USER,
+            [0x22; 32],
+            privileges::USER_CLASS,
+            "fresh",
+            "",
+            "",
+        );
+        overrun[0x7a] = 250;
+        assert_eq!(
+            refusal(&mut sess, &h, &mut rd, records::op::CREATE_ACCOUNT, &overrun),
+            messages::build_error(1, 2, records::op::CREATE_ACCOUNT).to_vec(),
+            "a declared length past the payload is 1/2"
+        );
+
+        // And the bit. A stock User has byte 6 `0x04` and nothing else in that
+        // byte, so it may change its own password and create nothing.
+        let (client2, server2) = pair();
+        let h2 = handle(server2, 2, 0);
+        let mut rd2 = reader(client2);
+        let (uid2, _) = state
+            .admit(entry(&h2, "ordinary", privileges::STOCK_USER))
+            .expect("admit");
+        let mut sess2 = session(&state, &h2, uid2);
+        let ok = account_record(
+            privileges::STOCK_USER,
+            [0x33; 32],
+            privileges::USER_CLASS,
+            "fresh",
+            "",
+            "",
+        );
+        assert_eq!(
+            refusal(&mut sess2, &h2, &mut rd2, records::op::CREATE_ACCOUNT, &ok),
+            messages::build_error(1, 20, records::op::CREATE_ACCOUNT).to_vec(),
+            "no Can Create Accounts is 1/20"
+        );
+        assert!(
+            state.account("fresh").is_none(),
+            "a refused 507 stores nothing"
+        );
+    }
+
+    /// The two record fields whose absence was invisible from the wire until
+    /// this round: a **comments** string, which sits between the real name and
+    /// the identifying login, and an **override mask** of zeros, which is the
+    /// vendor's stock `guest` shape and means "take it all from the class".
+    ///
+    /// Both used to be dropped by `records::parse_account_record`. Read
+    /// through the old parser this record produced an account with no
+    /// privileges at all — no *Can Login* — whose fourth string had been read
+    /// out of the middle of its own comment.
+    #[test]
+    fn a_507_carrying_comments_and_an_inheriting_mask_creates_a_usable_account() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid, _) = state
+            .admit(entry(&h, "tester", privileges::STOCK_ADMINISTRATOR))
+            .expect("admit");
+        let mut sess = session(&state, &h, uid);
+
+        let body = account_record_full(
+            [0u8; privileges::PERM_LEN],
+            [0u8; privileges::PERM_LEN],
+            [0x44; 32],
+            privileges::GUEST_CLASS,
+            "inherit",
+            "Inherited",
+            "made from the editor",
+            "",
+        );
+        let hdr = header(records::op::CREATE_ACCOUNT, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(&mut sess, &hdr, &body, &mut r).expect("dispatch");
+        let (_, payload) = rd.read_frame().expect("the ack came back");
+        assert_eq!(
+            payload,
+            messages::build_error(0, 0, records::op::CREATE_ACCOUNT).to_vec()
+        );
+
+        let made = state.account("inherit").expect("the account was stored");
+        assert_eq!(made.comments, "made from the editor", "+0x7c is the Comments box");
+        assert_eq!(
+            state.effective_perms(&made),
+            state.class(privileges::GUEST_CLASS).expect("Guest").perms,
+            "an all-zero pair inherits the whole class: +0x10 is a mask, not a copy"
+        );
+
+        // A 511 whose comments box is filled still finds its target by the
+        // fourth string, which a parser that skipped `+0x7c` could not.
+        let edit = account_record_full(
+            [0u8; privileges::PERM_LEN],
+            [0u8; privileges::PERM_LEN],
+            [0u8; 32],
+            privileges::GUEST_CLASS,
+            "inherit2",
+            "Renamed",
+            "a note longer than either login",
+            "inherit",
+        );
+        let hdr = header(records::op::SET_ACCOUNT, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(&mut sess, &hdr, &edit, &mut r).expect("dispatch");
+        let (_, payload) = rd.read_frame().expect("the ack came back");
+        assert_eq!(
+            payload,
+            messages::build_error(0, 0, records::op::SET_ACCOUNT).to_vec()
+        );
+        assert!(state.account("inherit").is_none());
+        let moved = state.account("inherit2").expect("renamed");
+        assert_eq!(moved.comments, "a note longer than either login");
+        assert_eq!(
+            moved.master, [0x44; 32],
+            "32 zeros in the key field leave the password alone"
+        );
+        assert_eq!(
+            moved.modified_by, "tester",
+            "+0x7d comes back as the last modifier, and the server fills it in"
+        );
+    }
+
+    /// **The headline framing result of the account round**: a successful 508
+    /// is answered by a pushed 515 and by no type-1 at all, and the push
+    /// reaches the actor and nobody else.
+    #[test]
+    fn delete_account_answers_a_pushed_515_and_no_type_1() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 400);
+        let mut rd = reader(client);
+        // A second administrator, watching. It gets nothing: not the 515, not
+        // anything else.
+        let (watcher, wserver) = pair();
+        let hw = handle(wserver, 2, 900);
+        let mut rdw = reader(watcher);
+
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid, _) = state
+            .admit(entry(&h, "tester", privileges::STOCK_ADMINISTRATOR))
+            .expect("admit");
+        state
+            .admit(entry(&hw, "admin2", privileges::STOCK_ADMINISTRATOR))
+            .expect("admit the watcher");
+        let mut sess = session(&state, &h, uid);
+        seed_account(&state, "livevic", privileges::STOCK_USER);
+
+        let hdr = header(records::op::DELETE_ACCOUNT, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(&mut sess, &hdr, b"livevic", &mut r).expect("dispatch");
+        assert!(r.answered(), "a 508 must never go unanswered");
+
+        let (push, payload) = rd.read_frame().expect("the 515 came back");
+        assert_eq!(push.msgtype, ACCOUNT_DELETED);
+        assert_eq!(push.counter, 0, "515 is a push, not a reply (§8.1)");
+        assert_ne!(push.field0, REF, "a push carries the server's own reference");
+        assert_eq!(payload, b"livevic".to_vec(), "the payload is the raw login");
+        quiet(&mut rd, "a 508 sends the 515 and no type-1 behind it");
+        quiet(&mut rdw, "the 515 reaches only the session that sent the 508");
+        assert!(state.account("livevic").is_none());
+    }
+
+    /// 508's refusals: a login that is not there, one that differs only in
+    /// case, the two passive bits, and the missing privilege.
+    #[test]
+    fn delete_account_refuses_1_12_for_absent_and_1_20_for_the_protected_bits() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid, _) = state
+            .admit(entry(&h, "tester", privileges::STOCK_ADMINISTRATOR))
+            .expect("admit");
+        let mut sess = session(&state, &h, uid);
+
+        seed_account(&state, "livevic", privileges::STOCK_USER);
+        // *Protected Account*, byte 0 `0x80` — refused even for the built-in
+        // owner, and this actor is not even that.
+        let mut protected = privileges::STOCK_USER;
+        privileges::set_bit(&mut protected, privileges::bit::PROTECTED_ACCOUNT);
+        seed_account(&state, "guarded", protected);
+        // The unlabelled byte 6 `0x02`, which is a *different* bit and blocks
+        // 511 as well.
+        let mut sealed = privileges::STOCK_USER;
+        privileges::set_bit(&mut sealed, privileges::bit::UNNAMED_6_02);
+        seed_account(&state, "sealed", sealed);
+
+        for (body, major, minor, why) in [
+            (&b""[..], 1u16, 12u16, "an empty payload"),
+            (&b"nobody"[..], 1, 12, "a login that is not there"),
+            (&b"LIVEVIC"[..], 1, 12, "the right login in the wrong case"),
+            (&b"guarded"[..], 1, 20, "Protected Account"),
+            (&b"sealed"[..], 1, 20, "the unlabelled byte 6 0x02"),
+        ] {
+            assert_eq!(
+                refusal(&mut sess, &h, &mut rd, records::op::DELETE_ACCOUNT, body),
+                messages::build_error(major, minor, records::op::DELETE_ACCOUNT).to_vec(),
+                "{why} is {major}/{minor}"
+            );
+        }
+        assert!(state.account("guarded").is_some());
+        assert!(state.account("sealed").is_some());
+        assert!(state.account("livevic").is_some());
+
+        // 508 and 511 share byte 6 `0x08`; there is no separate delete bit.
+        let (client2, server2) = pair();
+        let h2 = handle(server2, 2, 0);
+        let mut rd2 = reader(client2);
+        let (uid2, _) = state
+            .admit(entry(&h2, "ordinary", privileges::STOCK_USER))
+            .expect("admit");
+        let mut sess2 = session(&state, &h2, uid2);
+        assert_eq!(
+            refusal(&mut sess2, &h2, &mut rd2, records::op::DELETE_ACCOUNT, b"livevic"),
+            messages::build_error(1, 20, records::op::DELETE_ACCOUNT).to_vec(),
+            "no Can Modify Accounts is 1/20"
+        );
+        assert!(state.account("livevic").is_some(), "a refused 508 deletes nothing");
+    }
+
+    /// 509 → 510, with the master key masked, and `1/20` for an account without
+    /// *Can View Accounts* — **including for its own account**, which is the
+    /// part a "you may always read yourself" shortcut would get wrong.
+    #[test]
+    fn get_account_masks_the_key_and_has_no_exemption_for_your_own() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid, _) = state
+            .admit(entry(&h, "tester", privileges::STOCK_ADMINISTRATOR))
+            .expect("admit");
+        let mut sess = session(&state, &h, uid);
+        seed_account(&state, "target", privileges::STOCK_USER);
+
+        let hdr = header(records::op::GET_ACCOUNT, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(&mut sess, &hdr, b"target", &mut r).expect("dispatch");
+
+        let (got, payload) = rd.read_frame().expect("the 510 came back");
+        assert_eq!(got.msgtype, records::op::ACCOUNT_INFO);
+        assert_eq!(got.field0, REF);
+        assert_eq!(got.counter, 1);
+        assert_eq!(
+            payload,
+            state.account_info_payload("target").expect("the payload")
+        );
+        assert_eq!(
+            &payload[0x20..0x40],
+            &records::MASKED_KEY_MARKER[..],
+            "the master key never leaves the server, not even to an administrator"
+        );
+
+        for (body, code, why) in [
+            (&b""[..], (1u16, 12u16), "an empty payload"),
+            (&b"nobody"[..], (1, 12), "a login that is not there"),
+            (&b"TARGET"[..], (1, 12), "the right login in the wrong case"),
+        ] {
+            assert_eq!(
+                refusal(&mut sess, &h, &mut rd, records::op::GET_ACCOUNT, body),
+                messages::build_error(code.0, code.1, records::op::GET_ACCOUNT).to_vec(),
+                "{why} is 1/12"
+            );
+        }
+
+        // The bit, and the account asking about itself.
+        let (client2, server2) = pair();
+        let h2 = handle(server2, 2, 0);
+        let mut rd2 = reader(client2);
+        let (uid2, _) = state
+            .admit(entry(&h2, "target", privileges::STOCK_USER))
+            .expect("admit");
+        let mut sess2 = session(&state, &h2, uid2);
+        assert_eq!(
+            refusal(&mut sess2, &h2, &mut rd2, records::op::GET_ACCOUNT, b"target"),
+            messages::build_error(1, 20, records::op::GET_ACCOUNT).to_vec(),
+            "no Can View Accounts is 1/20 even for one's own account"
+        );
+    }
+
+    /// 512 → 513 for the bit, `1/20` without it, and a non-empty request
+    /// payload is ignored rather than refused.
+    #[test]
+    fn get_account_list_answers_513_for_the_bit_and_1_20_without_it() {
+        for (perms, may) in [
+            (privileges::STOCK_ADMINISTRATOR, true),
+            (privileges::STOCK_USER, false),
+        ] {
+            let (client, server) = pair();
+            let h = handle(server, 1, 0);
+            let mut rd = reader(client);
+            let state = Arc::new(State::in_memory(ServerConfig::default()));
+            let (uid, _) = state.admit(entry(&h, "tester", perms)).expect("admit");
+            let mut sess = session(&state, &h, uid);
+            seed_account(&state, "aaa", privileges::STOCK_USER);
+            seed_account(&state, "bbb", privileges::STOCK_GUEST);
+
+            let hdr = header(GET_ACCOUNT_LIST, REF);
+            let mut r = Responder::new(&h, &hdr);
+            // Deliberately not empty: a stock server answers it normally.
+            dispatch(&mut sess, &hdr, &[0xff, 0xff, 0xff, 0xff], &mut r).expect("dispatch");
+
+            let (got, payload) = rd.read_frame().expect("a frame came back");
+            assert_eq!(got.field0, REF);
+            assert_eq!(got.counter, 1);
+            if may {
+                assert_eq!(got.msgtype, records::op::ACCOUNT_LIST);
+                assert_eq!(payload, state.account_list_payload());
+            } else {
+                assert_eq!(got.msgtype, op::ERROR);
+                assert_eq!(
+                    payload,
+                    messages::build_error(1, 20, GET_ACCOUNT_LIST).to_vec()
+                );
+            }
+        }
+    }
+
+    /// 511 renames by the **third string**, and the two negative controls are
+    /// the point: omitting it is `1/12` rather than a fallback to the record's
+    /// own login, and naming nobody is `1/12` too.
+    #[test]
+    fn set_account_renames_by_the_third_string_and_never_falls_back() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid, _) = state
+            .admit(entry(&h, "tester", privileges::STOCK_ADMINISTRATOR))
+            .expect("admit");
+        let mut sess = session(&state, &h, uid);
+        seed_account(&state, "target", privileges::STOCK_USER);
+        seed_account(&state, "occupied", privileges::STOCK_USER);
+        let created = state.account("target").expect("seeded").created;
+
+        // login = the NEW name, third string = the account being edited.
+        let rename = account_record(
+            privileges::STOCK_USER,
+            [0u8; 32],
+            privileges::USER_CLASS,
+            "target2",
+            "Target Two",
+            "target",
+        );
+        let hdr = header(records::op::SET_ACCOUNT, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(&mut sess, &hdr, &rename, &mut r).expect("dispatch");
+
+        let (got, payload) = rd.read_frame().expect("the ack came back");
+        assert_eq!(got.msgtype, op::ERROR);
+        assert_eq!(got.counter, 1);
+        assert_eq!(
+            payload,
+            messages::build_error(0, 0, records::op::SET_ACCOUNT).to_vec()
+        );
+        quiet(&mut rd, "a 511 that does not change a class pushes nothing");
+
+        let moved = state.account("target2").expect("renamed");
+        assert!(state.account("target").is_none());
+        assert_eq!(moved.realname, "Target Two");
+        assert_eq!(moved.created, created, "a rename preserves the created stamp");
+        assert_eq!(
+            moved.master,
+            state
+                .account_folded("target2")
+                .expect("still there")
+                .master,
+            "32 zeros in the key field leave the password alone"
+        );
+
+        // No third string at all: `1/12`, and `target2` is untouched.
+        let orphan = account_record(
+            privileges::STOCK_USER,
+            [0u8; 32],
+            privileges::USER_CLASS,
+            "target2",
+            "renamed by nobody",
+            "",
+        );
+        assert_eq!(
+            refusal(&mut sess, &h, &mut rd, records::op::SET_ACCOUNT, &orphan),
+            messages::build_error(1, 12, records::op::SET_ACCOUNT).to_vec(),
+            "omitting the third string is 1/12, not a fallback to +0x7a"
+        );
+        assert_eq!(
+            state.account("target2").expect("untouched").realname,
+            "Target Two"
+        );
+
+        // A third string naming nobody.
+        let ghost = account_record(
+            privileges::STOCK_USER,
+            [0u8; 32],
+            privileges::USER_CLASS,
+            "target3",
+            "",
+            "nobody",
+        );
+        assert_eq!(
+            refusal(&mut sess, &h, &mut rd, records::op::SET_ACCOUNT, &ghost),
+            messages::build_error(1, 12, records::op::SET_ACCOUNT).to_vec()
+        );
+
+        // A rename onto a login that exists.
+        let collide = account_record(
+            privileges::STOCK_USER,
+            [0u8; 32],
+            privileges::USER_CLASS,
+            "occupied",
+            "",
+            "target2",
+        );
+        assert_eq!(
+            refusal(&mut sess, &h, &mut rd, records::op::SET_ACCOUNT, &collide),
+            messages::build_error(1, 13, records::op::SET_ACCOUNT).to_vec(),
+            "a duplicate new login is 1/13"
+        );
+        assert!(state.account("target2").is_some(), "the collision changed nothing");
+
+        // A malformed record.
+        assert_eq!(
+            refusal(&mut sess, &h, &mut rd, records::op::SET_ACCOUNT, &[0u8; 0x40]),
+            messages::build_error(1, 2, records::op::SET_ACCOUNT).to_vec(),
+            "a truncated 511 record is 1/2"
+        );
+
+        // The unlabelled byte 6 `0x02` blocks a 511 as well as a 508 — and
+        // *Protected Account* does not, which is how an account stops being
+        // protected.
+        let mut sealed = privileges::STOCK_USER;
+        privileges::set_bit(&mut sealed, privileges::bit::UNNAMED_6_02);
+        seed_account(&state, "sealed", sealed);
+        let touch = account_record(
+            privileges::STOCK_USER,
+            [0u8; 32],
+            privileges::USER_CLASS,
+            "sealed",
+            "edited",
+            "sealed",
+        );
+        assert_eq!(
+            refusal(&mut sess, &h, &mut rd, records::op::SET_ACCOUNT, &touch),
+            messages::build_error(1, 20, records::op::SET_ACCOUNT).to_vec(),
+            "byte 6 0x02 refuses a 511 too"
+        );
+
+        // And the actor's own bit.
+        let (client2, server2) = pair();
+        let h2 = handle(server2, 2, 0);
+        let mut rd2 = reader(client2);
+        let (uid2, _) = state
+            .admit(entry(&h2, "ordinary", privileges::STOCK_USER))
+            .expect("admit");
+        let mut sess2 = session(&state, &h2, uid2);
+        let edit = account_record(
+            privileges::STOCK_ADMINISTRATOR,
+            [0u8; 32],
+            privileges::ADMIN_CLASS,
+            "occupied",
+            "promoted",
+            "occupied",
+        );
+        assert_eq!(
+            refusal(&mut sess2, &h2, &mut rd2, records::op::SET_ACCOUNT, &edit),
+            messages::build_error(1, 20, records::op::SET_ACCOUNT).to_vec(),
+            "no Can Modify Accounts is 1/20"
+        );
+        assert_eq!(
+            state.account("occupied").expect("untouched").perms,
+            privileges::STOCK_USER,
+            "a refused 511 changes nothing"
+        );
+    }
+
+    /// The two live-session effects of a 511, measured on a stock server: a
+    /// privilege change lands on an open session **immediately and silently**,
+    /// and a **class** change is the one edit that pushes anything — a 102 User
+    /// Changed.
+    #[test]
+    fn a_511_changes_a_live_sessions_privileges_at_once_and_only_a_class_pushes_102() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+        let (mclient, mserver) = pair();
+        let hm = handle(mserver, 2, 700);
+        let mut rdm = reader(mclient);
+
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid, _) = state
+            .admit(entry(&h, "tester", privileges::STOCK_ADMINISTRATOR))
+            .expect("admit");
+        let (muid, _) = state
+            .admit(entry(&hm, "mutant", privileges::STOCK_USER))
+            .expect("admit");
+        let mut sess = session(&state, &h, uid);
+        let mut msess = session(&state, &hm, muid);
+        msess.login = "mutant".to_string();
+        seed_account(&state, "mutant", privileges::STOCK_USER);
+
+        // Before: a stock User has no *Can View Accounts*.
+        assert_eq!(
+            refusal(&mut msess, &hm, &mut rdm, GET_ACCOUNT_LIST, &[]),
+            messages::build_error(1, 20, GET_ACCOUNT_LIST).to_vec()
+        );
+
+        // Grant it, keeping the class where it is: nothing may be pushed.
+        let mut granted = privileges::STOCK_USER;
+        privileges::set_bit(&mut granted, privileges::bit::VIEW_ACCOUNTS);
+        let grant = account_record(
+            granted,
+            [0u8; 32],
+            privileges::USER_CLASS,
+            "mutant",
+            "",
+            "mutant",
+        );
+        let hdr = header(records::op::SET_ACCOUNT, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(&mut sess, &hdr, &grant, &mut r).expect("dispatch");
+        let (_, payload) = rd.read_frame().expect("the ack");
+        assert_eq!(
+            payload,
+            messages::build_error(0, 0, records::op::SET_ACCOUNT).to_vec()
+        );
+        quiet(&mut rdm, "the edited session is told nothing at all");
+
+        // After: the same session, no reconnect, and now it may.
+        let hdr = header(GET_ACCOUNT_LIST, REF);
+        let mut r = Responder::new(&hm, &hdr);
+        dispatch(&mut msess, &hdr, &[], &mut r).expect("dispatch");
+        let (got, _) = rdm.read_frame().expect("the 513");
+        assert_eq!(
+            got.msgtype,
+            records::op::ACCOUNT_LIST,
+            "a privilege granted by a 511 is live on the open session"
+        );
+
+        // Now move the class, and only the class.
+        let reclass = account_record(
+            granted,
+            [0u8; 32],
+            privileges::GUEST_CLASS,
+            "mutant",
+            "",
+            "mutant",
+        );
+        let hdr = header(records::op::SET_ACCOUNT, REF);
+        let mut r = Responder::new(&h, &hdr);
+        dispatch(&mut sess, &hdr, &reclass, &mut r).expect("dispatch");
+        let (_, payload) = rd.read_frame().expect("the ack");
+        assert_eq!(
+            payload,
+            messages::build_error(0, 0, records::op::SET_ACCOUNT).to_vec()
+        );
+
+        // 102 to **everyone**, so both links see it, and it describes the
+        // account whose class moved.
+        for (rd, who) in [(&mut rd, "the editor"), (&mut rdm, "the edited session")] {
+            let (push, body) = rd.read_frame().expect("the 102");
+            assert_eq!(push.msgtype, op::USER_CHANGED, "{who} gets the 102");
+            assert_eq!(push.counter, 0, "102 is a push");
+            assert_eq!(
+                body,
+                state.user_record_payload(muid).expect("the record"),
+                "{who}: the 102 describes the account whose class moved"
+            );
+        }
+        assert_eq!(
+            state.account("mutant").expect("still there").class_id,
+            privileges::GUEST_CLASS
+        );
     }
 
 }

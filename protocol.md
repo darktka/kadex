@@ -14,9 +14,9 @@ wire look like* — where a claim rests on one and not the other, the tag says s
 
 ### How a tag is earned — vary the condition before writing `CONFIRMED`
 
-Four entries in this document have been falsified by a single probe, and three
-of the four failed in exactly the same way: **a value was read from captures
-that all shared one condition, and written down as a constant.**
+Five entries in this document have been falsified by a single round of probes,
+and four of the five failed in exactly the same way: **a value was read from
+captures that all shared one condition, and written down as a constant.**
 
 - §7.4's *64 KiB block size*. Every file this project had ever downloaded was
   64 KiB or smaller, so the one-frame rule and a chunking rule produced the
@@ -34,6 +34,16 @@ that all shared one condition, and written down as a constant.**
 - The fourth is a different animal, and §7.6 names it: a bare *"unrecovered — no
   613 from a real server has been captured"*, under no tag, with no experiment
   beside it, recovered by one probe in under a minute.
+- §7.5's **account record**, which failed five ways at once and every one of them
+  this way. `+0x10` was *"the permission bitmap (second copy)"* — no capture had
+  ever carried two **different** bitmaps, and it is an override mask. `+0x76` was
+  *"an account-type flag `0x02`"* — every account ever captured was **class 2**,
+  and it is the class id. `+0x7d` was *"the creator"* — every server had one
+  **administrator**, and it is the last modifier. The 513's second string was
+  *"the class"* — on a stock server the accounts' **real names** are their class
+  names. The 513's first timestamp was *"created"* — nothing in any capture had
+  ever been **edited**, and it is modified. In each of the five the wrong reading
+  and the right one produce identical bytes under the condition nobody varied.
 
 The rule this document holds itself to, alongside §7.6's **no bare "unknown"**:
 
@@ -186,6 +196,12 @@ python3 tools/harness/decode_opcode_table.py \
   presumably also why the client's complaint about an unanswered 112 reads
   `Operation: Unknown!` — `Unknown!` is that table's default string. A missing
   *name* is evidence about naming and not about whether an opcode is live.
+- **514 `Account Changed`** is in both binaries' catalogs and has **never been
+  seen on a wire**, while its neighbour **515 `Account Deleted`** is live and is
+  the *only* answer a successful 508 gets (§7.5). Being in the catalog is not
+  evidence that a server emits it, just as a missing *name* was not evidence that
+  112 was retired: the name table, the router and what a running server actually
+  pushes are three different things.
 - `Download File` / `(R)` / `(D)` and `Upload File` / `(R)` / `(D)` / `(C)`
   suffixes imply a multi-stage transfer handshake with distinct sub-messages.
 - Codes exist for remote screen view, keyboard and mouse injection (900–905) and
@@ -389,6 +405,12 @@ frames from one session decoded to `0x3202a561` then `0x3202a562`
 (`captures/session-hc.log`). It increments by one per frame and also seeds the
 LCG padding (§3.2). Its base value is per-connection (a large non-zero start).
 
+`SUPERSEDED in part` — that is true of **pushes** and false of **replies**: a
+reply repeats the request's `field0` unchanged and does not advance the sender's
+sequence (§8.1, and §7.5 where eight account opcodes were measured with their
+headers kept). The two consecutive frames above must both have been pushes. The
+sequence is per-connection and advances **once per push**.
+
 `LIKELY` — field `0x08` is a **fragment index**: a big-endian `u16` holding the
 outer-loop counter, which is initialised to 1 before the loop. For the first
 frame the wire bytes are `00 01 00 00`, i.e. index 1 and a zero `u16` at `0x0a`.
@@ -399,6 +421,10 @@ once and check that `0x08` increments while `0x0a` tracks or stays zero.
 Note the `u16` reading only holds while the counter is below 256; a larger count
 would overflow into the neighbouring field, which is itself weak evidence that
 the author intended a `u16` there.
+
+Against the fragment reading: every **push** measured in §7.5 carries **0** at
+`0x08`, and a loop counter initialised to 1 does not produce a 0. Whatever the
+field is, its value tracks reply-versus-push, which is how §8.1 uses it.
 
 `CONFIRMED` — the builder contains an **outer loop**, so a single logical message
 can emit more than one frame. Fragmentation exists; its rule is not yet known.
@@ -1653,9 +1679,13 @@ All of the following answer a request with an **empty payload**:
 
 - **606 Newsgroup List** — `u32` count, then records ending in a `u8`-length
   name at record+0x14. Fresh server: one group, `"General News"`.
-- **513 Account List** — `u32` count, then records with two `u8`-length strings
-  (login, class) at +0x1c/+0x1d. Fresh server: `admin`/Administrator,
-  `guest`/Guest.
+- **513 Account List** — `u32` count, then a 0x28-byte record per account.
+  `SUPERSEDED` — this entry read the two `u8` string lengths at **+0x1c/+0x1d**
+  and the second string as the **class**; both are wrong and §7.5 has the
+  measured record. The lengths are at +0x24/+0x25, the second string is the
+  account's **real name**, and the class arrives as a `u8` id at +0x20. Fresh
+  server: `admin`/"Administrator", `guest`/"Guest" — which is exactly why the
+  wrong reading survived, since those real names *are* their class names.
 - **506 Account Class List** — the class table: `Administrator`, `User`,
   `Guest`, `Custom Class 1…9`.
 - **803 Process List** — the server host's process table (command line + user).
@@ -2537,17 +2567,39 @@ one look measured.
 
 ### 7.5 Accounts
 
-`CONFIRMED` — read operations, verified live with the clean-room client
-(`impl/acct2.py`):
+`CONFIRMED` — **the whole account surface in one table.** Read operations were
+first verified live with the clean-room client (`impl/acct2.py`); the write
+operations, their refusals and their framing were measured against a stock
+`KDXServer.lexe` 1.620 rebuilt from its own first-run setup for each probe, and
+against the vendor's own 1.620 client (`captures/accounts/EVIDENCE.txt` indexes
+the runs, which the subsections below cite by name).
 
-| Request | Payload | Response |
-|---|---|---|
-| 512 Get Account List | empty | 513 Account List |
-| 505 Get Account Class List | empty | 506 Account Class List |
-| 502 Get Account Class | u8 class id | 503 Account Class Info |
+| Request | Payload | Answer on success | Privilege |
+|---|---|---|---|
+| 502 Get Account Class | `u8` class id | 503 Account Class Info — reply | `OPEN` |
+| 504 Set Account Class | the 503 header + name + second string | type-1 `0/0` — reply | `OPEN` |
+| 505 Get Account Class List | empty | 506 Account Class List — reply | byte 9 `0x40`, below |
+| 507 Create Account | the account record | type-1 `0/0` — reply, **and nothing pushed to anybody** | byte 6 `0x10` |
+| 508 Delete Account | the raw login | **515 Account Deleted — pushed to the caller, and no type-1 at all** | byte 6 `0x08` |
+| 509 Get Account | the raw login | 510 Account Info — reply | byte 6 `0x20` |
+| 511 Set Account | the record + a trailing login | type-1 `0/0` — reply; a **class** change also pushes 102 to everyone | byte 6 `0x08` |
+| 512 Get Account List | empty (a payload is ignored) | 513 Account List — reply | byte 6 `0x20` |
+| 550 Change Own Password | the new master key (§4.4) | 551 Done — reply | byte 6 `0x04` |
+| *(none)* | | **514 Account Changed — never observed**, below | |
 
-`CONFIRMED` — **the account-class privilege bitmap is 16 bytes, and 24 of its
-bits are mapped.** Read out of the original client twice over, in opposite
+Every refusal in this section is a 24-byte type-1 (§7.10), and only four minor
+codes appear: `1/2` the request or a field in it is invalid, `1/12` the thing
+named does not exist (an account here, a class for 502, a newsgroup in §7.6),
+`1/13` that login is already taken, `1/20` access denied. All but one have
+sixteen **zero** bytes after the opcode; the exception is under *Open questions*
+below and is the first non-zero tail this document has seen.
+
+`CONFIRMED` — **the account-class privilege bitmap is 16 bytes, and 38 of its
+bits are now identified** — 18 corroborated both ways in the vendor's class
+editor, 9 by what a real server then permits, and 11 whose bit is certain and
+whose label follows from the editor's row order. (The count in this sentence read
+*24* for several revisions after rows were added below it; it is a count of the
+table and nothing rests on it.) The editor was read twice over, in opposite
 directions: ticking one box and reading the bit from the 504 it sends, and
 setting a known bitmap server-side and photographing which boxes the client
 ticks. The second direction is what validates the first.
@@ -2590,31 +2642,45 @@ ticks. The second direction is what validates the first.
 | Can View Accounts | 6 | `0x20` | **B** |
 | Can Create Accounts | 6 | `0x10` | **B** |
 | Can Modify Accounts | 6 | `0x08` | **B** |
-| Can Change Own Password | 6 | `0x04` | L |
+| Can Change Own Password | 6 | `0x04` | **B** |
+| *unlabelled — see below* | 6 | `0x02` | **B** |
 
 `C` = corroborated both ways in the editor. `B` = **confirmed by behaviour**:
 see below. `L` = the bit is certain, the label follows from the section's row
 order.
 
+The last row is not a label at all: byte 6 `0x02` is a bit the vendor server acts
+on that this table did not know about, found by measuring rather than by reading
+(see *Which bit gates which opcode*). Every bit above it was found in the editor
+first; it is the only one found the other way round, and it is a reminder that
+the editor's list is what the editor exposes and not what the server enforces.
+
 `CONFIRMED` — **a bit can be identified without the editor at all, by what a
-real server then permits.** An account carries its own 16-byte bitmap (§7.5), so
-creating one with a single bit set (plus *Can Login*, or it cannot connect),
-logging in as it and asking the server to do things names the bit by the
-operation it gates. That is a better oracle for an implementation than reading
+real server then permits.** An account carries **two** 16-byte bitmaps — values
+and an override mask, *The two bitmaps* below — so creating one with a single bit
+set **in both slots** (plus *Can Login*, or it cannot connect), logging in as it
+and asking the server to do things names the bit by the operation it gates. A
+probe that writes the bit into the value slot alone measures nothing at all: the
+mask is what decides, and a zero mask inherits the class. That is a better oracle for an implementation than reading
 labels: it says what to enforce, not what to call it. `run/exp/bitprobe.py`.
 
 The two methods **agree where they overlap**, which is the useful part. A GUI
 pass had produced byte 6 `0x10`/`0x08`/`0x04` for Create Accounts / Modify
 Accounts / Change Own Password but could not be photographed before the harness
 died, so it was not recorded. The behavioural sweep then confirmed the first two
-independently — which is what makes the third credible.
+independently — which is what makes the third credible. The third is now
+measured too, in both directions: see *Which bit gates which opcode* below.
 
 Two cautions from doing it:
 
 - **The vendor server degrades under account churn.** After a few dozen
   create/delete/modify cycles it stops accepting logins entirely — the TCP
   connection is accepted and closed before the challenge. Rebuild it between
-  sweeps; do not read "could not log in" as a result.
+  sweeps; do not read "could not log in" as a result. `LIKELY` — part of this is
+  the **concurrent-session cap** below: a sweep that leaves sessions open
+  produces exactly this signature and recovers when they are closed, not when
+  the server is rebuilt. Both remedies were applied together every time, so
+  neither has been isolated.
 - A round in which the subject changes its **own** password locks every later
   round out, and one left-over created account reads as "this bit allows
   creating accounts" for every bit after it. Both produced convincing nonsense
@@ -2668,7 +2734,10 @@ an account, were found by having a second actor try it:
   owner account, which is why a sweep using the owner as the actor found nothing
   in any of the sixteen bytes.
 - **Protected Account** (byte 0 `0x80`) cannot be deleted **even by the owner**,
-  and also resists a kick from anyone else.
+  and also resists a kick from anyone else. It does **not** block a 511, so an
+  ordinary administrator can clear the bit and then delete the account (508
+  below) — the protection is one 511 deep. There is a second, unlabelled bit that
+  blocks both, and the built-in owner carries it: byte 6 `0x02`, below.
 
 `RESOLVED` — **the ban mechanism**, in §7.10 with 150 Disconnect User. It is a
 duration in seconds at payload +0x08, it bans the target's **IP address**, and
@@ -2717,14 +2786,21 @@ fits four of the five captures and under-measures the fifth
 read `admin` after admin's edit, and repeating the same edit from a second
 account changed it to that account's login.
 
-`CONFIRMED` — **510 Account Info carries three strings, not two**: the login
-(`u8` at +0x7a), the real name (+0x7b) and a third at **+0x7d**, bodies from
-+0x80, record padded to 4. `round4(0x80 + login + real)` falls 4–8 bytes short of
-every captured record — exactly the length of the string that follows. `LIKELY`
-the account's creator: every capture shows the admin that made it, and whether
-it tracks later edits is untested (modifying an account from a *second* admin
-would settle it). The request side already used the same slot: `build_set_account`
-writes the identifying login there.
+`CONFIRMED` — **510 Account Info carries four strings, not two**: the login
+(`u8` at +0x7a), the real name (+0x7b), **comments** (+0x7c) and a trailing login
+(+0x7d), bodies from +0x80, record padded to 4. `round4(0x80 + login + real)`
+falls 4–8 bytes short of every captured record — exactly the length of the
+strings that follow. This entry read the count as *three* and `+0x7c` as a
+never-used slot, which every capture then in hand supported for a dull reason:
+the vendor client leaves its *Comments* box empty unless you type in it.
+
+The same entry tagged the trailing string `LIKELY the account's creator` and
+named the experiment that would settle it — *modifying an account from a second
+admin*. That experiment was run and the answer is the other one: it is the
+account's **last modifier**, and the editor labels it *Last Modified By*. See
+*The account record* below. The request side uses the same slot for something
+else again: `build_set_account` writes there the login of the account being
+modified.
 
 `CONFIRMED` — the string lengths in the account records (507/510/511/513) are
 genuine **u8** fields, settled by pushing them past 255: a 300-char login sent
@@ -2739,72 +2815,615 @@ Routing note: the account opcodes split across the main router (§7) and a secon
 dispatcher at `0x08050540` (Create Account 507 → `0x8055928`, Get Account 509 →
 `0x8055e98`), the same pattern as file transfers.
 
-**513 Account List** — `u32be` count, then per account a **0x28-byte fixed
-record** (two `u64be` timestamps, a flags dword at +0x18), a `u8` login length at
-+0x24, a `u8` real-name length at +0x25, a `u16` pad, then the login and
-real-name strings; records are padded to a 4-byte boundary. Fresh server:
-`admin`/"Administrator" and `guest`/"Guest".
-
 **506 Account Class List** — `u32be` count, then per class a **0x30-byte fixed
 record** (a 16-byte permission bitmap at +0x00, a timestamp, flags) with a `u8`
 name length at +0x2c and the class name at +0x30, 4-byte padded. The class id is
 the record index. Fresh server has 12: Administrator (0), User (1), Guest (2),
 and Custom Class 1–9 (3–11).
 
-#### Account record / Create Account (507)
+#### Framing: which answers are replies and which are pushes
 
-`LIKELY` — the account object layout, dumped live from the server as Get Account
-List iterates accounts (`tools/frida/acctdump.gdb`). It is also the Create Account
-(507) request body (the handler `0x8055928` copies request→struct at matching
-offsets; validator `0x8053a88` requires ≥`0x80`+string-lengths bytes):
+`CONFIRMED` — every account opcode below was measured on a link whose **header**
+was kept, because the whole reply/push distinction lives there and not in the
+payload. §8.1 states the rule; this round exercised it on eight opcodes at once
+and adds one fact to it:
+
+- a **reply** echoes the request's `field0` and sets the header counter to **1**;
+- a **push** carries the server's own reference with counter **0**, and that
+  reference is a **per-session counter that advances by one per push and is not
+  advanced by replies**. Four deletes down one link produced `0x1adc190d`, `0e`,
+  `0f`, `10`; every other session in these runs pushed from its own unrelated
+  base (`0x888e7398`, `0x6bfc05f7`, `0xc521ea54`, …).
+
+That refines §3.3, which reads `field0` as a **per-frame** sequence number from
+two consecutive frames of one session: replies do not advance it, so the two
+frames it measured must both have been pushes. It also weakens §3.3's *fragment
+index initialised to 1* reading of the counter at `0x08`, since every push
+measured here carries **0** there.
+
+The vendor client sends its requests with counter 0 and its own increasing
+`field0`, which is what this tree's clients do
+(`captures/accounts/p6-cli-decoded.txt`).
+
+This matters more here than anywhere else in the document, because **508 Delete
+Account is answered by a push and by no type-1 at all** — a client that waits
+for an ack waits forever, and a client that files the 515 as an unsolicited event
+never matches it to its own request. It is the second type after 107 Server
+Greeting (§7.10) where the answer to a request is push-framed, and unlike 107 it
+is the *only* answer.
+
+#### The account record — the 507 request, the 510 reply, the 511 request
+
+`CONFIRMED` — one **0x80-byte fixed part** followed by **four** `u8`-length
+strings, the same shape in all three directions. The offsets were re-read this
+round against the vendor's own account editor, whose field labels are the
+record's own documentation (`captures/accounts/p6-08-row-click.png`):
+
+| Offset | Type | Field | Editor label |
+|---|---|---|---|
+| `+0x00` | 16 bytes | privilege **values** | the privilege list |
+| `+0x10` | 16 bytes | privilege **override mask** | (the same list) |
+| `+0x20` | 32 bytes | master key = `master_key(password)` (§4.4) | *Password* / *Empty Password* |
+| `+0x40` | `u64be` | created — the server sets it; a 511 preserves it | *Created* |
+| `+0x48` | `u64be` | modified — the server sets it on every 511 | *Modified* |
+| `+0x50` | `u64be` | last login, 0 until the account first logs in | *Last Login* (shown `-` when 0) |
+| `+0x58`…`+0x75` | | zero in every capture | |
+| `+0x76` | `u8` | **account class id** | *Account Class* popup |
+| `+0x77`…`+0x79` | | zero | |
+| `+0x7a` | `u8` | login length | *Login* |
+| `+0x7b` | `u8` | real-name length | *Name* |
+| `+0x7c` | `u8` | **comments** length | *Comments* |
+| `+0x7d` | `u8` | trailing-login length | *Last Modified By* |
+| `+0x7e`, `+0x7f` | | zero | |
+| `+0x80` | | login, real name, comments, trailing login — in that order | |
+
+`CONFIRMED` — the record's length is `round4(0x80 + Σ the four lengths)`, exact
+on every 510 measured (`p1d-getbitmaps.txt`: 148 for 5+13+0+0, 152 for 6+12+0+5,
+140 for 5+5+0+0, 160 for 9+16+0+5).
+
+The same layout is the server's **in-memory account object**, dumped as Get
+Account List iterates accounts (`tools/frida/acctdump.gdb`), which is why the
+507 handler `0x8055928` can copy request→struct at matching offsets; the
+validator `0x8053a88` requires at least `0x80` bytes plus the string lengths,
+which is one of the `1/2` refusals listed under 507 below. Static and live agree
+on every offset in the table, and where this round *changed* an entry it changed
+what a field **means**, never where it sits.
+
+`CONFIRMED` — **strings are read strictly by their declared lengths.** Junk after
+the last string is ignored and the request still succeeds; a declared length
+longer than the payload is refused `1/2`; a record one byte short of `0x80` is
+refused `1/2`; a full `0x80` record with no strings at all is refused `1/2`
+(`p1e-tail.txt`). The 4-byte padding on a *reply* record is **not** zeroed — it
+is whatever was in the server's buffer, and one capture ends `…admin` `6e 0d 0a`.
+A reader that trusts the padding to be zero will eventually read a name with
+rubbish on the end.
+
+**Three things this section previously said about the record were wrong.** All
+three are the failure §1 is about — a value read from captures that shared one
+condition:
+
+- *"`+0x10` 16 bytes permission bitmap (second copy)"*. It is not a copy; it is
+  the **override mask** (next subsection). Every capture this tree had ever taken
+  wrote the same sixteen bytes into both slots, which makes a mask and a copy
+  produce identical bytes. The condition never varied was **the pair**: nobody
+  had ever sent two *different* bitmaps. It is also the reason the built-in
+  `admin` looked like an account with almost no privileges, and the reason
+  `cls0empty` — an all-zero record — could still administer a server.
+- *"The one non-obvious field is **byte 0x76 = 0x02** (an account-type flag)"*.
+  `+0x76` is the **account class id**. The condition never varied was **the
+  class**: every account in every earlier capture was class 2, and the class id 2
+  and a constant flag `0x02` are the same byte. Varying it moves it —
+  `p1-create.txt` stores `0x00`, `0x01`, `0x0b` and refuses `0x0c` and `0xff`
+  with `1/2`, and `p1d-getbitmaps.txt` reads them back.
+- *"`+0x7d` … `LIKELY` the account's creator"*. It is **who last wrote the
+  record**. The condition never varied was **the writer**: every capture had one
+  administrator, so creator and last modifier were the same login. `admin2`
+  editing an account `admin` had created changed the string to `admin2`
+  (`p4-set.txt` 4c), and the editor labels the field *Last Modified By*.
+
+The field's meaning therefore depends on the direction:
+
+| Direction | `+0x7d` string |
+|---|---|
+| 507 request | the vendor client sends length **0**; the server stores the actor's login |
+| 511 request | the login of the account **to modify** — mandatory, see 511 below |
+| 510 reply | the login that last wrote the record (create counts as the first write) |
+
+`+0x7c` was written down as a *"type-string length (0)"* on the strength of its
+being zero in every capture; it is the editor's **Comments** box. It round-trips
+— a 507 declaring `0x7c = 3` with `typ` appended comes back from a 509 with
+`+0x7c = 3` and `typ` between the real name and the trailing login
+(`p1e-tail.txt`).
+
+#### The two bitmaps: values and override mask
+
+`CONFIRMED` — **`+0x00` holds privilege *values* and `+0x10` holds an *override
+mask*; effective access is**
 
 ```
-+0x00  16 bytes  permission bitmap
-+0x10  16 bytes  permission bitmap (second copy)
-+0x20  32 bytes  master key = master_key(password)  (§4.4)
-+0x40  u64be     created timestamp   (server sets)
-+0x48  u64be     modified timestamp  (server sets)
-+0x50  u64be     last-login timestamp
-+0x7a  u8        login length
-+0x7b  u8        real-name length
-+0x7c  u8        type-string length (0)
-+0x80  login, real-name, type strings
+effective = (class_bitmap & ~mask) | (value & mask)
 ```
 
-Verified: admin's +0x20 is `master_key("adminpass")`, guest's is `master_key("")`
-(= SHA1("")+…). Needs create permission (bit `0x10` at `+0x45`).
+so a **zero mask bit inherits the class** and a set mask bit takes the value
+verbatim, in *both* directions. Measured with twelve accounts across two runs,
+differing in one thing at a time — which slot carries the bit, which bit it is,
+and whether the class already grants it. All twelve are class 2 (Guest), which
+grants *Can Join Chat* and *Can View News* and does **not** grant *Can View
+Accounts* (`p8-override.txt`, `p9-odds.txt` §2c):
 
-`CONFIRMED` — a wire Create Account with this body creates a **fully login-able
-account**: `impl/accounts_demo.py` creates an account clean-room and then logs in
-as it. The one non-obvious field is **byte 0x76 = 0x02** (an account-type flag);
-the permission bitmap may be all-zero (a Guest-class account still logs in). The
-request format was confirmed against a capture of the real client's account
-editor (reached via Commands → server submenu → Accounts → Create…, driven under
-a window manager — see below).
+| slot `+0x00` (value) | slot `+0x10` (mask) | effective | measured |
+|---|---|---|---|
+| — | — | inherit the class | 512 `1/20`, 605 **606** |
+| *View Accounts* | — | inherit — a value with no mask bit does nothing | 512 `1/20` |
+| — | *View Accounts* | denied — masked to the value, which is 0 | 512 `1/20` |
+| *View Accounts* | *View Accounts* | granted | 512 **513** |
+| *Join Chat* | *Join Chat* | granted, though the class grants it anyway | 513 flags `1` |
+| — | *View News* | **revoked from a class that grants it** | 605 **`1/20`** |
+| *View News* | *View News* | granted explicitly | 605 **606** |
+| *View Accounts* | *View Accounts* + *Join Chat* | one granted **and** one revoked | 512 **513**, 202 `1/20` |
 
-The earlier belief that wire-created accounts could not log in was a **client
-bug, not a server one**: the clean-room login opener padded every name to a fixed
-8 bytes, which only matches 5–8-char account names (see §4.1a). Short names like
-`bob` were mismatched and fell back to another account. Fixed.
+The revoking rows are the half a "second copy" reading cannot produce at all, and
+they were read twice because the first oracle was a poor one. That run tried 202
+Join Chat with a payload the server disliked: every allowed account was refused
+`1/2` and exactly the two accounts whose mask revoked *Can Join Chat* were
+refused `1/20`. The split lines up perfectly with the mask reading — but a run in
+which *every* answer is a refusal is a bad place to read a privilege verdict, and
+it was recorded as inconclusive. 605 Get Newsgroup List settles it with no
+payload at all: it answers 606 or `1/20` and nothing else, and a revoked account
+gets `1/20` where a control in the same class gets 606. *Prefer an oracle whose
+permitted answer is a success*, and run a known-permitted control through any
+privilege harness before believing a negative — as this section's disconnect
+sweep already says.
 
-`CONFIRMED` — the rest of account administration, verified live
-(`impl/acct_crud.py` round-trips create → get → rename → delete):
+`LIKELY` — the **513 flags dword is that fact projected for the account list**:
+bit `0x1` set when the record grants something (`mask & value != 0`), bit `0x2`
+set when it revokes something (`mask & ~value != 0`), giving the vendor's
+`+` / `−` / `+/−` indicator in the *Account Class* column of its Accounts window
+(`p6-05-accounts-window.png` shows `+ Administrator` and `+ Guest` beside a bare
+`Guest`). `CONFIRMED` within that: the indicator is computed **from the two
+bitmaps alone and not from a diff against the class** — an account whose mask and
+value both name a privilege the class already grants still reads `1`.
 
-- **509 Get Account** — request is the **raw login name** (no length prefix; the
-  message length delimits it) → **510 Account Info**, the account record with
-  the master key at +0x20 masked out (the capture shows `01` + 31 zero bytes —
-  never the key) and, after the login and real name, a **third string** whose
-  length sits at **+0x7d**: the login of the account's creator.
-- **511 Set Account** — the same 0x80-byte record as Create Account, plus an
-  **identifying-login** string: a `u8` length at **+0x7d** and the current login
-  appended after name+real-name. The record's name (+0x7a) is the *new* login, so
-  this also renames. The master key is re-derived from the supplied password, so
-  a caller must pass the password (510 does not expose it).
-- **508 Delete Account** — request is the raw login name.
+Two reasons the whole thing is `LIKELY` and not `CONFIRMED`, both worth saying
+out loud: every mask tried held one or two bits and every account was class 2 or
+class 0; and only the values **0 and 1** have been seen *rendered* — the window
+in `p6-05` shows a bare `Guest` and a `+ Guest` and nothing else. 2 and 3 were
+produced by construction and read back out of a 513, so the values are measured
+but the glyphs `−` and `+/−` are inferred from the shape of 1. *Experiment:* make
+one account per quadrant with a mask spanning several bytes, in three different
+classes, open the vendor's Accounts window on them and photograph the column.
 
-Superseded note: 509 Get / 511 Set / 508 Delete Account. Get Account (`0x8055e98`) parses
-a structured request via `0x8053a88` and needs a permission bit (`0x20` at
-`+0x4a`).
+#### The master key field, and the mask that destroys a password
+
+`CONFIRMED` — the field really is `master_key(password)` as §4.4 defines it: a
+stock server's `admin` stores `master_key("adminpass")` and its `guest` stores
+`master_key("")`, read out of the server's own account object.
+
+`CONFIRMED` — a **510 never returns the stored key.** It returns `01` followed by
+31 zero bytes when the account has a password, and 32 zero bytes when the stored
+key is `master_key("")` — compared against a known `master_key` of the account's
+real password, which it does not equal (`p3-read.txt` §2, `p11-password.txt`).
+So the only thing a 510 tells a client about the password is *whether it is
+empty*, which is exactly what the editor's *Empty Password* tick box needs.
+
+`CONFIRMED` — **what the 32 bytes mean in a request**, all four values measured
+in both opcodes and checked by trying to log in afterwards (`p11-password.txt`):
+
+| bytes at `+0x20` | in a 511 | in a 507 |
+|---|---|---|
+| 32 zeros | password **unchanged** | account created that **nothing authenticates** |
+| `master_key(pw)` | password becomes `pw` | password is `pw` |
+| `master_key("")` | password becomes empty — `""` authenticates | empty-password account |
+| `01` + 31 zeros (the 510 mask) | password **destroyed** — nothing authenticates | same |
+
+**Echoing a 510 straight back into a 511 destroys the account's password.** It is
+the obvious way to write a get/modify/set editor and it is silently wrong:
+measured twice, once through the record builder and once as an explicit matrix,
+the account afterwards authenticates with neither its old password nor the empty
+one (`p4-set.txt` 2a, `p11-password.txt` §2).
+
+The vendor client does not do it. Its editor, saved with the password field
+untouched, sends **32 zero bytes** — the *unchanged* value — and the account
+keeps its password (`p6-cli-decoded.txt`, a 150-byte 511 whose `+0x20`…`+0x3f`
+are zero). There is no "unchanged" in a 507, which is why the editor's *Empty
+Password* box exists: a create must send either `master_key(pw)` or
+`master_key("")`, and sending zeros makes an account that can never log in.
+
+This corrects the sentence that stood here: *"The master key is re-derived from
+the supplied password, so a caller must pass the password (510 does not expose
+it)."* The first half is right about `master_key(pw)`; the conclusion is wrong,
+and an implementer who believed it would refuse to let an administrator rename
+an account without knowing its password. Zeros are how the vendor edits
+everything else about an account.
+
+#### 507 Create Account
+
+`CONFIRMED` — request = the 0x80-byte record plus its strings; the reply is a
+**type-1 and nothing else** — nothing is pushed to anybody, including other
+administrators, a session that had already asked 512, and the vendor client with
+its Accounts window open (`p1-create.txt`, `p7-514hunt.txt`).
+
+| Condition | Answer |
+|---|---|
+| success | type-1 REPLY, 8 bytes, `00 00 00 00 00 00 01 fb` (`0/0`, opcode 507) |
+| duplicate login | `1/13`, 24 bytes |
+| empty login, login ≥ 64 bytes, tab/LF/CR in the login, leading or trailing space, class id ≥ 12, record short of `0x80`, empty payload, a declared string length past the payload | `1/2`, 24 bytes |
+| caller lacks *Can Create Accounts* (byte 6 `0x10`) | `1/20`, 24 bytes |
+
+`CONFIRMED` — a wire 507 creates a **fully login-able account**: this tree's
+clients create one clean-room and then log in as it (`impl/accounts_demo.py`,
+`impl/acct_crud.py` round-trips create → get → rename → delete). The record's own
+bitmaps may be all zero — that is not "no privileges", it is *inherit the class*
+(above), which is also what the vendor client sends.
+
+An earlier belief that wire-created accounts could not log in was a **client bug,
+not a server one**: the clean-room login opener padded every name to a fixed 8
+bytes, which only matches 5–8-character account names (§4.1a). Short names like
+`bob` were mismatched and fell back to another account. Fixed — and worth
+remembering here, because 507 will happily create the 1- and 2-character logins
+that opener cannot express.
+
+`CONFIRMED` — **login validation, one axis at a time** (`p1b-bounds.txt`):
+
+- **1 to 63 bytes are accepted; 64 and above are refused `1/2`**; empty is
+  refused. Note the cross-check with §4.1a: a 1-, 2- or ≥32-character login can
+  be *created* and can never *authenticate*, because the login opener has its own
+  3–31 limit. Creating one is a way to make an account nobody can use.
+- Exactly **three illegal characters: tab, LF and CR**. NUL, `:`, `/`, `\`, DEL,
+  `0x80`–`0xff` and an interior space are all accepted and stored verbatim — 44
+  characters were tried one at a time in an otherwise legal login.
+- A **leading or trailing space is refused** `1/2` though an interior one is not.
+- **Uniqueness is case-sensitive**: `BO` was created alongside `bo`, and both
+  appear in the 513.
+- Real names of 0 to 255 bytes are all accepted, and the odd characters that are
+  illegal in a login are legal in a real name.
+
+#### 508 Delete Account, and **515 Account Deleted**
+
+`CONFIRMED` — request = the raw login, no length prefix. **A successful delete is
+answered by a pushed 515 and by no type-1 at all** — this is the only account
+opcode whose success is not a type-1, and it is what the opcode table's *515
+Account Deleted* is:
+
+```
+[the deleting session]  type=515  field0=0x1adc1910  counter=0  len=7
+  0000  6c 69 76 65 76 69 63                            |livevic|
+```
+
+**Payload = the raw login of the account that was deleted**, no length prefix,
+no padding, `len` delimits it. Seen for logins of 5, 6 and 7 bytes, from four
+different actors (`p2-delete.txt`, `p2b-last.txt`, `p3-read.txt`, `p7-514hunt.txt`,
+`p9-odds.txt`, `p10-protected.txt`).
+
+`CONFIRMED` — **the 515 goes only to the session that issued the 508.** Six
+sessions were watching in `p2-delete.txt` — an idle second administrator, a
+second administrator that had asked 512, an account holding only *Can View
+Accounts*, an ordinary user, the victim's own live session, and a spare — and
+none of them received anything. In `p2-delete.txt` 4b an administrator deleted
+its own account from one of its two sessions and **its other session got
+nothing**. It is an answer, not an announcement.
+
+| Condition | Answer |
+|---|---|
+| success | pushed **515**, payload = the login; **no type-1** |
+| no such account, empty payload, wrong case | `1/12` |
+| target has *Protected Account* (byte 0 `0x80`) | `1/20` — **even from the built-in owner** |
+| target has byte 6 `0x02` (unlabelled, below) | `1/20` |
+| caller lacks *Can Modify Accounts* (byte 6 `0x08`) | `1/20` |
+
+There is **no separate delete privilege**: byte 6 `0x08` gates 511 *and* 508, one
+bit at a time (`p3-read.txt` §4).
+
+`CONFIRMED` — **deleting an account does nothing to its live sessions.** The
+session is not disconnected, still answers a ping, and **keeps its privileges**:
+`delpriv`'s 512 was answered with a 513 both before and after its account was
+deleted (`p9-odds.txt` §2b). What the delete stops is the *next* login — the
+server closes the connection before the challenge. A server that drops the
+session instead is doing something the vendor does not, and a client must not
+expect a 104.
+
+That sits oddly beside 511 taking effect on a live session **immediately**
+(below): whatever a session reads its privileges from tracks edits to the account
+and yet survives the account's deletion. Neither "the session holds a copy taken
+at login" nor "the session looks the account up by name per request" explains
+both halves, so this document models neither, and an implementation that picks
+one should know it is picking.
+
+`CONFIRMED` — **an account may delete itself, and holding the modify bit is no
+protection.** `solead`, a class-2 account carrying *Can Modify Accounts* only in
+its own record's override, deleted itself and was answered with its own 515; a
+class-0 administrator did the same from one of its two sessions
+(`p2b-last.txt`, `p2-delete.txt` 4b).
+
+`OPEN` — whether the **last** account that can administer the server can be
+deleted. It looks that way, and it has **not** been shown: the built-in owner
+stood in every run, so an administrator was always left behind, and the owner
+itself cannot be deleted (above). The state is in fact unreachable while the
+owner stands, which entangles this question with the owner question below — if
+the owner can be modified into a deletable state, then a server can be emptied
+of administrators, and if it cannot, then it never can be. *Experiment:* resolve
+the owner ladder below first; this follows from it.
+
+#### 509 Get Account → 510 Account Info
+
+`CONFIRMED` — request = the raw login, no length prefix; the reply is the record
+above with the key field masked. Refused `1/12` for an absent login, an empty
+payload, a login in the wrong case, a login with a trailing NUL, and a 300-byte
+payload. It needs byte 6 `0x20` *Can View Accounts* — **with no exemption for
+reading one's own account**: an account holding no account bits is refused
+`1/20` for its own login as readily as for anyone else's (`p3-read.txt` §4).
+
+#### 511 Set Account
+
+`CONFIRMED` — request = the same record plus the trailing string, and **the
+trailing string alone identifies the account**. The record's own `+0x7a` login is
+the *new* login, so one 511 both edits and renames. Two negative controls are
+what make this a measurement rather than a reading:
+
+- a 511 carrying the record's login and **no trailing string at all** is refused
+  `1/12` — it does **not** fall back to the record's own login (`p4-set.txt` 1c);
+- a trailing string naming an account that does not exist is refused `1/12`, and
+  the record's own login is not created (1e).
+
+The positive case: record login `target2` with the trailing string `target`
+renamed `target` → `target2` and preserved its created timestamp (1b).
+
+| Condition | Answer |
+|---|---|
+| success | type-1 REPLY, 8 bytes, `0/0` |
+| trailing string absent or naming no account | `1/12` |
+| new login already taken | `1/13` |
+| new login empty or otherwise invalid, class id ≥ 12 | `1/2` — and the account is left untouched |
+| caller lacks *Can Modify Accounts* (byte 6 `0x08`) | `1/20` |
+
+Bookkeeping: `+0x48` *modified* is updated, `+0x40` *created* is preserved, and
+`+0x7d` becomes the **actor's** login. *Protected Account* does **not** block a
+511 — the bit that blocks deletion can be cleared by an ordinary administrator
+and the account then deletes normally (`p10-protected.txt` §A).
+
+`CONFIRMED` — **almost nothing is pushed for a 511.** A real-name edit, a bitmap
+edit and a rename push nothing, to anybody. The single exception is a **class
+change**, which pushes **102 User Changed to every session** — the actor's, the
+affected account's own, and three uninvolved ones, all five in `p7-514hunt.txt`
+step 9 and both in `p9-odds.txt` §2. A 511 that sets the class to the value it
+already has pushes nothing, so the trigger is the class actually *moving*. In
+both measured cases the affected account **had a live session**, and the push
+describes that session's user; whether a class change on an account that is not
+logged in pushes anything at all is untested, and the payload below suggests it
+cannot — there would be no user record to send.
+
+`CONFIRMED` — **102's payload is one §6.1 user record**, which is worth stating
+because 102 has no entry of its own anywhere in this document. Two captures, name
+lengths 5 and 9, both consumed exactly by §6.1's rule
+`round4(0x1c + icon + name + len2 + len3)` — 36 and 40 bytes:
+
+```
+00 00 00 05   +0x00  user id
+00 00 00 00   +0x04  ??
+00 00 29 68   +0x08  DCC listen port 10600 (§8)
+00 00         +0x0c  icon block length 0 — our client sends no icon
+00 00 00      +0x0e  foreground #000000
+ff cc 00      +0x11  background #ffcc00, the client default (§6.1)
+ff 00 00 00   +0x14  the four bytes §6.1 leaves unlabelled
+00 05         +0x18  name length      00 +0x1a   00 +0x1b
+50 6c 61 69 6e  +0x1c  "Plain"        00 00 00   pad to 4
+```
+
+`GUESS` — those four bytes at `+0x14` are the only field that **moved with the
+class**: `ff 00 00 00` for an account pushed into class 0 and `00 00 ff 00` for
+one pushed into class 1, everything else in the two records identical in shape.
+A class-derived colour would explain both that and why a class change is the one
+edit worth telling every client about. *Experiment:* move one account through
+three classes in one session and read the four bytes each time; if they follow
+the class, set a class colour in the vendor's class editor and see which of them
+changes.
+
+#### 512 Get Account List → 513 Account List
+
+`CONFIRMED` — needs byte 6 `0x20`; a non-empty request payload is ignored.
+`u32be` count, then one **0x28-byte fixed record** per account followed by two
+strings, each record padded to 4 bytes. Confirmed at both extremes — a 63-byte
+login and a 255-byte real name — with `consumed == len` exactly
+(`p3-read.txt`, `p3-513-varied.bin`):
+
+| Offset | Type | Field |
+|---|---|---|
+| `+0x00` | `u64be` | **modified** — the record's `+0x48`, *not* created |
+| `+0x08` | `u64be` | last login — the record's `+0x50`; 0 until the account first logs in |
+| `+0x10` | `u64be` | 0 in every capture — see OPEN below |
+| `+0x18` | `u32be` | override indicator: 0 none, 1 `+`, 2 `−`, 3 `+/−` |
+| `+0x1c` | `u32be` | 0 in every capture |
+| `+0x20` | `u8` | account class id |
+| `+0x21` | `u8` | `0xff` iff the class id is 0, else `0x00` |
+| `+0x22` | `u16` | 0 |
+| `+0x24` | `u8` | login length |
+| `+0x25` | `u8` | real-name length |
+| `+0x26` | `u16` | pad |
+| `+0x28` | | login, then real name; record = `round4(0x28 + login + real)` |
+
+The first record of a 513 the **vendor client** received, byte for byte
+(`p6-cli-decoded.txt`):
+
+```
+00 00 00 06                 count = 6
+00 00 03 a2 7d 27 ed fc     +0x00  modified
+00 00 03 a2 7d 28 5a 59     +0x08  last login
+00 00 00 00 00 00 00 00     +0x10
+00 00 00 01                 +0x18  override indicator = "+"
+00 00 00 00                 +0x1c
+00 ff 00 00                 +0x20  class 0, +0x21 = 0xff
+05 0d 00 00                 +0x24  login 5, real name 13
+61 64 6d 69 6e 41 64 …      +0x28  "admin" "Administrator", record = round4(0x28+18) = 60
+```
+
+**Two things this document said about the 513 were wrong**, both in §7.1's
+one-line entry, and both are the same mistake read twice:
+
+- *"records with two `u8`-length strings (login, class) at +0x1c/+0x1d"*. The
+  lengths are at **`+0x24`/`+0x25`** and the second string is the **real name**,
+  not the class. The condition never varied was **the server**: on a stock server
+  `admin`'s real name *is* `Administrator` and `guest`'s *is* `Guest`, so the two
+  readings agree on every fresh install. `caroline-mcdonald` / "Caroline Mcdonald
+  The Third Of Her Name" in class **User** separates them, and the class arrives
+  as the `u8` id at `+0x20` instead. A client that renders the second string as
+  the class shows every account's real name in its class column.
+- *"a **0x28-byte fixed record** (two `u64be` timestamps …)"* — with `+0x00` read
+  as created. `+0x00` is **modified**. The condition never varied was **whether
+  the account had ever been edited**: on every account that has not, created and
+  modified are the same value. A 511 moves it — `clsmove` went from
+  `3996418215538` to `3996418263531` and matches its own 510's `+0x48` exactly
+  (`p4-set.txt` §4).
+
+`CONFIRMED` — the list is **sorted by login, bytewise ascending**, which is not
+the same as case-insensitively: `BO` sorts before `aa` (`p1c-classauth.txt`).
+
+#### 514 Account Changed — never observed
+
+`OPEN` — **nothing this round provoked a 514, and one thing that should have
+provoked it did not.** 507 create, 511 modify, 511 rename, 511 class change, 508
+delete, 504 Set Account Class and 550 Change Own Password were each performed
+with five clean-room sessions watching — an idle administrator, an administrator
+that had issued 512, an account holding only *Can View Accounts*, an ordinary
+user, and the affected account's own live session — and no session received
+anything (`p7-514hunt.txt`, whose per-session opcode tally is the artifact).
+
+Then the vendor's **own** 1.620 client was put on it with its Accounts window
+open while a scripted administrator created, edited and deleted accounts. The
+window did not update, and **it did not even show the account that same client
+had just created**: the six screenshots taken across create, edit, delete and its
+own save are **byte-identical**, while the screenshots that captured a different
+window state differ, so the capture was live and the window genuinely was not
+(`p6-05` … `p6-13`, all md5 `5a4005ff…`).
+
+So a KDX Accounts window is a **snapshot refreshed by reopening it** — the client
+sends 505 then 512 when the window opens, 509 when a row is clicked, 511 on Save
+and 507 on Create, and asks for nothing in between. An implementation that never
+sends 514 is not behind the vendor's.
+
+What cannot be claimed is that 514 is *never* sent; only that nothing reachable
+from a client provokes it. The one place left is a server whose operator edits an
+account in the server's **own** admin GUI — the Windows and Mac builds have one
+and the Linux `.lexe` does not. *Experiment that would settle it:* run the
+Windows server under Wine with a client attached, edit an account in the server's
+own window, and read the client's link.
+
+#### Which bit gates which opcode
+
+`CONFIRMED` — measured **one bit at a time** on a class-2 base, each account
+carrying exactly one account bit, each opcode tried from each account
+(`p3-read.txt` §4, `p9-odds.txt` §1):
+
+| Byte | Bit | Privilege | Gates |
+|---|---|---|---|
+| 6 | `0x20` | Can View Accounts | 512 **and** 509 — and nothing else tried |
+| 6 | `0x10` | Can Create Accounts | 507 only |
+| 6 | `0x08` | Can Modify Accounts | 511 **and** 508 |
+| 6 | `0x04` | Can Change Own Password | 550 only |
+| 6 | `0x02` | *unlabelled* | nothing the holder may do; see below |
+
+*Can Change Own Password* was confirmed in both directions, which is what makes
+it more than a row order: with the bit, 550 answers **551** and the new password
+really does authenticate afterwards while the old one does not; without it, 550
+answers `1/20` and the old password still works.
+
+This supersedes two static notes this section used to carry: *"Needs create
+permission (bit `0x10` at `+0x45`)"* and *"needs a permission bit (`0x20` at
+`+0x4a`)"*. Those offsets are into the server's session struct, whose bitmap sits
+at `+0x44`; under that base `+0x4a` is byte 6 and `0x20` there is *Can View
+Accounts*, which agrees with the 509 measurement — but `+0x45` is byte **1**, and
+`0x10` there is *Can Upload Files/Folders*, which the sweep rules out for 507.
+Either the two notes used different bases or one offset was mis-transcribed;
+**the behavioural table is what to implement**, because it says what the server
+enforces rather than where a struct field lives.
+
+`CONFIRMED` — **byte 6 `0x02` is a real bit that is not in this section's
+privilege table**, and it is *passive*: an ordinary account carrying it can be
+neither deleted nor modified — 508 and 511 both answer `1/20`. Measured with the
+actor fixed as a second administrator, one bit at a time, against a plain control
+that deleted normally (`p10-protected.txt` §A). It is distinct from *Protected
+Account* (byte 0 `0x80`), which blocks 508 only: clearing `0x80` with a 511 lets
+the account be deleted, while an account holding `0x02` cannot even be edited to
+have it cleared. The built-in owner ships with **exactly these two bits and
+nothing else** — `80 00 00 00 00 00 02 00` … in both slots, and because its mask
+is zero everywhere else it **inherits the whole Administrator class**. That is
+the fact the "second copy" reading hid: the owner looked like the least
+privileged account on the server. `OPEN` — what the
+editor calls it. *Experiment:* set byte 6 `0x02` on a class, open the class
+editor in the vendor client and photograph which row is ticked, which is how the
+rest of this table was read.
+
+#### What a live session sees when its account changes underneath it
+
+`CONFIRMED` — **it is told nothing, and it changes behaviour immediately.**
+`mutant`'s 512 was refused `1/20`; a 511 from another session granted it *Can
+View Accounts*; the **same** session's next 512 was answered with a 513, and
+nothing at all arrived on its link in between (`p4-set.txt` §5). So a session's
+privileges follow the account rather than a copy taken at login — with the
+caveat under 508 above, where the account is gone and the session keeps them
+anyway — and a client cannot learn that its own privileges moved except by
+trying something.
+
+A **password** change does not disconnect the session either: it keeps
+answering, the old password stops working on the next connect and the new one
+starts (`p4-set.txt` §6). A **class** change is the one edit that pushes anything,
+and what it pushes is 102 User Changed to everybody (511, above).
+
+#### Open questions in this area
+
+- `OPEN` — **whether the built-in owner can modify itself into a deletable
+  state.** Three runs disagree and each moved more than one variable, so none of
+  them names a rule and none is written down here as one: clearing byte 0 `0x80`
+  *and* byte 6 `0x02` in one 511 from the owner's own session succeeded and the
+  self-delete then succeeded (`p8-override.txt` §3); clearing `0x80` while keeping
+  `0x02` succeeded but the follow-up 511 and the self-delete were both refused
+  `1/20` (`p9-odds.txt` §2d); and a *second* administrator could not modify the
+  owner at all, drawing **`100/5`** (`p10-protected.txt` §B). *Experiment that
+  settles it:* on a fresh server, from the owner's own session, send the two 511s
+  in both orders and after each one read back with 509 and attempt the delete —
+  one variable per step — and repeat the whole ladder once, because a single
+  sample is what produced the disagreement.
+- `OPEN` — **error class `100/5`**, which nothing in §7.10's table covers. Seen
+  once, for a 511 by one administrator against the built-in owner. Not
+  reproduced, and not to be implemented from one sample.
+- `OPEN` — the `u64` at **513 `+0x10`**. Zero in every capture, after create,
+  modify, rename, class change, login and delete. That is a measured *always zero
+  so far*, not a constant, and it is exactly the shape §1 warns about.
+  *Experiment:* an account that has been banned, one that has expired, and one
+  edited by the server's own GUI.
+- `OPEN` — **513 `+0x21`**, `0xff` exactly when the class id is 0 and `0x00`
+  otherwise, on accounts whose own record never carried `0xff`. It is derived
+  from the class; what it is *for* is unknown. It is not the same byte as a 503's
+  `+0x31`, which behaves the same way for class 0 and is equally unexplained.
+- `OPEN` — **what gates 504 Set Account Class.** Every 504 measured was sent by an
+  administrator holding everything. *Experiment:* the one-bit-at-a-time sweep
+  above, with 504 added to the row of opcodes tried.
+- `OPEN` — the 24-byte error tail. Every account refusal measured here has all
+  sixteen trailing bytes zero, but a **502 naming a class id past the last
+  class** came back `1/12` with `00 00 56 41 00 00 01 bd` in that tail — ASCII
+  `VA` and 445. That is the non-zero example §7.10 asked for, and it is written
+  up there; what it *means* is still a `GUESS`.
+
+#### Two hazards that will bite the next probe here
+
+`CONFIRMED` — **the server flood-protects by request rate.** 200 back-to-back
+512s drew two pushed **155 Broadcasts** — *"WARNING: The server has detected that
+you are flooding it. If you continue to flood the server, you will be banned."*
+then *"Final warning: …"* — and then the server closed the connection
+(`p9-odds.txt` §3). Two of these also arrived unread in the middle of a
+character-validation sweep and would have been scored as that sweep's results.
+Pace requests; about one a second is comfortable. §7.10's `4/119` *Banned for
+flooding* is where this ends.
+
+`LIKELY` — **a stock server accepts a limited number of concurrent sessions and
+closes the next one before the challenge**, which is the same signature an
+unknown account gives (§4.1a) and reads as "the account is broken". Spacing the
+attempts two seconds apart did not help, so it is a cap and not the rate limiter
+(`p2b-last.txt` §3). The exact number is not settled — the runs that hit it had
+other sessions of their own open — and no field in the `%KDXSSTG` blob (§6.7) has
+been identified as the setting. This is very likely what the *degrades under
+account churn* caution earlier in this section was actually seeing. *Experiment:* open sessions one at a time from a
+single process against a freshly started server, counting, then change the
+vendor's *max users* setting in the server GUI and count again.
 
 ### 7.6 News & chat completions
 
@@ -3700,18 +4319,31 @@ Refusals observed, now named:
 |---|---|---|
 | `0001 0014` | **Access Denied** | 411 rename by a non-admin; 423 Set Volume Info even *as* admin |
 | `0001 000a` | 1/10, not on the errors page | 409 with a malformed path; 1100 with a bad record |
-| `0001 000c` | 1/12, **no such newsgroup** | 602 / 607 / 609 naming a group id that does not exist |
+| `0001 000c` | 1/12, **the thing named does not exist** | 602 / 607 / 609 naming a group id that does not exist; 508 / 509 / 511 naming an account that does not (§7.5); 502 with a class id past the last class |
+| `0001 000d` | 1/13, **that name is already taken** | 507 creating an account whose login exists, 511 renaming one onto another (§7.5) |
+| `0001 0002` | 1/2, **the request or a field in it is invalid** | 507 / 511 with a bad login, a bad class id or a truncated record (§7.5) |
 | `0003 0076` | 3/118, class 3 is undocumented | 402 Create Folder at the volume root |
 
 `CONFIRMED` — **a vendor type-1 that reports a failure is twenty-four bytes; one
 that acknowledges success is eight.** The eight documented above are the whole of
 an ack and the whole of what any reader needs, but the frame an error arrives in
 is longer: the same major, minor and opcode followed by **sixteen zero bytes**.
-What those sixteen bytes are for is **not recovered** — every error yet measured
-has them all zero, so nothing distinguishes "reserved" from "a field no observed
-failure fills in". *Experiment:* provoke failures that plausibly carry detail — a
-quota refusal, a ban, a `2/101` out-of-memory — and look for a non-zero byte;
-one non-zero example would turn the tail into a field.
+What those sixteen bytes are for is **not recovered**, but they are no longer
+always zero and so the tail is a **field**, not padding. The experiment this
+entry used to name — *provoke failures that plausibly carry detail and look for a
+non-zero byte* — was answered in passing by §7.5: a **502 Get Account Class
+naming a class id past the last class** comes back
+
+```
+00 01 00 0c 00 00 01 f6  00 00 56 41 00 00 01 bd  00 00 00 00 00 00 00 00
+```
+
+— `1/12`, opcode 502, then `00 00 56 41` and `00 00 01 bd`: ASCII **`VA`** and
+**445**. That is the shape of the *(ID 4/116 @ TRN1071)* source tag the vendor's
+own error dialogs show, so the tail plausibly carries *where in the server the
+refusal was raised*. `GUESS`, on one example. *Experiment:* collect the tail from
+a dozen different refusals in different subsystems and see whether the four-letter
+group varies with the subsystem and the number with the site.
 
 Measured against a stock `KDXServer.lexe` in a local container, twice in one
 session and again in a fresh one:

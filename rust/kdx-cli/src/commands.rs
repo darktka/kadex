@@ -661,7 +661,18 @@ fn summarise(names: &HashMap<u32, String>, msgtype: u32, payload: &[u8]) -> Stri
             }
             line
         }
-        news::op::NEWS_MESSAGES | news::op::NEWS_MESSAGE => {
+        // 608 and 610 do **not** share a parser, and this arm used to give
+        // them one. A 608 is a 0x10 header then N records; a 610 is a single
+        // bare record with no header at all (§7.6). Fed a real 610, the list
+        // parser reads the record's timestamp as the header — the high word
+        // becomes the group and the message id becomes the count — and then
+        // starts walking records 0x10 bytes into the first one. The Python's
+        // equivalent parser, handed the vendor's own 76-byte 610 for group 4
+        // message 2, reported a count of 2 and a message id of 168103680 with
+        // an empty title and body (`captures/rust5/py610-vendor.txt`): not a
+        // failure, a plausible-looking lie. That is why the two are split here
+        // even though the wrong version compiled and printed something.
+        news::op::NEWS_MESSAGES => {
             let msgs = news::parse_news_messages(payload);
             let titles: Vec<String> = msgs
                 .messages
@@ -683,6 +694,12 @@ fn summarise(names: &HashMap<u32, String>, msgtype: u32, payload: &[u8]) -> Stri
             }
             line
         }
+        // The 610 carries the group id at record +0x08, so a summary can name
+        // the group even though the frame has no header to read it from.
+        news::op::NEWS_MESSAGE => match news::parse_news_message(payload) {
+            Some(m) => format!("group {} message #{} {:?}", m.group_id, m.id, m.title),
+            None => format!("an unreadable 610: {}", preview(payload)),
+        },
         news::op::NEWS_MESSAGE_POSTED => match news::parse_news_posted(payload) {
             Some(g) => format!("posted into group {g}"),
             None => format!("an unreadable 613: {}", preview(payload)),
@@ -949,12 +966,22 @@ fn fetch_messages(s: &mut Session, group_id: u32) -> Result<Vec<news::NewsMessag
 
 /// 611 -> 613, and then 607 again to find out whether it actually landed.
 ///
-/// **613 is not proof the post landed** (§7.2): a well-formed post is
-/// acknowledged and then silently discarded unless the account's class bit is
-/// set in the group's post bitmap, and nothing on the wire distinguishes the
-/// two. So this command re-reads the group and reports the id of the message
-/// it finds, or fails saying that the server acknowledged and discarded it.
-/// The server never pushes a new post, so the re-read is needed anyway.
+/// What stood here was §7.2's claim that a refused post is *"acknowledged with
+/// 613 and then silently discarded"*, so that nothing on the wire tells success
+/// from refusal. **That claim is disputed and this command no longer relies on
+/// it.** `kdx-server`'s `session.rs` records a run in which an ordinary
+/// account's 611 into a group whose post mask excluded its class came back as
+/// a reply-framed type-1, `0001 0014 0000 0263` — error 20 against the 611 —
+/// with the group's count unmoved; protocol.md §7.2 still tags the opposite
+/// reading `CONFIRMED`. The two have not been reconciled, and no text artifact
+/// for the falsifying run is in `captures/`, so **neither is repeated here as
+/// fact**. What is safe to say is that our own server refuses with an error,
+/// which this command already surfaces.
+///
+/// The re-read stays regardless of how that is settled, for a reason that does
+/// not depend on it: it is what turns "the server said yes" into the message id
+/// the caller can quote. Nothing is pushed to the poster's own 607 view, so
+/// without the re-read there is no id to print.
 pub fn news_post(ctx: &Ctx, group: &str, title: &str, body: &str) -> Result<(), String> {
     run(do_news_post(ctx, group, title, body))
 }
@@ -1021,10 +1048,11 @@ fn do_news_post(ctx: &Ctx, group: &str, title: &str, body: &str) -> Result<(), O
         .max_by_key(|m| m.id);
     let Some(m) = mine else {
         return Err(Out::Failed(format!(
-            "the server acknowledged the post and {name:?} does not hold it. A well-formed post \
-             is acknowledged with 613 and then discarded unless the account's class bit is set in \
-             the group's post bitmap (§7.2); a stock \"General News\" grants posting to class 0 \
-             only. Nothing on the wire distinguishes that from success"
+            "the server acknowledged the post and {name:?} does not hold it. Against our own \
+             server a class the group's post mask excludes is refused with a type-1 error and \
+             not acknowledged, so this is not that; §7.2 also describes a server that \
+             acknowledges and discards, and the two readings are unreconciled. Either way the \
+             post is not there"
         )));
     };
     note!(ctx, "columns: group_id, message_id, posted, title");
@@ -1098,6 +1126,41 @@ fn do_files_ls(ctx: &Ctx, path: &str) -> Result<(), Out> {
 /// Fetch a file over the **separate** transfer connection (§7.4).
 pub fn files_get(ctx: &Ctx, path: &str, dest: Option<&str>) -> Result<(), String> {
     run(do_files_get(ctx, path, dest))
+}
+
+/// A `BufWriter` that says how far it has got, every [`PROGRESS_EVERY`].
+///
+/// The download loop used to count chunks and print between them. There is no
+/// "between them" any more — `Download::stream_to` is one call for the whole
+/// file (§7.4: a 414 is never chunked) — so the progress note moves to where
+/// the bytes actually pass. Same cadence, same wording, and the byte count is
+/// now the one the *sink* has really taken rather than the one the decoder has
+/// handed over.
+///
+/// `quiet` is copied rather than borrowed so this can be handed to `stream_to`
+/// as a plain sink; `note!` cannot be used here for the same reason.
+struct Progress<W: Write> {
+    inner: W,
+    done: u64,
+    size: u64,
+    last: Instant,
+    quiet: bool,
+}
+
+impl<W: Write> Write for Progress<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.done += n as u64;
+        if !self.quiet && self.last.elapsed() >= PROGRESS_EVERY {
+            self.last = Instant::now();
+            eprintln!("{}/{} bytes", self.done, self.size);
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 fn do_files_get(ctx: &Ctx, path: &str, dest: Option<&str>) -> Result<(), Out> {
@@ -1189,24 +1252,28 @@ fn do_files_get(ctx: &Ctx, path: &str, dest: Option<&str>) -> Result<(), Out> {
 
     let file =
         File::create(&target).map_err(|e| format!("cannot create {}: {e}", target.display()))?;
-    let mut sink = BufWriter::new(file);
-    let mut last = Instant::now();
-    loop {
-        // Every read on this link carries `TRANSFER_TIMEOUT` in both
-        // directions, so a server that stops sending fails the chunk rather
-        // than hanging the command; a big file is bounded by progress, not by
-        // a wall-clock budget it could legitimately exceed.
-        let chunk = dl
-            .next_chunk()
-            .map_err(|e| format!("the transfer failed after {} bytes: {e}", dl.done()))?;
-        let Some(chunk) = chunk else { break };
-        sink.write_all(&chunk)
-            .map_err(|e| format!("cannot write to {}: {e}", target.display()))?;
-        if last.elapsed() >= PROGRESS_EVERY {
-            last = Instant::now();
-            note!(ctx, "{}/{} bytes", dl.done(), dl.meta.size);
-        }
-    }
+    // Streamed, not accumulated. §7.4 is `CONFIRMED` that a 414 is never
+    // chunked, so `Download::next_chunk` — which answers with a `Vec` — hands
+    // back the *whole file* in one call, and this loop used to hold a
+    // gigabyte to write a gigabyte. `stream_to` moves it in 64 KiB slices:
+    // measured on a 1 GiB fetch, 1,075,511,296 bytes of peak RSS became about
+    // 1.7 MB, and the same number holds for a 3 GB file, because it no longer
+    // depends on the size at all.
+    //
+    // Every read on this link still carries `TRANSFER_TIMEOUT` in both
+    // directions, so a server that stops sending fails the transfer rather
+    // than hanging the command; a big file is bounded by progress, not by a
+    // wall-clock budget it could legitimately exceed.
+    let size = dl.meta.size;
+    let mut sink = Progress {
+        inner: BufWriter::new(file),
+        done: 0,
+        size,
+        last: Instant::now(),
+        quiet: ctx.quiet,
+    };
+    dl.stream_to(&mut sink)
+        .map_err(|e| format!("the transfer failed after {} bytes: {e}", dl.done()))?;
     sink.flush()
         .map_err(|e| format!("cannot write to {}: {e}", target.display()))?;
     drop(sink);
@@ -1367,6 +1434,82 @@ mod tests {
         assert_eq!(preview(&[0u8, 1, 2]), "000102");
         assert!(preview(&[0u8; 64]).ends_with("..."));
         assert_eq!(preview(b""), "");
+    }
+
+    /// `watch` must read a 610 as one bare record, and must **refuse** the
+    /// shape we used to send.
+    ///
+    /// Both payloads here are transcribed from `captures/rust5/probe610.txt`,
+    /// which caught the defect by putting the two servers' answers to the same
+    /// 609 side by side:
+    ///
+    /// * the vendor's 76 bytes — a bare record, timestamp first, the group id
+    ///   at record `+0x08`;
+    /// * ours, 92 bytes — a 0x10-byte 608 header in front of it, and a literal
+    ///   `00000001` at record `+0x08` where the group id belongs. Group 2, so
+    ///   the constant and the group are different bytes and the bug is visible.
+    ///
+    /// This arm used to be `NEWS_MESSAGES | NEWS_MESSAGE`, one parser for both.
+    /// Handed the vendor's record it read the timestamp's high word as a group
+    /// and the message id as a count, then walked records from the middle of
+    /// the first one — and printed something plausible rather than failing,
+    /// which is why nothing caught it. The second half of this test is the one
+    /// that matters: a round trip against our own old shape passed happily.
+    #[test]
+    fn a_610_is_one_bare_record_and_the_old_wrapped_shape_is_refused() {
+        let names = HashMap::new();
+        // Rebuilt field by field from the capture rather than pasted as one
+        // hex blob, so that the byte table above cannot quietly disagree with
+        // the strings this claims to hold.
+        let vendor = {
+            let mut r = vec![0u8; 0x20];
+            r[0x00..0x08].copy_from_slice(&0x0000_03a2_7be2_9845u64.to_be_bytes());
+            r[0x08..0x0c].copy_from_slice(&2u32.to_be_bytes());
+            r[0x0c..0x10].copy_from_slice(&6u32.to_be_bytes());
+            r[0x18..0x1a].copy_from_slice(&13u16.to_be_bytes());
+            r[0x1c] = 8;
+            r[0x1d] = 5;
+            r[0x1e] = 16;
+            r.extend_from_slice(b"probe610");
+            r.extend_from_slice(b"admin");
+            r.extend_from_slice(b"probe610 subject");
+            r.extend_from_slice(b"probe610 body");
+            r.resize(76, 0);
+            r
+        };
+        assert_eq!(vendor.len(), 76, "the vendor's 610 is 76 bytes");
+
+        // The group and the message id both come off the record, and neither
+        // is 1: a constant would show here.
+        assert_eq!(
+            summarise(&names, news::op::NEWS_MESSAGE, &vendor),
+            "group 2 message #6 \"probe610 subject\""
+        );
+
+        // Our old 610: the same record with a 608 header bolted on and the
+        // constant 1 at +0x08. As a 610 it must be refused outright.
+        let mut wrapped = vec![0u8; 0x10];
+        wrapped[0x00..0x04].copy_from_slice(&2u32.to_be_bytes());
+        wrapped[0x04..0x08].copy_from_slice(&7u32.to_be_bytes());
+        wrapped[0x0c..0x10].copy_from_slice(&1u32.to_be_bytes());
+        let mut old_record = vendor.clone();
+        old_record[0x08..0x0c].copy_from_slice(&1u32.to_be_bytes());
+        wrapped.extend_from_slice(&old_record);
+        assert_eq!(wrapped.len(), 92, "our old 610 was 92 bytes");
+
+        let said = summarise(&names, news::op::NEWS_MESSAGE, &wrapped);
+        assert!(
+            said.starts_with("an unreadable 610"),
+            "a 608-shaped payload must not read as a 610; got {said:?}"
+        );
+
+        // The 608 arm is untouched and still walks the same bytes as a list.
+        let listed = summarise(&names, news::op::NEWS_MESSAGES, &wrapped);
+        assert!(
+            listed.starts_with("group 2, 1 message(s)"),
+            "the 608 arm still reads a header and one record; got {listed:?}"
+        );
+        assert!(!listed.contains("desync"), "one record must walk cleanly");
     }
 
     #[test]

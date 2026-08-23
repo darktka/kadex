@@ -118,6 +118,19 @@ pub const DEFAULT_BACKGROUND: [u8; 3] = [0xff, 0xcc, 0x00];
 /// [`UserDeparted::flags`], which is where a peer that disagrees would show up.
 pub const USER_DEPARTED_WORD: u32 = 0x0700_0000;
 
+/// How long a type 1 is when it carries a refusal: eight bytes of codes then
+/// sixteen more (§7.10).
+///
+/// Named rather than spelled `24` inside [`build_error`] because the length is
+/// the *whole* difference between an acknowledgement and a refusal on the wire,
+/// and a reader who sees a bare number there has no way to tell it is
+/// load-bearing. See [`build_error`] for the measurement.
+pub const ERROR_FAILURE_LEN: usize = 24;
+
+/// How long a type 1 is when it is the 0/0 acknowledgement most requests get:
+/// just the two codes and the opcode. The other half of [`ERROR_FAILURE_LEN`].
+pub const ERROR_ACK_LEN: usize = 8;
+
 /// Milliseconds between 1900-01-01 and 1970-01-01, the NTP epoch offset
 /// (§6.3): 2208988800 seconds. Proleptic Gregorian and no leap seconds, which
 /// is what Python's `datetime` arithmetic in `impl/` does.
@@ -1452,11 +1465,47 @@ pub fn build_greeting(text: &str) -> Vec<u8> {
 
 /// Type 1 (§7.10). `build_error(0, 0, op)` is the acknowledgement most requests
 /// get, not an error.
-pub fn build_error(major: u16, minor: u16, opcode: u32) -> [u8; 8] {
-    let mut out = [0u8; 8];
+///
+/// **A failure is twenty-four bytes; an acknowledgement is eight.** The two
+/// codes and the opcode they answer are the first eight either way, and a
+/// refusal carries sixteen more.
+///
+/// This returned a flat `[u8; 8]` for every case until the 507–515 recovery,
+/// and that was a value read from captures that all shared one condition — the
+/// news and file refusals this function was first written against were never
+/// measured for length, so eight was recorded as *the* size of a type 1 rather
+/// than as the size of the one shape that had been looked at. Varying the
+/// condition falsified it: the whole 507/508/509/511/512 matrix against a stock
+/// 1.620 server answers a refusal with `00 01 00 0d 00 00 01 fb` followed by
+/// sixteen zero bytes, and answers a success with eight bytes and nothing else
+/// (`captures/accounts/EVIDENCE.txt`). §7.10 had recorded that shape already;
+/// this tree declined to follow it on the grounds that nothing measured
+/// depended on the length, and that reason expired the moment the account
+/// refusals started being matched code for code. `impl/kdxsrv/records.py`
+/// moved first, which is what left the two implementations disagreeing with
+/// each other while both test suites stayed green — see `error_codes_match`
+/// in `kdx-net/tests/vectors.rs`, whose expectations are generated from the
+/// Python and are what caught it.
+///
+/// What the sixteen bytes are *for* is unrecovered, so they go out as zeros.
+/// One capture is not zero: a 502 naming an out-of-range account class
+/// answered `00 00 56 41 00 00 01 bd` there — ASCII `"VA"` and 445, which
+/// looks like the `(ID 4/116 @ TRN1071)` source tag the vendor's error dialogs
+/// print. Nothing in this tree can produce that, and the day something needs
+/// to is the day this grows a parameter rather than a second builder.
+///
+/// The vendor's own client accepts both lengths — it read our eight-byte
+/// refusals for four slices without complaint — so this cannot regress it.
+pub fn build_error(major: u16, minor: u16, opcode: u32) -> Vec<u8> {
+    // 24 up front for the common failure; an ack truncates rather than
+    // reallocating, and neither path can write past the end.
+    let mut out = vec![0u8; ERROR_FAILURE_LEN];
     out[0..2].copy_from_slice(&major.to_be_bytes());
     out[2..4].copy_from_slice(&minor.to_be_bytes());
     out[4..8].copy_from_slice(&opcode.to_be_bytes());
+    if (major, minor) == (0, 0) {
+        out.truncate(ERROR_ACK_LEN);
+    }
     out
 }
 
@@ -1868,7 +1917,16 @@ mod tests {
             "0000000100000002000000006869"
         );
         assert_eq!(hexs(&build_greeting("hi")), "000000006869");
-        assert_eq!(hexs(&build_error(1, 20, 411)), "000100140000019b");
+        // Twenty-four for a refusal, eight for the 0/0 acknowledgement — the
+        // length is the only thing that separates them, so both are asserted
+        // here rather than just the one this test used to carry.
+        assert_eq!(
+            hexs(&build_error(1, 20, 411)),
+            "000100140000019b00000000000000000000000000000000"
+        );
+        assert_eq!(hexs(&build_error(0, 0, 411)), "000000000000019b");
+        assert_eq!(build_error(1, 20, 411).len(), ERROR_FAILURE_LEN);
+        assert_eq!(build_error(0, 0, 411).len(), ERROR_ACK_LEN);
         // Eight bytes: protocol.md §6.10 over impl/kdxsrv's four. See
         // build_user_departed.
         assert_eq!(hexs(&build_user_departed(7)), "0000000707000000");

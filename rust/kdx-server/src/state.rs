@@ -270,6 +270,37 @@ pub mod privileges {
         /// else tried. No editor row obviously corresponds, so it is recorded
         /// and not named (§7.5).
         pub const UNNAMED_9_40: Bit = (9, 0x40);
+
+        /// **Byte 6 `0x02` — the bit that makes an account permanent, and it
+        /// is not in §7.5's table at all.**
+        ///
+        /// An ordinary account carrying it can be neither deleted nor
+        /// modified: 508 and 511 both answer `1/20`. Measured one bit at a
+        /// time against a stock 1.620 server, with the actor fixed as a second
+        /// administrator and a plain control account beside it
+        /// (`captures/accounts/p10-protected.txt` §A).
+        ///
+        /// It is **not** *Protected Account* under another name, and the
+        /// difference is the whole point of keeping two constants:
+        ///
+        /// * [`PROTECTED_ACCOUNT`] (byte 0 `0x80`) blocks 508 only. 511 still
+        ///   works on such an account, and a 511 that clears the bit leaves it
+        ///   deleting normally.
+        /// * This one blocks the 511 as well — including the 511 that would
+        ///   clear it — so an account that carries it cannot be talked out of
+        ///   carrying it.
+        ///
+        /// The vendor's built-in owner ships with exactly these two bits and
+        /// nothing else in its own record (`captures/accounts/p1d-getbitmaps.txt`,
+        /// `admin` = `8000000000000200…`), which is what makes the owner
+        /// undeletable; everything else it can do comes from the
+        /// Administrator class through an all-zero override mask.
+        ///
+        /// No editor row is known for it, so — like [`UNNAMED_9_40`] — the
+        /// position is recorded and the label is not invented, and it stays
+        /// out of [`super::BITS`] rather than being promoted to a named
+        /// privilege on the strength of a guess.
+        pub const UNNAMED_6_02: Bit = (6, 0x02);
     }
 
     /// Is `name` granted by this bitmap?
@@ -318,6 +349,90 @@ pub mod privileges {
         if let Some(slot) = mask.get_mut(index) {
             *slot &= !bit;
         }
+    }
+
+    /// An override mask that takes **every** bit from the account and none
+    /// from its class, so that [`effective`] is the account's own bitmap
+    /// unchanged.
+    ///
+    /// This is what every account built by this server's own constructors
+    /// carries ([`super::Account::from_master`]), and it is why the override
+    /// rule below is invisible to a server that never had a 507 on the wire:
+    /// with a full mask, `(class & !mask) | (values & mask)` collapses to
+    /// `values`.
+    pub const FULL_OVERRIDE: [u8; PERM_LEN] = [0xff; PERM_LEN];
+
+    /// What an account may actually do: `(class & !mask) | (values & mask)`.
+    ///
+    /// # The two bitmaps are not a copy of each other
+    ///
+    /// §7.5 read the account record's second 16 bytes at `+0x10` as "the same
+    /// bitmap again", and every capture in this tree agreed — because every
+    /// one of them was written by something that put the same bytes in both
+    /// slots. One condition, not a rule. Nine accounts, one per combination,
+    /// created in class 2 (Guest) and then *asked to do things*, settle it
+    /// (`captures/accounts/p8-override.txt` §1–2):
+    ///
+    /// | values | mask | 512 Get Account List | 202 Join Chat |
+    /// |---|---|---|---|
+    /// | — | — | `1/20` (class 2 has no *View Accounts*) | allowed (class 2 has *Join Chat*) |
+    /// | View | — | `1/20` — **a value with no mask bit does nothing** | allowed |
+    /// | — | View | `1/20` | allowed |
+    /// | View | View | **allowed** | allowed |
+    /// | — | Chat | `1/20` | **`1/20` — the class's own bit is revoked** |
+    /// | View | View+Chat | allowed | `1/20` |
+    ///
+    /// So `+0x00` is the **values** and `+0x10` is the **override mask**: a
+    /// mask bit of 1 takes that privilege from the account's values, a mask
+    /// bit of 0 inherits it from the class. That is what lets the built-in
+    /// `admin`, whose own record is almost empty, administer everything, and
+    /// what lets `guest` — an all-zero pair — log in at all.
+    ///
+    /// # Why this is a free function over three bitmaps
+    ///
+    /// The class is not reachable from an [`super::Account`]: the id is, but
+    /// resolving it needs the class list, which lives behind `State`'s lock.
+    /// Every caller that already holds the lock composes this itself; the
+    /// callers that do not use [`super::State::effective_perms`].
+    pub fn effective(
+        class: &[u8; PERM_LEN],
+        values: &[u8; PERM_LEN],
+        mask: &[u8; PERM_LEN],
+    ) -> [u8; PERM_LEN] {
+        let mut out = [0u8; PERM_LEN];
+        for i in 0..PERM_LEN {
+            out[i] = (class[i] & !mask[i]) | (values[i] & mask[i]);
+        }
+        out
+    }
+
+    /// The 513 Account List record's `+0x18` dword: `0` none, `1` "+", `2`
+    /// "−", `3` "+/−" — the indicator the vendor's Accounts window draws in
+    /// its override column (`captures/accounts/p6-05-accounts-window.png`).
+    ///
+    /// **It is computed from the record's own two bitmaps and never from the
+    /// class**, which is measurable rather than assumed: the `ovcab` account
+    /// of `captures/accounts/p8-override.txt` forces *Join Chat* on for a
+    /// class that already grants it, changing nothing about what the account
+    /// can do, and the vendor still reports `1`. A class-relative reading —
+    /// "+" for a privilege the account has and its class does not — would have
+    /// reported `0` there. The nine rows of that probe are reproduced as a
+    /// test in this file.
+    ///
+    /// So: `+` iff some privilege is forced **on** (`values & mask`), `−` iff
+    /// some privilege is forced **off** (`mask & !values`), and both bits
+    /// together are `3`.
+    pub fn override_indicator(values: &[u8; PERM_LEN], mask: &[u8; PERM_LEN]) -> u32 {
+        let mut flags = 0u32;
+        for i in 0..PERM_LEN {
+            if values[i] & mask[i] != 0 {
+                flags |= 1;
+            }
+            if mask[i] & !values[i] != 0 {
+                flags |= 2;
+            }
+        }
+        flags
     }
 
     /// A bitmap granting exactly these privileges. An unknown name is ignored
@@ -517,6 +632,9 @@ pub mod records {
         pub const ACCOUNT_INFO: u32 = 510;
         pub const SET_ACCOUNT: u32 = 511;
         pub const ACCOUNT_LIST: u32 = 513;
+        /// 515 Account Deleted — a **push**, and the only answer a successful
+        /// 508 gets. See [`build_account_deleted`].
+        pub const ACCOUNT_DELETED: u32 = 515;
         pub const CHANGE_OWN_PASSWORD: u32 = 550;
         pub const PASSWORD_CHANGED: u32 = 551;
         pub const NEWS_MESSAGE_POSTED: u32 = 613;
@@ -526,18 +644,40 @@ pub mod records {
         pub const FOLDER_ACCESS_LIST: u32 = 1107;
     }
 
-    /// What 510 Account Info sends where the master key lives: `01` then 31
-    /// zero bytes. The key never leaves the server, not even to an
-    /// administrator (§7.5).
+    /// What 510 Account Info sends where the master key lives when the
+    /// account **has** a password: `01` then 31 zero bytes. The key never
+    /// leaves the server, not even to an administrator (§7.5).
+    ///
+    /// An account whose stored key is `master_key("")` gets
+    /// [`EMPTY_PASSWORD_KEY_MARKER`] instead — see [`build_account_info`],
+    /// which is where the choice is made and where the evidence is.
     pub const MASKED_KEY_MARKER: [u8; 32] = {
         let mut m = [0u8; 32];
         m[0] = 0x01;
         m
     };
 
-    /// The account-type flag a real 507 carries at `+0x76` — the one
-    /// non-obvious field in the record (§7.5).
-    pub const ACCOUNT_TYPE_FLAG: u8 = 0x02;
+    /// The other thing a 510 puts where the key lives: 32 zero bytes, sent
+    /// when the account's stored key is `master_key("")` — the *Empty
+    /// Password* tick box in the vendor's editor.
+    ///
+    /// It is also the value the vendor client sends **back** in a 511 to mean
+    /// "leave the password alone", which is why the two are named separately
+    /// here: one constant used for two opposite jobs is how a password gets
+    /// destroyed by a round trip (see [`AccountRecord::master_is_placeholder`]).
+    pub const EMPTY_PASSWORD_KEY_MARKER: [u8; 32] = [0u8; 32];
+
+    // There is no `ACCOUNT_TYPE_FLAG` here any more.
+    //
+    // It was `0x02` at record `+0x76`, described as "the account-type flag a
+    // real 507 carries" — a constant read off captures that were all of class
+    // **2**. `+0x76` is the account's **class id**: `captures/accounts/p1-create.txt`
+    // steps 3l–3o vary it and the byte follows, `0x0b` for the last legal
+    // class, `0x0c` and `0xff` refused `1/2`, `0x00` for Administrator, and
+    // the vendor's own editor labels that control "Account Class"
+    // (`captures/accounts/p6-08-row-click.png`). A server that wrote the
+    // constant put every account it created into class 2 no matter what the
+    // administrator picked, and echoed class 2 back in every 510.
 
     /// A `u16be` that saturates instead of wrapping.
     ///
@@ -1035,25 +1175,52 @@ pub mod records {
 
     // -- accounts and classes (§7.5) ----------------------------------------
 
-    /// 513 Account List: `u32be` count, then a **0x28** fixed record per
-    /// account.
+    /// 513 Account List: `u32be` count, then a **0x28** header per account,
+    /// two strings, and `round4` padding.
     ///
-    /// | `+0x00` | `u64be` | timestamp |
-    /// | `+0x08` | `u64be` | timestamp |
-    /// | `+0x18` | `u32be` | flags dword — **unidentified** |
+    /// | `+0x00` | `u64be` | **modified** — not created |
+    /// | `+0x08` | `u64be` | **last login**, 0 until the account has logged in |
+    /// | `+0x10` | `u64be` | zero in every capture — see below |
+    /// | `+0x18` | `u32be` | override indicator: [`privileges::override_indicator`] |
+    /// | `+0x20` | `u8` | **class id** |
+    /// | `+0x21` | `u8` | `0xff` iff the class id is 0, `0x00` otherwise |
     /// | `+0x24` | `u8` | login length |
     /// | `+0x25` | `u8` | real-name length |
     /// | `+0x28` | | login, then real name; `round4` |
     ///
-    /// The Python writes `class_id` into `+0x18`. §7.5 calls that field "a
-    /// flags dword" and does not identify it, and there is no capture behind
-    /// the guess, so **zero goes out** and the field stays honestly unknown
-    /// until something measures it.
+    /// # Four fields this used to get wrong, and how each was caught
+    ///
+    /// The old table had two unlabelled timestamps at `+0x00`/`+0x08`, an
+    /// "unidentified" dword at `+0x18` and nothing at all at `+0x20`, and this
+    /// function wrote `created`, `modified`, zero, zero. Read against a stock
+    /// 1.620 server (`captures/accounts/p3-read.txt`, `p3-513-varied.bin`,
+    /// `p8-override.txt`):
+    ///
+    /// * **`+0x00` is `modified`.** They are equal on a fresh account, which
+    ///   is every account any earlier capture held. A 511 moves `+0x00` and
+    ///   the 510's `+0x48` together and leaves the 510's `+0x40` alone, so the
+    ///   two diverge and the list follows the modification.
+    /// * **`+0x08` is the last login**, matching the 510's `+0x50` exactly and
+    ///   0 for an account that has never connected.
+    /// * **`+0x18` is the override indicator**, the "+"/"−" column of the
+    ///   vendor's Accounts window, not a class id — the Python writes the
+    ///   class id there and would have drawn "+/−" on every class-3 account.
+    /// * **`+0x20` is the class id**, with `+0x21` as `0xff` exactly when that
+    ///   id is 0. `+0x21` is derived: accounts whose own record carried
+    ///   `0x00` still show `0xff` when their class is Administrator. What it
+    ///   is *for* is unknown, and it is written because the vendor writes it.
+    ///
+    /// `+0x10` stays zero. That is a measured "zero in every capture" — after
+    /// create, modify, rename, class change, login and delete — and not a
+    /// constant anybody has moved, which is exactly the distinction §1 asks
+    /// for. A server that wrote something there would still fit every capture,
+    /// so nothing is invented to fill it.
     ///
     /// The order is the caller's, and it must be sorted by login: 512/513 is
     /// what the client draws its account window from, and a `HashMap`'s
     /// iteration order would shuffle the list on every refresh. `accounts` is a
-    /// `BTreeMap` for exactly this (§4.9).
+    /// `BTreeMap` for exactly this (§4.9). The vendor sorts bytewise ascending
+    /// by login, which is what a `BTreeMap<String, _>` iterates in.
     pub fn build_account_list(accounts: &[Account]) -> Vec<u8> {
         let mut out = Vec::with_capacity(4 + accounts.len() * 0x30);
         out.extend_from_slice(&u32sat(accounts.len()).to_be_bytes());
@@ -1061,8 +1228,12 @@ pub mod records {
             let login = wire_capped(&a.login, 255);
             let real = wire_capped(&a.realname, 255);
             let mut rec = vec![0u8; 0x28];
-            rec[0x00..0x08].copy_from_slice(&a.created.to_be_bytes());
-            rec[0x08..0x10].copy_from_slice(&a.modified.to_be_bytes());
+            rec[0x00..0x08].copy_from_slice(&a.modified.to_be_bytes());
+            rec[0x08..0x10].copy_from_slice(&a.last_login.to_be_bytes());
+            let flags = privileges::override_indicator(&a.perms, &a.perms_mask);
+            rec[0x18..0x1c].copy_from_slice(&flags.to_be_bytes());
+            rec[0x20] = a.class_id;
+            rec[0x21] = if a.class_id == 0 { 0xff } else { 0x00 };
             rec[0x24] = u8len(&login);
             rec[0x25] = u8len(&real);
             rec.extend_from_slice(&login);
@@ -1072,6 +1243,51 @@ pub mod records {
         }
         out
     }
+
+    /// 515 Account Deleted: the deleted account's login, **raw** — no length
+    /// prefix, no header, no padding (`captures/accounts/p2-delete.txt` step
+    /// 3a is a 7-byte payload for `livevic`).
+    ///
+    /// # This frame replaces the acknowledgement, and it goes to one session
+    ///
+    /// A successful 508 draws **no type-1 at all**: the 515 is the whole
+    /// answer, and it is framed as a *push* — the server's own reference with
+    /// header counter 0, not the request's `field0` with counter 1 (§8). A
+    /// handler that sends the usual 0/0 acknowledgement and then a 515 has
+    /// sent one frame too many.
+    ///
+    /// It reaches **only the session that issued the 508**. Six sessions were
+    /// watching in that probe: other administrators got nothing, a session
+    /// that had asked 512 got nothing, and the deleted account's own other
+    /// session got nothing — an account deleted itself from one of its two
+    /// links and the other link was not told. So this is not a fan-out, and
+    /// `State` has no "who is subscribed to accounts" to answer, because there
+    /// is no such thing to answer.
+    pub fn build_account_deleted(login: &str) -> Vec<u8> {
+        wire_capped(login, 255)
+    }
+
+    // There is no `build_account_changed` for 514, and that is a finding
+    // rather than an omission.
+    //
+    // 514 Account Changed was never observed. Create, modify, rename, class
+    // change, delete, 504 Set Account Class and 550 Change Own Password were
+    // each performed with five clean-room sessions watching — an idle
+    // administrator, an administrator that had issued 512, an account holding
+    // only *Can View Accounts*, an ordinary user, and the affected account's
+    // own live session — and none of them received anything
+    // (`captures/accounts/p7-514hunt.txt`). The vendor's **own** 1.620 client
+    // was then put on it with its Accounts window open, and the window stayed
+    // stale through every one of those operations: it did not even show the
+    // account that same client had just created (`captures/accounts/p6-06`,
+    // `p6-07`, `p6-13`). A KDX Accounts window is a snapshot refreshed by
+    // reopening it.
+    //
+    // What is *not* claimed: that 514 can never be sent. The one place this
+    // round could not reach is the Windows/Mac server's own admin GUI editing
+    // an account locally; the Linux `.lexe` has no such UI. If that is ever
+    // driven and a 514 appears, the builder belongs here — and the shape of
+    // its payload will have to come from the capture, not from 510's record.
 
     /// 506 Account Class List: `u32be` count, then a **0x30** record per class
     /// — the 16-byte permission bitmap at `+0x00`, a `u8` name length at
@@ -1170,59 +1386,157 @@ pub mod records {
 
     /// 510 Account Info: the 0x80-byte record with the master key **masked**.
     ///
-    /// | `+0x00` | 16 | permission bitmap |
-    /// | `+0x10` | 16 | the same bitmap again |
-    /// | `+0x20` | 32 | master key — [`MASKED_KEY_MARKER`] here |
-    /// | `+0x40` | `u64be` | created |
-    /// | `+0x48` | `u64be` | modified |
-    /// | `+0x50` | `u64be` | last login |
-    /// | `+0x76` | `u8` | [`ACCOUNT_TYPE_FLAG`] |
+    /// | `+0x00` | 16 | privilege **values** |
+    /// | `+0x10` | 16 | privilege **override mask** — not a second copy |
+    /// | `+0x20` | 32 | master key — masked, and in one of two ways |
+    /// | `+0x40` | `u64be` | created (the editor's "Created") |
+    /// | `+0x48` | `u64be` | modified (the editor's "Modified") |
+    /// | `+0x50` | `u64be` | last login ("Last Login", shown as "-" when 0) |
+    /// | `+0x76` | `u8` | **account class id** ("Account Class") |
     /// | `+0x7a` | `u8` | login length |
     /// | `+0x7b` | `u8` | real-name length |
-    /// | `+0x7c` | `u8` | type-string length (0) |
-    /// | `+0x7d` | `u8` | **third string** — the creator's login in a 510 |
-    /// | `+0x80` | | the three strings; `round4` |
+    /// | `+0x7c` | `u8` | **comments** length ("Comments") |
+    /// | `+0x7d` | `u8` | **last modifier**'s login length ("Last Modified By") |
+    /// | `+0x80` | | login, real name, comments, last modifier; `round4` |
     ///
     /// `round4(0x80 + login + real)` falls 4–8 bytes short of every captured
-    /// record — exactly the length of the third string, which is what proved it
-    /// exists.
+    /// record — exactly the length of the fourth string, which is what proved
+    /// it exists.
+    ///
+    /// # Three labels here were wrong, and the field names came from the
+    /// vendor's own editor
+    ///
+    /// A 1.620 client was driven under X with its account editor open and the
+    /// labels photographed (`captures/accounts/p6-08-row-click.png`): *Name,
+    /// Login, Comments, Password, Account Class, Created, Modified, Last
+    /// Login, Last Modified By*. Against that and
+    /// `captures/accounts/p1d-getbitmaps.txt`:
+    ///
+    /// * `+0x10` is the **override mask** (see [`privileges::effective`]), not
+    ///   "the same bitmap again". Writing `perms` twice publishes a record
+    ///   that, echoed back by an editor, silently forces every privilege the
+    ///   account happens to hold and revokes every one it does not — turning
+    ///   an inheriting account into a frozen one.
+    /// * `+0x76` is the **class id**, not a constant `0x02`. See the tombstone
+    ///   where `ACCOUNT_TYPE_FLAG` used to be.
+    /// * `+0x7c` is the **comments** box, which the vendor client fills and
+    ///   which round-trips (`captures/accounts/p1e-tail.txt`); it was written
+    ///   as a hard 0 "type-string length".
+    /// * `+0x7d` is the **last modifier**, not the creator: an edit made by a
+    ///   second administrator changed it to that administrator
+    ///   (`captures/accounts/p4-set.txt` 4c). §7.5's "LIKELY creator" is
+    ///   wrong, and it looks right only because the first value a fresh
+    ///   account has there is the login that created it.
+    ///
+    /// # The key field, and why it has two shapes
+    ///
+    /// The stored key never goes out. What goes out is
+    /// [`MASKED_KEY_MARKER`] — `01` and 31 zeros — for an account that has a
+    /// password, and [`EMPTY_PASSWORD_KEY_MARKER`] — 32 zeros — for one whose
+    /// stored key is `master_key("")`, which is [`GUEST_KEY`]. Both were read
+    /// off a stock server for accounts whose passwords were known
+    /// (`captures/accounts/p3-read.txt` §2, `p1d-getbitmaps.txt`: `guest` and
+    /// `nopw` show 32 zeros, everything else `01…`).
+    ///
+    /// That distinction is a *disclosure*, and it is the vendor's: a 510
+    /// tells any account holding *Can View Accounts* whether the target has a
+    /// password at all. It is reproduced because the vendor's editor reads it
+    /// — the *Empty Password* tick box is drawn from exactly this byte — and a
+    /// server that always sent `01…` would show every empty-password account
+    /// as having one, and then destroy that account's emptiness the moment the
+    /// editor saved.
     pub fn build_account_info(a: &Account) -> Vec<u8> {
         let login = wire_capped(&a.login, 255);
         let real = wire_capped(&a.realname, 255);
-        let made = wire_capped(&a.created_by, 255);
+        let comments = wire_capped(&a.comments, 255);
+        let by = wire_capped(&a.modified_by, 255);
         let mut rec = vec![0u8; 0x80];
         rec[0x00..0x10].copy_from_slice(&a.perms);
-        rec[0x10..0x20].copy_from_slice(&a.perms);
-        rec[0x20..0x40].copy_from_slice(&MASKED_KEY_MARKER);
+        rec[0x10..0x20].copy_from_slice(&a.perms_mask);
+        rec[0x20..0x40].copy_from_slice(if a.master == GUEST_KEY {
+            &EMPTY_PASSWORD_KEY_MARKER
+        } else {
+            &MASKED_KEY_MARKER
+        });
         rec[0x40..0x48].copy_from_slice(&a.created.to_be_bytes());
         rec[0x48..0x50].copy_from_slice(&a.modified.to_be_bytes());
         rec[0x50..0x58].copy_from_slice(&a.last_login.to_be_bytes());
-        rec[0x76] = ACCOUNT_TYPE_FLAG;
+        rec[0x76] = a.class_id;
         rec[0x7a] = u8len(&login);
         rec[0x7b] = u8len(&real);
-        rec[0x7c] = 0;
-        rec[0x7d] = u8len(&made);
+        rec[0x7c] = u8len(&comments);
+        rec[0x7d] = u8len(&by);
         rec.extend_from_slice(&login);
         rec.extend_from_slice(&real);
-        rec.extend_from_slice(&made);
+        rec.extend_from_slice(&comments);
+        rec.extend_from_slice(&by);
         pad_to_4(&mut rec);
         rec
     }
 
     /// The 0x80-byte account record 507 Create and 511 Set share (§7.5).
+    ///
+    /// Same layout as the one [`build_account_info`] writes, read the other
+    /// way. Four strings, four `u8` lengths, and the two bitmaps that are not
+    /// copies of each other.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct AccountRecord {
+        /// Record `+0x00`: the privilege **values**.
         pub perms: [u8; privileges::PERM_LEN],
+        /// Record `+0x10`: the privilege **override mask**
+        /// ([`privileges::effective`]). Dropping this — as this parser used to
+        /// — turns every account a real client creates into one whose
+        /// unticked privileges are revoked outright instead of inherited from
+        /// its class, which is how a Guest-class account loses chat.
+        pub mask: [u8; privileges::PERM_LEN],
         pub master: [u8; 32],
+        /// Record `+0x76`. Refused past the class list by the caller: the
+        /// vendor answers `1/2` for 12 and above on a stock server
+        /// (`captures/accounts/p1-create.txt` 3m–3n).
+        pub class_id: ClassId,
         pub login: String,
         pub realname: String,
-        /// The third string. On a 511 it is the **identifying** login, which is
-        /// how a rename is expressed; on a 510 it is the creator's.
+        /// The third string, `+0x7c`: the editor's *Comments* box. It
+        /// round-trips through the server untouched.
+        pub comments: String,
+        /// The fourth string, `+0x7d`. On a 511 it is the **identifying**
+        /// login — the account being edited, which is what makes the record's
+        /// own login a rename. On a 507 the vendor client sends it empty and
+        /// the server fills in the creator. On a 510 coming back it is the
+        /// last modifier.
         pub identifies: String,
     }
 
     impl AccountRecord {
-        /// Is the key the "leave the password alone" marker?
+        /// Is the key one this server must **not** store?
+        ///
+        /// Two values arrive here that are not keys, and the vendor treats
+        /// them differently. This function says yes to both, on purpose.
+        ///
+        /// # 32 zeros — "leave the password alone"
+        ///
+        /// This is what the vendor's own client sends in a 511 whose password
+        /// field was not touched: an editor saved over `watchme` carried 32
+        /// zero bytes at `+0x20`, and `watchme` logged in with its original
+        /// password afterwards (`captures/accounts/p6-cli-decoded.txt`,
+        /// `p11-password.txt`).
+        ///
+        /// # `01` and 31 zeros — the mask, echoed back
+        ///
+        /// **The vendor stores this verbatim, and the account can then be
+        /// authenticated with no password at all.** Measured twice
+        /// (`captures/accounts/p4-set.txt` 2a and `p11-password.txt` §2): send
+        /// back the bytes a 510 just handed you and the account's key becomes
+        /// `01…`, which nothing derives from any password and which anybody
+        /// who has read a 510 can produce.
+        ///
+        /// This server refuses to reproduce that. It is a password-destroying
+        /// bug, it is reachable by any client that reads an account and saves
+        /// it unchanged, and the deviation is invisible to a correct client —
+        /// the vendor's own editor never sends the mask back. It is the one
+        /// place in this file where matching the vendor byte for byte would be
+        /// the wrong thing to do, and it is recorded here rather than in a
+        /// commit message so the next reader does not "fix" it.
         ///
         /// **The whole 32 bytes are compared.** The Python's test is
         /// `rec["master"].strip(b"\0") and rec["master"][:1] != b"\x01"` — any
@@ -1230,41 +1544,63 @@ pub mod records {
         /// byte of a master key is the first byte of `SHA1(password)`, uniformly
         /// distributed, so **one password in 256 set through 511 is silently
         /// ignored** there and the old one stays live (§4.5).
+        ///
+        /// # What this does *not* cover
+        ///
+        /// `master_key("")` — [`GUEST_KEY`] — is a real key and is stored: it
+        /// is how the *Empty Password* box is expressed, and an account
+        /// carrying it authenticates with an empty password. See
+        /// [`Account::can_authenticate`] for the third case, a 507 that
+        /// carries 32 zeros and therefore asks for an account with no usable
+        /// key at all.
         pub fn master_is_placeholder(&self) -> bool {
-            self.master == MASKED_KEY_MARKER || self.master == [0u8; 32]
+            self.master == MASKED_KEY_MARKER || self.master == EMPTY_PASSWORD_KEY_MARKER
         }
     }
 
     /// Parse the 0x80-byte 507/511 record.
     ///
-    /// The three string lengths at `+0x7a`, `+0x7b` and `+0x7d` are **genuine
-    /// `u8`s**: a 300-character login sent as a `u16be` came back in the 513
-    /// list as login `"L"` plus real name `"xLx…"` — the server read two `u8`s
-    /// — and the same login declared as a `u8` (44 = 300 & 0xff) stored exactly
-    /// 44 characters.
+    /// The four string lengths at `+0x7a`, `+0x7b`, `+0x7c` and `+0x7d` are
+    /// **genuine `u8`s**: a 300-character login sent as a `u16be` came back in
+    /// the 513 list as login `"L"` plus real name `"xLx…"` — the server read
+    /// two `u8`s — and the same login declared as a `u8` (44 = 300 & 0xff)
+    /// stored exactly 44 characters.
+    ///
+    /// Strings are read **strictly by their declared lengths**, in the order
+    /// login, real name, comments, identifying login. Trailing bytes past the
+    /// last string are ignored by the vendor and are ignored here; a declared
+    /// length that runs past the payload is a refusal (`1/2`), which is this
+    /// function's `None` (`captures/accounts/p1e-tail.txt`).
     pub fn parse_account_record(payload: &[u8]) -> Option<AccountRecord> {
         if payload.len() < 0x80 {
             return None;
         }
         let nl = *payload.get(0x7a)? as usize;
         let rl = *payload.get(0x7b)? as usize;
+        let cl = *payload.get(0x7c)? as usize;
         let ml = *payload.get(0x7d)? as usize;
         let a = 0x80usize.checked_add(nl)?;
         let b = a.checked_add(rl)?;
-        let c = b.checked_add(ml)?;
-        if c > payload.len() {
+        let c = b.checked_add(cl)?;
+        let d = c.checked_add(ml)?;
+        if d > payload.len() {
             return None;
         }
         let mut perms = [0u8; privileges::PERM_LEN];
         perms.copy_from_slice(payload.get(0x00..0x10)?);
+        let mut mask = [0u8; privileges::PERM_LEN];
+        mask.copy_from_slice(payload.get(0x10..0x20)?);
         let mut master = [0u8; 32];
         master.copy_from_slice(payload.get(0x20..0x40)?);
         Some(AccountRecord {
             perms,
+            mask,
             master,
+            class_id: *payload.get(0x76)?,
             login: messages::text(payload.get(0x80..a)?),
             realname: messages::text(payload.get(a..b)?),
-            identifies: messages::text(payload.get(b..c)?),
+            comments: messages::text(payload.get(b..c)?),
+            identifies: messages::text(payload.get(c..d)?),
         })
     }
 
@@ -2326,16 +2662,32 @@ pub struct UserEntry {
     pub transfer_key: [u8; 32],
     /// The **effective** privilege bitmap, materialised at login.
     ///
-    /// §5.2: this is the *account's own* 16 bytes, not its class's. The
+    /// Effective means [`privileges::effective`]: `(class & !mask) | (values &
+    /// mask)`, and **not** the account's `perms` field on its own. Whoever
+    /// fills this in must compose it — [`State::effective_perms`] is the one
+    /// call that does — because an account record carries two bitmaps and the
+    /// class supplies every bit the mask leaves alone. The vendor's `guest`
+    /// ships with an all-zero pair and can still log in and chat; an account
+    /// admitted with its raw `perms` would be a guest who cannot do either.
+    ///
+    /// §5.2 is otherwise right and this used to state it too strongly: the
     /// Python's `class_mask` returns the class bitmap and falls back to the
-    /// account's only when the class id is out of range — but §7.5's entire
-    /// behavioural method rests on the opposite ("creating an account with a
-    /// single bit set plus *Can Login* names the bit by the operation it
-    /// gates"), the vendor's 150 handler reads the *session's* copy at `+0x44`,
-    /// and there is no class field anywhere in the 507/510/511 record for the
-    /// vendor to enforce from. A copy is taken at login exactly as the vendor
-    /// takes one into its session record; [`State::resync_perms`] pushes a
-    /// later edit into live sessions.
+    /// account's only when the class id is out of range, which is wrong in the
+    /// other direction — §7.5's whole behavioural method rests on the
+    /// account's own bits gating operations, and the vendor's 150 handler
+    /// reads the *session's* copy at `+0x44`. Neither bitmap wins outright.
+    /// The mask decides, bit by bit, and both readings are the two ends of
+    /// that: a full mask is "the account's own", an empty one is "the
+    /// class's".
+    ///
+    /// A copy is taken at login exactly as the vendor takes one into its
+    /// session record — but the vendor does **not** leave it stale, which this
+    /// comment used to claim it did. A live session whose account is edited by
+    /// a 511 changes behaviour immediately and is told nothing: `mutant`'s 512
+    /// was refused `1/20`, a 511 from another session granted *Can View
+    /// Accounts*, and the *same* session's next 512 was answered, with no push
+    /// in between (`captures/accounts/p4-set.txt` 5a). That is what
+    /// [`State::resync_perms`] is for, and it is not optional.
     pub perms: [u8; privileges::PERM_LEN],
     /// Kept alongside because the class genuinely is needed at runtime: the
     /// chat masks are indexed by it (§7.6, `u32` bit 31−id), the news bitmaps
@@ -2452,13 +2804,40 @@ pub struct Account {
     pub master: [u8; 32],
     /// Defaults to the login when empty.
     pub realname: String,
-    /// The account's **own** bitmap (§7.5 `+0x00`), which is what the vendor
-    /// enforces from. See [`UserEntry::perms`].
+    /// The account's own privilege **values** — the account record's `+0x00`
+    /// (§7.5).
+    ///
+    /// **This is half of the answer, not the answer.** What the account may
+    /// actually do is [`privileges::effective`] of its class, these values and
+    /// [`Account::perms_mask`]; use [`State::effective_perms`] rather than
+    /// reading this field into a gate. It stays named `perms` because it is
+    /// the record field of that name and because every account this server's
+    /// own constructors build carries a full mask, where the two coincide.
     pub perms: [u8; privileges::PERM_LEN],
-    /// The class the editor used as a template, and the index the chat and
-    /// news bitmaps address this account by.
+    /// The privilege **override mask** — the account record's `+0x10`, and the
+    /// field §7.5 called "the same bitmap again" (see
+    /// [`privileges::effective`] for how that was falsified).
+    ///
+    /// A 1 takes the privilege from [`Account::perms`]; a 0 inherits it from
+    /// the account's class. [`privileges::FULL_OVERRIDE`] is the default for
+    /// accounts made here, which is why a server that has never had a 507 on
+    /// the wire behaves exactly as it did before this field existed.
+    pub perms_mask: [u8; privileges::PERM_LEN],
+    /// The class the editor used as a template, the source of every privilege
+    /// the mask leaves alone, and the index the chat and news bitmaps address
+    /// this account by.
     pub class_id: ClassId,
-    pub created_by: String,
+    /// The editor's *Comments* box (record `+0x7c`). The server stores it and
+    /// hands it back; nothing else reads it.
+    pub comments: String,
+    /// The editor's *Last Modified By* (record `+0x7d`) — **not** the creator.
+    ///
+    /// §7.5 guessed "LIKELY creator" and this field was called `created_by` to
+    /// match. It tracks the last account to change this one: an edit by a
+    /// second administrator moves it to that administrator
+    /// (`captures/accounts/p4-set.txt` 4c). A fresh account's value is the
+    /// login that created it, which is what made the guess look right.
+    pub modified_by: String,
     /// KDX milliseconds since 1900 (§6.3).
     pub created: u64,
     pub modified: u64,
@@ -2494,8 +2873,14 @@ impl Account {
                 realname.to_string()
             },
             perms: privileges::STOCK_USER,
+            // A full override: everything comes from the bitmap above and
+            // nothing from the class. Accounts built here are meant to say
+            // exactly what they mean — the inheriting shape belongs to
+            // records that arrive on the wire (§7.5).
+            perms_mask: privileges::FULL_OVERRIDE,
             class_id: privileges::USER_CLASS,
-            created_by: String::new(),
+            comments: String::new(),
+            modified_by: String::new(),
             created: now,
             modified: now,
             last_login: 0,
@@ -2503,15 +2888,54 @@ impl Account {
         }
     }
 
-    /// Apply a class as a template: the class's bitmap becomes the account's
-    /// own, and the class id is recorded for the class-indexed bitmaps.
+    /// Apply a class as a template: the class's bitmap is copied into the
+    /// account's own values, and the class id is recorded for the
+    /// class-indexed bitmaps.
     ///
-    /// This is what the vendor's editor does — the class is a starting point
-    /// for the account's bits, not a live indirection (§5.2).
+    /// The override mask is left at [`privileges::FULL_OVERRIDE`], so this is
+    /// a **snapshot** of the class and not a subscription to it: a later 504
+    /// that changes the class does not reach an account built this way. That
+    /// is the shape §5.2 describes and the shape every locally-created account
+    /// has had; an account that *does* follow its class is one whose record
+    /// arrived with mask bits clear, which only a 507 or 511 can produce
+    /// ([`Account::from_record`]).
     pub fn with_class_template(mut self, class_id: ClassId, perms: [u8; privileges::PERM_LEN]) -> Account {
         self.class_id = class_id;
         self.perms = perms;
         self
+    }
+
+    /// Build an account from a 507 Create Account record (§7.5).
+    ///
+    /// Everything the record carries is kept exactly as it arrived — both
+    /// bitmaps, the class id, the comments — because a 510 has to hand the
+    /// record back and an editor has to be able to save it unchanged.
+    ///
+    /// Two fields are the **server's** to fill and are not read from the
+    /// record:
+    ///
+    /// * the timestamps. A 507's `+0x40`..`+0x58` are zero on the wire and the
+    ///   server sets created and modified itself
+    ///   (`captures/accounts/p1-create.txt` 3a); last login stays 0.
+    /// * `modified_by`. The vendor client sends the fourth string empty on a
+    ///   507 and the server fills it with the creator's login, which is what a
+    ///   510 then shows as *Last Modified By* — `admin` for every account
+    ///   `admin` made in `captures/accounts/p1d-getbitmaps.txt`. `by` is the
+    ///   **actor's** login and must not be taken from the record, for the same
+    ///   reason [`State::set_class`] ignores the modifier a client sends.
+    ///
+    /// The master key is taken as it arrives. A 507 has no "leave the password
+    /// alone" — there is nothing to leave — so the caller keeps the placeholder
+    /// rather than dropping it, and [`Account::can_authenticate`] says what the
+    /// two placeholder values mean once stored.
+    pub fn from_record(rec: &records::AccountRecord, by: &str) -> Account {
+        let mut a = Account::from_master(&rec.login, rec.master, &rec.realname);
+        a.perms = rec.perms;
+        a.perms_mask = rec.mask;
+        a.class_id = rec.class_id;
+        a.comments = rec.comments.clone();
+        a.modified_by = by.to_string();
+        a
     }
 
     /// The built-in owner: every mapped bit, **three positions corrected by
@@ -2558,21 +2982,104 @@ impl Account {
     /// Nothing else in `BITS` reads this way; `cannot_be_disconnected` and
     /// `protected_account` are restrictions on *other* people's actions and are
     /// correct to hold.
+    /// **4. The owner could be edited by anybody who could edit accounts.**
+    /// The vendor's built-in `admin` carries byte 6 `0x02`
+    /// ([`privileges::bit::UNNAMED_6_02`]) as well as *Protected Account*, and
+    /// that bit is what refuses a 511 naming it: a second administrator's
+    /// attempt to rewrite `admin` came back `1/20`
+    /// (`captures/accounts/p10-protected.txt` §B). Without it, an account
+    /// holding *Can Modify Accounts* on this server could set the owner's
+    /// **password** through a 511 and take the server over — the one
+    /// escalation the vendor's own record shape is arranged to prevent. It is
+    /// set here, so `--admin`'s account ships with the two bits the vendor's
+    /// does.
+    ///
+    /// The owner can still change its own password (550 is
+    /// [`State::set_own_master`] and is not an account edit), and it is still
+    /// undeletable through [`State::delete_account`]'s `is_owner` guard —
+    /// which is deliberately belt and braces, because whether the vendor's
+    /// owner can edit *itself* into a deletable state is the one question
+    /// `captures/accounts/EVIDENCE.txt` leaves open.
     pub fn owner(login: &str, password: &[u8], realname: &str) -> Account {
         let mut a = Account::from_password(login, password, realname);
         a.perms = privileges::ALL;
         privileges::set_bit(&mut a.perms, privileges::bit::BAN_USERS);
         privileges::set_bit(&mut a.perms, privileges::bit::UNNAMED_9_40);
+        privileges::set_bit(&mut a.perms, privileges::bit::UNNAMED_6_02);
         privileges::clear_bit(&mut a.perms, privileges::bit::DONT_SHOW_GREETING);
         a.class_id = privileges::ADMIN_CLASS;
         a.is_owner = true;
         a
     }
 
-    /// Does this account carry *Protected Account*? It cannot be deleted even
-    /// by the owner, and it resists a kick from anyone else (§7.5).
+    /// Does this account carry *Protected Account* (byte 0 `0x80`)? It cannot
+    /// be deleted — the vendor answers `1/20` to a 508 naming it even from the
+    /// built-in owner — and it resists a kick from anyone else (§7.5).
+    ///
+    /// It does **not** block a 511: the bit can be cleared by an edit, after
+    /// which the account deletes normally
+    /// (`captures/accounts/p10-protected.txt` §A). That is the difference from
+    /// [`Account::locked`].
+    ///
+    /// # Which bitmap this reads
+    ///
+    /// The **effective** one is what a gate should read, and this reads the
+    /// account's own values, because a target account is not a session and has
+    /// no materialised copy. Every probe that measured these two bits sent the
+    /// same bytes in both slots, so nothing here distinguishes "the record's
+    /// values" from "the effective bitmap"; [`State::delete_account`] composes
+    /// the effective one and asks about that instead, which is the reading
+    /// consistent with every other privilege on this server. This method stays
+    /// for the callers that hold an `Account` and no `State` — chiefly the
+    /// kick path, where the account *is* a live session and its own bits were
+    /// materialised at login anyway.
     pub fn protected(&self) -> bool {
         privileges::has_bit(&self.perms, privileges::bit::PROTECTED_ACCOUNT)
+    }
+
+    /// Does this account carry the unlabelled byte 6 `0x02`
+    /// ([`privileges::bit::UNNAMED_6_02`])?
+    ///
+    /// Such an account can be neither deleted nor modified: the vendor
+    /// answers `1/20` to both 508 and 511, including the 511 that would clear
+    /// the bit, so it is permanent once set
+    /// (`captures/accounts/p10-protected.txt` §A). The vendor's built-in owner
+    /// ships with it.
+    pub fn locked(&self) -> bool {
+        privileges::has_bit(&self.perms, privileges::bit::UNNAMED_6_02)
+    }
+
+    /// Can anything ever authenticate as this account?
+    ///
+    /// A 507 may arrive with 32 zero bytes where the master key goes. The
+    /// vendor stores them and the account becomes unloggable *through its own
+    /// client*, because no password derives that key (§4.4) — but this server
+    /// must not lean on that: the key is the whole credential, and a store
+    /// holding one an attacker can simply type out is a back door for anyone
+    /// who learns the login. The handshake refuses such an account rather than
+    /// comparing tokens against a known constant, which reproduces the
+    /// vendor's *outcome* — created, and nothing can log in as it — without
+    /// reproducing the hole.
+    ///
+    /// [`records::MASKED_KEY_MARKER`] is refused for the same reason and a
+    /// stronger one: it is a value **published to every administrator** in
+    /// every 510, so an account carrying it can be entered by anyone who has
+    /// read one.
+    ///
+    /// [`GUEST_KEY`] is *not* refused. It is `master_key("")`, a real key for
+    /// a real (empty) password, and the vendor's editor has a tick box for it.
+    pub fn can_authenticate(&self) -> bool {
+        self.master != records::EMPTY_PASSWORD_KEY_MARKER
+            && self.master != records::MASKED_KEY_MARKER
+    }
+
+    /// This account's effective bitmap given its class's, without a `State`:
+    /// [`privileges::effective`] over the two halves of the record.
+    ///
+    /// [`State::effective_perms`] is the one to call when the class list is
+    /// reachable; this exists for the paths that already hold it.
+    pub fn effective_perms(&self, class_perms: &[u8; privileges::PERM_LEN]) -> [u8; privileges::PERM_LEN] {
+        privileges::effective(class_perms, &self.perms, &self.perms_mask)
     }
 }
 
@@ -2624,13 +3131,40 @@ pub fn stock_classes() -> Vec<AccountClass> {
 }
 
 /// Why an account operation was refused.
+///
+/// The vendor's own answers, so that a handler can map these straight onto a
+/// type-1 without inventing a code (`captures/accounts/EVIDENCE.txt`):
+///
+/// | variant | 507 | 508 | 511 |
+/// |---|---|---|---|
+/// | [`AccountError::NoSuchAccount`] | — | `1/12` | `1/12` |
+/// | [`AccountError::Exists`] | `1/13` | — | `1/13` |
+/// | [`AccountError::BadRecord`] | `1/2` | — | `1/2` |
+/// | [`AccountError::ClassOutOfRange`] | `1/2` | — | `1/2` |
+/// | [`AccountError::Protected`] | — | `1/20` | `1/20` |
+///
+/// There is no `LastAdmin` here any more.
+///
+/// It meant "deleting it would leave nobody able to administer accounts", and
+/// it was reasoning, not measurement — the Python guards the same thing on its
+/// non-protocol `admin` boolean. **The vendor allows it.** `solead`, the only
+/// account on its server holding *Can Modify Accounts* through its own bitmap,
+/// deleted itself and got its 515 (`captures/accounts/p2b-last.txt`), and a
+/// second administrator deleted itself from one of its two live sessions
+/// (`p2-delete.txt` 4b). Nothing protects the last administrator, and nothing
+/// protects an administrator from itself. Keeping the guard meant refusing a
+/// 508 the vendor accepts, on the theory that the operator would be locked
+/// out — which they are not: the built-in owner is protected by its own two
+/// bits and outlives every ordinary administrator, and `kdxd --admin` can seed
+/// a new one into an existing store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountError {
     NoSuchAccount,
     Exists,
-    /// Deleting it would leave nobody able to administer accounts.
-    LastAdmin,
-    /// *Protected Account* (§7.5): cannot be deleted even by the owner.
+    /// The target account refuses to be touched: *Protected Account* (byte 0
+    /// `0x80`, delete only) or the unlabelled byte 6 `0x02` (delete **and**
+    /// modify). Both are `1/20` on the wire, which is why they are one variant
+    /// here — see [`Account::protected`] and [`Account::locked`].
     Protected,
     /// The record's fields are not usable — an empty login, a NUL or a `:` in
     /// one, or a length the handshake could never send (§6.10).
@@ -2643,7 +3177,6 @@ impl fmt::Display for AccountError {
         match self {
             Self::NoSuchAccount => write!(f, "no such account"),
             Self::Exists => write!(f, "that login is taken"),
-            Self::LastAdmin => write!(f, "that is the last account that can administer accounts"),
             Self::Protected => write!(f, "that account is protected"),
             Self::BadRecord => write!(f, "the account record is not usable"),
             Self::ClassOutOfRange => write!(f, "no such account class"),
@@ -2659,16 +3192,47 @@ impl std::error::Error for AccountError {}
 #[derive(Debug, Clone, Default)]
 pub struct AccountEdit {
     /// A new login. Renames, and is refused if it collides.
+    ///
+    /// **The rename is the record's own login**, and the account it applies to
+    /// is the record's *fourth* string, which is why
+    /// [`State::modify_account`] takes that separately. Both halves of that
+    /// were checked against a stock server rather than assumed: a record whose
+    /// login is `target2` and whose fourth string is `target` renames
+    /// `target` to `target2` and preserves the created timestamp, omitting the
+    /// fourth string is `1/12` — it does **not** fall back to the record's own
+    /// login — and a fourth string naming nobody is `1/12`
+    /// (`captures/accounts/p4-set.txt` 1b, 1c, 1e).
     pub login: Option<String>,
     pub realname: Option<String>,
-    /// Absent when the client sent the mask or an all-zero key.
+    /// Absent when the client sent the mask or an all-zero key, which is the
+    /// §4.5 trap — see [`records::AccountRecord::master_is_placeholder`].
     pub master: Option<[u8; 32]>,
+    /// The record's `+0x00` privilege values.
     pub perms: Option<[u8; privileges::PERM_LEN]>,
+    /// The record's `+0x10` privilege override mask. Carried beside `perms`
+    /// and never derived from it: an edit that set values and left the mask
+    /// alone would grant nothing (`captures/accounts/p8-override.txt`, the
+    /// `ovva` row).
+    pub perms_mask: Option<[u8; privileges::PERM_LEN]>,
+    /// The editor's *Comments* box.
+    pub comments: Option<String>,
     pub class_id: Option<ClassId>,
 }
 
 impl AccountEdit {
     /// Build an edit from a parsed 507/511 record, dropping a masked key.
+    ///
+    /// **An empty string is read as "the record does not carry this", not as
+    /// "make it empty".** That is a choice this file makes and cannot yet
+    /// support with a measurement: no probe sent a 511 with a zero-length real
+    /// name or comments to see whether the vendor clears the stored value. It
+    /// costs nothing against a real client — the vendor's editor always sends
+    /// the whole record back, so the field is only empty when it is genuinely
+    /// empty — and it makes a hand-built 511 that omits a field harmless
+    /// instead of destructive. The login is the same rule for a better reason:
+    /// an empty login is refused outright by [`validate_login`], so treating
+    /// it as "no rename" is the only reading that does not turn a partial
+    /// record into a `1/2`.
     pub fn from_record(rec: &records::AccountRecord) -> AccountEdit {
         AccountEdit {
             login: if rec.login.is_empty() {
@@ -2687,7 +3251,17 @@ impl AccountEdit {
                 Some(rec.master)
             },
             perms: Some(rec.perms),
-            class_id: None,
+            perms_mask: Some(rec.mask),
+            comments: if rec.comments.is_empty() {
+                None
+            } else {
+                Some(rec.comments.clone())
+            },
+            // The class id is a real field of the record (`+0x76`) and is
+            // always carried: a 511 whose class differs from the stored one is
+            // the only edit the vendor pushes anything for (102 User Changed,
+            // to every session — `captures/accounts/p9-odds.txt` §2).
+            class_id: Some(rec.class_id),
         }
     }
 }
@@ -4114,11 +4688,17 @@ impl State {
 
     /// The effective verdict for one connected user.
     ///
-    /// Reads the **account's own** bitmap, materialised into the session at
-    /// login exactly as the vendor materialises one into its session record at
-    /// `+0x44`. The class is *not* consulted: see [`UserEntry::perms`] and
-    /// §5.2. `is_owner` grants nothing here — the owner's account carries the
-    /// bits, and *Protected Account* is an ordinary bit like any other.
+    /// Reads the bitmap materialised into the session at login, exactly as the
+    /// vendor materialises one into its session record at `+0x44`. **The class
+    /// is consulted when that bitmap is built and not here**: an account
+    /// record carries values and an override mask, and
+    /// [`State::effective_perms`] composes them with the class's bits
+    /// ([`UserEntry::perms`] says what a caller must therefore put in this
+    /// field). This comment used to say the class is never consulted, which
+    /// was §5.2 read one step too far.
+    ///
+    /// `is_owner` grants nothing here — the owner's account carries the bits,
+    /// and *Protected Account* is an ordinary bit like any other.
     /// # Which bit gates which opcode (§5.3)
     ///
     /// `impl/kdxsrv` gates every administrative operation on `Account.admin`,
@@ -4131,7 +4711,8 @@ impl State {
     /// | 512 Get Account List, 509 Get Account | `VIEW_ACCOUNTS` |
     /// | 507 Create Account | `CREATE_ACCOUNTS` |
     /// | 511 Set Account, 504 Set Account Class | `MODIFY_ACCOUNTS` |
-    /// | 508 Delete Account | `MODIFY_ACCOUNTS`, plus the *Protected Account* refusal |
+    /// | 508 Delete Account | `MODIFY_ACCOUNTS` — the **same** bit; there is no separate delete bit — plus the two target refusals below |
+    /// | 550 Change Own Password | `CHANGE_OWN_PASSWORD` |
     /// | 150 Disconnect User | `DISCONNECT_USERS`; the target's `CANNOT_BE_DISCONNECTED` blocks it, and the actor's `PROTECTED_ACCOUNT` overrides that block |
     /// | 150's ban duration | `BAN_USERS` — gated here although the vendor's own test is a no-op (see [`privileges::bit::BAN_USERS`]) |
     /// | 152 Get User Info | `GET_USER_INFO` |
@@ -4147,6 +4728,26 @@ impl State {
     /// | 607 / 609 read news | `VIEW_NEWS` **and** the group's read bitmap |
     /// | 612 Delete News Message | `DELETE_NEWS` |
     /// | 412 download / 415 upload | `DOWNLOAD` / `UPLOAD`, plus the §7.8 folder mask |
+    ///
+    /// The account rows were measured one bit at a time against a stock 1.620
+    /// server — an account was given a single bit plus *Can Login* and then
+    /// asked to perform each operation (`captures/accounts/p3-read.txt`,
+    /// `p9-odds.txt`). Two results are worth spelling out because they are the
+    /// kind a reimplementation guesses wrong:
+    ///
+    /// * **509 has no exemption for one's own account.** Reading your own
+    ///   record needs *Can View Accounts* like anybody else's.
+    /// * **508 and 511 share `MODIFY_ACCOUNTS`**, and on top of that a 508 is
+    ///   refused for a target carrying *Protected Account* (byte 0 `0x80`)
+    ///   and a 508 **or** 511 is refused for a target carrying the unlabelled
+    ///   byte 6 `0x02` ([`privileges::bit::UNNAMED_6_02`]). Those are
+    ///   properties of the target, not privileges of the actor, and
+    ///   [`State::delete_account`] and [`State::modify_account`] enforce them
+    ///   so a handler cannot forget one.
+    ///
+    /// 504's bit is *not* among the measured ones — it is listed with 511
+    /// because that is where §5.3 puts it, and nothing this round drove a 504
+    /// from an account holding one bit.
     ///
     /// One consequence worth keeping: with per-bit gating an administrator
     /// **can** create another administrator over the wire. `on_507` in the
@@ -4596,8 +5197,39 @@ impl State {
     /// A login is proved by a symmetric token over the master key, so this is
     /// the whole of what the server needs — and, deliberately, the whole of
     /// what it holds.
+    ///
+    /// An account whose stored key is not a key —
+    /// [`Account::can_authenticate`] — has none to hand out. A 507 can ask for
+    /// one: 32 zero bytes in the record's key field creates, on the vendor, an
+    /// account nothing derived from a password can ever match, and a masked
+    /// key echoed back out of a 510 creates one that **every administrator
+    /// already knows**. Both are refused here rather than compared against,
+    /// which is the vendor's observable outcome without the vendor's hole.
     pub fn master_for(&self, login: &str) -> Option<[u8; 32]> {
-        self.inner().accounts.get(login).map(|a| a.master)
+        self.inner()
+            .accounts
+            .get(login)
+            .filter(|a| a.can_authenticate())
+            .map(|a| a.master)
+    }
+
+    /// What an account may actually do: [`privileges::effective`] of its
+    /// class's bitmap, its own values and its override mask.
+    ///
+    /// **This, and not `account.perms`, is what a gate must read.** The record
+    /// carries two bitmaps and the mask decides bit by bit which of them
+    /// answers; an account with an all-zero pair — the vendor's stock `guest`
+    /// — has every privilege its class has and none of its own
+    /// (`captures/accounts/p1c-classauth.txt`, `p8-override.txt`).
+    ///
+    /// A class id past the end of the class list falls back to the account's
+    /// own values. Nothing this server stores can reach that state
+    /// ([`State::create_account`] and [`State::modify_account`] both refuse an
+    /// out-of-range id, exactly as the vendor answers `1/2` to a 507 naming
+    /// class 12 on a twelve-class server), so this is a loaded-store guard: a
+    /// missing class must not silently strip an account of everything.
+    pub fn effective_perms(&self, a: &Account) -> [u8; privileges::PERM_LEN] {
+        effective_perms_in(&self.inner().classes, a)
     }
 
     /// The account a login resolves to at the handshake (§4.3, §4.4): the exact
@@ -4650,7 +5282,13 @@ impl State {
                 folded = Some(a);
             }
         }
-        exact.or(folded).cloned()
+        // Refused here rather than at the token comparison: an account whose
+        // stored key is a placeholder cannot be authenticated *to*, and
+        // handing one out would let anyone who has read a 510 — or guessed
+        // that a 507 was sent with an empty key field — open the session. See
+        // [`Account::can_authenticate`]. The filter runs after the full walk,
+        // so it costs the same on every path and adds no oracle.
+        exact.or(folded).filter(|a| a.can_authenticate()).cloned()
     }
 
     /// Every account, **sorted by login**.
@@ -4690,6 +5328,20 @@ impl State {
     /// name was actually typed could be unreachable with its own password. 507
     /// Create Account reaches here from the wire, so any account holding *Can
     /// Create Accounts* could set the pair up.
+    ///
+    /// # What the vendor answers, for the handler that maps these
+    ///
+    /// Success is a plain type-1 **0/0 reply** and nothing else: no push, to
+    /// anybody. Four observer sessions were watching in
+    /// `captures/accounts/p1-create.txt` — an idle administrator, an
+    /// administrator that had asked 512, an account holding only *Can View
+    /// Accounts*, and an ordinary user — and the vendor's own client had its
+    /// Accounts window open in `captures/accounts/p6-gui.txt`; none of them
+    /// heard about the new account, and the window did not even list the
+    /// account that client had just created.
+    ///
+    /// A duplicate login is `1/13`, and everything [`validate_login`] and the
+    /// class check refuse is `1/2`.
     pub fn create_account(&self, a: Account) -> Result<(), AccountError> {
         validate_login(&a.login)?;
         let mut inner = self.inner();
@@ -4708,25 +5360,68 @@ impl State {
 
     /// Apply a 511 Set Account, which also renames.
     ///
-    /// `identifies` is the account to edit — the 511 record's third string,
-    /// with the record's own login as the fallback. A rename that collides is
-    /// refused rather than silently dropping the other account, which is what
-    /// the Python's `del self.accounts[acct.login]` followed by an insert would
-    /// do.
+    /// `identifies` is the account to edit — the 511 record's **fourth**
+    /// string, and nothing else. It is not "with the record's own login as the
+    /// fallback", which is what this used to say: a 511 that omits the fourth
+    /// string is `1/12` on a stock server and does not fall back
+    /// (`captures/accounts/p4-set.txt` 1c). The record's own login is the
+    /// *new* one, so a record whose login differs from `identifies` is the
+    /// rename, and the created timestamp survives it (1b).
+    ///
+    /// `by` is the **actor's** login, which becomes the account's
+    /// [`Account::modified_by`] — the editor's *Last Modified By*. It is the
+    /// server's to fill for the same reason [`State::set_class`]'s is: what a
+    /// client sends in that slot is discarded, and a second administrator
+    /// editing an account moves the field to that administrator (4c).
+    ///
+    /// A rename that collides is refused rather than silently dropping the
+    /// other account, which is what the Python's `del self.accounts[acct.login]`
+    /// followed by an insert would do. The collision test is the case-folded
+    /// one [`State::create_account`] uses, so a rename cannot create the pair
+    /// that function refuses.
     ///
     /// [`AccountEdit::master`] of `None` is "leave the password alone", which
     /// is the only representable answer when 510 masked the key the client
     /// would otherwise have echoed back (§4.5).
     ///
-    /// The collision test is the case-folded one [`State::create_account`]
-    /// uses, so a rename cannot create the pair that function refuses.
-    pub fn modify_account(&self, identifies: &str, edit: AccountEdit) -> Result<(), AccountError> {
+    /// # What the vendor answers, and what it does to live sessions
+    ///
+    /// Success is a type-1 **0/0 reply**. Absent target `1/12`, duplicate new
+    /// login `1/13`, invalid login or class `1/2`, no privilege — byte 6
+    /// `0x08`, the same bit 508 needs — `1/20`.
+    ///
+    /// **A live session on the edited account is told nothing and changes
+    /// behaviour at once**, so a handler must call [`State::resync_perms`]
+    /// after this: `mutant`'s 512 was refused, a 511 granted *Can View
+    /// Accounts*, and the same session's next 512 was answered with no push in
+    /// between (`p4-set.txt` 5a). A password change does not disconnect the
+    /// session either. The only 511 that pushes anything at all is a **class
+    /// change**, which pushes 102 User Changed to every session
+    /// (`captures/accounts/p9-odds.txt` §2) — real-name, bitmap and rename
+    /// edits push nothing, and there is no 514.
+    pub fn modify_account(
+        &self,
+        identifies: &str,
+        edit: AccountEdit,
+        by: &str,
+    ) -> Result<(), AccountError> {
         if let Some(login) = &edit.login {
             validate_login(login)?;
         }
         let mut inner = self.inner();
-        if !inner.accounts.contains_key(identifies) {
+        let Some(target) = inner.accounts.get(identifies) else {
             return Err(AccountError::NoSuchAccount);
+        };
+        // The unlabelled byte 6 `0x02` refuses a 511 as flatly as it refuses a
+        // 508, including the 511 that would clear it
+        // (`captures/accounts/p10-protected.txt` §A). *Protected Account* does
+        // **not** appear here: `prot80` was edited to an all-zero pair and
+        // then deleted normally in that same probe.
+        if privileges::has_bit(
+            &effective_perms_in(&inner.classes, target),
+            privileges::bit::UNNAMED_6_02,
+        ) {
+            return Err(AccountError::Protected);
         }
         if let Some(new_login) = &edit.login {
             // Case-folded, for the reason [`State::create_account`] gives: a
@@ -4757,57 +5452,110 @@ impl State {
         if let Some(perms) = edit.perms {
             acct.perms = perms;
         }
+        if let Some(mask) = edit.perms_mask {
+            acct.perms_mask = mask;
+        }
+        if let Some(comments) = edit.comments {
+            acct.comments = comments;
+        }
         if let Some(cid) = edit.class_id {
             acct.class_id = cid;
         }
+        // `+0x48` moves and `+0x40` does not: a 511 preserves the created
+        // timestamp through a rename (`captures/accounts/p4-set.txt` 1b) and
+        // the 513 list follows the modification, which is what put `modified`
+        // at that record's `+0x00`.
         acct.modified = kdx_now();
+        acct.modified_by = by.to_string();
         let key = acct.login.clone();
         inner.accounts.insert(key, acct);
         inner.dirty = true;
         Ok(())
     }
 
-    /// Delete an account.
+    /// Delete an account, returning the record that was removed.
     ///
-    /// Three refusals, and each is a different reason:
+    /// The account comes back so the handler can build the 515 Account Deleted
+    /// push from the **store's** spelling of the login
+    /// ([`records::build_account_deleted`]) rather than from the request's
+    /// bytes.
+    ///
+    /// # The lookup is exact, and that is the vendor's
+    ///
+    /// 508 is **case-sensitive**, unlike the handshake: deleting `VICTIM2`
+    /// when `victim2` exists is `1/12`, the same refusal an absent or empty
+    /// login gets (`captures/accounts/p2-delete.txt` 2b–2e). So this is a
+    /// plain map lookup and deliberately not [`State::account_folded`].
+    ///
+    /// # Two refusals, both `1/20`, and two that used to be here and are gone
     ///
     /// * *Protected Account* (byte 0 `0x80`) cannot be deleted even by the
-    ///   owner (§7.5).
-    /// * The last account holding *Can Modify Accounts* is kept, since deleting
-    ///   it would lock everyone out of administration. The Python guards the
-    ///   same thing on its non-protocol `admin` flag (§5.3).
-    /// * The actor's own account is kept: an administrator deleting the account
-    ///   they are logged in on leaves a session whose account no longer exists.
-    pub fn delete_account(&self, login: &str, actor: &UserEntry) -> Result<(), AccountError> {
+    ///   built-in owner (§7.5, `p2-delete.txt` 2f/2h).
+    /// * The unlabelled byte 6 `0x02` ([`Account::locked`]) cannot be deleted
+    ///   either, and unlike *Protected Account* it cannot be edited away
+    ///   (`captures/accounts/p10-protected.txt` §A).
+    ///
+    /// **The last administrator and a self-delete are both allowed**, because
+    /// the vendor allows them — see the note on [`AccountError`] for the two
+    /// probes. Removing those two guards is a behaviour change and it is the
+    /// measured behaviour: a sole administrator deleted itself and got its
+    /// 515.
+    ///
+    /// # A deleted account's live session keeps running
+    ///
+    /// Nothing here touches [`State::users`]. That is the vendor: the deleted
+    /// account's session is not disconnected, still answers a ping, and
+    /// **keeps its privileges** — `delpriv` was answered with a 513 to a 512
+    /// it sent *after* its account was deleted
+    /// (`captures/accounts/p9-odds.txt` §2b). Only the login is gone; a fresh
+    /// connection is refused before the challenge. A server that kicked the
+    /// session here would be inventing a disconnection the client has no frame
+    /// for.
+    ///
+    /// `is_owner` is consulted as well, and it is the one guard here that is
+    /// not measured. Whether the vendor's built-in owner can edit itself into
+    /// a deletable state is **unresolved** — three runs disagree and each
+    /// moved more than one variable, one of them answering `100/5`, an error
+    /// class protocol.md does not cover (`captures/accounts/EVIDENCE.txt`,
+    /// "STILL OPEN"). What every run agrees on is that the owner survived, so
+    /// this server keeps the owner and says plainly that it is holding the
+    /// question open rather than a finding.
+    pub fn delete_account(&self, login: &str) -> Result<Account, AccountError> {
         let mut inner = self.inner();
         let Some(target) = inner.accounts.get(login) else {
             return Err(AccountError::NoSuchAccount);
         };
-        if target.protected() || target.is_owner {
+        // The effective bitmap, not the record's values: an account inherits
+        // from its class every bit its mask leaves alone
+        // ([`privileges::effective`]). Every probe of these two positions sent
+        // the same bytes in both slots, so this choice is consistency with the
+        // rest of the server's gating and not a measurement — it is called out
+        // in [`Account::protected`].
+        let perms = effective_perms_in(&inner.classes, target);
+        if privileges::has_bit(&perms, privileges::bit::PROTECTED_ACCOUNT)
+            || privileges::has_bit(&perms, privileges::bit::UNNAMED_6_02)
+            || target.is_owner
+        {
             return Err(AccountError::Protected);
         }
-        if actor.login == login {
-            return Err(AccountError::Protected);
-        }
-        let target_admin =
-            privileges::has_bit(&target.perms, privileges::bit::MODIFY_ACCOUNTS);
-        if target_admin {
-            let admins = inner
-                .accounts
-                .values()
-                .filter(|a| privileges::has_bit(&a.perms, privileges::bit::MODIFY_ACCOUNTS))
-                .count();
-            if admins <= 1 {
-                return Err(AccountError::LastAdmin);
-            }
-        }
-        inner.accounts.remove(login);
+        let gone = inner.accounts.remove(login);
         inner.dirty = true;
-        Ok(())
+        gone.ok_or(AccountError::NoSuchAccount)
     }
 
     /// 550 Change Own Password: the payload is the **new master key**, so the
     /// server never learns the password (§7.5).
+    ///
+    /// Gated on byte 6 `0x04` — *Can Change Own Password* — which was measured
+    /// this round to gate 550 and nothing else: with the bit, a 551 comes back
+    /// and the password really changes; without it, `1/20`
+    /// (`captures/accounts/p9-odds.txt` §1).
+    ///
+    /// `modified` moves and [`Account::modified_by`] does **not**. Neither
+    /// half of that is measured — no probe read a 510 after a 550 — and it is
+    /// the reading that keeps *Last Modified By* meaning "who edited this
+    /// account", which is what the vendor's editor labels it. If a capture
+    /// ever shows the account naming itself there, this is the line to change.
     pub fn set_own_master(&self, login: &str, master: [u8; 32]) -> Result<(), AccountError> {
         let mut inner = self.inner();
         let Some(a) = inner.accounts.get_mut(login) else {
@@ -4828,19 +5576,42 @@ impl State {
         }
     }
 
-    /// Push an account's current bitmap into every live session on it.
+    /// Push an account's current **effective** bitmap into every live session
+    /// on it. Returns how many sessions were updated.
     ///
-    /// The vendor copies the bitmap into its session record at login and does
-    /// not refresh it, so an edit takes effect on the next connection. This is
-    /// offered so a server *can* apply one immediately — a privilege revoked
-    /// through 511 that stays live until the user reconnects is a surprise
-    /// worth being able to avoid. Returns how many sessions were updated.
+    /// # This is the vendor's behaviour, not an extra
+    ///
+    /// This comment used to say the opposite — "the vendor copies the bitmap
+    /// into its session record at login and does not refresh it, so an edit
+    /// takes effect on the next connection" — and offered the call as a
+    /// deliberate improvement. It was reasoning from the session record's
+    /// `+0x44` copy, and it is wrong. A live session sees a privilege change
+    /// **immediately** and is told nothing about it: `mutant`'s 512 was
+    /// refused `1/20`, another session's 511 granted *Can View Accounts*, and
+    /// the *same* session's next 512 was answered — with no push in between
+    /// (`captures/accounts/p4-set.txt` 5a).
+    ///
+    /// So a 511 handler must call this, and a handler that instead pushed
+    /// something to tell the session what changed would be inventing a frame:
+    /// nothing is sent for a real-name, bitmap or rename edit, and the only
+    /// 511 that pushes at all is a class change, which pushes 102 User Changed
+    /// to everybody (`captures/accounts/p9-odds.txt` §2).
+    ///
+    /// **A deletion does not come through here.** The vendor leaves a deleted
+    /// account's live session holding exactly the privileges it had
+    /// (§2b of the same probe), and [`State::delete_account`] leaves the
+    /// roster alone to match.
+    ///
+    /// The bitmap written is [`State::effective_perms`], because that is what
+    /// [`UserEntry::perms`] means: an account whose mask is clear follows its
+    /// class, and a resync that wrote the raw values would revoke every
+    /// inherited privilege the moment anybody edited the account's real name.
     pub fn resync_perms(&self, login: &str) -> usize {
         let mut inner = self.inner();
         let Some(a) = inner.accounts.get(login) else {
             return 0;
         };
-        let (perms, class_id) = (a.perms, a.class_id);
+        let (perms, class_id) = (effective_perms_in(&inner.classes, a), a.class_id);
         let mut n = 0;
         for u in inner.users.values_mut() {
             if u.login == login {
@@ -4968,17 +5739,22 @@ impl State {
     }
 }
 
-/// Is this login usable?
+/// [`privileges::effective`] against a class list, for the callers that hold
+/// the state lock and cannot call [`State::effective_perms`] without
+/// deadlocking on it.
 ///
-/// Every field of a 507 or 511 is attacker-shaped even when it arrives from an
-/// administrator (§6.10). A login is echoed into 153, into 143 and into the
-/// audit log, and `:` is what the ban matcher splits an address on — so an
-/// empty login, one carrying a NUL or a `:`, or one outside the handshake's own
-/// 3..=31 window is refused here rather than stored and never usable.
-///
-/// §4.1a's `LOGIN_MIN`/`LOGIN_MAX` are the reason for the length window: an
-/// account whose login falls outside it can be created and then never logged
-/// into, because the opener cannot carry the name.
+/// A class id past the end of the list falls back to the account's own values.
+/// That cannot happen to anything this server stored — both writers refuse an
+/// out-of-range id — so it exists for a store loaded from disk, where the
+/// alternative would be an account that silently loses every privilege its
+/// mask left to a class that is not there.
+fn effective_perms_in(classes: &[AccountClass], a: &Account) -> [u8; privileges::PERM_LEN] {
+    match classes.get(a.class_id as usize) {
+        Some(c) => a.effective_perms(&c.perms),
+        None => a.perms,
+    }
+}
+
 /// Is `login` already taken, compared the way the handshake will (§4.3)?
 ///
 /// `keep` is the one stored login the caller may match — the account being
@@ -4994,9 +5770,57 @@ fn login_taken(accounts: &BTreeMap<String, Account>, login: &str, keep: Option<&
         .any(|k| Some(k.as_str()) != keep && same_login(k.as_bytes(), login.as_bytes()))
 }
 
+/// Is this login usable? Everything refused here is the vendor's `1/2`.
+///
+/// Every field of a 507 or 511 is attacker-shaped even when it arrives from an
+/// administrator (§6.10), so this runs on the way in rather than trusting the
+/// editor that sent it.
+///
+/// # What a stock 1.620 server accepts, one axis at a time
+///
+/// `captures/accounts/p1b-bounds.txt` varied length, characters and edges
+/// separately against a freshly built server:
+///
+/// * **1 to 63 bytes.** Empty is `1/2`; 64 and above is `1/2`.
+/// * **Tab, LF and CR are refused.** NUL, `:`, an interior space, DEL and
+///   high-bit bytes are all *accepted* and stored verbatim.
+/// * **A leading or trailing space is refused**, though an interior one is
+///   not.
+/// * Uniqueness is **case-sensitive** on the vendor — `BO` was created
+///   alongside `bo` — which is the one rule this server refuses to copy,
+///   because §4.3's login lookup folds case and a store holding both makes it
+///   nondeterministic. [`login_taken`] carries that argument.
+/// * Real names of 0 to 255 bytes are all accepted, so nothing is checked
+///   here about them.
+///
+/// # Where this is stricter, and why each one is deliberate
+///
+/// * **3..=31, not 1..=63.** `kdx_net::handshake::LOGIN_MIN`/`LOGIN_MAX` are
+///   what an opener can carry (§4.1a), so a shorter or longer login makes an
+///   account that can be created and then **never authenticated** — the
+///   recovery says so outright. Refusing at creation turns a permanently
+///   broken account into an error the administrator sees at once.
+/// * **NUL and `:`.** A login is echoed into 153, into 143 and into the audit
+///   log, and `:` is what the ban matcher splits an address on. The vendor
+///   stores both happily; this server would rather answer `1/2` than hand a
+///   crafted login to a parser that splits on it.
+///
+/// Both deviations refuse things the vendor accepts, never the reverse, and
+/// both are visible only to a client deliberately creating a login it could
+/// not log in with.
 pub fn validate_login(login: &str) -> Result<(), AccountError> {
     let n = login.len();
     if !(kdx_net::handshake::LOGIN_MIN..=kdx_net::handshake::LOGIN_MAX).contains(&n) {
+        return Err(AccountError::BadRecord);
+    }
+    // Measured: exactly these three, and not "control characters" as a class —
+    // DEL and the high-bit bytes go through on the vendor and are left alone
+    // here rather than swept up by a tidier-looking rule.
+    if login.contains('\t') || login.contains('\n') || login.contains('\r') {
+        return Err(AccountError::BadRecord);
+    }
+    // An edge space only. `"a b"` is a legal vendor login and stays one.
+    if login.starts_with(' ') || login.ends_with(' ') {
         return Err(AccountError::BadRecord);
     }
     if login.contains('\0') || login.contains(':') {
@@ -5322,9 +6146,12 @@ mod tests {
     fn a_masked_key_is_the_whole_thirty_two_bytes() {
         let mut rec = records::AccountRecord {
             perms: [0; 16],
+            mask: [0; 16],
             master: records::MASKED_KEY_MARKER,
+            class_id: privileges::USER_CLASS,
             login: "bob".into(),
             realname: String::new(),
+            comments: String::new(),
             identifies: String::new(),
         };
         assert!(rec.master_is_placeholder());
@@ -5344,18 +6171,35 @@ mod tests {
 
     #[test]
     fn the_account_record_refuses_an_overrun() {
-        let a = Account::from_password("bob", b"secret", "Bob");
+        let mut a = Account::from_password("bob", b"secret", "Bob");
+        a.comments = "on probation".into();
+        a.modified_by = "admin".into();
+        a.class_id = privileges::GUEST_CLASS;
+        a.perms_mask = privileges::mask_for(&["login"]);
         let info = records::build_account_info(&a);
         assert_eq!(&info[0x20..0x40], &records::MASKED_KEY_MARKER);
-        assert_eq!(info[0x76], records::ACCOUNT_TYPE_FLAG);
+        assert_eq!(info[0x76], privileges::GUEST_CLASS);
+
+        // The 510 a client reads and the 511 it saves are the same record, so
+        // everything must survive the round trip — including the override mask
+        // and the comments, both of which this parser used to drop.
         let parsed = records::parse_account_record(&info).expect("round trip");
         assert_eq!(parsed.login, "bob");
         assert_eq!(parsed.realname, "Bob");
+        assert_eq!(parsed.comments, "on probation");
+        assert_eq!(parsed.identifies, "admin");
+        assert_eq!(parsed.class_id, privileges::GUEST_CLASS);
+        assert_eq!(parsed.perms, a.perms);
+        assert_eq!(parsed.mask, a.perms_mask);
         assert!(parsed.master_is_placeholder());
 
-        let mut bad = vec![0u8; 0x80];
-        bad[0x7a] = 200;
-        assert!(records::parse_account_record(&bad).is_none());
+        // A declared length past the payload is the vendor's `1/2`, and every
+        // one of the four lengths can do it.
+        for at in [0x7a, 0x7b, 0x7c, 0x7d] {
+            let mut bad = vec![0u8; 0x80];
+            bad[at] = 200;
+            assert!(records::parse_account_record(&bad).is_none(), "{at:#x}");
+        }
         assert!(records::parse_account_record(&[0u8; 0x7f]).is_none());
     }
 
@@ -6279,7 +7123,7 @@ mod tests {
             login: Some("eve".into()),
             ..Default::default()
         };
-        assert_eq!(s.modify_account("bob", edit), Err(AccountError::Exists));
+        assert_eq!(s.modify_account("bob", edit, "admin"), Err(AccountError::Exists));
         assert_eq!(s.account_count(), 2);
         assert!(s.account("bob").is_some());
     }
@@ -6307,7 +7151,8 @@ mod tests {
                 AccountEdit {
                     login: Some("Bob".into()),
                     ..Default::default()
-                }
+                },
+                "admin"
             ),
             Err(AccountError::Exists)
         );
@@ -6320,6 +7165,7 @@ mod tests {
                 login: Some("Bob".into()),
                 ..Default::default()
             },
+            "admin",
         )
         .expect("renamed");
         assert!(s.account("Bob").is_some());
@@ -6407,33 +7253,56 @@ mod tests {
             master: None,
             ..Default::default()
         };
-        s.modify_account("bob", edit).expect("edited");
+        s.modify_account("bob", edit, "admin").expect("edited");
         assert_eq!(s.master_for("bob"), Some(before));
         assert_eq!(s.account("bob").map(|a| a.realname), Some("Robert".into()));
+        // The editor's *Last Modified By* is the actor's login and never the
+        // client's word for it (`captures/accounts/p4-set.txt` 4c).
+        assert_eq!(s.account("bob").map(|a| a.modified_by), Some("admin".into()));
     }
 
     #[test]
-    fn a_protected_account_and_the_last_administrator_survive() {
+    fn a_protected_account_survives_and_the_last_administrator_does_not() {
+        // Two of the three refusals this test used to assert were reasoning,
+        // and a stock 1.620 server does neither
+        // (`captures/accounts/p2b-last.txt`, `p2-delete.txt` 4a/4b).
         let s = State::in_memory(ServerConfig::default());
         s.create_account(Account::owner("root", b"pw", "Owner")).expect("created");
         let admin = Account::from_password("admin", b"pw", "")
             .with_class_template(privileges::ADMIN_CLASS, privileges::STOCK_ADMINISTRATOR);
         s.create_account(admin).expect("created");
         s.create_account(Account::from_password("bob", b"pw", "")).expect("created");
-        let (actor, _k) = entry(1, "admin", 0, privileges::STOCK_ADMINISTRATOR);
+
         // Protected Account cannot be deleted even by the owner (§7.5).
-        assert_eq!(s.delete_account("root", &actor), Err(AccountError::Protected));
-        // Deleting yourself leaves a session whose account is gone.
-        assert_eq!(s.delete_account("admin", &actor), Err(AccountError::Protected));
-        assert!(s.delete_account("bob", &actor).is_ok());
-        assert_eq!(s.delete_account("nobody", &actor), Err(AccountError::NoSuchAccount));
+        assert_eq!(s.delete_account("root").unwrap_err(), AccountError::Protected);
+        assert_eq!(s.delete_account("nobody").unwrap_err(), AccountError::NoSuchAccount);
+        // 508 is case-SENSITIVE, unlike the handshake: `1/12`, not a hit.
+        assert_eq!(s.delete_account("BOB").unwrap_err(), AccountError::NoSuchAccount);
+
+        // An ordinary account goes, and the record comes back so the handler
+        // can build the 515 from the store's spelling.
+        let gone = s.delete_account("bob").expect("deleted");
+        assert_eq!(gone.login, "bob");
+        assert_eq!(records::build_account_deleted(&gone.login), b"bob".to_vec());
+
+        // The last account that can administer accounts deletes: `solead` did
+        // exactly this on the vendor and got its own 515 back. `root` is
+        // protected by its bitmap, not by a head count, so nothing is left
+        // holding *Can Modify Accounts* through its own bits afterwards.
+        assert!(privileges::has_bit(
+            &s.account("admin").expect("stored").perms,
+            bit::MODIFY_ACCOUNTS
+        ));
+        assert!(s.delete_account("admin").is_ok());
+        assert!(s.account("admin").is_none());
     }
 
     #[test]
     fn a_class_is_a_template_and_not_a_live_indirection() {
-        // §5.2: the vendor enforces from the ACCOUNT's own bitmap, which is
-        // what the session record at +0x44 holds. The Python reads the class's
-        // and drops the wire-delivered one entirely.
+        // §5.2 for an account with a FULL override mask, which is every
+        // account this server's own constructors build: the class is copied
+        // once and the account's own bits are then the whole answer. The
+        // inheriting shape — a mask with holes in it — is the test below.
         let s = State::in_memory(ServerConfig::default());
         let acct = Account::from_password("bob", b"pw", "")
             .with_class_template(privileges::GUEST_CLASS, privileges::STOCK_GUEST);
@@ -6446,6 +7315,7 @@ mod tests {
                 perms: Some(perms),
                 ..Default::default()
             },
+            "admin",
         )
         .expect("edited");
         let (mut e, _k) = entry(1, "bob", privileges::GUEST_CLASS, privileges::STOCK_GUEST);
@@ -6459,6 +7329,431 @@ mod tests {
         // An unmapped name is a yes, and a mapped one is not.
         assert!(s.may_named(&e, "broadcast"));
         assert!(!s.may_named(&e, "shutdown_server"));
+    }
+
+    // -- the account record's two bitmaps (§7.5) ----------------------------
+
+    #[test]
+    fn the_second_bitmap_is_an_override_mask_and_not_a_copy() {
+        // The nine accounts of `captures/accounts/p8-override.txt`, one per
+        // combination, all created in class 2 (Guest) on a stock 1.620 server
+        // and then *asked to do things*. `view_accounts` is a privilege that
+        // class does not grant and `join_chat` is one it does, so the two
+        // columns catch a grant and a revocation separately.
+        //
+        // This is the table that falsified §7.5's "the same bitmap again".
+        assert!(privileges::has_bit(&privileges::STOCK_GUEST, bit::JOIN_CHAT));
+        assert!(!privileges::has_bit(&privileges::STOCK_GUEST, bit::VIEW_ACCOUNTS));
+
+        let view = privileges::mask_for(&["view_accounts"]);
+        let chat = privileges::mask_for(&["join_chat"]);
+        let both = privileges::mask_for(&["view_accounts", "join_chat"]);
+        let none = [0u8; privileges::PERM_LEN];
+
+        /// One row of the probe: the account's name, its values (`+0x00`), its
+        /// override mask (`+0x10`), whether 512 was answered, whether 202 was
+        /// answered, and the dword its 513 record carried.
+        type Row = (&'static str, [u8; 16], [u8; 16], bool, bool, u32);
+        let rows: [Row; 9] = [
+            ("ov0", none, none, false, true, 0),
+            ("ovva", view, none, false, true, 0),
+            ("ovvb", none, view, false, true, 2),
+            ("ovvab", view, view, true, true, 1),
+            ("ovca", chat, none, false, true, 0),
+            ("ovcb", none, chat, false, false, 2),
+            ("ovcab", chat, chat, false, true, 1),
+            ("ovmix", view, both, true, false, 3),
+            ("ovmi2", both, view, true, true, 1),
+        ];
+        for (name, values, mask, may_view, may_chat, flags) in rows {
+            let eff = privileges::effective(&privileges::STOCK_GUEST, &values, &mask);
+            assert_eq!(
+                privileges::has_bit(&eff, bit::VIEW_ACCOUNTS),
+                may_view,
+                "{name}: 512 Get Account List"
+            );
+            assert_eq!(
+                privileges::has_bit(&eff, bit::JOIN_CHAT),
+                may_chat,
+                "{name}: 202 Join Chat"
+            );
+            assert_eq!(
+                privileges::override_indicator(&values, &mask),
+                flags,
+                "{name}: the 513 record's +0x18"
+            );
+        }
+
+        // Two rows carry the whole finding, and neither of them is available
+        // to a server that writes the same bytes into both slots:
+        //
+        //   ovva  a value with no mask bit grants NOTHING.
+        //   ovcb  a mask bit with no value REVOKES the class's own privilege.
+        assert!(!privileges::has_bit(
+            &privileges::effective(&privileges::STOCK_GUEST, &view, &none),
+            bit::VIEW_ACCOUNTS
+        ));
+        assert!(!privileges::has_bit(
+            &privileges::effective(&privileges::STOCK_GUEST, &none, &chat),
+            bit::JOIN_CHAT
+        ));
+
+        // And `ovcab` is what rules out the *other* reading of the 513 dword:
+        // it forces a privilege on that the class already grants, changing
+        // nothing about what the account may do, and the vendor still reports
+        // "+". An indicator computed against the class would say 0.
+        assert_eq!(privileges::override_indicator(&chat, &chat), 1);
+        assert_eq!(
+            privileges::effective(&privileges::STOCK_GUEST, &chat, &chat),
+            privileges::effective(&privileges::STOCK_GUEST, &none, &none)
+        );
+
+        // A full mask collapses the rule to "the account's own bitmap", which
+        // is what every account built by this server carries and why none of
+        // this is visible until a 507 arrives.
+        assert_eq!(
+            privileges::effective(&privileges::STOCK_GUEST, &view, &privileges::FULL_OVERRIDE),
+            view
+        );
+    }
+
+    #[test]
+    fn an_inheriting_account_takes_its_class_and_a_session_gets_the_same() {
+        // `guest` ships with an all-zero pair and still logs in and chats
+        // (`captures/accounts/p1c-classauth.txt`, `p1d-getbitmaps.txt`). An
+        // account admitted with its raw `perms` would be a guest that can do
+        // neither, which is why `UserEntry::perms` is the *effective* bitmap.
+        let s = State::in_memory(ServerConfig::default());
+        let mut a = Account::from_password("inherit", b"pw", "");
+        a.perms = [0u8; privileges::PERM_LEN];
+        a.perms_mask = [0u8; privileges::PERM_LEN];
+        a.class_id = privileges::GUEST_CLASS;
+        s.create_account(a).expect("created");
+
+        let stored = s.account("inherit").expect("stored");
+        assert_eq!(stored.perms, [0u8; privileges::PERM_LEN]);
+        assert_eq!(s.effective_perms(&stored), privileges::STOCK_GUEST);
+
+        let (e, _k) = entry(3, "inherit", privileges::GUEST_CLASS, [0u8; privileges::PERM_LEN]);
+        s.admit(e).expect("admitted");
+        assert_eq!(s.resync_perms("inherit"), 1);
+        let live = s.with_user(3, |u| u.clone()).expect("connected");
+        assert!(s.may(&live, bit::JOIN_CHAT), "the class supplies it");
+        assert!(s.may(&live, bit::LOGIN));
+    }
+
+    // -- 513, 510 and the 515 push ------------------------------------------
+
+    #[test]
+    fn the_account_list_record_is_modified_last_login_flags_and_class() {
+        // `captures/accounts/p3-read.txt` and `p3-513-varied.bin`. Four of
+        // these fields were previously written as zero or as the wrong
+        // timestamp.
+        let mut a = Account::from_password("admin", b"pw", "Administrator");
+        a.class_id = 0;
+        a.modified = 0x0000_03a2_7d19_47e7;
+        a.last_login = 0x0000_03a2_7d19_be46;
+        a.created = 1; // deliberately not the modified value
+        a.perms = privileges::mask_for(&["view_accounts"]);
+        a.perms_mask = a.perms;
+
+        let out = records::build_account_list(std::slice::from_ref(&a));
+        assert_eq!(&out[0..4], &[0, 0, 0, 1]);
+        let rec = &out[4..];
+        assert_eq!(&rec[0x00..0x08], &a.modified.to_be_bytes(), "+0x00 modified");
+        assert_eq!(&rec[0x08..0x10], &a.last_login.to_be_bytes(), "+0x08 last login");
+        assert_eq!(&rec[0x10..0x18], &[0u8; 8], "+0x10 zero in every capture");
+        assert_eq!(&rec[0x18..0x1c], &1u32.to_be_bytes(), "+0x18 override \"+\"");
+        assert_eq!(rec[0x20], 0, "+0x20 class id");
+        assert_eq!(rec[0x21], 0xff, "+0x21 is 0xff exactly when the class is 0");
+        assert_eq!(rec[0x24], 5);
+        assert_eq!(rec[0x25], 13);
+        assert_eq!(&rec[0x28..0x28 + 5], b"admin");
+        assert_eq!(&rec[0x2d..0x2d + 13], b"Administrator");
+        assert_eq!(rec.len(), round4(0x28 + 5 + 13), "round4");
+
+        // An account in any other class, to show +0x21 is derived from the
+        // class and not from anything in the account's own record.
+        let mut b = Account::from_password("bob", b"pw", "B");
+        b.class_id = privileges::USER_CLASS;
+        b.perms_mask = [0u8; privileges::PERM_LEN];
+        let out = records::build_account_list(std::slice::from_ref(&b));
+        assert_eq!(out[4 + 0x20], privileges::USER_CLASS);
+        assert_eq!(out[4 + 0x21], 0x00);
+        assert_eq!(&out[4 + 0x18..4 + 0x1c], &0u32.to_be_bytes(), "no override");
+    }
+
+    #[test]
+    fn account_info_masks_the_key_and_says_when_there_is_no_password() {
+        // `captures/accounts/p1d-getbitmaps.txt`: `guest` and `nopw` carry 32
+        // zeros where every other account carries `01` and 31 zeros. The
+        // vendor's editor draws its *Empty Password* tick box from exactly
+        // this, and a server that always sent `01…` would destroy the
+        // emptiness the next time that editor saved.
+        let s = State::in_memory(ServerConfig::default());
+        s.create_account(Account::from_password("bob", b"pw", "Bob"))
+            .expect("created");
+        s.create_account(Account::from_master("nopw", GUEST_KEY, "No Password"))
+            .expect("created");
+
+        let bob = s.account_info_payload("bob").expect("510");
+        assert_eq!(&bob[0x20..0x40], &records::MASKED_KEY_MARKER);
+        let nopw = s.account_info_payload("nopw").expect("510");
+        assert_eq!(&nopw[0x20..0x40], &records::EMPTY_PASSWORD_KEY_MARKER);
+        // Neither is the stored key, which is the point of the whole field.
+        assert_ne!(&bob[0x20..0x40], &kdx_proto::master_key(b"pw")[..]);
+        assert_ne!(&nopw[0x20..0x40], &GUEST_KEY[..]);
+
+        // 509 is exact, like 508: a wrong case is `1/12` and not a hit.
+        assert!(s.account_info_payload("BOB").is_none());
+
+        // The two bitmaps are two fields. An account whose mask has holes in
+        // it must not come back looking frozen.
+        let mut a = s.account("bob").expect("stored");
+        a.perms_mask = [0u8; privileges::PERM_LEN];
+        let info = records::build_account_info(&a);
+        assert_eq!(&info[0x00..0x10], &a.perms);
+        assert_eq!(&info[0x10..0x20], &[0u8; 16]);
+    }
+
+    #[test]
+    fn an_echoed_mask_never_becomes_the_password() {
+        // The §4.5 trap, and the one place this server deliberately refuses to
+        // do what the vendor does. On a stock server, a 511 carrying the 510's
+        // mask back stores it verbatim and the account then authenticates with
+        // NO password at all (`captures/accounts/p4-set.txt` 2a,
+        // `p11-password.txt` §2). Read a 510 and save it unchanged — exactly
+        // what an editor does — and the password is gone.
+        let s = State::in_memory(ServerConfig::default());
+        s.create_account(Account::from_password("bob", b"pw", "Bob"))
+            .expect("created");
+
+        let info = s.account_info_payload("bob").expect("510");
+        let rec = records::parse_account_record(&info).expect("parsed");
+        assert_eq!(rec.master, records::MASKED_KEY_MARKER);
+        let edit = AccountEdit::from_record(&rec);
+        assert!(edit.master.is_none(), "the mask is not a key");
+        s.modify_account("bob", edit, "admin").expect("edited");
+        assert_eq!(s.master_for("bob"), Some(kdx_proto::master_key(b"pw")));
+
+        // 32 zeros is the vendor client's own "leave it alone".
+        let mut untouched = rec.clone();
+        untouched.master = records::EMPTY_PASSWORD_KEY_MARKER;
+        assert!(AccountEdit::from_record(&untouched).master.is_none());
+        s.modify_account("bob", AccountEdit::from_record(&untouched), "admin")
+            .expect("edited");
+        assert_eq!(s.master_for("bob"), Some(kdx_proto::master_key(b"pw")));
+
+        // A real key still lands, including the empty password's key — that
+        // one is a password, not a placeholder.
+        let mut newpw = rec.clone();
+        newpw.master = kdx_proto::master_key(b"other");
+        s.modify_account("bob", AccountEdit::from_record(&newpw), "admin")
+            .expect("edited");
+        assert_eq!(s.master_for("bob"), Some(kdx_proto::master_key(b"other")));
+        let mut empty = rec.clone();
+        empty.master = GUEST_KEY;
+        s.modify_account("bob", AccountEdit::from_record(&empty), "admin")
+            .expect("edited");
+        assert_eq!(s.master_for("bob"), Some(GUEST_KEY));
+    }
+
+    #[test]
+    fn a_stored_placeholder_key_opens_nothing() {
+        // A 507 may ask for either of them, and the vendor creates the
+        // account. What it must never do is authenticate one: 32 zeros is a
+        // key nobody derives from a password but anybody can type, and the
+        // mask is a key **published in every 510**.
+        let s = State::in_memory(ServerConfig::default());
+        s.create_account(Account::from_master("zeroed", [0u8; 32], ""))
+            .expect("the vendor creates it");
+        s.create_account(Account::from_master(
+            "masked",
+            records::MASKED_KEY_MARKER,
+            "",
+        ))
+        .expect("created");
+        s.create_account(Account::from_master("emptypw", GUEST_KEY, ""))
+            .expect("created");
+
+        // Present in the store and in the 513 list...
+        assert_eq!(s.account_count(), 3);
+        assert!(s.account("zeroed").is_some());
+        // ...and unreachable at the handshake.
+        assert!(s.master_for("zeroed").is_none());
+        assert!(s.master_for("masked").is_none());
+        assert!(s.account_folded("zeroed").is_none());
+        assert!(s.account_folded("MASKED").is_none());
+        // An empty password is a real password.
+        assert_eq!(s.master_for("emptypw"), Some(GUEST_KEY));
+        assert!(s.account_folded("EMPTYPW").is_some());
+    }
+
+    #[test]
+    fn the_unlabelled_bit_refuses_a_delete_and_an_edit_alike() {
+        // `captures/accounts/p10-protected.txt` §A, one bit at a time on
+        // ordinary accounts with a plain control beside them.
+        let s = State::in_memory(ServerConfig::default());
+        let mut p80 = Account::from_password("prot80", b"pw", "");
+        privileges::set_bit(&mut p80.perms, bit::PROTECTED_ACCOUNT);
+        let mut p02 = Account::from_password("prot02", b"pw", "");
+        privileges::set_bit(&mut p02.perms, bit::UNNAMED_6_02);
+        s.create_account(p80).expect("created");
+        s.create_account(p02).expect("created");
+        s.create_account(Account::from_password("protno", b"pw", ""))
+            .expect("created");
+
+        assert_eq!(s.delete_account("prot80").unwrap_err(), AccountError::Protected);
+        assert_eq!(s.delete_account("prot02").unwrap_err(), AccountError::Protected);
+        assert!(s.delete_account("protno").is_ok());
+
+        let clear = |login: &str| {
+            s.modify_account(
+                login,
+                AccountEdit {
+                    perms: Some([0u8; privileges::PERM_LEN]),
+                    perms_mask: Some(privileges::FULL_OVERRIDE),
+                    ..Default::default()
+                },
+                "admin",
+            )
+        };
+        // Protected Account blocks 508 only: the edit goes through and the
+        // account then deletes normally.
+        assert!(clear("prot80").is_ok());
+        assert!(s.delete_account("prot80").is_ok());
+        // Byte 6 0x02 blocks the edit that would clear it, so it is permanent.
+        assert_eq!(clear("prot02"), Err(AccountError::Protected));
+        assert_eq!(s.delete_account("prot02").unwrap_err(), AccountError::Protected);
+    }
+
+    #[test]
+    fn the_owner_carries_the_vendors_two_bits_and_neither_can_be_taken_off_it() {
+        // The vendor's built-in `admin` has byte 0 0x80 and byte 6 0x02 in its
+        // own record and nothing else (`captures/accounts/p1d-getbitmaps.txt`).
+        // Without the second one, any account holding *Can Modify Accounts*
+        // could set the owner's password through a 511.
+        let s = State::in_memory(ServerConfig::default());
+        s.create_account(Account::owner("root", b"pw", "Owner")).expect("created");
+        let root = s.account("root").expect("stored");
+        assert!(root.protected());
+        assert!(root.locked());
+        assert!(root.is_owner);
+
+        // A 511 from an administrator cannot touch it, password included.
+        assert_eq!(
+            s.modify_account(
+                "root",
+                AccountEdit {
+                    master: Some(kdx_proto::master_key(b"stolen")),
+                    ..Default::default()
+                },
+                "admin",
+            ),
+            Err(AccountError::Protected)
+        );
+        assert_eq!(s.master_for("root"), Some(kdx_proto::master_key(b"pw")));
+        assert_eq!(s.delete_account("root").unwrap_err(), AccountError::Protected);
+
+        // 550 is not an account edit, and the owner may still change its own
+        // password (`captures/accounts/p9-odds.txt` §1).
+        s.set_own_master("root", kdx_proto::master_key(b"new")).expect("changed");
+        assert_eq!(s.master_for("root"), Some(kdx_proto::master_key(b"new")));
+    }
+
+    #[test]
+    fn deleting_an_account_leaves_its_live_session_alone() {
+        // `captures/accounts/p9-odds.txt` §2b: the deleted account's session
+        // is not disconnected, still answers, and KEEPS its privileges — it
+        // was still answered a 513 after its account was gone. The 515 goes to
+        // the actor and to nobody else, so there is nothing for `State` to fan
+        // out here (`p2-delete.txt` 4b).
+        let s = State::in_memory(ServerConfig::default());
+        s.create_account(Account::from_password("live", b"pw", ""))
+            .expect("created");
+        let (e, _k) = entry(4, "live", privileges::USER_CLASS, privileges::STOCK_USER);
+        s.admit(e).expect("admitted");
+
+        let gone = s.delete_account("live").expect("deleted");
+        assert_eq!(records::build_account_deleted(&gone.login), b"live".to_vec());
+        let still = s.with_user(4, |u| u.clone()).expect("still connected");
+        assert_eq!(still.perms, privileges::STOCK_USER);
+        assert!(s.may(&still, bit::LOGIN));
+        // Nothing to resync, and no panic for asking.
+        assert_eq!(s.resync_perms("live"), 0);
+        // The login cannot come back.
+        assert!(s.master_for("live").is_none());
+    }
+
+    #[test]
+    fn a_507_record_becomes_an_account_the_server_stamps() {
+        // The record supplies both bitmaps, the class and the comments; the
+        // server supplies the timestamps and the *Last Modified By*, which the
+        // vendor client sends empty (`captures/accounts/p1-create.txt` 3a,
+        // `p1d-getbitmaps.txt` — every account `admin` made shows `admin`).
+        let view = privileges::mask_for(&["view_accounts"]);
+        let rec = records::AccountRecord {
+            perms: view,
+            mask: [0u8; privileges::PERM_LEN],
+            master: kdx_proto::master_key(b"pw"),
+            class_id: privileges::GUEST_CLASS,
+            login: "bob".into(),
+            realname: "Bo Bar".into(),
+            comments: "on probation".into(),
+            identifies: String::new(),
+        };
+        let a = Account::from_record(&rec, "admin");
+        assert_eq!(a.login, "bob");
+        assert_eq!(a.realname, "Bo Bar");
+        assert_eq!(a.perms, view);
+        assert_eq!(a.perms_mask, [0u8; privileges::PERM_LEN]);
+        assert_eq!(a.class_id, privileges::GUEST_CLASS);
+        assert_eq!(a.comments, "on probation");
+        assert_eq!(a.modified_by, "admin");
+        assert_eq!(a.last_login, 0);
+        assert!(!a.is_owner);
+
+        // And the 510 that comes back out carries all of it.
+        let s = State::in_memory(ServerConfig::default());
+        s.create_account(a).expect("created");
+        let info = s.account_info_payload("bob").expect("510");
+        let back = records::parse_account_record(&info).expect("parsed");
+        assert_eq!(back.perms, view);
+        assert_eq!(back.mask, [0u8; privileges::PERM_LEN]);
+        assert_eq!(back.class_id, privileges::GUEST_CLASS);
+        assert_eq!(back.comments, "on probation");
+        assert_eq!(back.identifies, "admin", "+0x7d is the LAST MODIFIER");
+    }
+
+    #[test]
+    fn the_logins_a_stock_server_refuses_are_refused_here() {
+        // `captures/accounts/p1b-bounds.txt`, one axis at a time. The vendor
+        // refuses tab, LF, CR and an edge space; it accepts NUL, `:`, an
+        // interior space, DEL and high-bit bytes.
+        let s = State::in_memory(ServerConfig::default());
+        for bad in [
+            "tab\there",
+            "line\nfeed",
+            "carriage\rreturn",
+            " leading",
+            "trailing ",
+        ] {
+            assert_eq!(
+                s.create_account(Account::from_password(bad, b"pw", "")),
+                Err(AccountError::BadRecord),
+                "{bad:?}"
+            );
+        }
+        // Accepted by the vendor, so accepted here — an interior space and a
+        // DEL are legal logins and are not swept up by a tidier rule.
+        for ok in ["a b", "del\u{7f}here", "Ünïcøde"] {
+            assert!(
+                s.create_account(Account::from_password(ok, b"pw", "")).is_ok(),
+                "{ok:?}"
+            );
+        }
+        // The two this server adds, and the handshake window it keeps: see
+        // `a_login_that_could_never_connect_is_refused` for those.
     }
 
     #[test]
@@ -6635,5 +7930,240 @@ mod tests {
         let cut = truncate_bytes(&s, 5);
         assert!(cut.len() <= 5);
         assert_eq!(truncate_bytes("abc", 99), "abc");
+    }
+}
+
+// ===========================================================================
+// The account record, checked against the other implementation (§7.5)
+// ===========================================================================
+//
+// `tests/account-vectors.txt` is written by `rust/gen_account_vectors.py` from
+// `impl/kdx/messages.py` and `impl/kdxsrv/records.py`, which are checked
+// against the vendor's own binaries in both directions. Agreeing with the file
+// is therefore not agreeing with ourselves — which matters more here than
+// anywhere else in this module, because the account record is a shape **both**
+// implementations build and parse, and until this file there was no fixture
+// for any of it.
+//
+// That gap was not hypothetical. The two implementations disagreed on the 513
+// `+0x18` override indicator — one computing it from the record's own bitmaps,
+// the other from the account's class — and both test suites stayed green,
+// because each was checking itself. The nine `acctflags` rows below are the
+// vendor's own answers to that question, transcribed from
+// `captures/accounts/p8-override.txt` §1; the generator refuses to write the
+// file if the Python disagrees with any of them, and
+// [`the_override_indicator_matches_the_vendors_nine_rows`] is the same check
+// on this side.
+#[cfg(test)]
+mod account_vectors {
+    use super::*;
+
+    /// Hex to bytes; `-` is how the generator writes an empty byte string,
+    /// since an empty field cannot survive `split_whitespace`.
+    fn unhex(s: &str) -> Vec<u8> {
+        if s == "-" {
+            return Vec::new();
+        }
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    fn hex(b: &[u8]) -> String {
+        if b.is_empty() {
+            return "-".to_string();
+        }
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// A text field: the generator writes the hex of the UTF-8, so a name with
+    /// a space or a `ü` in it survives a whitespace-split file.
+    fn utext(s: &str) -> String {
+        String::from_utf8(unhex(s)).expect("a text field is UTF-8")
+    }
+
+    fn bitmap(s: &str) -> [u8; privileges::PERM_LEN] {
+        let mut out = [0u8; privileges::PERM_LEN];
+        out.copy_from_slice(&unhex(s));
+        out
+    }
+
+    fn key32(s: &str) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&unhex(s));
+        out
+    }
+
+    fn rows(kind: &str) -> Vec<Vec<String>> {
+        include_str!("../tests/account-vectors.txt")
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .map(|l| {
+                l.split_whitespace()
+                    .map(str::to_string)
+                    .collect::<Vec<String>>()
+            })
+            .filter(|r| r[0] == kind)
+            .collect()
+    }
+
+    /// Every kind in the file is read by some test here, and every test here
+    /// finds records. A whole section going missing from the generator is
+    /// otherwise a silent loss of coverage — `kdx-net`'s vectors grew this
+    /// test after exactly that happened.
+    #[test]
+    fn every_account_vector_is_covered() {
+        let mut seen: std::collections::BTreeSet<String> = include_str!("../tests/account-vectors.txt")
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .map(|l| l.split_whitespace().next().expect("a kind").to_string())
+            .collect();
+        for kind in ["acctrec", "acctinfo", "acctlist", "acctlistrow", "acctflags", "acctdeleted"] {
+            assert!(
+                seen.remove(kind),
+                "the generator stopped emitting {kind}, and a test here still reads it"
+            );
+            assert!(!rows(kind).is_empty(), "{kind} has no records");
+        }
+        assert!(seen.is_empty(), "kinds nothing here reads: {seen:?}");
+    }
+
+    /// The 0x80 record a 507 and a 511 carry, parsed field for field.
+    ///
+    /// The bytes are the Python's builder; the fields are what this module's
+    /// parser must recover from them. Both halves matter: a parser that reads
+    /// `+0x76` as a constant, or that stops at three strings, passes a
+    /// round-trip test against itself and fails here.
+    #[test]
+    fn account_records_parse_field_for_field() {
+        for r in rows("acctrec") {
+            let (values, mask, master) = (bitmap(&r[1]), bitmap(&r[2]), key32(&r[3]));
+            let class_id: u8 = r[4].parse().expect("class id");
+            let (login, real) = (utext(&r[5]), utext(&r[6]));
+            let (comments, identifies) = (utext(&r[7]), utext(&r[8]));
+            let raw = unhex(&r[9]);
+
+            let got = records::parse_account_record(&raw)
+                .unwrap_or_else(|| panic!("{login}: the Python's own record must parse"));
+            assert_eq!(got.perms, values, "{login}: +0x00 privilege values");
+            assert_eq!(got.mask, mask, "{login}: +0x10 override mask");
+            assert_eq!(got.master, master, "{login}: +0x20 master key");
+            assert_eq!(got.class_id, class_id, "{login}: +0x76 class id");
+            assert_eq!(got.login, login, "{login}: first string");
+            assert_eq!(got.realname, real, "{login}: second string");
+            assert_eq!(got.comments, comments, "{login}: third string, Comments");
+            assert_eq!(
+                got.identifies, identifies,
+                "{login}: fourth string — on a 511 this names the account being edited"
+            );
+        }
+    }
+
+    /// 510 Account Info, built here and compared with the Python's bytes.
+    #[test]
+    fn account_info_replies_match_byte_for_byte() {
+        for r in rows("acctinfo") {
+            let login = utext(&r[7]);
+            let a = Account {
+                login: login.clone(),
+                master: if r[11] == "0" { GUEST_KEY } else { [0x5au8; 32] },
+                realname: utext(&r[8]),
+                perms: bitmap(&r[1]),
+                perms_mask: bitmap(&r[2]),
+                class_id: r[3].parse().expect("class id"),
+                comments: utext(&r[9]),
+                modified_by: utext(&r[10]),
+                created: r[4].parse().expect("created"),
+                modified: r[5].parse().expect("modified"),
+                last_login: r[6].parse().expect("last login"),
+                is_owner: false,
+            };
+            let built = records::build_account_info(&a);
+            assert_eq!(hex(&built), r[12], "510 for {login}");
+            // The key never leaves the server, whichever shape the field takes.
+            assert_ne!(&built[0x20..0x40], &a.master[..], "{login}: the real key went out");
+            assert_eq!(built.len() % 4, 0, "{login}: the record is padded to 4");
+        }
+    }
+
+    /// 513 Account List: the count, then one 0x28 record per account.
+    #[test]
+    fn account_lists_match_byte_for_byte() {
+        let accounts: Vec<Account> = rows("acctlistrow")
+            .iter()
+            .map(|r| Account {
+                login: utext(&r[6]),
+                master: [0x5au8; 32],
+                realname: utext(&r[7]),
+                perms: [0u8; privileges::PERM_LEN],
+                perms_mask: [0u8; privileges::PERM_LEN],
+                class_id: r[1].parse().expect("class id"),
+                comments: String::new(),
+                modified_by: String::new(),
+                // `created` is deliberately NOT `modified` in any row: 513
+                // `+0x00` is the modified time, and with the two equal a
+                // builder that writes the wrong one is byte-identical.
+                created: r[2].parse().expect("created"),
+                modified: r[3].parse().expect("modified"),
+                last_login: r[4].parse().expect("last login"),
+                is_owner: false,
+            })
+            .collect();
+        let want = rows("acctlist");
+        let want = want.first().expect("one acctlist record");
+        assert_eq!(
+            accounts.len(),
+            want[1].parse::<usize>().expect("count"),
+            "the row records and the payload must describe the same list"
+        );
+        // The premise of the `+0x00` check, asserted rather than trusted: if a
+        // row ever arrives with `created == modified` this fixture silently
+        // stops distinguishing the two fields, which is how the first cut of
+        // it let "+0x00 is created" through.
+        assert!(
+            accounts.iter().all(|a| a.created != a.modified),
+            "no list row may have created == modified, or +0x00 is untestable"
+        );
+        assert_eq!(hex(&records::build_account_list(&accounts)), want[2]);
+    }
+
+    /// The 513 `+0x18` override indicator, against the vendor's own nine rows.
+    ///
+    /// This is the discriminating test in the file. Seven of these nine are
+    /// satisfied by a *class-relative* rule — "+" for a privilege the account
+    /// ends up with that its class does not grant — and that rule is what the
+    /// Python carried until this fixture existed. `ovvb` and `ovcab` are the
+    /// two that separate them: both alter the mask without changing what the
+    /// account can actually do, and a stock 1.620 server still reports `2` and
+    /// `1` where the class-relative rule reports `0` for each.
+    #[test]
+    fn the_override_indicator_matches_the_vendors_nine_rows() {
+        let mut discriminating = 0;
+        for r in rows("acctflags") {
+            let (name, values, mask) = (&r[1], bitmap(&r[2]), bitmap(&r[3]));
+            let want: u32 = r[4].parse().expect("indicator");
+            assert_eq!(
+                privileges::override_indicator(&values, &mask),
+                want,
+                "{name}: captures/accounts/p8-override.txt §1 says {want}"
+            );
+            if name == "ovvb" || name == "ovcab" {
+                discriminating += 1;
+            }
+        }
+        assert_eq!(
+            discriminating, 2,
+            "the two rows that rule out the class-relative reading must stay in the file"
+        );
+    }
+
+    /// 515 Account Deleted: the raw login, no length prefix, no padding.
+    #[test]
+    fn account_deleted_pushes_carry_the_bare_login() {
+        for r in rows("acctdeleted") {
+            let login = utext(&r[1]);
+            assert_eq!(hex(&records::build_account_deleted(&login)), r[2]);
+        }
     }
 }

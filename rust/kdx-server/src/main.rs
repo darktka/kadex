@@ -1249,7 +1249,22 @@ impl KeyLookup for AccountKeys<'_> {
                 // gets. Enforcing it at the handshake fails closed; the session
                 // layer may well refuse it again with a better message, and the
                 // two do not conflict.
-                if !privileges::has_bit(&account.perms, privileges::bit::LOGIN) {
+                //
+                // **The effective bitmap, not `account.perms`.** The record's
+                // `+0x00` values are only half the answer now that `+0x10` is
+                // known to be an override mask rather than "the same bitmap
+                // again": what an account may do is
+                // `(class & !mask) | (values & mask)`. The vendor's own stock
+                // `guest` carries an all-zero **pair** and takes *Can Login*
+                // from the Guest class, so reading the raw values here refused
+                // every account the vendor's editor creates with an inheriting
+                // mask — silently, with the same refusal a wrong password
+                // gets. `session.rs` already materialises the effective bitmap
+                // into `UserEntry::perms`; this is the gate that was still on
+                // the raw values, and it sits *before* that code ever runs.
+                // See `an_account_that_inherits_can_login_from_its_class_is_admitted`.
+                let effective = self.state.effective_perms(&account);
+                if !privileges::has_bit(&effective, privileges::bit::LOGIN) {
                     return None;
                 }
                 // The store's **canonical** spelling, not the bytes the peer
@@ -2312,6 +2327,68 @@ mod tests {
         state.create_account(a).expect("created");
         let keys = AccountKeys { state: &state };
         assert!(keys.key_for(&login_opener(b"nolo")).is_none());
+    }
+
+    #[test]
+    fn an_account_that_inherits_can_login_from_its_class_is_admitted() {
+        // The vendor's own stock `guest` ships with an all-zero **pair** — no
+        // privilege values and no override mask — and takes everything from
+        // its class (`captures/accounts/EVIDENCE.txt`, the two-bitmap section).
+        // Byte 0 `0x08` *Can Login* is not in its record at all; it is in the
+        // Guest class, whose byte 0 is `0x28` like all three stock classes.
+        //
+        // So the gate below this test's subject **must** read the effective
+        // bitmap. Reading `account.perms` refuses every account the vendor's
+        // editor creates with an inheriting mask — fail-closed, and completely
+        // silent: the peer gets the same subtype-0x01 a wrong password gets,
+        // and the operator sees an account that exists, lists, and cannot log
+        // in. It is the one gate that was still on the raw values after the
+        // override mask landed in `state.rs`.
+        let state = State::in_memory(ServerConfig::default());
+        let mut a = Account::from_password("inherit", b"pw", "");
+        a.perms = [0u8; privileges::PERM_LEN];
+        a.perms_mask = [0u8; privileges::PERM_LEN];
+        a.class_id = privileges::GUEST_CLASS;
+        state.create_account(a).expect("created");
+
+        // The premise, asserted rather than assumed: the record itself does
+        // not carry the bit, and the effective bitmap does.
+        let stored = state.account("inherit").expect("stored");
+        assert!(
+            !privileges::has_bit(&stored.perms, privileges::bit::LOGIN),
+            "the record's own values must not carry Can Login, or this proves nothing"
+        );
+        assert!(privileges::has_bit(
+            &state.effective_perms(&stored),
+            privileges::bit::LOGIN
+        ));
+
+        let keys = AccountKeys { state: &state };
+        assert!(
+            keys.key_for(&login_opener(b"inherit")).is_some(),
+            "an account inheriting Can Login from its class must be admitted"
+        );
+    }
+
+    #[test]
+    fn a_class_that_withholds_can_login_refuses_an_inheriting_account() {
+        // The other direction, so the test above cannot be satisfied by a gate
+        // that simply stopped checking. Same all-zero pair, but the class is
+        // edited to drop byte 0 `0x08`, and the account must be refused.
+        let state = State::in_memory(ServerConfig::default());
+        let guest = state.class(privileges::GUEST_CLASS).expect("stock class");
+        let mut withheld = guest.perms;
+        withheld[0] &= !0x08;
+        state
+            .set_class(privileges::GUEST_CLASS, guest.name, withheld, "root")
+            .expect("class edited");
+        let mut a = Account::from_password("nolo2", b"pw", "");
+        a.perms = [0u8; privileges::PERM_LEN];
+        a.perms_mask = [0u8; privileges::PERM_LEN];
+        a.class_id = privileges::GUEST_CLASS;
+        state.create_account(a).expect("created");
+        let keys = AccountKeys { state: &state };
+        assert!(keys.key_for(&login_opener(b"nolo2")).is_none());
     }
 
     // --- the greeting (§7.9, §7.10) ---------------------------------------
