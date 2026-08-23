@@ -11,10 +11,16 @@ rust/
   kdx-proto/   cipher, key schedule, framing        <- done
   kdx-net/     handshake, connections, messages     <- done (client path)
   kdx-cli/     a scriptable client                  <- done
-  kdx-server/  the daemon                           <- next
-  kdx-server/  the daemon
-  kdx-gui/     winit + softbuffer + a port of kdxui
+  kdx-server/  the daemon                           <- done
+  kdx-ui/      the widget toolkit, a port of kdxui  <- done
+  kdx-gui/     the client itself, a port of kdx_gui.py   <- next
 ```
+
+`kdx-ui` is the toolkit and knows nothing about KDX: a `ListView` does not know
+it is showing users, a `Window` does not know it belongs to a server. The client
+- login, sidebar, chat, news, files, transfers, accounts, settings - is
+`impl/kdx_gui.py` and becomes `kdx-gui` in the next slice. The two names are
+deliberately different so neither can quietly absorb the other.
 
 `kdx-net` logs in to the vendor's own 2004 server: `cargo test -p kdx-net
 --test live -- --ignored` does it against a real `KDXServer.lexe`, and the
@@ -35,12 +41,59 @@ One weakness worth stating because a green test run hides it: the client
 checks the accept **one byte deep**. A peer holding no key at all completes
 our handshake and fails only on the first real frame.
 
-## No dependencies, on purpose
+## No dependencies, on purpose - and the one crate that cannot keep it
 
-`kdx-proto` has none, including for SHA-1, which is forty lines of a published
-standard carried in `src/sha1.rs`. A KDX binary that needs a package manager to
-build is not the thing being aimed at. The GUI crate will need `winit` and
-`softbuffer` and nothing else.
+`kdx-proto`, `kdx-net`, `kdx-cli` and `kdx-server` have **none**, including for
+SHA-1, which is forty lines of a published standard carried in `src/sha1.rs`.
+A KDX binary that needs a package manager to build is not the thing being aimed
+at. `otool -L target/debug/kdxd` prints `libSystem` and nothing else.
+
+`kdx-ui` cannot keep it, because a window and a font rasteriser are not in std.
+It takes exactly three crates, all with `default-features = false`, each argued
+by name in `kdx-ui/Cargo.toml`: **winit** (a window and its input), **softbuffer**
+(a CPU-drawn `u32` buffer to the screen, in the `0x00RRGGBB` word format that is
+already our `Color`), and **ab_glyph** (a TrueType outline to a coverage bitmap,
+chosen over fontdue because it separates measurement from rasterisation). No GUI
+framework, no canvas library, no async runtime, no image decoder.
+
+The trimmed feature sets are not cosmetic. winit's default `wayland-csd-adwaita`
+drags in `sctk-adwaita`, which drags in `tiny-skia` - a complete 2D rasteriser,
+arriving by the back door to draw a Wayland title bar we draw ourselves. Turning
+it off, with `kms` off in softbuffer, removes thirteen crates from the Linux
+tree: `sctk-adwaita tiny-skia tiny-skia-path arrayref arrayvec strict-num drm
+drm-ffi drm-fourcc drm-sys linux-raw-sys bytemuck_derive syn`. Measured today,
+transitive crates per build target, this crate excluded:
+
+    cargo tree -p kdx-ui -e normal --target T --prefix none \
+      | sed 's/ (\*)$//' | sort -u | wc -l
+
+| | macOS | Linux | Windows |
+|---|---|---|---|
+| default features | 39 | 79 | 20 |
+| as specified | 39 | **66** | 20 |
+
+The saving is entirely Linux; on macOS and Windows the flags change nothing, and
+the feature trim is worth keeping anyway. **The `sed` matters** - without it the
+`(*)` already-printed markers are counted as separate crates and every figure
+comes out about a third too high.
+
+A shared workspace `Cargo.lock` does not put a dependency into a binary, so the
+other four crates are unchanged and it is shown rather than claimed:
+`cargo tree -p kdx-proto -e normal` is one line, and `kdx-server` resolves to
+`kdx-net -> kdx-proto` and nothing else. `kdx-ui`'s own binary links Apple's
+frameworks on macOS and libc plus dlopened X11/Wayland on Linux - nothing
+third-party either way. That is a real change of character and it is the price
+of a window.
+
+The three DejaVu 2.37 faces in `kdx-ui/fonts/` are `include_bytes!`d into the
+binary (1.8 MB). They are freely-licensed third-party assets, not vendor
+binaries, so they live in git; `fonts/LICENSE-DejaVu.txt` is the upstream notice
+verbatim, which is what the Bitstream Vera licence asks for.
+
+**Every text-bearing golden image is pinned to the `ab_glyph` version and the
+font bytes together**, so a bump to either invalidates all of them at once. The
+non-text goldens (`raster-geometry`, `widgets_menu_icons`) are kept separate
+precisely so a font bump cannot mask a geometry regression.
 
 ## How it is checked
 
@@ -64,6 +117,18 @@ vendor's bytes and this repository does not redistribute them. The test says
 
     cargo test              # all of the above
     cargo clippy --all-targets
+
+For `kdx-ui` there is a fourth layer, because a toolkit's output is a picture:
+**golden images**. `Buffer::hash` is FNV-1a over the pixels and `Buffer::write_png`
+is a hand-rolled PNG with stored deflate blocks, so neither needs a dependency.
+`assert_golden` never rewrites the expected value - on a mismatch it writes
+`target/golden/<name>.png` and fails with that path, and `KDXUI_GOLDEN=write`
+prints fresh hashes for you to paste in deliberately, having looked at the
+pictures. Everything except "does a window appear" is testable with no screen:
+`NullSurface` measures and draws nothing, and `Ui::render_once` draws a whole
+desktop into a buffer with no window and no event loop.
+
+    cargo run -p kdx-ui --example integration_shot   # the whole toolkit, headless
 
 ## Porting rules
 

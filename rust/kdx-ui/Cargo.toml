@@ -1,0 +1,102 @@
+[package]
+name = "kdx-ui"
+version = "0.1.0"
+description = "The KDX widget toolkit: a port of impl/kdxui/, drawn into a raw pixel buffer"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# Three dependencies, and they are the whole reason this crate is not std-only
+# like kdx-proto, kdx-net, kdx-cli and kdx-server. A window and a font
+# rasteriser are not in std; everything else here is ours. Each one is a
+# supply-chain decision on a project whose author ships unsigned binaries to a
+# small circle, so each is named and argued:
+#
+# winit      - opens a window and delivers keyboard, mouse and wheel events on
+#              macOS, X11, Wayland and Windows. There is no smaller crate that
+#              does this; the alternative is four platform backends of our own.
+#              default-features off ON PURPOSE: the default "wayland-csd-adwaita"
+#              pulls sctk-adwaita, which pulls tiny-skia - an entire 2D
+#              rasteriser, to draw a title bar we draw ourselves. X11 and
+#              Wayland are dlopened, not linked, so the binary still has no hard
+#              .so dependency beyond libc.
+# softbuffer - presents a CPU-drawn u32 buffer to that window, and nothing else.
+#              Its buffer format is 0x00RRGGBB, which is exactly our Color, so
+#              the seam between our raster backend and the screen is a memcpy.
+#              "kms" is off: it pulls the drm crates for a framebuffer we never
+#              draw to.
+# ab_glyph   - turns a TrueType outline into a coverage bitmap. Chosen over
+#              fontdue: three transitive crates against four, and the four
+#              include hashbrown (with allocator-api2, equivalent and foldhash)
+#              for a glyph cache we have to write ourselves anyway. More
+#              importantly it separates measurement (ScaleFont::h_advance) from
+#              rasterisation (outline_glyph), which is precisely what
+#              Surface::text_width needs - metrics without drawing. Both crates
+#              parse fonts with the same ttf-parser, so the parsing risk is
+#              identical either way.
+#
+# NOT taken, deliberately: any GUI framework, any canvas library, any async
+# runtime, and any image decoder (see imageload in the port contract).
+#
+# WHAT default-features = false ACTUALLY BUYS, measured rather than assumed.
+# Transitive crates per build target, this crate excluded, counted with
+#
+#   cargo tree -p kdx-ui -e normal --target <triple> --prefix none \
+#     | sed 's/ (\*)$//;s/ (\/.*//' | sort -u | grep -v '^kdx-ui ' | wc -l
+#
+# (the `(*)` strip matters: cargo marks an already-printed subtree that way, and
+# counting those lines separately inflates the total by a third).
+#
+#                                  macOS   Linux   Windows
+#   these three, default features     39      79        20
+#   these three, as specified here    39      66        20
+#
+# THE SAVING IS ENTIRELY ON LINUX, and the port contract's claim that macOS
+# drops from 58 to 37 does not survive being measured: on macOS and on Windows
+# these flags change nothing at all. The contract's baseline row had `fontdue`
+# in it as well as ab_glyph, so what looked like a saving from the feature flags
+# was mostly fontdue's four crates plus the counting artefact above. The Linux
+# thirteen are real and are exactly these, by name:
+#
+#   wayland-csd-adwaita  sctk-adwaita tiny-skia tiny-skia-path
+#                        arrayref arrayvec strict-num
+#   kms                  drm drm-ffi drm-fourcc drm-sys linux-raw-sys
+#                        bytemuck_derive syn
+#
+# Note that memmap2 is NOT among them, though the contract lists it: winit's
+# `wayland` feature needs it and we keep `wayland`.
+#
+# The flags stay regardless of the smaller number. A 2D rasteriser arriving to
+# draw a title bar we draw ourselves is the wrong shape for this crate whether
+# it costs thirteen crates or three, and the visible cost - an undecorated
+# top-level window on Wayland - is arguably the correct look for a client whose
+# content is a canvas full of self-drawn windows.
+#
+# LICENCES, read off each crate's own manifest rather than remembered:
+#
+#   winit                 Apache-2.0
+#   softbuffer            MIT OR Apache-2.0
+#   ab_glyph              Apache-2.0
+#   ab_glyph_rasterizer   Apache-2.0   (ab_glyph's own dependency, alongside
+#                                       ttf-parser and owned_ttf_parser)
+#
+# All permissive, all compatible with this workspace's MIT, and none of them
+# copyleft or "source available" - which matters for a project that intends to
+# hand somebody a single binary they can run without agreeing to anything. The
+# obligation Apache-2.0 adds over MIT is attribution: keep the notices with any
+# binary that is redistributed. Nothing here is dual-licensed in a way that
+# forces a choice at build time.
+#
+# The EMBEDDED FONT is a fourth licence and it is not a Cargo dependency: the
+# three DejaVu 2.37 faces in fonts/ are include_bytes!'d into the binary by
+# src/text.rs. DejaVu is under the Bitstream Vera Fonts Copyright plus the Arev
+# copyright, both permissive, and the full text ships beside the faces in
+# fonts/LICENSE-DejaVu.txt so that a copy of the notice travels with every copy
+# of the Font Software, as that licence requires. Its other two conditions are
+# met by what we do rather than by anything we had to arrange: the faces ship
+# unmodified (so the "Bitstream"/"Vera" naming restriction is not engaged), and
+# they are never sold by themselves - they ship inside a program.
+[dependencies]
+winit = { version = "0.30.13", default-features = false, features = ["x11", "wayland", "wayland-dlopen", "rwh_06"] }
+softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+ab_glyph = "0.2.32"
