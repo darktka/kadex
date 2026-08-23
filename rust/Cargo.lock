@@ -502,6 +502,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kdx-gui"
+version = "0.1.0"
+dependencies = [
+ "kdx-net",
+ "kdx-proto",
+ "kdx-ui",
+]
+
+[[package]]
 name = "kdx-net"
 version = "0.1.0"
 dependencies = [

@@ -13,14 +13,42 @@ rust/
   kdx-cli/     a scriptable client                  <- done
   kdx-server/  the daemon                           <- done
   kdx-ui/      the widget toolkit, a port of kdxui  <- done
-  kdx-gui/     the client itself, a port of kdx_gui.py   <- next
+  kdx-gui/     the client itself, a port of kdx_gui.py  <- connect, chat, users
 ```
 
 `kdx-ui` is the toolkit and knows nothing about KDX: a `ListView` does not know
 it is showing users, a `Window` does not know it belongs to a server. The client
 - login, sidebar, chat, news, files, transfers, accounts, settings - is
-`impl/kdx_gui.py` and becomes `kdx-gui` in the next slice. The two names are
-deliberately different so neither can quietly absorb the other.
+`impl/kdx_gui.py` and **is** `kdx-gui`. The two names are deliberately different
+so neither can quietly absorb the other, and the dependency runs one way only.
+
+`kdx-gui` is a vertical slice, not the whole client: **connect, the session on a
+worker thread, a window per server with the user list and the public chat live
+in both directions, the sidebar and its menus, markdown for chat lines, the
+address book, the settings file and the conversation logs.** Private messages,
+files, transfers, news, accounts, the tracker, voice and appearances are not
+built; every one of them has a named seam in `kdx-gui/src/lib.rs`'s module map
+and in the menus, where they appear greyed out with the reason.
+
+More than one server at a time, which the Python defers, because per-server
+state and per-server windows make it nearly free - and because it deletes a
+whole class of bug. `kdx_gui.py` keys its windows by *role* and shares them
+between connections, so an inbound message for a server that is not on screen
+goes through a `_NoWindows()` and is silently dropped; here, state is updated
+for every event from every server whether or not a window exists, and widgets
+are written only from state. `kdx-gui/src/state.rs` says so at the top and
+`tests/headless_client.rs` has the test that proves it.
+
+    cargo run -p kdx-gui                         # opens the connect window
+    cargo run -p kdx-gui -- --connect HOST[:PORT] --login L --password P
+    cargo run -p kdx-gui -- --scale 2 --trace /tmp/frames.txt
+
+It keeps `~/.kdx`: `settings.conf` (`key = value` lines, not JSON),
+`addressbook.tsv` (**passwords in the clear, and `book.rs` says why**), and
+`history/<host>_<port>/<room>.log` in `impl/kdxlog.py`'s exact format, so the
+two clients can read each other's transcripts. The history is filed under the
+ADDRESS and never under the name a server announces: a server can rename itself
+at any time and keying on that would lose everything said before the rename.
 
 `kdx-net` logs in to the vendor's own 2004 server: `cargo test -p kdx-net
 --test live -- --ignored` does it against a real `KDXServer.lexe`, and the

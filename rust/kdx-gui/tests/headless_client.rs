@@ -1,0 +1,871 @@
+//! The client, driven with no screen and no network.
+//!
+//! Two layers, and between them everything except "does a window appear" is
+//! covered.
+//!
+//! **The drawing half** — four goldens through the real [`Ui`], hashed and
+//! written to `rust/target/golden/` on a mismatch. `Ui::set_clock(Some(0.0))`
+//! comes first, always: the flashing title bar and the lamp are functions of
+//! `now`, and a golden of an animation is a wish unless the clock is pinned.
+//! `KDXUI_GOLDEN=write` prints fresh hashes to paste in **after looking at the
+//! pictures**.
+//!
+//! **The event half** — real mouse and key input driven into `Ui`, whose events
+//! are handed to the same `Client::on_frame` the winit shell calls. That is
+//! deliberate and it is `kdx_gui.py`'s selftest's own lesson: *"driving
+//! `on_select` directly proves the handler works and nothing about whether a
+//! click reaches it — which is how 'clicking a newsgroup does nothing' survived
+//! a passing selftest once already."*
+//!
+//! **No socket is opened by anything in this file.** Sessions are
+//! [`session::fake_link`], whose worker is the test; inbound events are pushed
+//! through a clone of the client's own `Sender<Inbound>`. That is the entire
+//! double — no trait, no mock object — and it cannot drift from the real seam
+//! because it *is* the real seam.
+
+use std::sync::mpsc::Receiver;
+
+use kdx_gui::session::{self, Inbound, NetCmd, NetEvent, ServerId, SessionHandle};
+use kdx_gui::shell::Client;
+use kdx_gui::state::ServerState;
+use kdx_gui::{ids, Args};
+use kdx_net::messages::{UserRecord, PUBLIC_CHAT};
+use kdx_ui::app::Ui;
+use kdx_ui::list::{ListView, TextArea};
+use kdx_ui::raster::assert_golden;
+use kdx_ui::widgets::{find, Key, Mods, MouseButton};
+use kdx_ui::{Event, Point, Rect, Widget};
+
+// =============================================================================
+// Fixtures
+// =============================================================================
+
+/// Point this test's `~/.kdx` at a directory of its own, and make it empty.
+///
+/// **Every test calls this, and it is not tidiness.** Without it the client
+/// under test writes conversation logs, a settings file and an address book
+/// into the person's real home directory — and, worse for a golden, *reads*
+/// them: the first version of `gui-server` had forty lines of replayed history
+/// in it from an earlier run of the same test, which made the picture a
+/// function of what happened to be on the machine. It was found by looking at
+/// the PNG.
+///
+/// The root is thread-local and the harness runs one test per thread, so each
+/// one gets a directory named after itself and nothing races.
+fn home(name: &str) {
+    let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../target/test-home")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    kdx_gui::store::set_root(Some(d));
+}
+
+/// A desktop of 1024x768 logical pixels with the clock pinned.
+fn ui_at(scale: f32) -> Ui {
+    let mut ui = Ui::new((1024.0 * scale) as u32, (768.0 * scale) as u32);
+    // `set_pixel_size` BEFORE `set_scale`, always. `set_scale` calls `rescale`,
+    // which tells the desktop its logical size is pixels/scale and clamps every
+    // window into it — scaling a 1024x768 buffer to 2.0 first shrinks the
+    // desktop to 512x384 for one call and the windows never come back. It cost
+    // one clipped render to find.
+    ui.set_scale(scale);
+    ui.set_clock(Some(0.0));
+    ui
+}
+
+fn ui() -> Ui {
+    ui_at(1.0)
+}
+
+/// A client with the connect box open, as a person meets it.
+fn client(ui: &mut Ui) -> Client {
+    Client::new_headless(ui, Args::default())
+}
+
+fn user(id: u32, name: &str, fg: [u8; 3], bg: [u8; 3], status: &str) -> UserRecord {
+    UserRecord {
+        user_id: id,
+        name: name.to_string(),
+        status: status.to_string(),
+        foreground: fg,
+        background: bg,
+        ..Default::default()
+    }
+}
+
+/// Attach a live-looking session whose worker is this test.
+///
+/// The state goes in through `Client::attach_for_test`, which fills the same
+/// fields `dial` does, and the window is opened by the `Opened` that follows —
+/// through `on_frame`, so nothing here takes a shortcut the real path does not.
+fn connect_fake(
+    c: &mut Client,
+    ui: &mut Ui,
+    id: ServerId,
+    host: &str,
+    port: u16,
+) -> Receiver<NetCmd> {
+    let (link, rx) = session::fake_link(id);
+    c.attach_for_test(ServerState::new(id, host, port), link);
+    let tx = c.sender();
+    tx.send(Inbound {
+        server: id,
+        ev: NetEvent::Opened {
+            host: host.to_string(),
+            port,
+        },
+    })
+    .unwrap();
+    c.on_frame(ui, &[]);
+    rx
+}
+
+/// Push one inbound event and let the client have a tick with it.
+fn inbound(c: &mut Client, ui: &mut Ui, server: ServerId, ev: NetEvent) {
+    c.sender().send(Inbound { server, ev }).unwrap();
+    c.on_frame(ui, &[]);
+}
+
+/// Every row of a server's chat log, as it is drawn.
+fn chat_on_screen(ui: &Ui, s: ServerId) -> Vec<String> {
+    let Some(w) = ui.desktop().window(ids::server_win(s)) else {
+        return Vec::new();
+    };
+    find(&w.content, ids::chat_log(s))
+        .and_then(|w| w.as_any().downcast_ref::<ListView>())
+        .map(|lv| {
+            lv.rows()
+                .iter()
+                .map(|r| r[0].as_str().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Every name in a server's user list, as it is drawn.
+fn users_on_screen(ui: &Ui, s: ServerId) -> Vec<String> {
+    let Some(w) = ui.desktop().window(ids::server_win(s)) else {
+        return Vec::new();
+    };
+    find(&w.content, ids::user_list(s))
+        .and_then(|w| w.as_any().downcast_ref::<ListView>())
+        .map(|lv| {
+            lv.rows()
+                .iter()
+                .map(|r| r[0].as_str().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The absolute rect of one widget, so a test can click on the thing itself
+/// rather than on a coordinate somebody wrote down.
+fn abs_rect(ui: &Ui, win: kdx_ui::WidgetId, id: kdx_ui::WidgetId) -> Rect {
+    let w = ui.desktop().window(win).expect("window");
+    let wr = w.rect();
+    // The content panel's own origin inside the frame; every child is relative
+    // to it. Walking with `find` gives the child's rect in content space.
+    let cr = w.content.base().rect;
+    let r = find(&w.content, id).expect("widget").base().rect;
+    Rect::new(wr.x + cr.x + r.x, wr.y + cr.y + r.y, r.w, r.h)
+}
+
+/// A real press and release at a point, through the desktop's own routing.
+fn click(c: &mut Client, ui: &mut Ui, p: Point) {
+    let mut ev: Vec<Event> = Vec::new();
+    ui.mouse_move(p, &mut ev);
+    ui.mouse_down(p, MouseButton::Primary, &mut ev);
+    ui.mouse_up(p, MouseButton::Primary, &mut ev);
+    c.on_frame(ui, &ev);
+}
+
+/// Type a string into whatever has focus, one character at a time.
+fn type_text(c: &mut Client, ui: &mut Ui, s: &str) {
+    let mut ev: Vec<Event> = Vec::new();
+    for ch in s.chars() {
+        ui.key(Key::Char, Some(ch), Mods::default(), &mut ev);
+    }
+    c.on_frame(ui, &ev);
+}
+
+fn press(c: &mut Client, ui: &mut Ui, k: Key) {
+    let mut ev: Vec<Event> = Vec::new();
+    ui.key(k, None, Mods::default(), &mut ev);
+    c.on_frame(ui, &ev);
+}
+
+// =============================================================================
+// 1. THE CORRECTION
+// =============================================================================
+
+/// **The bug this whole slice is shaped around.**
+///
+/// `kdx_gui.py` routes every handler through `self.win`, which is a
+/// `_NoWindows()` when the acting server is not the one on screen — so an
+/// inbound message for a background server was dropped by a guard that looked
+/// sensible. Here: a chat line arrives for a server whose window has been
+/// closed, it lands in that server's transcript anyway, and it is on screen the
+/// moment the window is opened again.
+#[test]
+fn a_line_for_a_closed_window_is_kept_and_appears_when_it_is_reopened() {
+    home("a_line_for_a_closed_window_is_kept_and_appears_when_it_is_reopened");
+    let mut ui = ui();
+    let mut c = client(&mut ui);
+    let _rx = connect_fake(&mut c, &mut ui, 1, "127.0.0.1", 10600);
+    inbound(
+        &mut c,
+        &mut ui,
+        1,
+        NetEvent::Users(vec![user(7, "wren", [0xFF, 0xFF, 0xFF], [0, 0, 0], "")]),
+    );
+    assert!(ui.desktop().window(ids::server_win(1)).is_some());
+
+    // Close the window the way a person does.
+    let mut ev = Vec::new();
+    ui.desktop_mut().close_window(ids::server_win(1), &mut ev);
+    c.on_frame(&mut ui, &ev);
+    assert!(ui.desktop().window(ids::server_win(1)).is_none());
+
+    inbound(
+        &mut c,
+        &mut ui,
+        1,
+        NetEvent::Chat {
+            chat_id: PUBLIC_CHAT,
+            sender: 7,
+            text: "said while nobody was looking".into(),
+        },
+    );
+
+    // It is in the state, with no window anywhere.
+    let rows = &c.server(1).unwrap().chats[&PUBLIC_CHAT].rows;
+    assert!(
+        rows.iter().any(|(t, _)| t.contains("said while nobody")),
+        "the line was dropped: {rows:?}"
+    );
+
+    // And on screen the moment the window comes back — through the same
+    // `Opened` path a reconnect takes.
+    inbound(
+        &mut c,
+        &mut ui,
+        1,
+        NetEvent::Opened {
+            host: "127.0.0.1".into(),
+            port: 10600,
+        },
+    );
+    assert!(chat_on_screen(&ui, 1)
+        .iter()
+        .any(|t| t.contains("said while nobody")));
+}
+
+/// Two connections share nothing. A second server's user list must not touch
+/// the first's — which is what per-server ids and per-server windows buy.
+#[test]
+fn a_second_servers_users_never_reach_the_firsts_list() {
+    home("a_second_servers_users_never_reach_the_firsts_list");
+    let mut ui = ui();
+    let mut c = client(&mut ui);
+    let _a = connect_fake(&mut c, &mut ui, 1, "a.example", 10700);
+    let _b = connect_fake(&mut c, &mut ui, 2, "b.example", 10700);
+
+    inbound(
+        &mut c,
+        &mut ui,
+        1,
+        NetEvent::Users(vec![user(1, "alice", [0xFF; 3], [0; 3], "")]),
+    );
+    inbound(
+        &mut c,
+        &mut ui,
+        2,
+        NetEvent::Users(vec![
+            user(1, "bob", [0xFF; 3], [0; 3], ""),
+            user(2, "carol", [0xFF; 3], [0; 3], ""),
+        ]),
+    );
+
+    assert_eq!(users_on_screen(&ui, 1), vec!["alice"]);
+    assert_eq!(users_on_screen(&ui, 2), vec!["bob", "carol"]);
+    assert_eq!(c.server(1).unwrap().users.len(), 1);
+    assert_eq!(c.server(2).unwrap().users.len(), 2);
+
+    // And a chat line for one lands only in that one.
+    inbound(
+        &mut c,
+        &mut ui,
+        2,
+        NetEvent::Chat {
+            chat_id: PUBLIC_CHAT,
+            sender: 1,
+            text: "on b only".into(),
+        },
+    );
+    assert!(chat_on_screen(&ui, 1).iter().all(|t| !t.contains("on b")));
+    assert!(chat_on_screen(&ui, 2).iter().any(|t| t.contains("on b")));
+}
+
+/// An `Inbound` for an id nobody has is dropped, silently and deliberately:
+/// ids are never reused, so it can only be a frame that raced its own teardown.
+#[test]
+fn an_inbound_for_an_unknown_server_changes_nothing_at_all() {
+    home("an_inbound_for_an_unknown_server_changes_nothing_at_all");
+    let mut ui = ui();
+    let mut c = client(&mut ui);
+    let _rx = connect_fake(&mut c, &mut ui, 1, "a.example", 10700);
+    let before = chat_on_screen(&ui, 1);
+    let windows = ui.desktop().windows().count();
+
+    inbound(
+        &mut c,
+        &mut ui,
+        99,
+        NetEvent::Chat {
+            chat_id: PUBLIC_CHAT,
+            sender: 1,
+            text: "from nowhere".into(),
+        },
+    );
+    assert_eq!(chat_on_screen(&ui, 1), before);
+    assert_eq!(ui.desktop().windows().count(), windows);
+    assert!(c.server(99).is_none());
+}
+
+// =============================================================================
+// 2. SENDING, AND THE ABSENCE OF A LOCAL ECHO
+// =============================================================================
+
+/// Typing and pressing Send produces **exactly one** `NetCmd::Chat`, clears the
+/// entry, and puts **nothing** on screen.
+///
+/// The last part is the one worth a test: a client that echoes locally *and*
+/// receives the server's echo shows every line twice, and this server echoes.
+/// The line appears when the 208 comes back, and this drives that too.
+#[test]
+fn send_produces_one_command_clears_the_box_and_does_not_echo() {
+    home("send_produces_one_command_clears_the_box_and_does_not_echo");
+    let mut ui = ui();
+    let mut c = client(&mut ui);
+    let rx = connect_fake(&mut c, &mut ui, 1, "127.0.0.1", 10600);
+    inbound(
+        &mut c,
+        &mut ui,
+        1,
+        NetEvent::Users(vec![user(1, "me", [0xFF; 3], [0; 3], "")]),
+    );
+
+    // Click into the entry, type, and click Send — all through the desktop's
+    // own hit-testing, so this exercises the routing and not a shortcut.
+    let entry = abs_rect(&ui, ids::server_win(1), ids::chat_entry(1));
+    click(&mut c, &mut ui, Point::new(entry.x + 8, entry.y + 8));
+    type_text(&mut c, &mut ui, "hello there");
+
+    let before = chat_on_screen(&ui, 1).len();
+    let send = abs_rect(&ui, ids::server_win(1), ids::send_btn(1));
+    click(&mut c, &mut ui, Point::new(send.x + 20, send.y + 8));
+
+    let cmds: Vec<NetCmd> = rx.try_iter().collect();
+    assert_eq!(cmds.len(), 1, "{cmds:?}");
+    match &cmds[0] {
+        NetCmd::Chat { chat_id, text } => {
+            assert_eq!(*chat_id, PUBLIC_CHAT);
+            assert_eq!(text, "hello there");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // The box is empty and the log has not grown.
+    let w = ui.desktop().window(ids::server_win(1)).unwrap();
+    let t = find(&w.content, ids::chat_entry(1))
+        .unwrap()
+        .as_any()
+        .downcast_ref::<TextArea>()
+        .unwrap();
+    assert_eq!(t.text(), "");
+    assert_eq!(
+        chat_on_screen(&ui, 1).len(),
+        before,
+        "a local echo appeared"
+    );
+
+    // The server's echo is what makes it appear.
+    inbound(
+        &mut c,
+        &mut ui,
+        1,
+        NetEvent::Chat {
+            chat_id: PUBLIC_CHAT,
+            sender: 1,
+            text: "hello there".into(),
+        },
+    );
+    let rows = chat_on_screen(&ui, 1);
+    assert_eq!(
+        rows.iter().filter(|t| t.contains("hello there")).count(),
+        1,
+        "{rows:?}"
+    );
+    assert!(rows.last().unwrap().starts_with("<me> "));
+}
+
+/// Return in the entry is the same as pressing Send, and an empty line is not
+/// sent at all — `_make_chat_window`'s `send`, which strips and drops.
+#[test]
+fn return_sends_and_an_empty_line_does_not() {
+    home("return_sends_and_an_empty_line_does_not");
+    let mut ui = ui();
+    let mut c = client(&mut ui);
+    let rx = connect_fake(&mut c, &mut ui, 1, "127.0.0.1", 10600);
+
+    let entry = abs_rect(&ui, ids::server_win(1), ids::chat_entry(1));
+    click(&mut c, &mut ui, Point::new(entry.x + 8, entry.y + 8));
+    press(&mut c, &mut ui, Key::Enter);
+    assert!(rx.try_iter().next().is_none(), "an empty line was sent");
+
+    type_text(&mut c, &mut ui, "   spaced   ");
+    press(&mut c, &mut ui, Key::Enter);
+    let cmds: Vec<NetCmd> = rx.try_iter().collect();
+    assert_eq!(cmds.len(), 1);
+    match &cmds[0] {
+        NetCmd::Chat { text, .. } => assert_eq!(text, "spaced"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A dead link disables Send and the entry, retitles the window, and **leaves
+/// the transcript readable**. Losing a conversation because a socket dropped is
+/// worse than leaving the window there.
+#[test]
+fn a_closed_link_disables_send_and_keeps_the_log() {
+    home("a_closed_link_disables_send_and_keeps_the_log");
+    let mut ui = ui();
+    let mut c = client(&mut ui);
+    let rx = connect_fake(&mut c, &mut ui, 1, "The Board", 10600);
+    inbound(
+        &mut c,
+        &mut ui,
+        1,
+        NetEvent::Users(vec![user(1, "me", [0xFF; 3], [0; 3], "")]),
+    );
+    inbound(
+        &mut c,
+        &mut ui,
+        1,
+        NetEvent::Chat {
+            chat_id: PUBLIC_CHAT,
+            sender: 1,
+            text: "said before the drop".into(),
+        },
+    );
+    inbound(
+        &mut c,
+        &mut ui,
+        1,
+        NetEvent::Closed {
+            why: "the server closed the connection".into(),
+        },
+    );
+
+    let w = ui.desktop().window(ids::server_win(1)).expect("kept");
+    assert!(w.title.ends_with("(disconnected)"), "{}", w.title);
+    let enabled = |id| find(&w.content, id).unwrap().base().enabled;
+    assert!(!enabled(ids::send_btn(1)));
+    assert!(!enabled(ids::chat_entry(1)));
+
+    let rows = chat_on_screen(&ui, 1);
+    assert!(rows.iter().any(|t| t.contains("said before the drop")));
+    assert!(rows.iter().any(|t| t.contains("* disconnected:")));
+
+    // And typing into it sends nothing. `TextArea` does not honour `enabled`
+    // itself — see `serverwin::send` — so this is the refusal that matters.
+    let entry = abs_rect(&ui, ids::server_win(1), ids::chat_entry(1));
+    click(&mut c, &mut ui, Point::new(entry.x + 8, entry.y + 8));
+    type_text(&mut c, &mut ui, "anyone there");
+    press(&mut c, &mut ui, Key::Enter);
+    assert!(rx.try_iter().next().is_none(), "a dead link took a line");
+}
+
+/// The history is replayed once, dimmed, and separated by a rule.
+///
+/// `kdx_gui.py::replay_chat`, and its reason: *"Marked as history and separated
+/// from live text: a line from last week that looks exactly like a line from
+/// now is worse than no history."* The folder is keyed on the **address**, so
+/// a server that renames itself keeps its transcript.
+#[test]
+fn a_rooms_history_is_replayed_once_and_marked_as_history() {
+    home("replay");
+    // Written by hand in `kdxlog.py`'s format, which is the point: this is the
+    // file the Python writes, read by this client.
+    let dir = kdx_gui::store::history_dir().join(kdx_gui::store::history_key("h.example", 10700));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("Public_Chat.log"),
+        "2026-08-20T09:14:02Z\tmsg\tTim\tso the transfer worked after all\n\
+         2026-08-20T09:14:35Z\tsys\t\t* Someone joined *\n",
+    )
+    .unwrap();
+
+    let mut ui = ui();
+    let mut c = client(&mut ui);
+    let _rx = connect_fake(&mut c, &mut ui, 1, "h.example", 10700);
+
+    let rows = chat_on_screen(&ui, 1);
+    assert!(
+        rows.iter().any(|t| t.contains("so the transfer worked")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|t| t.contains("*** 09:14 * Someone joined *")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|t| t.starts_with("--- above is from before,")),
+        "{rows:?}"
+    );
+
+    // Dimmed, so it cannot be mistaken for something said now. Asserted on the
+    // colour rather than on a picture: a golden would agree with whatever the
+    // theme happens to be.
+    let w = ui.desktop().window(ids::server_win(1)).unwrap();
+    let lv = find(&w.content, ids::chat_log(1))
+        .unwrap()
+        .as_any()
+        .downcast_ref::<ListView>()
+        .unwrap();
+    assert_eq!(lv.styles()[0].fg, Some(ui.theme().text_dim));
+
+    // ONCE. Closing and reopening the window must not replay it a second time,
+    // which is `self._replayed`.
+    let before = chat_on_screen(&ui, 1).len();
+    let mut ev = Vec::new();
+    ui.desktop_mut().close_window(ids::server_win(1), &mut ev);
+    c.on_frame(&mut ui, &ev);
+    inbound(
+        &mut c,
+        &mut ui,
+        1,
+        NetEvent::Opened {
+            host: "h.example".into(),
+            port: 10700,
+        },
+    );
+    assert_eq!(chat_on_screen(&ui, 1).len(), before, "replayed twice");
+}
+
+// =============================================================================
+// 3. THE CONNECT BOX AND THE SIDEBAR
+// =============================================================================
+
+/// Escape fires Cancel; the Desktop finds the button by the name `Cancel`, and
+/// there is no other mechanism — which is why the spelling is load-bearing.
+#[test]
+fn escape_cancels_the_connect_box_and_return_connects() {
+    home("escape_cancels_the_connect_box_and_return_connects");
+    let mut ui = ui();
+    let mut c = client(&mut ui);
+    assert!(kdx_gui::connect::is_open(&ui));
+
+    press(&mut c, &mut ui, Key::Escape);
+    assert!(!kdx_gui::connect::is_open(&ui), "Escape did not cancel");
+
+    // Reopen through the sidebar's own button, and Return dials.
+    let btn = abs_rect(&ui, ids::SIDEBAR_WIN, ids::sb_item(1));
+    click(&mut c, &mut ui, Point::new(btn.x + 40, btn.y + 9));
+    assert!(kdx_gui::connect::is_open(&ui));
+
+    // An address that cannot resolve: the worker fails, and the point is that
+    // Return REACHED the dial, not that the dial succeeded. Nothing here opens
+    // a socket to anywhere reachable.
+    press(&mut c, &mut ui, Key::Enter);
+    assert_eq!(c.servers().len(), 1, "Return did not press Connect");
+    assert_eq!(c.servers()[0].host, "127.0.0.1");
+}
+
+/// The deferred sidebar buttons say what they are. They stay in the bar because
+/// the bar is the look, and a button that does nothing at all is worse than one
+/// that says why.
+#[test]
+fn a_deferred_sidebar_button_says_so() {
+    home("a_deferred_sidebar_button_says_so");
+    let mut ui = ui();
+    let mut c = client(&mut ui);
+    let btn = abs_rect(&ui, ids::SIDEBAR_WIN, ids::sb_item(4)); // File Transfers
+    click(&mut c, &mut ui, Point::new(btn.x + 40, btn.y + 9));
+    let w = ui.desktop().window(ids::SIDEBAR_WIN).unwrap();
+    let status = find(&w.content, ids::SB_STATUS)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<kdx_ui::widgets::Label>()
+        .unwrap();
+    assert_eq!(status.text(), "File Transfers: a later slice");
+}
+
+/// **The lamp.** With nothing alerting, a drawn desktop is not asking to be
+/// drawn again.
+///
+/// Measured on the desktop's own answer and not by counting frames over a
+/// wall-clock window: that is the check that "measured the wrong thing and
+/// passed by luck", read 11 on one run and 35 on the next, and had nothing to
+/// do with the lamp.
+#[test]
+fn nothing_asks_for_a_frame_when_nothing_is_alerting() {
+    home("nothing_asks_for_a_frame_when_nothing_is_alerting");
+    let mut ui = ui();
+    let mut c = client(&mut ui);
+    let _rx = connect_fake(&mut c, &mut ui, 1, "127.0.0.1", 10600);
+    ui.render_once(None);
+    assert!(!ui.needs_redraw(), "a still desktop asked for a frame");
+    // And the clock moving does not change that, which is the part a lamp
+    // WOULD change.
+    ui.set_clock(Some(1.0));
+    assert!(!ui.needs_redraw());
+    ui.set_clock(Some(60.0));
+    assert!(!ui.needs_redraw());
+}
+
+/// The lamp sits over the Messages button and must not eat its click.
+/// `Light::hit` returns `None` for exactly this reason — a widget six pixels
+/// over the Answer button once did eat one.
+#[test]
+fn the_lamp_does_not_eat_the_click_meant_for_the_button_beneath_it() {
+    home("the_lamp_does_not_eat_the_click_meant_for_the_button_beneath_it");
+    let mut ui = ui();
+    let mut c = client(&mut ui);
+    let lamp = abs_rect(&ui, ids::SIDEBAR_WIN, ids::SB_LAMP);
+    // The middle of the lamp, which is inside the Messages button.
+    let messages = abs_rect(&ui, ids::SIDEBAR_WIN, ids::sb_item(3));
+    let p = Point::new(lamp.x + lamp.w / 2, lamp.y + lamp.h / 2);
+    assert!(
+        messages.contains(p),
+        "the fixture must aim through the lamp"
+    );
+
+    click(&mut c, &mut ui, p);
+    let w = ui.desktop().window(ids::SIDEBAR_WIN).unwrap();
+    let status = find(&w.content, ids::SB_STATUS)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<kdx_ui::widgets::Label>()
+        .unwrap();
+    assert_eq!(
+        status.text(),
+        "Messages: a later slice",
+        "the click did not reach the button under the lamp"
+    );
+}
+
+/// The picker names the server once it has one, and `Disconnect` reaches the
+/// worker as a `Close`.
+#[test]
+fn the_sidebar_names_the_server_and_disconnect_reaches_the_worker() {
+    home("the_sidebar_names_the_server_and_disconnect_reaches_the_worker");
+    let mut ui = ui();
+    let mut c = client(&mut ui);
+    let rx = connect_fake(&mut c, &mut ui, 1, "127.0.0.1", 10600);
+    inbound(
+        &mut c,
+        &mut ui,
+        1,
+        NetEvent::ServerInfo {
+            name: "The Sample Board".into(),
+            description: String::new(),
+        },
+    );
+    let w = ui.desktop().window(ids::SIDEBAR_WIN).unwrap();
+    let picker = find(&w.content, ids::SB_SERVER)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<kdx_ui::widgets::Button>()
+        .unwrap();
+    assert!(
+        picker.text().contains("The Sample Board"),
+        "{}",
+        picker.text()
+    );
+
+    // Through the menu action, which is what a pick produces.
+    c.on_frame(
+        &mut ui,
+        &[Event::new(
+            0,
+            kdx_ui::EventKind::MenuPicked(kdx_gui::ids::act::DISCONNECT),
+        )],
+    );
+    let cmds: Vec<NetCmd> = rx.try_iter().collect();
+    assert!(
+        matches!(cmds.as_slice(), [NetCmd::Close]),
+        "Disconnect sent {cmds:?}"
+    );
+}
+
+// =============================================================================
+// 4. THE GOLDENS
+// =============================================================================
+//
+// Four pictures of the real client. They are hashes of a whole frame, so they
+// notice a moved pixel and say nothing about which one — which is why the
+// behaviour above is asserted as values and only the composed scenes are
+// hashed. On a mismatch the failure hands you `target/golden/<name>.png` to
+// look at.
+
+/// One server, mid-conversation, with the colours people picked for themselves.
+fn furnished(c: &mut Client, ui: &mut Ui) {
+    let _rx = connect_fake(c, ui, 1, "127.0.0.1", 10600);
+    inbound(
+        c,
+        ui,
+        1,
+        NetEvent::ServerInfo {
+            name: "The Sample Board".into(),
+            description: "a board that exists to be photographed".into(),
+        },
+    );
+    inbound(
+        c,
+        ui,
+        1,
+        NetEvent::Users(vec![
+            user(1, "sysop", [0xFF, 0xCC, 0x00], [0, 0, 0], "the operator"),
+            user(2, "thistle", [0x66, 0xDD, 0xFF], [0x11; 3], ""),
+            user(3, "marrow", [0xFF; 3], [0x88, 0, 0], "away"),
+            user(4, "quill", [0xFF; 3], [0xFF; 3], ""),
+            user(5, "", [0, 0, 0], [0, 0, 0], ""),
+            user(
+                6,
+                "rook",
+                [0xCC, 0xCC, 0xFF],
+                [0x22, 0x22, 0x44],
+                "on the phone",
+            ),
+            user(7, "wren", [0xFF, 0xAA, 0x44], [0, 0, 0], ""),
+            user(8, "hob", [0x00, 0xCC, 0x44], [0, 0, 0], ""),
+        ]),
+    );
+    for (who, what) in [
+        (1u32, "**Welcome** to the board."),
+        (1, "# House rules"),
+        (1, "> be civil, and do not paste your password"),
+        (2, "type `/help` for the commands"),
+        (3, "- read the rules"),
+        (3, "- then say hello"),
+        (6, "*is anyone there*"),
+        (7, "here. what does __this__ do?"),
+        (2, "two lines\nin one message"),
+        (
+            8,
+            "a long line that has to fold, because a chat message is prose and \
+             the window is only so wide, and the fold is done here rather than \
+             in the widget because only this side knows the text is prose",
+        ),
+    ] {
+        inbound(
+            c,
+            ui,
+            1,
+            NetEvent::Chat {
+                chat_id: PUBLIC_CHAT,
+                sender: who,
+                text: what.into(),
+            },
+        );
+    }
+}
+
+#[test]
+fn golden_connect() {
+    home("golden_connect");
+    let mut ui = ui();
+    let _c = client(&mut ui);
+    let buf = ui.render_once(None);
+    assert_golden("gui-connect", &buf, 0x8bf530a841b96cd8);
+}
+
+#[test]
+fn golden_server() {
+    home("golden_server");
+    let mut ui = ui();
+    let mut c = client(&mut ui);
+    // The connect box is NOT closed by hand: `NetEvent::Opened` closes it, and
+    // a picture that took a shortcut past that would not be a picture of the
+    // client.
+    furnished(&mut c, &mut ui);
+    let buf = ui.render_once(None);
+    assert_golden("gui-server", &buf, 0x21431860ae8d83a8);
+}
+
+#[test]
+fn golden_menu() {
+    home("golden_menu");
+    let mut ui = ui();
+    let mut c = client(&mut ui);
+    // The connect box is NOT closed by hand: `NetEvent::Opened` closes it, and
+    // a picture that took a shortcut past that would not be a picture of the
+    // client.
+    furnished(&mut c, &mut ui);
+    // Through a real click on the Commands button, so the popup is where the
+    // client puts it and not where the test thinks it should be.
+    let btn = abs_rect(&ui, ids::SIDEBAR_WIN, ids::sb_item(0));
+    click(&mut c, &mut ui, Point::new(btn.x + 40, btn.y + 9));
+    assert!(ui.desktop().menu_open(), "the Commands menu did not open");
+    let buf = ui.render_once(None);
+    assert_golden("gui-menu", &buf, 0x40eb0ee686745fc1);
+}
+
+/// The whole client drawn twice as big: a doubled buffer at `set_scale(2.0)`,
+/// so the desktop still has 1024x768 LOGICAL pixels and every layout number is
+/// untouched. A picture that is merely bigger is the point — if a layout
+/// changed, the scaling seam is wrong.
+#[test]
+fn golden_scale_2x() {
+    home("golden_scale_2x");
+    let mut ui = ui_at(2.0);
+    let mut c = client(&mut ui);
+    // The connect box is NOT closed by hand: `NetEvent::Opened` closes it, and
+    // a picture that took a shortcut past that would not be a picture of the
+    // client.
+    furnished(&mut c, &mut ui);
+    let buf = ui.render_once(None);
+    assert_eq!(buf.w, 2048);
+    assert_eq!(buf.h, 1536);
+    assert_golden("gui-scale-2x", &buf, 0xad0dd4d24f9c93a7);
+}
+
+/// The layouts are the same at both scales, which is the property the picture
+/// above can only suggest. Asserted on the numbers, in logical pixels.
+#[test]
+fn the_layout_is_identical_at_every_scale() {
+    home("the_layout_is_identical_at_every_scale");
+    let mut shapes = Vec::new();
+    for scale in [1.0, 1.25, 2.0] {
+        let mut ui = ui_at(scale);
+        let mut c = client(&mut ui);
+        let _rx = connect_fake(&mut c, &mut ui, 1, "127.0.0.1", 10600);
+        shapes.push((
+            scale,
+            abs_rect(&ui, ids::server_win(1), ids::chat_log(1)),
+            abs_rect(&ui, ids::server_win(1), ids::user_list(1)),
+            abs_rect(&ui, ids::SIDEBAR_WIN, ids::sb_item(0)),
+        ));
+    }
+    let first = shapes[0];
+    for s in &shapes[1..] {
+        assert_eq!(s.1, first.1, "the chat log moved at scale {}", s.0);
+        assert_eq!(s.2, first.2, "the user list moved at scale {}", s.0);
+        assert_eq!(s.3, first.3, "the sidebar moved at scale {}", s.0);
+    }
+}
+
+/// A `SessionHandle` whose worker has gone refuses the send rather than
+/// queueing into a channel nobody reads.
+#[test]
+fn a_handle_whose_worker_has_gone_refuses() {
+    home("a_handle_whose_worker_has_gone_refuses");
+    let (link, rx): (SessionHandle, Receiver<NetCmd>) = session::fake_link(1);
+    assert!(link.send(NetCmd::Join { chat_id: 1 }));
+    drop(rx);
+    assert!(!link.send(NetCmd::Join { chat_id: 1 }));
+}

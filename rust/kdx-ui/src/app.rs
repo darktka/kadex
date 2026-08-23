@@ -358,6 +358,13 @@ struct WakerState {
     proxy: Mutex<Option<winit::event_loop::EventLoopProxy<UserEvent>>>,
 }
 
+/// A waker nobody has woken yet — [`Waker::new`], as a trait.
+impl Default for Waker {
+    fn default() -> Waker {
+        Waker::new()
+    }
+}
+
 /// The only thing anyone sends down the event loop's user channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserEvent {
@@ -365,7 +372,15 @@ pub enum UserEvent {
 }
 
 impl Waker {
-    fn new() -> Waker {
+    /// A waker with no event loop behind it.
+    ///
+    /// Public because that is a *useful* state and not a broken one: `wake`
+    /// sets the flag, nothing reads it, and an application driven by
+    /// `Client::on_frame` in a test behaves exactly as it does under the real
+    /// loop — which is the point of the tick, that correctness never depends on
+    /// the wake arriving. [`App::new`] builds its own; this is for the callers
+    /// that have no `App`.
+    pub fn new() -> Waker {
         Waker {
             inner: Arc::new(WakerState {
                 flag: AtomicBool::new(false),
@@ -497,6 +512,47 @@ impl App {
     /// callbacks: a closure that captured the desktop and then mutated it is, in
     /// Rust, a borrow of the thing that owns the widget from inside the widget.
     pub fn run(self, on_event: impl FnMut(&mut Desktop, &Event) + 'static) -> Result<(), AppError> {
+        self.start(Some(Box::new(on_event)), None)
+    }
+
+    /// Run, handing the whole [`Ui`] and every widget [`Event`] since the last
+    /// tick to one application closure, **once per tick, including ticks on
+    /// which no event arrived**.
+    ///
+    /// [`App::run`]'s callback fires only when a widget produced an event, so
+    /// an application whose work arrives from a worker thread has nowhere to do
+    /// it: a [`Waker`] marks the desktop dirty and the frame is redrawn from
+    /// state that nothing updated. This is the other half of the [`Waker`]
+    /// seam, and it is `impl/kdxui/app.py::App._tick`, which drains
+    /// `self._calls` and pumps each session before it asks whether to draw.
+    ///
+    /// Called from `about_to_wait`, **before** the redraw decision, so a tick
+    /// that changes something is drawn on that same tick and the rule that the
+    /// decision to draw is made before drawing — never inside it — is
+    /// untouched.
+    ///
+    /// # What is and is not tested here
+    ///
+    /// `Runner` is private and an event loop cannot be built on a headless
+    /// machine, so this crate gives it a compile-level guarantee and one unit
+    /// test that [`App::run`]'s `pump` is inert when there is no event sink.
+    /// The behaviour itself is exercised by `kdx-gui`, whose
+    /// `tests/headless_client.rs` calls the same `Client::on_frame` this sink
+    /// calls, and by running the client. Nothing more than that is claimed.
+    pub fn run_with(
+        self,
+        on_frame: impl FnMut(&mut Ui, &[Event]) -> Next + 'static,
+    ) -> Result<(), AppError> {
+        self.start(None, Some(Box::new(on_frame)))
+    }
+
+    /// The body both of the above share: build the loop, install the proxy the
+    /// [`Waker`] needs, and run until something exits it.
+    fn start(
+        self,
+        on_event: Option<EventSink>,
+        on_frame: Option<FrameSink>,
+    ) -> Result<(), AppError> {
         use winit::event_loop::EventLoop;
 
         let event_loop = EventLoop::<UserEvent>::with_user_event()
@@ -506,7 +562,8 @@ impl App {
 
         let mut runner = Runner {
             app: self,
-            on_event: Box::new(on_event),
+            on_event,
+            on_frame,
             window: None,
             gfx: None,
             events: Vec::new(),
@@ -533,6 +590,21 @@ type PlatformWindow = Rc<winit::window::Window>;
 /// What the application does with the events the widgets produced. One callback
 /// for the whole client, and not one per widget — see [`App::run`].
 type EventSink = Box<dyn FnMut(&mut Desktop, &Event)>;
+
+/// What an application does once a tick.
+///
+/// `Continue` keeps the loop; `Exit` ends it — the only way an application can
+/// close the window from outside this file, and what a client's own Exit button
+/// needs (`impl/kdxui/app.py::App.quit`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Next {
+    Continue,
+    Exit,
+}
+
+/// The [`App::run_with`] sink: the whole [`Ui`], the tick's events, and an
+/// answer about whether to keep going.
+type FrameSink = Box<dyn FnMut(&mut Ui, &[Event]) -> Next>;
 type SbSurface = softbuffer::Surface<PlatformWindow, PlatformWindow>;
 
 /// The window and the thing that presents to it.
@@ -546,7 +618,12 @@ struct Gfx {
 
 struct Runner {
     app: App,
-    on_event: EventSink,
+    /// [`App::run`]'s sink, or `None` when the application took
+    /// [`App::run_with`] instead — in which case [`Runner::pump`] is inert and
+    /// events accumulate in `events` until the next tick drains them.
+    on_event: Option<EventSink>,
+    /// [`App::run_with`]'s sink. Exactly one of the two is `Some`.
+    on_frame: Option<FrameSink>,
     window: Option<PlatformWindow>,
     gfx: Option<Gfx>,
     /// Reused across frames, so a redraw does not allocate.
@@ -564,17 +641,27 @@ struct Runner {
 
 impl Runner {
     /// Hand every event the widgets produced to the application, in order.
+    /// Hand every event the widgets produced to the application, in order.
+    ///
+    /// Returns immediately when there is no event sink, which is what makes
+    /// [`App::run_with`] work: the events are left where they are and the tick
+    /// in `about_to_wait` takes the whole batch at once. Taking the closure out
+    /// and putting it back is not a flourish — `self.on_event.as_mut()` and
+    /// `&mut self.app.ui` are two borrows of `self`.
     fn pump(&mut self) {
-        if self.events.is_empty() {
+        let Some(mut sink) = self.on_event.take() else {
             return;
+        };
+        if !self.events.is_empty() {
+            let events = std::mem::take(&mut self.events);
+            for e in events.iter() {
+                sink(self.app.ui.desktop_mut(), e);
+            }
+            // Reuse the allocation.
+            self.events = events;
+            self.events.clear();
         }
-        let events = std::mem::take(&mut self.events);
-        for e in events.iter() {
-            (self.on_event)(self.app.ui.desktop_mut(), e);
-        }
-        // Reuse the allocation.
-        self.events = events;
-        self.events.clear();
+        self.on_event = Some(sink);
     }
 
     fn redraw(&mut self) {
@@ -748,6 +835,24 @@ impl winit::application::ApplicationHandler<UserEvent> for Runner {
         if self.app.waker.take() {
             self.app.ui.desktop_mut().mark_dirty();
         }
+        // THE APPLICATION'S TICK, and it is here rather than in `pump` because
+        // `pump` only runs when a human touched something. See
+        // [`App::run_with`]. It is before the redraw decision below, so a tick
+        // that changes the screen is drawn on the same tick.
+        //
+        // The closure is taken out and put back for the same borrow reason
+        // `pump` has, and the event vector is swapped rather than cloned.
+        if let Some(mut f) = self.on_frame.take() {
+            let events = std::mem::take(&mut self.events);
+            let next = f(&mut self.app.ui, &events);
+            self.events = events; // reuse the allocation
+            self.events.clear();
+            self.on_frame = Some(f);
+            if next == Next::Exit {
+                event_loop.exit();
+                return;
+            }
+        }
         // THE DECISION TO DRAW IS MADE HERE, BEFORE DRAWING, AND NOWHERE ELSE.
         // See the module comment: a check made at the end of a draw could never
         // fire the next one.
@@ -869,8 +974,68 @@ mod tests {
     }
     use crate::raster::assert_golden;
     use crate::surface::Rect;
-    use crate::widgets::{Button, Label, Widget, WidgetId};
+    use crate::widgets::{Button, EventKind, Label, Widget, WidgetId};
     use crate::window::Window;
+
+    // --- CR-1: the tick sink -----------------------------------------------
+
+    /// A `Runner` with no platform behind it.
+    ///
+    /// Everything `pump` touches is here; `window` and `gfx` are `None`, which
+    /// is exactly their state before `resumed` arrives, and nothing below draws.
+    fn headless_runner(on_event: Option<EventSink>, on_frame: Option<FrameSink>) -> Runner {
+        Runner {
+            app: App::new("t", 64, 48),
+            on_event,
+            on_frame,
+            window: None,
+            gfx: None,
+            events: Vec::new(),
+            mods: Mods::default(),
+            cursor: Point::default(),
+            buf: Buffer::new(1, 1),
+            error: None,
+        }
+    }
+
+    /// The half of CR-1 that *is* reachable without an event loop.
+    ///
+    /// `run_with` leaves `on_event` as `None`, and the whole scheme depends on
+    /// `pump` then leaving the events alone rather than dropping them: they are
+    /// what the tick in `about_to_wait` hands to the application. The tick
+    /// itself needs a running loop and is exercised by `kdx-gui`'s
+    /// `tests/headless_client.rs`, which calls the same `Client::on_frame`.
+    #[test]
+    fn pump_is_inert_and_keeps_the_events_when_there_is_no_event_sink() {
+        let mut r = headless_runner(None, Some(Box::new(|_ui, _ev| Next::Continue)));
+        r.events.push(Event::new(1, EventKind::Clicked));
+        r.events.push(Event::new(2, EventKind::Clicked));
+        r.pump();
+        assert_eq!(r.events.len(), 2, "run_with's events must survive pump");
+    }
+
+    /// And the other way round: `run`'s sink still sees everything, and `pump`
+    /// still clears the vector after it has.
+    #[test]
+    fn pump_still_delivers_and_clears_for_run() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let sink = {
+            let seen = Rc::clone(&seen);
+            Box::new(move |_d: &mut Desktop, e: &Event| seen.borrow_mut().push(e.id))
+        };
+        let mut r = headless_runner(Some(sink), None);
+        r.events.push(Event::new(7, EventKind::Clicked));
+        r.pump();
+        assert_eq!(*seen.borrow(), vec![7]);
+        assert!(r.events.is_empty());
+        // The sink was put back, so a second batch is delivered too.
+        r.events.push(Event::new(8, EventKind::Clicked));
+        r.pump();
+        assert_eq!(*seen.borrow(), vec![7, 8]);
+    }
 
     fn one_window(ui: &mut Ui, id: WidgetId) {
         let th = ui.theme().clone();

@@ -1,0 +1,284 @@
+; Markdown vectors, generated from impl/kdxui/markdown.py by CPython.
+;   rust/gen_markdown_vectors.py  >  rust/kdx-gui/tests/markdown_vectors.txt
+;
+; This is layer 2, and it is the same argument rust/gen_vectors.py makes for the
+; protocol: agreeing with the Python is not agreeing with ourselves. Nothing here
+; came from a decompiler; the source is our own impl/kdxui/markdown.py.
+;
+; i <TAB> input <TAB> output <TAB> whole_bold <TAB> whole_italic     (_inline)
+; r <TAB> input <TAB> kinds   <TAB> one column per rendered line     (render)
+;
+; escapes: \\ \t \n \r \uXXXX - control and invisible characters are escaped
+;          so that a hole in the data cannot hide in the file.
+;
+; Lines beginning with ';' are comments; blank lines are ignored.
+i	plain text	plain text	0	0
+r	plain text	body	plain text
+i	**bold**	bold	1	0
+r	**bold**	bold	bold
+i	__bold__	bold	1	0
+r	__bold__	bold	bold
+i	*italic*	italic	0	1
+r	*italic*	italic	italic
+i	_italic_	italic	0	1
+r	_italic_	italic	italic
+i	`code`	code	0	0
+r	`code`	body	code
+i	***a***	a	1	0
+r	***a***	bold	a
+i	****	**	0	0
+r	****	body	**
+i	*****	*	1	0
+r	*****	bold	*
+i	**a*	*a	0	0
+r	**a*	body	*a
+i	**a**b**c**	abc	1	0
+r	**a**b**c**	bold	abc
+i	**a	**a	0	0
+r	**a	body	**a
+i	a**	a**	0	0
+r	a**	body	a**
+i	**	**	0	0
+r	**	body	**
+i	*	*	0	0
+r	*	body	*
+i	_	_	0	0
+r	_	body	_
+i	`	`	0	0
+r	`	body	`
+i	``	``	0	0
+r	``	body	``
+i	`a``b`	ab	0	0
+r	`a``b`	body	ab
+i	**a b**	a b	1	0
+r	**a b**	bold	a b
+i	** a **	 a 	1	0
+r	** a **	bold	 a 
+i	a**b**c	abc	0	0
+r	a**b**c	body	abc
+i	snake_case_word	snakecaseword	0	0
+r	snake_case_word	body	snakecaseword
+i	snake__case__word	snakecaseword	0	0
+r	snake__case__word	body	snakecaseword
+i	a_b_c	abc	0	0
+r	a_b_c	body	abc
+i	*a*b*c*	abc	0	0
+r	*a*b*c*	body	abc
+i	* leading star and a space	* leading star and a space	0	0
+r	* leading star and a space	body	  • leading star and a space
+i	- bullet	- bullet	0	0
+r	- bullet	body	  • bullet
+i	+ bullet	+ bullet	0	0
+r	+ bullet	body	  • bullet
+i	1. one	1. one	0	0
+r	1. one	body	  1. one
+i	12. twelve	12. twelve	0	0
+r	12. twelve	body	  12. twelve
+i	1.no space	1.no space	0	0
+r	1.no space	body	1.no space
+i	> quote	> quote	0	0
+r	> quote	quote	│ quote
+i	>quote	>quote	0	0
+r	>quote	body	>quote
+i	# h1	# h1	0	0
+r	# h1	h1	h1
+i	## h2	## h2	0	0
+r	## h2	h2	h2
+i	### h3	### h3	0	0
+r	### h3	h3	h3
+i	#no space	#no space	0	0
+r	#no space	body	#no space
+i	####  h4ish	####  h4ish	0	0
+r	####  h4ish	body	####  h4ish
+i	   # indented h1	   # indented h1	0	0
+r	   # indented h1	h1	indented h1
+i	**a `b` c**	a b c	1	0
+r	**a `b` c**	bold	a b c
+i	`*not italic*`	not italic	0	0
+r	`*not italic*`	body	not italic
+i	*a `b` c*	a b c	0	1
+r	*a `b` c*	italic	a b c
+i	> **bold quote**	> bold quote	0	0
+r	> **bold quote**	quote	│ bold quote
+i	- **bold bullet**	- bold bullet	0	0
+r	- **bold bullet**	body	  • bold bullet
+i	*a	*a	0	0
+r	*a	body	*a
+i	a*	a*	0	0
+r	a*	body	a*
+i	* a*	* a*	0	1
+r	* a*	body	  • a*
+i	*a *	*a *	0	1
+r	*a *	italic	*a *
+i	*a*	a	0	1
+r	*a*	italic	a
+i	_a_	a	0	1
+r	_a_	italic	a
+i	__a__	a	1	0
+r	__a__	bold	a
+i	___a___	a	1	0
+r	___a___	bold	a
+i	a*b*c	abc	0	0
+r	a*b*c	body	abc
+i	a *b* c	a b c	0	0
+r	a *b* c	body	a b c
+i	a * b * c	a * b * c	0	0
+r	a * b * c	body	a * b * c
+i	**_x_**	x	1	0
+r	**_x_**	bold	x
+i	*__x__*	x	0	1
+r	*__x__*	italic	x
+i	**a__b**	a__b	1	0
+r	**a__b**	bold	a__b
+i	__a**b__	a**b	1	0
+r	__a**b__	bold	a**b
+i	*é*	é	0	1
+r	*é*	italic	é
+i	*é*	é	0	1
+r	*é*	italic	é
+i	**é**	é	1	0
+r	**é**	bold	é
+i	*ä ö ü*	ä ö ü	0	1
+r	*ä ö ü*	italic	ä ö ü
+i	`é`	é	0	0
+r	`é`	body	é
+i	*漢字*	漢字	0	1
+r	*漢字*	italic	漢字
+i	**漢**字	漢字	0	0
+r	**漢**字	body	漢字
+i	> │ already	> │ already	0	0
+r	> │ already	quote	│ │ already
+i	\ttabbed	\ttabbed	0	0
+r	\ttabbed	body	\ttabbed
+i	 	 	0	0
+r	 	body	 
+i	\t\t	\t\t	0	0
+r	\t\t	body	\t\t
+i	**bold** and *italic* and `code`	bold and italic and code	0	0
+r	**bold** and *italic* and `code`	body	bold and italic and code
+i	*multi* *runs* *here*	multi runs here	0	0
+r	*multi* *runs* *here*	body	multi runs here
+i	**one** **two**	one two	1	0
+r	**one** **two**	bold	one two
+i	**a**	a	1	0
+r	**a**	bold	a
+i	*a**b*	a*b*	0	0
+r	*a**b*	body	a*b*
+i	a**b*c	a*bc	0	0
+r	a**b*c	body	a*bc
+i	**\ta**	\ta	1	0
+r	**\ta**	bold	\ta
+i	*\ta*	*\ta*	0	1
+r	*\ta*	italic	*\ta*
+i	*a\t*	*a\t*	0	1
+r	*a\t*	italic	*a\t*
+i	line one\nline two	line one\nline two	0	0
+r	line one\nline two	body,body	line one	line two
+i	```\ncode **kept**\n```	``\ncode kept\n``	0	0
+r	```\ncode **kept**\n```	code	code **kept**
+i	```py\nx = *1*\n```	``py\nx = 1\n``	0	0
+r	```py\nx = *1*\n```	code	x = *1*
+i	before\n```\nin\n```\nafter	before\n``\nin\n``\nafter	0	0
+r	before\n```\nin\n```\nafter	body,code,body	before	in	after
+i	```\nunclosed **fence**	```\nunclosed fence	0	0
+r	```\nunclosed **fence**	code	unclosed **fence**
+i	a\r	a\r	0	0
+r	a\r	body	a
+i	a\r\r	a\r\r	0	0
+r	a\r\r	body	a
+i	é́	é́	0	0
+r	é́	body	é́
+i	#	#	0	0
+r	#	body	#
+i	# 	# 	0	0
+r	# 	body	# 
+i	> 	> 	0	0
+r	> 	body	> 
+i	>	>	0	0
+r	>	body	>
+i	-	-	0	0
+r	-	body	-
+i	- 	- 	0	0
+r	- 	body	- 
+i	* 	* 	0	0
+r	* 	body	* 
+i	1. 	1. 	0	0
+r	1. 	body	1. 
+i	0. zero	0. zero	0	0
+r	0. zero	body	  0. zero
+i	é	é	0	0
+r	é	body	é
+i	é	é	0	0
+r	é	body	é
+i	*́a*	́a	0	1
+r	*́a*	italic	́a
+i	_é_	é	0	1
+r	_é_	italic	é
+i	á_b_	áb	0	0
+r	á_b_	body	áb
+i	*\u00A0a*	*\u00A0a*	0	1
+r	*\u00A0a*	italic	*\u00A0a*
+i	*a\u00A0*	*a\u00A0*	0	1
+r	*a\u00A0*	italic	*a\u00A0*
+i	*\u3000a*	*\u3000a*	0	1
+r	*\u3000a*	italic	*\u3000a*
+i	*\u001Ca*	*\u001Ca*	0	1
+r	*\u001Ca*	italic	*\u001Ca*
+i	*a\u001C*	*a\u001C*	0	1
+r	*a\u001C*	italic	*a\u001C*
+i	*\u200Ba*	\u200Ba	0	1
+r	*\u200Ba*	italic	\u200Ba
+i	*a\u200B*	a\u200B	0	1
+r	*a\u200B*	italic	a\u200B
+i	 *a* 	 a 	0	1
+r	 *a* 	italic	 a 
+i	\u00A0*a*\u00A0	\u00A0a\u00A0	0	1
+r	\u00A0*a*\u00A0	italic	\u00A0a\u00A0
+i	\u001C*a*\u001C	\u001Ca\u001C	0	1
+r	\u001C*a*\u001C	italic	\u001Ca\u001C
+i	١. arabic digit list	١. arabic digit list	0	0
+r	١. arabic digit list	body	  ١. arabic digit list
+i	½. half	½. half	0	0
+r	½. half	body	½. half
+i	3١. mixed	3١. mixed	0	0
+r	3١. mixed	body	  3١. mixed
+i	`é`	é	0	0
+r	`é`	body	é
+i	**á**	á	1	0
+r	**á**	bold	á
+i	```	```	0	0
+r	```		
+i	"quoted" text	"quoted" text	0	0
+r	"quoted" text	body	"quoted" text
+i	100% * 2 = 200%	100% * 2 = 200%	0	0
+r	100% * 2 = 200%	body	100% * 2 = 200%
+i	a**b__c**d__e	ab_cd_e	0	0
+r	a**b__c**d__e	body	ab_cd_e
+i	*a*_b_`c`	abc	0	0
+r	*a*_b_`c`	body	abc
+i	> - **nested bullet in a quote**	> - nested bullet in a quote	0	0
+r	> - **nested bullet in a quote**	quote	│ - nested bullet in a quote
+i	  ### indented h3  	  ### indented h3  	0	0
+r	  ### indented h3  	h3	indented h3
+i	###  double space	###  double space	0	0
+r	###  double space	h3	 double space
+i	###	###	0	0
+r	###	body	###
+i	*_a_*	_a_	0	1
+r	*_a_*	italic	_a_
+i	_*a*_	*a*	0	1
+r	_*a*_	italic	*a*
+i	**`a`**	a	1	0
+r	**`a`**	bold	a
+i	`**a**`	a	0	0
+r	`**a**`	body	a
+i	``a``	`a`	0	0
+r	``a``	body	`a`
+i	a`b	a`b	0	0
+r	a`b	body	a`b
+i	1. **bold item**	1. bold item	0	0
+r	1. **bold item**	body	  1. bold item
+i	- *italic item*	- italic item	0	0
+r	- *italic item*	body	  • italic item
+i	# H\nbody\n> q\n- l\n1. o\n```\nc\n```\nend	# H\nbody\n> q\n- l\n1. o\n``\nc\n``\nend	0	0
+r	# H\nbody\n> q\n- l\n1. o\n```\nc\n```\nend	h1,body,quote,body,body,code,body	H	body	│ q	  • l	  1. o	c	end

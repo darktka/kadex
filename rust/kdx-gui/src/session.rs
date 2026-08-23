@@ -1,0 +1,1539 @@
+//! One connection, on one thread of its own, and the two channels it speaks
+//! through.
+//!
+//! **This file knows no widget.** It imports [`kdx_ui::app::Waker`] and nothing
+//! else from the toolkit, and a `Waker` carries no data: it is a request for a
+//! frame. Everything here could be driven by a test with no screen, and §6.3 of
+//! the slice contract requires exactly that.
+//!
+//! # Why a thread and not a poll
+//!
+//! `impl/kdx_gui.py::_connect_worker` runs the dial and the handshake off the
+//! UI thread and hands the outcome back through `App.call_soon`, because
+//! *"anything that blocks — connecting a socket, a handshake — has to happen
+//! off the UI thread, but the widgets it then updates are not thread-safe"*.
+//! That is the shape ported here, with the Python's one weakness removed: the
+//! Python moves the finished `Session` back to the UI thread and pumps it from
+//! `App._tick`, so a *read* still happens on the UI thread and a peer that
+//! stalls mid-frame stalls the client. Here the [`Conn`] never leaves the
+//! worker. The UI owns a [`SessionHandle`], which can only put a [`NetCmd`]
+//! into an unbounded queue, and that cannot block.
+//!
+//! The `Conn` is owned outright and is never shared: the §5 cipher state and
+//! the §3 sequence counter live inside it, both mutate on every frame, and a
+//! second thread writing frames would interleave sequence numbers. One thread
+//! per session, doing the reads and the writes, is not a simplification — it
+//! is the only arrangement that does not need a lock around the cipher.
+//!
+//! # The rule this file exists to keep
+//!
+//! **Every inbound frame becomes an [`Inbound`] and goes into the queue,
+//! whatever it is.** There is no arm that drops a frame, no filter on which
+//! server is on screen, and nothing here can even ask that question — the
+//! worker has never heard of a window. `kdx_gui.py` lost a background server's
+//! private messages because the handler for them sat behind an on-screen check
+//! (`self.win` returning `_NoWindows()`); a worker that cannot see the screen
+//! cannot write that bug. A message type with no decoder still arrives, as
+//! [`NetEvent::Frame`], which is also the seam every deferred feature hangs off
+//! (§9).
+//!
+//! # Reading: the peek, and why not `kdx-cli`'s short-timeout read
+//!
+//! `kdx_net::conn::read_exact` turns a read that times out *after some bytes of
+//! a frame have been consumed* into [`ConnError::Desynchronised`], which is
+//! terminal: there is no findable boundary after it. `kdx-cli`'s
+//! `Session::next` sets a short timeout and reads anyway, and that is safe
+//! **only because its timeouts are whole seconds** — a header that has begun to
+//! arrive completes long before the deadline. [`POLL`] is twenty milliseconds,
+//! which changes that condition, so the conclusion does not carry over. Instead
+//! the loop asks a second handle on the same socket whether a byte is *there*
+//! ([`Conn::try_clone_stream`] + `peek`, which consumes nothing, so a timeout
+//! on it costs nothing), and only then reads the frame with a long timeout.
+//!
+//! A `dup(2)`'d socket **shares its options**, so the two handles have one
+//! `SO_RCVTIMEO` between them; the timeout for both phases is therefore set
+//! through [`Conn::set_read_timeout`] and the peeker is never assumed to have
+//! one of its own.
+//!
+//! # Waking the UI
+//!
+//! [`Waker::wake`] means *the queue may have something in it*. It is never the
+//! only way an event is noticed — the shell drains the receiver on every tick
+//! regardless — so a late wake costs latency and never correctness. Wakes are
+//! therefore **coalesced**: see [`Out::flush`] and [`MAX_BURST`]. A server
+//! sending a hundred lines at once costs one repaint, not a hundred.
+
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::thread;
+use std::time::Duration;
+use std::{fmt, io};
+
+use kdx_net::conn::{self, Conn, ConnError, Dir, Trace};
+use kdx_net::messages::{self, op, UserRecord, PUBLIC_CHAT};
+use kdx_ui::app::Waker;
+
+// --- constants -------------------------------------------------------------
+
+/// How long the loop waits for a byte to appear before looking at its command
+/// queue again. A command therefore waits at most this long to leave.
+///
+/// Twenty milliseconds is one `recv(MSG_PEEK)` syscall per fiftieth of a
+/// second per session — imperceptible for chat and invisible in a profile. Do
+/// not lower it to chase a number nobody can feel, and if you do raise or lower
+/// it, re-argue the module comment's paragraph on `Desynchronised` rather than
+/// re-using its conclusion: the safety of the read depends on this value.
+pub const POLL: Duration = Duration::from_millis(20);
+
+/// How long a frame whose first byte has already arrived is given to finish.
+///
+/// The Python blocks forever here. Sixty seconds instead, because a peer that
+/// has sent half a header and then gone silent must eventually release the
+/// thread, and no healthy link can reach sixty seconds between two bytes of one
+/// frame. Reaching it is [`ConnError::Desynchronised`] and ends the session,
+/// which is correct: those bytes are gone and the boundary with them.
+pub const FRAME_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How many frames may be read before the UI is woken, even if more are
+/// waiting.
+///
+/// A link that is saturated never pauses long enough for the "the socket went
+/// quiet, hand over what we have" path below, so this bounds how long the UI
+/// can be kept waiting by a firehose. Thirty-two frames of chat is a fifth of a
+/// screen; thirty-two frames of anything else is still one repaint.
+pub const MAX_BURST: usize = 32;
+
+// --- what the UI holds -----------------------------------------------------
+
+/// Which connection.
+///
+/// Allocated by the shell, from 1 upward, and **never reused**: a frame from a
+/// session that has already gone must land nowhere rather than on whatever
+/// server took its number. Same reason `kdx-cli` matches replies on the frame
+/// reference instead of on the opcode.
+pub type ServerId = u32;
+
+/// What the connect window collected.
+///
+/// `Debug` is written out rather than derived, and it prints the password as
+/// `<set>` or `<empty>`. This is a **deliberate divergence from the slice
+/// contract's `#[derive(Clone, Debug)]`**: the type still implements `Debug`,
+/// so everything that needs it compiles, but a `dbg!` or a `{:?}` in an error
+/// path cannot put a password into a terminal, a trace file or a bug report.
+/// The address book already keeps passwords in the clear on disk because there
+/// is nothing to encrypt them with; that is a considered trade and it is not a
+/// reason to also scatter them through the diagnostics.
+#[derive(Clone)]
+pub struct Dial {
+    pub host: String,
+    pub port: u16,
+    pub login: String,
+    /// Text here; [`conn::latin1`] turns it into the bytes the key is a hash of
+    /// (§4.4) on the worker, so a password with a character above U+00FF fails
+    /// with *that* error and not with a blanket refusal.
+    pub password: String,
+    /// What other people see (100 Set Identity). Falls back to `login`.
+    pub nick: String,
+    pub foreground: [u8; 3],
+    pub background: [u8; 3],
+}
+
+impl fmt::Debug for Dial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Dial")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("login", &self.login)
+            .field(
+                "password",
+                &if self.password.is_empty() {
+                    "<empty>"
+                } else {
+                    "<set>"
+                },
+            )
+            .field("nick", &self.nick)
+            .field("foreground", &self.foreground)
+            .field("background", &self.background)
+            .finish()
+    }
+}
+
+/// UI -> worker. Everything the UI can ask a live session to do.
+#[derive(Clone, Debug)]
+pub enum NetCmd {
+    /// 207 Send Chat Text (§6.5).
+    Chat { chat_id: u32, text: String },
+    /// 202 Join Chat (§6.4).
+    Join { chat_id: u32 },
+    /// 204 Leave Chat.
+    Leave { chat_id: u32 },
+    /// The seam every deferred feature uses: files, news, PMs and accounts all
+    /// send a built payload and read the answer out of [`NetEvent::Frame`].
+    Raw { msgtype: u32, payload: Vec<u8> },
+    /// Hang up deliberately. The worker shuts the socket down and ends, and the
+    /// [`NetEvent::Closed`] it sends back carries an empty `why`.
+    Close,
+}
+
+/// worker -> UI. One inbound message, decoded where `kdx-net` can decode it and
+/// raw where this slice does not yet care.
+///
+/// Nothing is dropped on the way here. If you are adding an arm, add it to
+/// [`decode`] and take the case away from [`NetEvent::Frame`]; do not add a
+/// case that returns nothing.
+#[derive(Clone, Debug)]
+pub enum NetEvent {
+    /// Logged in, identified (100) and in the public room (202).
+    Opened { host: String, port: u16 },
+    /// The dial or the handshake failed. **Terminal; no `Closed` follows.**
+    Failed { why: String },
+    /// 101 User List (§6.1).
+    Users(Vec<UserRecord>),
+    /// 102 User Changed and 103 User Joined — one record either way (§6.1).
+    UserChanged(UserRecord),
+    /// 104 User Departed, which carries only the id (§6.10).
+    UserGone(u32),
+    /// 105 Server Info (§6.2). The transfer key and our own user id are kept by
+    /// the [`Conn`] itself and are not repeated here.
+    ServerInfo { name: String, description: String },
+    /// 107 Server Greeting (§6.7a) — four zero bytes, then the text.
+    Greeting(String),
+    /// 203 Chat Window Info (§6.4).
+    ChatInfo {
+        chat_id: u32,
+        name: String,
+        members: Vec<u32>,
+    },
+    /// 205 Chat User Joined (§6.10).
+    ChatJoined { chat_id: u32, user: u32 },
+    /// 206 Chat User Departed (§6.10).
+    ChatParted { chat_id: u32, user: u32 },
+    /// 208 Receive Chat Text, and 207 too — a server that echoes a client's own
+    /// 207 back is speaking the same record (§6.5).
+    Chat {
+        chat_id: u32,
+        sender: u32,
+        text: String,
+    },
+    /// A type 1 with a **real failure** in it (§7.10).
+    ///
+    /// `0/0` is the acknowledgement every request receives and is never sent as
+    /// one of these; it arrives as `Frame { msgtype: 1, .. }` instead, because
+    /// dropping it would break the one rule this file has. Reading the
+    /// ever-present ack as an error is a mistake this tree has made before and
+    /// it concluded the opposite of the truth.
+    Error { opcode: u32, text: String },
+    /// Anything that had no arm above, verbatim. Deferred features read these
+    /// (§9), and a message type nobody has decoded yet still reaches the app.
+    Frame { msgtype: u32, payload: Vec<u8> },
+    /// The link is finished. An **empty** `why` means "you asked for this".
+    Closed { why: String },
+}
+
+/// One event, and which session it came from.
+///
+/// The id travels with every event because there is one receiver for every
+/// session; the shell drops an `Inbound` whose id it does not know, which can
+/// only be a frame that raced its own teardown since ids are never reused.
+#[derive(Clone, Debug)]
+pub struct Inbound {
+    pub server: ServerId,
+    pub ev: NetEvent,
+}
+
+/// Where a session is, as far as the UI is concerned.
+///
+/// The worker never reads this: it is the UI's own note of what it has been
+/// told, and only the UI writes it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum LinkState {
+    Dialling,
+    Up,
+    Down(String),
+}
+
+/// What the UI holds for a session it has dialled.
+///
+/// Deliberately *not* holding the [`std::thread::JoinHandle`]. The UI never
+/// joins a worker — that is a blocking call on the UI thread, which is the one
+/// thing this file exists to prevent — and every path out of the worker is
+/// terminal, so a detached thread always ends on its own.
+#[derive(Debug)]
+pub struct SessionHandle {
+    pub id: ServerId,
+    pub host: String,
+    pub port: u16,
+    pub link: LinkState,
+    tx: Sender<NetCmd>,
+}
+
+impl SessionHandle {
+    /// Ask the session to do something. **Never blocks**: the channel is
+    /// unbounded.
+    ///
+    /// False once the worker has gone, which is the only failure there is —
+    /// there is no queue to be full and no socket to be slow on this side.
+    pub fn send(&self, c: NetCmd) -> bool {
+        self.tx.send(c).is_ok()
+    }
+
+    /// Hang up. The result is ignored on purpose: asking a session that has
+    /// already ended to end is not a failure.
+    pub fn close(&self) {
+        let _ = self.send(NetCmd::Close);
+    }
+}
+
+/// Spawn the worker. **Returns at once — nothing here dials.**
+///
+/// `trace`, when given, is the path [`Conn::set_trace`] writes every frame to;
+/// see [`trace_writer`]. It is a debugging artefact and not a log, so it is off
+/// unless somebody asked for it on the command line.
+///
+/// The thread is named `kdx-net-<id>`, which is what a debugger, a crash report
+/// and `top -H` show.
+pub fn dial(
+    id: ServerId,
+    d: Dial,
+    out: Sender<Inbound>,
+    waker: Waker,
+    trace: Option<PathBuf>,
+) -> SessionHandle {
+    let (tx, rx) = mpsc::channel();
+    let handle = SessionHandle {
+        id,
+        host: d.host.clone(),
+        port: d.port,
+        link: LinkState::Dialling,
+        tx,
+    };
+
+    // Kept for the failure path below: `Builder::spawn` consumes the closure,
+    // so the sink inside it is gone by the time an error comes back.
+    let spare = (out.clone(), waker.clone());
+    let sink = Out::new(id, out, waker);
+    let spawned = thread::Builder::new()
+        .name(format!("kdx-net-{id}"))
+        .spawn(move || worker(d, &rx, sink, trace));
+
+    if let Err(e) = spawned {
+        // Out of threads, or a limit the process has hit. The UI asked for a
+        // connection and must be told it has not got one; a `Dialling` handle
+        // that never resolves is the worst of the three possible outcomes.
+        let mut sink = Out::new(id, spare.0, spare.1);
+        sink.send(NetEvent::Failed {
+            why: format!("cannot start a thread for this connection: {e}"),
+        });
+        sink.flush();
+    }
+    handle
+}
+
+/// A handle whose worker is the test.
+///
+/// Everything the UI can do to a session it can do to this one, and the test
+/// reads the commands off the returned receiver and injects inbound events by
+/// cloning the shell's own `Sender<Inbound>`. That is the entire double: no
+/// trait, no mock object, and it cannot drift from the real seam because it
+/// *is* the real seam.
+///
+/// The link starts [`LinkState::Up`], not `Dialling`: a fake link has no dial
+/// to wait for, and every test that uses one is testing a connected session.
+pub fn fake_link(id: ServerId) -> (SessionHandle, Receiver<NetCmd>) {
+    let (tx, rx) = mpsc::channel();
+    (
+        SessionHandle {
+            id,
+            host: "test".to_string(),
+            port: 0,
+            link: LinkState::Up,
+            tx,
+        },
+        rx,
+    )
+}
+
+// --- waking the UI ---------------------------------------------------------
+
+/// Asking for a frame.
+///
+/// A trait with one implementation in the shipped binary, so that the *count*
+/// of wakes is observable in a test: `Waker`'s own flag is consumed inside
+/// `kdx-ui` and there is no way to read it from outside. Coalescing is the one
+/// property of this seam that a person cannot see by looking at the screen — a
+/// client that repaints fifty times a second still looks right — so it is worth
+/// a trait to be able to assert it.
+pub(crate) trait Wake: Send + 'static {
+    fn wake(&self);
+}
+
+impl Wake for Waker {
+    fn wake(&self) {
+        Waker::wake(self);
+    }
+}
+
+/// The worker's end of the event queue, with the wake coalescing on it.
+pub(crate) struct Out<W: Wake> {
+    server: ServerId,
+    tx: Sender<Inbound>,
+    wake: W,
+    /// Events have been queued since the last wake.
+    pending: bool,
+    /// The UI's receiver has been dropped, so nothing can be delivered again.
+    gone: bool,
+}
+
+impl<W: Wake> Out<W> {
+    pub(crate) fn new(server: ServerId, tx: Sender<Inbound>, wake: W) -> Out<W> {
+        Out {
+            server,
+            tx,
+            wake,
+            pending: false,
+            gone: false,
+        }
+    }
+
+    /// Queue one event. False once the UI has gone.
+    ///
+    /// **This does not wake.** Separating the two is what makes a burst cost
+    /// one repaint: see [`Out::flush`].
+    pub(crate) fn send(&mut self, ev: NetEvent) -> bool {
+        if self.gone {
+            return false;
+        }
+        if self
+            .tx
+            .send(Inbound {
+                server: self.server,
+                ev,
+            })
+            .is_err()
+        {
+            self.gone = true;
+            return false;
+        }
+        self.pending = true;
+        true
+    }
+
+    /// Ask for a frame, if anything has been queued since the last one.
+    ///
+    /// Called when the socket goes quiet, when [`MAX_BURST`] frames have gone
+    /// by, and once on the way out. It is deliberately *not* called after every
+    /// event: the shell drains this queue on its own tick whether or not it was
+    /// woken, so the wake only ever buys latency, and buying it once for a
+    /// hundred chat lines is the whole point.
+    ///
+    /// A pass on which nothing arrived wakes nothing at all, which is what
+    /// keeps an idle client at zero repaints per second rather than fifty.
+    pub(crate) fn flush(&mut self) {
+        if self.pending {
+            self.pending = false;
+            self.wake.wake();
+        }
+    }
+
+    pub(crate) fn is_gone(&self) -> bool {
+        self.gone
+    }
+}
+
+// --- the worker ------------------------------------------------------------
+
+/// The read and write timeouts the loop uses.
+///
+/// A struct rather than two constants read directly so that a test can shorten
+/// the sixty-second frame timeout and still exercise the real code path. There
+/// is no way to reach it from outside this file and [`dial`] always uses
+/// [`Timings::default`]; a live session's numbers are [`POLL`] and
+/// [`FRAME_TIMEOUT`] and nothing configures them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Timings {
+    poll: Duration,
+    frame: Duration,
+}
+
+impl Default for Timings {
+    fn default() -> Timings {
+        Timings {
+            poll: POLL,
+            frame: FRAME_TIMEOUT,
+        }
+    }
+}
+
+/// Dial, log in, announce ourselves, join the public room, then pump.
+///
+/// The order is `kdx-cli::Session::open`'s and `_connect_worker`'s, and the
+/// reason is protocol.md §7.1, which is `CONFIRMED`: a real server sends 105
+/// Server Info only after it has seen a 100, and a client that logs in and
+/// waits gets 101 and nothing else — it never learns the transfer key and can
+/// never download. The 202 follows for the same reason `_connect_worker` sends
+/// one before it hands the session back: the first frames the UI sees then
+/// already include the room.
+fn worker<W: Wake>(d: Dial, cmds: &Receiver<NetCmd>, mut out: Out<W>, trace: Option<PathBuf>) {
+    let addr = format!("{}:{}", d.host, d.port);
+
+    // The trace file is opened *before* the socket. A `--trace` that cannot be
+    // written is a failure of the thing the operator explicitly asked for, and
+    // finding that out after the password has crossed the wire is finding it
+    // out too late to be useful.
+    let tracer = match trace {
+        Some(ref p) => match trace_writer(p) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                out.send(NetEvent::Failed {
+                    why: format!("cannot write the trace to {}: {e}", p.display()),
+                });
+                out.flush();
+                return;
+            }
+        },
+        None => None,
+    };
+
+    // The password is *bytes*: the key is `SHA1` of exactly these bytes (§4.4),
+    // so an encoding chosen here would be invisible until the server answered
+    // with its blanket refusal. Failing here names the real cause.
+    let password = match conn::latin1(&d.password) {
+        Ok(b) => b,
+        Err(e) => {
+            out.send(NetEvent::Failed {
+                why: format!("cannot use this password: {e}"),
+            });
+            out.flush();
+            return;
+        }
+    };
+
+    let mut conn = match Conn::connect_login(&d.host, d.port, &d.login, &password) {
+        Ok(c) => c,
+        Err(e) => {
+            out.send(NetEvent::Failed {
+                why: format!("cannot log in to {addr}: {e}"),
+            });
+            out.flush();
+            return;
+        }
+    };
+    // Installed after the handshake because [`Conn::connect_login`] has no
+    // tracing variant — `connect_with_trace` needs the master key, which
+    // `connect_login` derives internally and does not hand back. The trace
+    // therefore starts at the first §3 frame. See the report: a
+    // `connect_login_with_trace` in `kdx-net` would close that gap and is not
+    // this slice's file to add.
+    conn.set_trace(tracer);
+
+    // A name is what other people see; the login is the fallback, because an
+    // empty 100 makes this client invisible in everyone's user list.
+    let ident = if d.nick.is_empty() {
+        d.login.as_str()
+    } else {
+        d.nick.as_str()
+    };
+    // dcc_port 0 leaves the template's default alone rather than advertising
+    // "no listener"; this client never opens one (§8, §9).
+    let record =
+        messages::build_set_identity(ident, Some(d.foreground), Some(d.background), None, 0);
+    if let Err(e) = conn.send_message(op::SET_IDENTITY, &record) {
+        out.send(NetEvent::Failed {
+            why: format!("cannot send 100 Set Identity to {addr}: {e}"),
+        });
+        out.flush();
+        return;
+    }
+    if let Err(e) = conn.send_message(op::JOIN_CHAT, &messages::build_join_chat(PUBLIC_CHAT)) {
+        out.send(NetEvent::Failed {
+            why: format!("cannot join the public chat on {addr}: {e}"),
+        });
+        out.flush();
+        return;
+    }
+
+    out.send(NetEvent::Opened {
+        host: d.host.clone(),
+        port: d.port,
+    });
+    out.flush();
+    pump(conn, cmds, &mut out, Timings::default());
+}
+
+/// The read/write loop. Ends by returning, always after exactly one
+/// [`NetEvent::Closed`].
+///
+/// Separate from [`worker`] so that a test can hand it a [`Conn`] built with
+/// [`Conn::from_parts`] over a loopback pair and drive the other end by hand.
+/// Every failure below — a peer that dies mid-frame, one that goes silent
+/// mid-frame, one that claims a payload larger than the cap — is reachable that
+/// way in milliseconds and is not reachable at all through a live server, which
+/// is why the split exists.
+pub(crate) fn pump<W: Wake>(mut conn: Conn, cmds: &Receiver<NetCmd>, out: &mut Out<W>, t: Timings) {
+    // A second handle on the same socket. `peek` consumes nothing, so a
+    // timeout on it costs nothing — which is the whole reason the poll can be
+    // twenty milliseconds without making `Desynchronised` reachable.
+    let peeker = match conn.try_clone_stream() {
+        Ok(s) => s,
+        Err(e) => {
+            out.send(NetEvent::Closed {
+                why: format!("cannot watch the socket: {e}"),
+            });
+            out.flush();
+            return;
+        }
+    };
+
+    let mut burst = 0usize;
+    loop {
+        if out.is_gone() {
+            // The UI has dropped its receiver: the client is shutting down and
+            // nothing said here could be heard. Close quietly.
+            let _ = conn.shutdown();
+            return;
+        }
+
+        match drain_cmds(&mut conn, cmds) {
+            CmdOutcome::Ran => {}
+            CmdOutcome::Hangup => {
+                let _ = conn.shutdown();
+                // Empty: "you asked for this". The shell distinguishes a
+                // deliberate hang-up from a dropped link on exactly this.
+                out.send(NetEvent::Closed { why: String::new() });
+                out.flush();
+                return;
+            }
+            CmdOutcome::Broken(why) => {
+                out.send(NetEvent::Closed { why });
+                out.flush();
+                return;
+            }
+        }
+
+        if let Err(e) = conn.set_read_timeout(Some(t.poll)) {
+            out.send(NetEvent::Closed {
+                why: format!("cannot set a poll timeout: {e}"),
+            });
+            out.flush();
+            return;
+        }
+        match peek(&peeker) {
+            Peek::Ready => {}
+            Peek::Idle => {
+                // The socket went quiet. Whatever was read since the last wake
+                // is complete, so hand it over now; this is where a burst is
+                // paid for, once.
+                out.flush();
+                burst = 0;
+                continue;
+            }
+            Peek::Eof => {
+                out.send(NetEvent::Closed {
+                    why: "the server closed the connection".to_string(),
+                });
+                out.flush();
+                return;
+            }
+            Peek::Broken(why) => {
+                out.send(NetEvent::Closed { why });
+                out.flush();
+                return;
+            }
+        }
+
+        // A byte is there, so a frame has begun: give it the long timeout. If
+        // it does not finish, those bytes are gone and the boundary with them
+        // — `read_frame` reports `Desynchronised` and never a partial payload,
+        // so a half-read frame cannot be delivered as if it were whole.
+        if let Err(e) = conn.set_read_timeout(Some(t.frame)) {
+            out.send(NetEvent::Closed {
+                why: format!("cannot set a frame timeout: {e}"),
+            });
+            out.flush();
+            return;
+        }
+        match conn.read_frame() {
+            Ok((hdr, payload)) => {
+                out.send(decode(hdr.msgtype, payload));
+                burst += 1;
+                if burst >= MAX_BURST {
+                    out.flush();
+                    burst = 0;
+                }
+            }
+            Err(e) => {
+                // Every terminal case lands here and looks the same from
+                // outside: `Desynchronised`, `Closed { got, want }`, any `Io`,
+                // and `FrameTooLarge`. The worker never retries and never
+                // reconnects — reconnecting is a decision for the person at
+                // the keyboard.
+                out.send(NetEvent::Closed {
+                    why: format!("{e}"),
+                });
+                out.flush();
+                return;
+            }
+        }
+    }
+}
+
+/// What draining the command queue decided.
+enum CmdOutcome {
+    /// Everything queued has been written.
+    Ran,
+    /// Hang up: either a [`NetCmd::Close`], or the UI dropped the handle, which
+    /// means nothing can ever ask this session for anything again.
+    Hangup,
+    /// A write failed. The link is finished.
+    Broken(String),
+}
+
+/// Write every queued command, then return. Never blocks on the queue.
+///
+/// A blocking *write* blocks this thread, which is the whole point of there
+/// being a thread: [`Conn::connect_with`] leaves `CONNECT_TIMEOUT` (30 s) on
+/// the write side, so a peer that stops reading costs this worker half a minute
+/// and the UI nothing at all.
+fn drain_cmds(conn: &mut Conn, cmds: &Receiver<NetCmd>) -> CmdOutcome {
+    loop {
+        match cmds.try_recv() {
+            Ok(NetCmd::Close) => return CmdOutcome::Hangup,
+            Ok(c) => {
+                if let Err(e) = send_cmd(conn, c) {
+                    return CmdOutcome::Broken(format!("{e}"));
+                }
+            }
+            Err(TryRecvError::Empty) => return CmdOutcome::Ran,
+            Err(TryRecvError::Disconnected) => return CmdOutcome::Hangup,
+        }
+    }
+}
+
+/// One command as one §3 frame.
+fn send_cmd(conn: &mut Conn, c: NetCmd) -> Result<(), ConnError> {
+    match c {
+        NetCmd::Chat { chat_id, text } => conn.send_message(
+            op::SEND_CHAT_TEXT,
+            &messages::build_chat_text(chat_id, &text),
+        ),
+        NetCmd::Join { chat_id } => {
+            conn.send_message(op::JOIN_CHAT, &messages::build_join_chat(chat_id))
+        }
+        NetCmd::Leave { chat_id } => {
+            conn.send_message(op::LEAVE_CHAT, &messages::build_leave_chat(chat_id))
+        }
+        NetCmd::Raw { msgtype, payload } => conn.send_message(msgtype, &payload),
+        // Handled by `drain_cmds`, which never gets here.
+        NetCmd::Close => Ok(()),
+    }
+}
+
+/// What one `peek` said.
+enum Peek {
+    /// At least one byte is buffered.
+    Ready,
+    /// Nothing arrived within the poll interval. Normal, and by far the common
+    /// case: a chat server is quiet almost all the time.
+    Idle,
+    /// The peer closed cleanly.
+    Eof,
+    Broken(String),
+}
+
+/// Is there a byte to read?
+///
+/// `peek` consumes nothing, so this can be asked as often as we like and a
+/// timeout costs nothing. The timeout it obeys is the one set on the [`Conn`]:
+/// `try_clone` is a `dup(2)` and socket options live on the socket, not on the
+/// descriptor, so the two handles share one `SO_RCVTIMEO`.
+fn peek(s: &TcpStream) -> Peek {
+    let mut one = [0u8; 1];
+    match s.peek(&mut one) {
+        Ok(0) => Peek::Eof,
+        Ok(_) => Peek::Ready,
+        // Both spellings: a `SO_RCVTIMEO` expiry is `WouldBlock` on Unix and
+        // `TimedOut` on Windows.
+        Err(ref e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Peek::Idle,
+        // A signal is not a disconnection, and one arriving in the twenty
+        // milliseconds this spends in the kernel would otherwise drop a live
+        // session.
+        Err(ref e) if e.kind() == ErrorKind::Interrupted => Peek::Idle,
+        Err(e) => Peek::Broken(format!("{e}")),
+    }
+}
+
+/// One inbound frame as the event the UI reads.
+///
+/// The `_ =>` arm is not a hole: it is [`NetEvent::Frame`], which carries the
+/// bytes verbatim, and every deferred feature in §9 reads them. A decoder that
+/// refuses a malformed payload falls back to the same arm rather than to
+/// nothing — a frame that this build cannot parse is still a frame that
+/// arrived, and a later build, or a person reading a trace, can make sense of
+/// it.
+pub(crate) fn decode(msgtype: u32, payload: Vec<u8>) -> NetEvent {
+    match msgtype {
+        op::USER_LIST => {
+            // `parse_user_list` reports a desync when the walk does not land
+            // exactly on the end of the payload. The users it did read are
+            // still users and are still delivered; the raw bytes are in the
+            // trace when one is on, which is where a shape bug gets diagnosed.
+            // Surfacing the warning would need an arm the contract does not
+            // have — see the report.
+            NetEvent::Users(messages::parse_user_list(&payload).users)
+        }
+        op::USER_CHANGED | op::USER_JOINED => match messages::parse_user_record(&payload, 0) {
+            Some((u, _)) => NetEvent::UserChanged(u),
+            None => NetEvent::Frame { msgtype, payload },
+        },
+        op::USER_DEPARTED => match messages::parse_user_departed(&payload) {
+            Some(d) => NetEvent::UserGone(d.user_id),
+            None => NetEvent::Frame { msgtype, payload },
+        },
+        op::SERVER_INFO => match messages::parse_server_info(&payload) {
+            Some(i) => NetEvent::ServerInfo {
+                name: i.name,
+                description: i.description,
+            },
+            None => NetEvent::Frame { msgtype, payload },
+        },
+        // §6.7a: four bytes, then the text. A payload too short to hold even
+        // the four is not a greeting and goes through as itself.
+        op::SERVER_GREETING if payload.len() >= 4 => {
+            NetEvent::Greeting(messages::text(&payload[4..]))
+        }
+        op::CHAT_WINDOW_INFO => match messages::parse_chat_window_info(&payload) {
+            Some(c) => NetEvent::ChatInfo {
+                chat_id: c.chat_id,
+                name: c.name,
+                members: c.members,
+            },
+            None => NetEvent::Frame { msgtype, payload },
+        },
+        op::CHAT_USER_JOINED => match messages::parse_chat_user(&payload) {
+            Some(c) => NetEvent::ChatJoined {
+                chat_id: c.chat_id,
+                user: c.user_id,
+            },
+            None => NetEvent::Frame { msgtype, payload },
+        },
+        op::CHAT_USER_DEPARTED => match messages::parse_chat_user(&payload) {
+            Some(c) => NetEvent::ChatParted {
+                chat_id: c.chat_id,
+                user: c.user_id,
+            },
+            None => NetEvent::Frame { msgtype, payload },
+        },
+        op::RECV_CHAT_TEXT | op::SEND_CHAT_TEXT => match messages::parse_chat_text(&payload) {
+            Some(c) => NetEvent::Chat {
+                chat_id: c.chat_id,
+                sender: c.sender_id,
+                text: c.text,
+            },
+            None => NetEvent::Frame { msgtype, payload },
+        },
+        // `0/0` is the acknowledgement *every* request receives (§7.10) and is
+        // never an error. It is not dropped either: it goes through as a frame,
+        // so that a deferred feature waiting on a reply can still see it and so
+        // that this file keeps its one rule.
+        op::ERROR => match messages::parse_error(&payload) {
+            Some(e) if e.failed() => NetEvent::Error {
+                opcode: e.opcode,
+                // `message()` and not `to_string()`: the latter appends
+                // "answering N", which is the `opcode` field said twice.
+                text: e.message().into_owned(),
+            },
+            _ => NetEvent::Frame { msgtype, payload },
+        },
+        _ => NetEvent::Frame { msgtype, payload },
+    }
+}
+
+// --- the trace file --------------------------------------------------------
+
+/// Append every frame to `path` as direction, type, name, length and hex.
+///
+/// `impl/kdx_gui.py::_trace_writer`, ported, with its line format kept so that
+/// the two clients' traces read the same: `%s %-5d %-24s len=%-6d %s`.
+///
+/// Two divergences, both deliberate:
+///
+/// * **It appends and never truncates**, where the Python truncates once at
+///   open. The Python has one trace path and one session to put in it; this
+///   client can have several sessions and `--trace` names one file, so
+///   truncating would mean the last session to connect erased the others. Each
+///   session writes a banner naming itself, and each line is one `write_all`,
+///   so two sessions interleave by whole lines and lose nothing.
+/// * **The file handle is held open** rather than reopened per line. One worker
+///   owns this closure and calls it from one thread, so there is nothing to
+///   lock; the Python's per-line open-and-close is what its lock is for.
+///
+/// A write that fails after the file has been opened is **ignored**: this is a
+/// debugging artefact, not a log, and losing a session because a disk filled up
+/// while tracing it would be the tail wagging the dog. Failing to open it at
+/// all is a different matter and is reported by the caller, because the
+/// operator asked for a trace and would otherwise never learn there was none.
+fn trace_writer(path: &Path) -> io::Result<Trace> {
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir)?;
+        }
+    }
+    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(
+        f,
+        "# KDX session trace: direction, opcode, length, payload hex"
+    )?;
+    Ok(Box::new(move |dir: Dir, msgtype: i64, payload: &[u8]| {
+        let name = u32::try_from(msgtype)
+            .ok()
+            .and_then(messages::type_name)
+            .unwrap_or("?");
+        // `fmt::Write` into one buffer, not a `format!` per byte: a news
+        // article or a file listing is a large payload and this runs on the
+        // session's own thread, where a million allocations would be felt by
+        // the session it is meant to be diagnosing.
+        use fmt::Write as _;
+        let mut line = format!("{dir} {msgtype:<5} {name:<24} len={:<6} ", payload.len());
+        for b in payload {
+            let _ = write!(line, "{b:02x}");
+        }
+        line.push('\n');
+        let _ = f.write_all(line.as_bytes());
+        let _ = f.flush();
+    }))
+}
+
+// --- tests -----------------------------------------------------------------
+//
+// Two kinds, and between them every failure the network can produce:
+//
+//   * through `dial`, against a bare `TcpListener` that misbehaves — refused,
+//     dies mid-handshake, answers with rubbish. No fixture at all;
+//   * through `pump`, against a `Conn::from_parts` pair over loopback that
+//     shares a key with us and speaks real §3 frames — dies mid-frame, goes
+//     silent mid-frame, claims a payload past the cap, floods.
+//
+// A live server is `tests/session_live.rs`, against this repository's own
+// `kdxd`. A public KDX server is never a test target.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use kdx_proto::keyderive::MASTER_LEN;
+    use kdx_proto::keysched::expand;
+
+    /// A [`Wake`] that counts instead of drawing.
+    #[derive(Clone)]
+    struct Counter(Arc<AtomicUsize>);
+
+    impl Wake for Counter {
+        fn wake(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn counter() -> (Counter, Arc<AtomicUsize>) {
+        let n = Arc::new(AtomicUsize::new(0));
+        (Counter(n.clone()), n)
+    }
+
+    /// Two connections keyed alike over a loopback socket, with no handshake.
+    ///
+    /// Legitimate because §5 is symmetric and neither side checks the other's
+    /// sequence counter — `Conn::from_parts` exists for the server side, which
+    /// learns the key during the handshake rather than before it. What it buys
+    /// is the ability to send a *deliberately broken* frame, which no real peer
+    /// will do on request.
+    fn pair() -> (Conn, Conn) {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = l.local_addr().expect("addr");
+        let client = TcpStream::connect(addr).expect("connect");
+        let (server, _) = l.accept().expect("accept");
+        let master = [0x5au8; MASTER_LEN];
+        (
+            Conn::from_parts(client, expand(&master), master, 0),
+            Conn::from_parts(server, expand(&master), master, 0),
+        )
+    }
+
+    /// Run `pump` on a thread with the near end of a pair, and hand back the
+    /// far end plus everything needed to drive and watch it.
+    struct Pumped {
+        peer: Conn,
+        rx: Receiver<Inbound>,
+        cmd: Sender<NetCmd>,
+        wakes: Arc<AtomicUsize>,
+        join: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Pumped {
+        fn start(frame: Duration, prepare: impl FnOnce(&mut Conn)) -> Pumped {
+            let (mut ours, peer) = pair();
+            prepare(&mut ours);
+            let (tx, rx) = mpsc::channel();
+            let (cmd_tx, cmd_rx) = mpsc::channel();
+            let (wake, wakes) = counter();
+            let mut out = Out::new(7, tx, wake);
+            let t = Timings {
+                poll: Duration::from_millis(20),
+                frame,
+            };
+            let join = thread::spawn(move || pump(ours, &cmd_rx, &mut out, t));
+            Pumped {
+                peer,
+                rx,
+                cmd: cmd_tx,
+                wakes,
+                join: Some(join),
+            }
+        }
+
+        /// The next event, or a panic naming what was being waited for.
+        fn next(&self, what: &str) -> NetEvent {
+            match self.rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(i) => {
+                    assert_eq!(i.server, 7, "every event carries its session's id");
+                    i.ev
+                }
+                Err(e) => panic!("no {what} arrived: {e}"),
+            }
+        }
+
+        /// Hang up and join. Every test ends here, so a pump left running is a
+        /// test failure and not a leaked thread.
+        fn finish(&mut self) {
+            let _ = self.cmd.send(NetCmd::Close);
+            if let Some(j) = self.join.take() {
+                j.join().expect("the worker thread ended cleanly");
+            }
+        }
+    }
+
+    impl Drop for Pumped {
+        fn drop(&mut self) {
+            // A test that fails mid-way must not leave a thread on a socket.
+            let _ = self.cmd.send(NetCmd::Close);
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+
+    fn dial_to(host: &str, port: u16) -> (Receiver<Inbound>, SessionHandle) {
+        let (tx, rx) = mpsc::channel();
+        let waker = kdx_ui::app::App::new("session test", 1, 1).waker();
+        let d = Dial {
+            host: host.to_string(),
+            port,
+            login: "tester".to_string(),
+            password: "secret".to_string(),
+            nick: "tester".to_string(),
+            foreground: [0, 0, 0],
+            background: [0xff, 0xcc, 0x00],
+        };
+        // `tx` is *moved* into the worker, so the receiver reports
+        // `Disconnected` the moment the thread returns: that is how these tests
+        // assert the thread ended rather than wedged.
+        let h = dial(3, d, tx, waker, None);
+        (rx, h)
+    }
+
+    fn expect_failed(rx: &Receiver<Inbound>, addr: &str) -> String {
+        match rx.recv_timeout(Duration::from_secs(40)) {
+            Ok(Inbound {
+                server: 3,
+                ev: NetEvent::Failed { why },
+            }) => {
+                assert!(
+                    why.contains(addr),
+                    "a failure has to name what could not be reached; got {why:?}"
+                );
+                why
+            }
+            other => panic!("expected one Failed, got {other:?}"),
+        }
+    }
+
+    // -- the dial fails ------------------------------------------------------
+
+    #[test]
+    fn a_refused_connection_is_one_failed_and_the_thread_ends() {
+        // Bind to learn a port that is certainly free, then close it, so the
+        // connect is refused rather than merely unanswered. Anything else is a
+        // test that waits for a timeout somewhere on the network.
+        let port = {
+            let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+            l.local_addr().expect("addr").port()
+        };
+        let (rx, _h) = dial_to("127.0.0.1", port);
+        expect_failed(&rx, &format!("127.0.0.1:{port}"));
+        assert!(
+            rx.recv().is_err(),
+            "Failed is terminal: no Closed follows it, and the worker ends"
+        );
+    }
+
+    #[test]
+    fn a_peer_that_dies_during_the_handshake_is_one_failed() {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().expect("addr").port();
+        let t = thread::spawn(move || {
+            // Accept and drop: the opener is read by nobody and the challenge
+            // never comes.
+            let _ = l.accept();
+        });
+        let (rx, _h) = dial_to("127.0.0.1", port);
+        expect_failed(&rx, &format!("127.0.0.1:{port}"));
+        assert!(rx.recv().is_err(), "the worker ended");
+        t.join().expect("listener thread");
+    }
+
+    #[test]
+    fn rubbish_instead_of_a_challenge_is_one_failed() {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().expect("addr").port();
+        let t = thread::spawn(move || {
+            if let Ok((mut s, _)) = l.accept() {
+                // Drain the opener *before* replying. Closing a socket that
+                // still has unread bytes in it sends an RST, and the client
+                // then fails on its own write with ECONNRESET instead of on the
+                // read — a different message, arriving at a different point.
+                // The first draft of this test asserted the wording without
+                // varying the timing and passed four runs out of five.
+                let _ = s.set_read_timeout(Some(Duration::from_millis(250)));
+                let mut sink = [0u8; 1024];
+                while let Ok(n) = std::io::Read::read(&mut s, &mut sink) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let _ = s.write_all(b"nope");
+            }
+        });
+        let (rx, _h) = dial_to("127.0.0.1", port);
+        let why = expect_failed(&rx, &format!("127.0.0.1:{port}"));
+        assert!(
+            why.contains("closed after 4/"),
+            "four bytes is not a challenge, and the count is the diagnosis; got {why:?}"
+        );
+        assert!(rx.recv().is_err(), "the worker ended");
+        t.join().expect("listener thread");
+    }
+
+    #[test]
+    fn a_password_above_latin1_fails_by_name_and_never_dials() {
+        let (tx, rx) = mpsc::channel();
+        let waker = kdx_ui::app::App::new("session test", 1, 1).waker();
+        let d = Dial {
+            host: "127.0.0.1".to_string(),
+            // Port 1 is not listening; if this ever dialled, the test would
+            // still pass on the message but would take a connect timeout to do
+            // it. It does not dial: the password is checked first.
+            port: 1,
+            login: "tester".to_string(),
+            password: "sn\u{20ac}wman".to_string(),
+            nick: String::new(),
+            foreground: [0, 0, 0],
+            background: [0, 0, 0],
+        };
+        let started = Instant::now();
+        let _h = dial(1, d, tx, waker, None);
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Inbound {
+                ev: NetEvent::Failed { why },
+                ..
+            }) => assert!(why.contains("password"), "got {why:?}"),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the password is checked before the socket, so this cannot wait on a dial"
+        );
+    }
+
+    #[test]
+    fn an_untraceable_path_fails_before_anything_is_dialled() {
+        // A listener that accepts and never speaks. Dialling it costs
+        // `CONNECT_TIMEOUT` — thirty seconds — so finishing in well under a
+        // second is the proof that the trace file is opened first and that no
+        // password ever left this process.
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = l.local_addr().expect("addr").port();
+
+        let (tx, rx) = mpsc::channel();
+        let waker = kdx_ui::app::App::new("session test", 1, 1).waker();
+        let d = Dial {
+            host: "127.0.0.1".to_string(),
+            port,
+            login: "tester".to_string(),
+            password: "secret".to_string(),
+            nick: String::new(),
+            foreground: [0, 0, 0],
+            background: [0, 0, 0],
+        };
+        // A path whose parent is a file, not a directory.
+        let bad = std::env::temp_dir().join(format!("kdx-gui-trace-parent-{port}"));
+        fs::write(&bad, b"x").expect("make a file");
+
+        let started = Instant::now();
+        let _h = dial(1, d, tx, waker, Some(bad.join("trace.txt")));
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Inbound {
+                ev: NetEvent::Failed { why },
+                ..
+            }) => assert!(why.contains("trace"), "got {why:?}"),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the trace is opened before the socket, so this cannot have dialled"
+        );
+        let _ = fs::remove_file(&bad);
+        drop(l);
+    }
+
+    // -- the link dies -------------------------------------------------------
+
+    #[test]
+    fn a_peer_that_dies_mid_frame_closes_the_link_and_delivers_nothing() {
+        let mut p = Pumped::start(Duration::from_millis(300), |_| {});
+        // A real frame, of which only the first half is ever sent.
+        let whole = p.peer.encode_message(op::RECV_CHAT_TEXT, &[0u8; 64]);
+        let half = whole.len() / 2;
+        let mut raw = p.peer.try_clone_stream().expect("second handle");
+        raw.write_all(&whole[..half]).expect("write half a frame");
+        raw.shutdown(std::net::Shutdown::Both).expect("shutdown");
+
+        match p.next("a Closed") {
+            NetEvent::Closed { why } => assert!(!why.is_empty(), "a dropped link says why"),
+            other => panic!("a half-frame must never be delivered as a frame: {other:?}"),
+        }
+        assert!(p.rx.recv().is_err(), "exactly one Closed, then end");
+        p.finish();
+    }
+
+    #[test]
+    fn a_peer_that_goes_silent_mid_frame_closes_the_link() {
+        // The frame timeout is shortened so the test takes a quarter of a
+        // second instead of a minute; the code path is the live one.
+        let mut p = Pumped::start(Duration::from_millis(250), |_| {});
+        let whole = p.peer.encode_message(op::RECV_CHAT_TEXT, &[0u8; 64]);
+        let mut raw = p.peer.try_clone_stream().expect("second handle");
+        // Two bytes: enough for the peek to say "a frame has begun" and far too
+        // few for the header. Then nothing, ever.
+        raw.write_all(&whole[..2]).expect("write two bytes");
+
+        let started = Instant::now();
+        match p.next("a Closed") {
+            NetEvent::Closed { why } => assert!(
+                why.contains("boundary") || why.contains("closed") || why.contains("time"),
+                "a silent peer mid-frame desynchronises the stream; got {why:?}"
+            ),
+            other => panic!("expected Closed, got {other:?}"),
+        }
+        assert!(
+            started.elapsed() >= Duration::from_millis(200),
+            "it waited for the frame timeout rather than giving up on the poll"
+        );
+        p.finish();
+    }
+
+    #[test]
+    fn a_frame_larger_than_the_cap_closes_the_link_before_it_is_allocated() {
+        // The cap is lowered so the test does not have to move sixty-four
+        // mebibytes; the check it exercises is `read_frame`'s own, unchanged.
+        let mut p = Pumped::start(Duration::from_millis(300), |c| c.set_max_payload(64));
+        p.peer
+            .send_message(op::RECV_CHAT_TEXT, &[0u8; 4096])
+            .expect("send an oversized frame");
+
+        match p.next("a Closed") {
+            NetEvent::Closed { why } => assert!(
+                why.contains("4096") || why.contains("larger") || why.contains("64"),
+                "the refusal should name the size; got {why:?}"
+            ),
+            other => panic!("expected Closed, got {other:?}"),
+        }
+        p.finish();
+    }
+
+    #[test]
+    fn a_clean_close_by_the_peer_is_one_closed() {
+        let mut p = Pumped::start(Duration::from_millis(300), |_| {});
+        p.peer.shutdown().expect("shutdown");
+        match p.next("a Closed") {
+            NetEvent::Closed { why } => assert!(why.contains("closed"), "got {why:?}"),
+            other => panic!("expected Closed, got {other:?}"),
+        }
+        p.finish();
+    }
+
+    #[test]
+    fn a_ui_that_has_gone_ends_the_worker() {
+        let mut p = Pumped::start(Duration::from_millis(300), |_| {});
+        // The shell exited: its receiver is dropped, so nothing this session
+        // says can be heard by anybody.
+        drop(std::mem::replace(&mut p.rx, mpsc::channel().1));
+        p.peer
+            .send_message(
+                op::RECV_CHAT_TEXT,
+                &messages::build_chat_text_push(1, 2, "hi"),
+            )
+            .expect("send");
+        p.finish();
+    }
+
+    // -- the link works ------------------------------------------------------
+
+    #[test]
+    fn a_command_becomes_a_frame_and_close_is_deliberate() {
+        let mut p = Pumped::start(Duration::from_millis(300), |_| {});
+        p.cmd
+            .send(NetCmd::Chat {
+                chat_id: PUBLIC_CHAT,
+                text: "hello there".to_string(),
+            })
+            .expect("queue a chat");
+
+        p.peer
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let (hdr, payload) = p.peer.read_frame().expect("read the 207");
+        assert_eq!(hdr.msgtype, op::SEND_CHAT_TEXT);
+        let ct = messages::parse_chat_text(&payload).expect("parse the 207");
+        assert_eq!(ct.chat_id, PUBLIC_CHAT);
+        assert_eq!(ct.text, "hello there");
+
+        p.cmd.send(NetCmd::Close).expect("queue a close");
+        match p.next("a Closed") {
+            NetEvent::Closed { why } => assert_eq!(
+                why, "",
+                "an empty reason is how the shell knows the hang-up was ours"
+            ),
+            other => panic!("expected Closed, got {other:?}"),
+        }
+        p.finish();
+    }
+
+    #[test]
+    fn dropping_the_handle_hangs_up() {
+        let mut p = Pumped::start(Duration::from_millis(300), |_| {});
+        // Nothing can ever command this session again, so it ends — and it ends
+        // as a deliberate close, because losing the handle is the client going
+        // away and not the server dropping the link.
+        drop(std::mem::replace(&mut p.cmd, mpsc::channel().0));
+        match p.next("a Closed") {
+            NetEvent::Closed { why } => assert_eq!(why, ""),
+            other => panic!("expected Closed, got {other:?}"),
+        }
+        p.finish();
+    }
+
+    #[test]
+    fn every_inbound_frame_reaches_the_app_including_ones_with_no_decoder() {
+        let mut p = Pumped::start(Duration::from_millis(300), |_| {});
+        // One of each: decoded, acknowledged, refused, and unheard-of. The
+        // count going in is the count coming out — a dropped frame is what this
+        // whole file is arranged to make impossible.
+        p.peer
+            .send_message(
+                op::RECV_CHAT_TEXT,
+                &messages::build_chat_text_push(1, 9, "x"),
+            )
+            .expect("208");
+        p.peer
+            .send_message(op::ERROR, &messages::build_error(0, 0, 207))
+            .expect("the ack");
+        p.peer
+            .send_message(op::ERROR, &messages::build_error(1, 20, 400))
+            .expect("a refusal");
+        p.peer.send_message(9999, b"deferred").expect("unknown");
+
+        let a = p.next("the 208");
+        assert!(matches!(a, NetEvent::Chat { sender: 9, .. }), "{a:?}");
+        let b = p.next("the ack");
+        assert!(
+            matches!(b, NetEvent::Frame { msgtype: 1, .. }),
+            "0/0 is the acknowledgement every request gets, never an Error: {b:?}"
+        );
+        let c = p.next("the refusal");
+        match c {
+            NetEvent::Error { opcode, ref text } => {
+                assert_eq!(opcode, 400);
+                assert_eq!(text, "Access Denied");
+            }
+            other => panic!("a real failure is an Error: {other:?}"),
+        }
+        let d = p.next("the unknown type");
+        match d {
+            NetEvent::Frame { msgtype, payload } => {
+                assert_eq!(msgtype, 9999);
+                assert_eq!(payload, b"deferred");
+            }
+            other => panic!("a type with no arm still arrives: {other:?}"),
+        }
+        p.finish();
+    }
+
+    // -- waking --------------------------------------------------------------
+
+    #[test]
+    fn an_idle_link_never_asks_for_a_frame() {
+        let mut p = Pumped::start(Duration::from_millis(300), |_| {});
+        // Ten poll intervals of nothing at all.
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            p.wakes.load(Ordering::Relaxed),
+            0,
+            "a quiet server must cost zero repaints, not fifty a second"
+        );
+        p.finish();
+    }
+
+    #[test]
+    fn a_burst_of_frames_costs_far_fewer_wakes_than_frames() {
+        let mut p = Pumped::start(Duration::from_millis(300), |_| {});
+        const N: usize = 20;
+        // One write, so the whole burst is in the receiving socket's buffer
+        // before the loop reads the first frame — which is the condition a
+        // chatty server produces and the condition coalescing is for.
+        let mut all = Vec::new();
+        for _ in 0..N {
+            all.extend_from_slice(&p.peer.encode_message(
+                op::RECV_CHAT_TEXT,
+                &messages::build_chat_text_push(1, 1, "x"),
+            ));
+        }
+        let mut raw = p.peer.try_clone_stream().expect("second handle");
+        raw.write_all(&all).expect("write the burst");
+
+        for i in 0..N {
+            match p.next("a chat line") {
+                NetEvent::Chat { .. } => {}
+                other => panic!("frame {i} of the burst: {other:?}"),
+            }
+        }
+        // Let the pump notice the silence and flush whatever is left.
+        thread::sleep(Duration::from_millis(80));
+        let wakes = p.wakes.load(Ordering::Relaxed);
+        assert!(wakes >= 1, "the burst has to be handed over at some point");
+        assert!(
+            wakes < N,
+            "{N} frames cost {wakes} wakes; a chatty server must not mean one repaint per frame"
+        );
+        p.finish();
+    }
+
+    // -- the double ----------------------------------------------------------
+
+    #[test]
+    fn a_fake_link_carries_commands_to_the_test() {
+        let (h, rx) = fake_link(11);
+        assert_eq!(h.id, 11);
+        assert_eq!(h.link, LinkState::Up);
+        assert!(h.send(NetCmd::Join { chat_id: 3 }));
+        h.close();
+        assert!(matches!(rx.recv(), Ok(NetCmd::Join { chat_id: 3 })));
+        assert!(matches!(rx.recv(), Ok(NetCmd::Close)));
+    }
+
+    #[test]
+    fn a_handle_whose_worker_has_gone_says_so_and_does_not_block() {
+        let (h, rx) = fake_link(12);
+        drop(rx);
+        assert!(!h.send(NetCmd::Join { chat_id: 1 }), "no receiver, no send");
+        h.close();
+    }
+
+    // -- decoding ------------------------------------------------------------
+
+    #[test]
+    fn the_greeting_starts_after_its_four_bytes() {
+        match decode(op::SERVER_GREETING, messages::build_greeting("be nice")) {
+            NetEvent::Greeting(s) => assert_eq!(s, "be nice"),
+            other => panic!("{other:?}"),
+        }
+        // Too short to be a greeting at all: it still arrives, as itself.
+        match decode(op::SERVER_GREETING, vec![0, 0]) {
+            NetEvent::Frame { msgtype: 107, .. } => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_departure_carries_only_an_id() {
+        match decode(op::USER_DEPARTED, messages::build_user_departed(42)) {
+            NetEvent::UserGone(42) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_malformed_record_arrives_as_bytes_rather_than_as_nothing() {
+        // Three bytes cannot be a user record; the frame is still delivered.
+        match decode(op::USER_JOINED, vec![1, 2, 3]) {
+            NetEvent::Frame {
+                msgtype: 103,
+                payload,
+            } => assert_eq!(payload, vec![1, 2, 3]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_password_is_never_in_the_debug_output() {
+        let d = Dial {
+            host: "h".to_string(),
+            port: 1,
+            login: "l".to_string(),
+            password: "hunter2".to_string(),
+            nick: "n".to_string(),
+            foreground: [0, 0, 0],
+            background: [0, 0, 0],
+        };
+        let s = format!("{d:?}");
+        assert!(!s.contains("hunter2"), "{s}");
+        assert!(s.contains("<set>"), "{s}");
+    }
+
+    // -- the trace file ------------------------------------------------------
+
+    #[test]
+    fn a_trace_names_the_type_and_hexes_the_payload() {
+        let path = std::env::temp_dir().join(format!(
+            "kdx-gui-trace-{}.txt",
+            std::process::id() as u64 * 31 + 7
+        ));
+        let _ = fs::remove_file(&path);
+        {
+            let mut t = trace_writer(&path).expect("open the trace");
+            t(Dir::Tx, i64::from(op::SEND_CHAT_TEXT), &[0xde, 0xad]);
+        }
+        let body = fs::read_to_string(&path).expect("read it back");
+        assert!(body.starts_with("# KDX session trace"), "{body}");
+        assert!(body.contains("TX 207  "), "{body}");
+        assert!(body.contains("Send Chat Text"), "{body}");
+        assert!(body.contains("len=2"), "{body}");
+        assert!(body.contains("dead"), "{body}");
+
+        // It appends: a second session tracing to the same path adds to it
+        // rather than erasing what the first one wrote.
+        {
+            let mut t = trace_writer(&path).expect("reopen the trace");
+            t(Dir::Rx, 9999, &[]);
+        }
+        let body = fs::read_to_string(&path).expect("read it back");
+        assert!(body.contains("dead"), "the first session's frame survived");
+        assert!(body.contains("RX 9999  ?"), "{body}");
+        let _ = fs::remove_file(&path);
+    }
+}

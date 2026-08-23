@@ -1,0 +1,306 @@
+//! The server window's artifacts: four pictures, written to `captures/rust9/`.
+//!
+//! Headless on purpose — no window, no event loop, no display server, and no
+//! network. It builds a `ServerState` by hand, opens the real
+//! [`serverwin::open`] on a real `Ui`, and renders through the same
+//! `RasterSurface` the client draws with, so what comes out is what a person
+//! would see. Run with
+//!
+//! ```text
+//! cargo run -p kdx-gui --example shot
+//! ```
+//!
+//! Two of the app contract's four shots are not here yet, because the windows
+//! they photograph belong to other files in this slice: `gui-connect` is E's
+//! `connect::open` and `gui-menu` is A's Commands popup over this window. Each
+//! is four lines below once those exist. What is here instead are the two
+//! pictures this file's own decisions have to be judged on, and neither is a
+//! variation of the happy case:
+//!
+//! * `gui-server-narrow` — the same server dragged down to the smallest size
+//!   the window allows, which is where long nicknames, long lines and a
+//!   too-narrow log all fail at once if they are going to. *Every overflow in
+//!   this project has been found by a person looking at a screen.*
+//! * `gui-server-typing` — a four-line entry, which is where this file departs
+//!   from `kdx_gui.py::_make_chat_window`: the Python's box grows DOWN over
+//!   whatever is beneath it, and ours grows up into the log so that the line
+//!   being typed cannot end up under the bottom edge of the window.
+//!
+//! This example imports the crate as a library (`kdx_gui::…`), which every test
+//! in app contract §6 also does. See the report: `Cargo.toml` needs a `[lib]`
+//! target for that, and `Cargo.toml` is not this file's to change.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use kdx_gui::session::NetEvent;
+use kdx_gui::session::{LinkState, ServerId};
+use kdx_gui::shell::Client;
+use kdx_gui::state::{ChatRoom, ServerState};
+use kdx_gui::text::Measurer;
+use kdx_gui::{ids, serverwin, Args};
+use kdx_net::messages::{UserRecord, PUBLIC_CHAT};
+use kdx_ui::app::Ui;
+use kdx_ui::list::TextArea;
+use kdx_ui::widgets::{widget_mut, MouseButton};
+use kdx_ui::{Theme, Widget};
+
+fn out(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../captures/rust9")
+        .join(format!("{name}.png"))
+}
+
+fn main() {
+    let th = Theme::default();
+
+    // --- the ordinary case, at 1024x768 ------------------------------------
+    let mut ui = ui_at(1.0);
+    // Through the real seam: with no window open this is the design width,
+    // which is exactly the case a line arriving for a closed window hits.
+    let st = sample(&th, serverwin::log_width(&ui, 1));
+    let win = serverwin::open(&mut ui, &st, 0);
+    ui.render_once(Some(&out("gui-server")));
+
+    // --- the same window, dragged to the smallest size it allows -----------
+    //
+    // Through `Window::resize`, which is what the desktop's own drag calls, so
+    // `reflow` runs exactly as it would under the mouse; then `relayout`, which
+    // is what the shell calls on the `WindowResized` that follows.
+    {
+        let theme = ui.theme().clone();
+        if let Some(w) = ui.desktop_mut().window_mut(win) {
+            w.resize(320, 200, &theme);
+        }
+        serverwin::relayout(&mut ui, win);
+        ui.render_once(Some(&out("gui-server-narrow")));
+    }
+
+    // --- a four-line entry -------------------------------------------------
+    let mut ui = ui_at(1.0);
+    let win = serverwin::open(&mut ui, &st, 0);
+    {
+        let text = "four lines of it, typed with alt-Return between each\nsecond line\nthird line\nand the fourth, which is where a chat box stops growing";
+        if let Some(w) = ui.desktop_mut().window_mut(win) {
+            if let Some(t) = widget_mut::<TextArea>(w.content_mut(), ids::chat_entry(st.id)) {
+                t.set_text(text);
+            }
+        }
+        // `Grew` is reported from the paint that discovers the new row count;
+        // here the count is known, so the handler is called directly. It is the
+        // same function the event runs through.
+        serverwin::on_grew(&mut ui, st.id, 4);
+        ui.render_once(Some(&out("gui-server-typing")));
+    }
+
+    // --- the whole client drawn twice as big -------------------------------
+    //
+    // The buffer is doubled and the scale is 2.0, so the desktop still has
+    // 1024x768 LOGICAL pixels and every layout number in `serverwin.rs` is
+    // untouched. A picture that is merely bigger is the point: if a layout
+    // changed, the scaling seam is wrong.
+    let mut ui = ui_at(2.0);
+    serverwin::open(&mut ui, &st, 0);
+    ui.render_once(Some(&out("gui-scale2x")));
+
+    // --- the two pictures of the whole CLIENT ------------------------------
+    //
+    // Added by the integrator: §8's table asks for `gui-connect` and `gui-menu`
+    // and this file could not photograph them when it was written, because
+    // `shell.rs` and `connect.rs` did not exist yet. They go through
+    // `Client::new_headless` and a real click, so what is photographed is the
+    // client and not a reconstruction of it.
+    //
+    // `store::set_root` first, always: without it this writes a settings file
+    // and conversation logs into the person's real `~/.kdx`, and — worse — the
+    // pictures would then contain whatever history happened to be on the
+    // machine. That is not hypothetical; it is what the first `gui-server`
+    // golden did.
+    kdx_gui::store::set_root(Some(scratch()));
+
+    let mut ui = ui_at(1.0);
+    let mut client = Client::new_headless(&mut ui, Args::default());
+    ui.render_once(Some(&out("gui-connect")));
+
+    // Furnish it the way the network does, then open Commands with a click.
+    let sample = sample(&th, serverwin::log_width(&ui, 1));
+    furnish(&mut client, &mut ui, &sample);
+    let btn = sidebar_button(&ui, 0);
+    let mut ev = Vec::new();
+    ui.mouse_move(btn, &mut ev);
+    ui.mouse_down(btn, MouseButton::Primary, &mut ev);
+    ui.mouse_up(btn, MouseButton::Primary, &mut ev);
+    client.on_frame(&mut ui, &ev);
+    assert!(ui.desktop().menu_open(), "the Commands menu did not open");
+    ui.render_once(Some(&out("gui-menu")));
+
+    println!("wrote {}", out("gui-connect").display());
+    println!("wrote {}", out("gui-menu").display());
+    println!("wrote {}", out("gui-server").display());
+    println!("wrote {}", out("gui-server-narrow").display());
+    println!("wrote {}", out("gui-server-typing").display());
+    println!("wrote {}", out("gui-scale2x").display());
+}
+
+/// A directory of this example's own to be `~/.kdx`. See the call site.
+fn scratch() -> PathBuf {
+    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/shot-home");
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+/// The middle of the `i`-th sidebar button, in desktop coordinates — so the
+/// click below lands on the button rather than on a number somebody wrote down.
+fn sidebar_button(ui: &Ui, i: usize) -> kdx_ui::Point {
+    let w = ui.desktop().window(ids::SIDEBAR_WIN).expect("the sidebar");
+    let wr = w.rect();
+    let cr = w.content.base().rect;
+    let r = kdx_ui::widgets::find(&w.content, ids::sb_item(i))
+        .expect("the button")
+        .base()
+        .rect;
+    kdx_ui::Point::new(wr.x + cr.x + r.x + r.w / 2, wr.y + cr.y + r.y + r.h / 2)
+}
+
+/// Push the sample server at a client through the same channel a worker uses.
+fn furnish(c: &mut Client, ui: &mut Ui, st: &ServerState) {
+    let (link, rx) = kdx_gui::session::fake_link(st.id);
+    // Kept alive for the run: dropping the receiver would make the handle
+    // report itself dead, which is not what is being photographed.
+    std::mem::forget(rx);
+    c.attach_for_test(st.clone(), link);
+    let tx = c.sender();
+    let send = |ev| {
+        tx.send(kdx_gui::session::Inbound { server: st.id, ev })
+            .ok();
+    };
+    send(NetEvent::Opened {
+        host: st.host.clone(),
+        port: st.port,
+    });
+    send(NetEvent::ServerInfo {
+        name: st.name.clone(),
+        description: st.description.clone(),
+    });
+    send(NetEvent::Users(st.users.clone()));
+    c.on_frame(ui, &[]);
+}
+
+/// A desktop of 1024x768 logical pixels at `scale`.
+///
+/// The clock is pinned before anything is drawn, always: the flashing title bar
+/// is a function of `now`, and a picture of an animation taken at whatever time
+/// it happened to be is not reproducible.
+fn ui_at(scale: f32) -> Ui {
+    let mut ui = Ui::new((1024.0 * scale) as u32, (768.0 * scale) as u32);
+    ui.set_scale(scale);
+    ui.set_clock(Some(0.0));
+    ui
+}
+
+/// One server, mid-conversation.
+///
+/// Eight users with the colours they picked for themselves, one of them with a
+/// name far wider than the column, one with no name at all; and a dozen chat
+/// lines with the markdown a person actually types.
+///
+/// The rows are wrapped once, at scale 1.0, and drawn at both scales. That is
+/// what the client does too: a scale change re-measures new lines and leaves
+/// the ones already in the log alone.
+fn sample(th: &Theme, width: i32) -> ServerState {
+    let id: ServerId = 1;
+    let users = vec![
+        user(1, "sysop", [0xFF, 0xCC, 0x00], [0x00, 0x00, 0x00], "the operator"),
+        user(2, "thistle", [0x66, 0xDD, 0xFF], [0x11, 0x11, 0x11], ""),
+        user(3, "marrow", [0xFF, 0xFF, 0xFF], [0x88, 0x00, 0x00], "away"),
+        user(
+            4,
+            "a_nickname_far_wider_than_the_column_it_is_drawn_in",
+            [0x00, 0xCC, 0x44],
+            [0x00, 0x00, 0x00],
+            "kdx.example.org",
+        ),
+        user(5, "quill", [0xFF, 0xFF, 0xFF], [0xFF, 0xFF, 0xFF], ""),
+        user(6, "", [0x00, 0x00, 0x00], [0x00, 0x00, 0x00], ""),
+        user(7, "rook", [0xCC, 0xCC, 0xFF], [0x22, 0x22, 0x44], "on the phone"),
+        user(8, "wren", [0xFF, 0xAA, 0x44], [0x00, 0x00, 0x00], ""),
+    ];
+
+    // Wrapped and styled exactly as an inbound 208 would be: the shell calls
+    // `text::chat_rows` with the width `serverwin::log_width` reports and puts
+    // the result in the room. The window is not open yet, so that width is the
+    // design width — which is the point of it having one.
+    let mut m = Measurer::new(1.0);
+    let w = width;
+    let mut rows = Vec::new();
+    let mut say = |who: &str, body: &str| {
+        rows.extend(chat(&mut m, th, body, &format!("<{who}> "), true, w));
+    };
+    say("sysop", "**Welcome** to the board.");
+    say("sysop", "# House rules");
+    say("sysop", "> be civil, and do not paste your password");
+    say("thistle", "type `/help` for the commands");
+    say("marrow", "- read the rules");
+    say("marrow", "- then say hello");
+    say(
+        "a_nickname_far_wider_than_the_column_it_is_drawn_in",
+        "a long line that has to fold, because a chat message is prose and the \
+         window is only so wide, and the fold is done here rather than in the \
+         widget because only this side knows the text is prose",
+    );
+    say("rook", "*is anyone there*");
+    say("wren", "here. what does __this__ do?");
+    say("quill", "nothing at all under the default theme — the body font is \
+                  already bold, so whole-line bold draws the same");
+    say("thistle", "two lines\nin one message");
+    // Our own notices are not markdown: running "* joined *" through it turns
+    // it into a bullet.
+    rows.extend(chat(&mut m, th, "* wren joined *", "", false, w));
+
+    let mut chats = BTreeMap::new();
+    chats.insert(
+        PUBLIC_CHAT,
+        ChatRoom {
+            name: "Public Chat".to_string(),
+            members: users.iter().map(|u| u.user_id).collect(),
+            rows,
+        },
+    );
+
+    ServerState {
+        id,
+        host: "127.0.0.1".to_string(),
+        port: 10600,
+        label: "The Sample Board (127.0.0.1:10600)".to_string(),
+        name: "The Sample Board".to_string(),
+        description: "a board that exists to be photographed".to_string(),
+        greeting: String::new(),
+        link: LinkState::Up,
+        users,
+        chats,
+        status: "8 users online".to_string(),
+    }
+}
+
+fn chat(
+    m: &mut Measurer,
+    th: &Theme,
+    body: &str,
+    prefix: &str,
+    markup: bool,
+    w: i32,
+) -> Vec<(String, kdx_ui::list::RowStyle)> {
+    kdx_gui::text::chat_rows(m, th, body, prefix, markup, w)
+}
+
+fn user(id: u32, name: &str, fg: [u8; 3], bg: [u8; 3], status: &str) -> UserRecord {
+    UserRecord {
+        user_id: id,
+        name: name.to_string(),
+        status: status.to_string(),
+        foreground: fg,
+        background: bg,
+        ..Default::default()
+    }
+}

@@ -1,0 +1,1196 @@
+//! The server window: one connection's user list and its public chat.
+//!
+//! One window per connection, holding **both** halves of the pair that has to
+//! agree — who is here, and who said that. `impl/kdx_gui.py` has a *User List*
+//! window and a *Chat* window, each shared by every server and swapped over by
+//! `server_switch`; the app contract §5 replaces the pair with this, and the
+//! reason is not tidiness. A window keyed by ROLE has to ask "is the acting
+//! server the one on screen?" at every use site, which is `kdx_gui.py::self.win`
+//! returning `_NoWindows()`, which is how a background server's messages came
+//! to be dropped. A window keyed by SERVER cannot ask that question because
+//! there is nothing to ask.
+//!
+//! # The one rule this file obeys
+//!
+//! **This file only ever writes widgets, and only from state that is already
+//! written.** [`refresh`] looks the window up and returns when it is not there;
+//! that lookup is the only "is it on screen" test in the client (app contract
+//! §3), and it is here rather than in `state::apply` on purpose. Nothing in
+//! this file may decide that an event does not matter.
+//!
+//! # What is drawn, and where the numbers come from
+//!
+//! The layout is the app contract's table, which is in turn chosen so that
+//! [`Window::reflow`] — the toolkit's own "the biggest list is the main area"
+//! heuristic, which runs on every drag because there is no resize callback —
+//! already does the right thing. The chat log is the biggest `Role::List`, so
+//! it takes the new room; the entry is within 8 px of its right edge and below
+//! it, so it grows with it; the user list and Send are to its right and move;
+//! the status label is below and moves down. [`relayout`] fixes the two things
+//! reflow cannot know: the user list's HEIGHT (it is not the main area and
+//! nothing tells reflow it should follow one), and the entry's grown height,
+//! which must stay anchored to the bottom rather than run off it.
+//!
+//! # Deferred, and where each one attaches (app contract §9)
+//!
+//! * **User icons.** Nothing in this file has to change: `ListView` already
+//!   draws `RowStyle::icon`, decimating a 32x32 icon to fit an 18 px row, so
+//!   the icons appear the moment `state::user_style` fills that field. The
+//!   contract's `.row_h(34)` — *"room for a 32x32 user icon"* — is one call on
+//!   the [`ListView`] built in [`open`] and is deliberately not made yet,
+//!   because at 34 px a 330 px list shows nine users instead of eighteen.
+//! * **Private messages**, from a double-click on a user row: [`handle`]
+//!   already resolves that row to a user and says, in the status line, that it
+//!   is a later slice.
+//! * **Kick / ban / user info**, from a second-click on a user row: that
+//!   already arrives as an [`Action::UserContext`] carrying the user id, and
+//!   `menu::user_context_menu` already lists all five commands, greyed.
+//! * **Rooms other than the public one**: this window shows
+//!   [`PUBLIC_CHAT`]; a per-room window is `Role::Chat(ServerId, u32)` and a
+//!   slot block of its own, and every function here already takes the room's
+//!   rows from `ServerState::chats` by id.
+
+use kdx_net::messages::{UserRecord, PUBLIC_CHAT};
+use kdx_ui::app::Ui;
+use kdx_ui::list::{Cell, Column, ListView, RowStyle, TextArea};
+use kdx_ui::widgets::{find, widget_mut, Button, Label, Panel};
+use kdx_ui::window::Window;
+use kdx_ui::{Event, EventKind, Point, Rect, Widget, WidgetId};
+
+use crate::ids;
+use crate::menu;
+use crate::session::{LinkState, ServerId};
+use crate::state::{Change, ServerState};
+
+// =============================================================================
+// The layout
+// =============================================================================
+//
+// App contract §5's table, and `kdx_gui.py::_make_chat_window` before it. The
+// window is bigger than the Python's 412x276 because it holds two windows'
+// worth of content; everything else is the Python's shape — log left, members
+// right, a one-line entry under the log that grows, Send beside it.
+
+/// Outer size of a server window at scale 1.0.
+const WIN_W: i32 = 660;
+const WIN_H: i32 = 430;
+
+/// Each new window is offset by this much, wrapping after six, so the sixth
+/// connection does not open exactly under the fifth — `_make_chat_window`'s
+/// `off = 18 * (len(self.chat_logs) % 6)`.
+const STAGGER: i32 = 18;
+const STAGGER_WRAP: usize = 6;
+const ORIGIN_X: i32 = 300;
+const ORIGIN_Y: i32 = 96;
+
+/// The gap between things, and the left/top margin. `THEME.pad` is 6 and so is
+/// every margin in the Python's chat window.
+const GAP: i32 = 6;
+
+/// The chat log, in content coordinates.
+const LOG: Rect = Rect::new(GAP, GAP, 470, 330);
+
+/// The user list, to its right.
+const USERS: Rect = Rect::new(482, GAP, 170, 330);
+
+/// The entry, under the log.
+const ENTRY_X: i32 = GAP;
+const ENTRY_Y: i32 = 342;
+const ENTRY_W: i32 = 470;
+
+/// One line of entry, at the default theme: `th.row_h + 6`, which is
+/// `_make_chat_window`'s own height for it. Written out as a number only where
+/// the widget itself cannot be asked (see `fit`); everywhere else the theme
+/// is the authority, so a `.hap` appearance with taller rows gets a taller box.
+const BASE_ENTRY_H: i32 = 24;
+
+/// Send, beside the entry.
+const SEND_X: i32 = 482;
+const SEND_W: i32 = 80;
+
+/// The status line, under both.
+const STATUS_Y: i32 = 374;
+
+/// What is reserved BELOW the entry: the status label and the margin under it.
+///
+/// The content panel of a 430 px window under an 18 px title bar is 410 tall,
+/// and the entry's bottom edge sits at 342 + 24 = 366, so 44 px are left. Every
+/// vertical fixup in this file measures the entry's bottom from
+/// `content.h - BOTTOM_RESERVE` rather than from its own last position, which
+/// is what makes [`relayout`] idempotent: run it twice on an unchanged window
+/// and nothing moves. Computing it from "where the entry is now" was the
+/// obvious thing to write and it walks the entry up the window one growth at a
+/// time.
+const BOTTOM_RESERVE: i32 = 44;
+
+/// The log never shrinks below this, whatever the frame does.
+const MIN_LOG_H: i32 = 40;
+
+/// A chat box stops growing at four lines — `_make_chat_window`'s
+/// `THEME.row_h * min(n, 4) + 6`, verbatim, four lines being where a chat box
+/// stops being a chat box.
+const MAX_ENTRY_ROWS: usize = 4;
+
+/// Below this the window has no chat log left. The toolkit's own default is
+/// 180x90, which for this layout leaves a NEGATIVE log height; the clamps below
+/// cope with it, but a window you can drag into nonsense is a window somebody
+/// will drag into nonsense.
+const MIN_W: i32 = 320;
+const MIN_H: i32 = 200;
+
+/// The chat log's one column.
+///
+/// The list is `LOG.w` wide, the scrollbar owns 13 px of its right edge,
+/// and the first cell is drawn 4 px in; 8 leaves the text clear of the bar with
+/// a little to spare.
+const LOG_COL_W: i32 = LOG.w - kdx_ui::widgets::Scrollbar::W - 8;
+
+/// What `ListView::paint` takes off a column before it draws a cell in it:
+/// `room = col.w - 6`. Text wider than `room` is cut and given an ellipsis.
+const CELL_MARGIN: i32 = 6;
+
+/// How wide a chat line may be, in pixels, when there is no window to measure.
+///
+/// `kdx_gui.py::add_chat_line` uses a bare `340`, which is its own list width
+/// minus its scrollbar — a number that stopped being true the moment the window
+/// was resized. Ours is the design width of OUR log, so a line wrapped while
+/// the window was shut and one wrapped while it was open agree.
+const DEFAULT_LOG_W: i32 = LOG_COL_W - CELL_MARGIN;
+
+// =============================================================================
+// Building
+// =============================================================================
+
+/// Build the window for `st` and put it on the desktop; returns its id.
+///
+/// `nth` is how many server windows have been opened this run, for the
+/// stagger. The caller keeps the id in its registry, but the desktop remains
+/// the authority on whether the window is still there — see [`refresh`].
+///
+/// The keyboard goes to the entry straight away. A chat window that makes you
+/// click before you can type is a chat window that feels broken, and the
+/// toolkit's `add_window` deliberately does not guess where focus belongs.
+pub fn open(ui: &mut Ui, st: &ServerState, nth: usize) -> WidgetId {
+    let th = ui.theme().clone();
+    let s = st.id;
+    let off = STAGGER * (nth % STAGGER_WRAP) as i32;
+    let mut win = Window::new(
+        ids::server_win(s),
+        Rect::new(ORIGIN_X + off, ORIGIN_Y + off, WIN_W, WIN_H),
+        title_for(st),
+        &th,
+    );
+    win.min_w = MIN_W;
+    win.min_h = MIN_H;
+    // The vendor client keeps a chat window's own commands on its window menu,
+    // and so does `_make_chat_window`'s `win.extra_menu`. `menu.rs` builds
+    // them; the toolkit prepends them to Maximize / Minimize / Close.
+    //
+    // `Clear Text` arrives as a bare `act::CLEAR_CHAT` with no server in it —
+    // `EventKind::MenuPicked` carries the popup's id, not the window the popup
+    // was asked for — so the shell has to answer it against the ACTIVE server.
+    // That is correct here rather than merely convenient: `Desktop::on_context`
+    // raises the window under the pointer before it opens its menu, so the
+    // window whose menu you are looking at is the active one. It is stated
+    // because it is the one path by which a second server's transcript could be
+    // cleared instead of this one.
+    win.extra_menu = menu::server_window_menu();
+
+    // The chat log: one column, no header band. It is prose, not a table, and
+    // `ListView` only filters lists that have headers for exactly that reason.
+    // The column is narrower than the list because the scrollbar owns the right
+    // edge and a cell drawn under it is a cell you cannot read.
+    let log =
+        ListView::new(ids::chat_log(s), LOG, vec![Column::new("", LOG_COL_W)], &th).headers(false);
+
+    // The server's user list (101/102/103/104), NOT the room's membership
+    // (203/205/206). Membership is announced in the log as "* X joined *",
+    // which is what the original client shows anyway, and a list that empties
+    // itself when somebody leaves the room while staying connected would be
+    // lying about who is on the server.
+    let users = ListView::new(
+        ids::user_list(s),
+        USERS,
+        vec![Column::new("Users", 109), Column::new("ID", 40)],
+        &th,
+    );
+
+    // One line to type into that grows when you ask for a newline with
+    // alt-Return (command-Return on a Mac) — the shape every chat program has.
+    let entry = TextArea::new(
+        ids::chat_entry(s),
+        Rect::new(ENTRY_X, ENTRY_Y, ENTRY_W, th.row_h + 6),
+    )
+    .submit_on_enter(true)
+    .report_growth(true);
+
+    let send = Button::new(
+        ids::send_btn(s),
+        Point::new(SEND_X, ENTRY_Y),
+        SEND_W,
+        "Send",
+        &th,
+    )
+    .default(true);
+
+    // Built WITH an explicit colour, and that is not decoration: `Label` stores
+    // one colour, `Widget::remap_colors` moves the colour it stores, and a
+    // label built with `None` says "whatever the theme calls text" — which
+    // `retheme` has nothing to move and a later red error message has nothing
+    // to recolour. App contract §5 makes this the rule for every label this
+    // client builds.
+    let status = Label::new(ids::srv_status(s), Point::new(GAP, STATUS_Y), "")
+        .color(th.text_dim)
+        .font(th.font_small)
+        .max_w(640);
+
+    let c = win.content_mut().base_mut();
+    c.add(Box::new(log));
+    c.add(Box::new(users));
+    c.add(Box::new(entry));
+    c.add(Box::new(send));
+    c.add(Box::new(status));
+
+    let id = ui.desktop_mut().add_window(win);
+    ui.desktop_mut().set_focus(Some(ids::chat_entry(s)));
+    refresh(
+        ui,
+        id,
+        st,
+        Change {
+            users: true,
+            chat: true,
+            title: true,
+            status: true,
+        },
+    );
+    id
+}
+
+/// What the title bar says.
+///
+/// The server's own name for itself (105) when it has sent one, else the
+/// address — `kdx_gui.py::on_server_info`, which does the same and for the same
+/// reason: a name is what a person recognises a board by, and until it arrives
+/// the address is all there is.
+///
+/// A dead link says so in the title, because a window full of readable
+/// conversation with a disabled Send button is otherwise indistinguishable from
+/// a quiet room. App contract §2 spells this `"<label> (disconnected)"` and §5
+/// gives the base title as the name; §5 wins here, since `label` already
+/// carries the address in brackets and `"Server (host:port) (disconnected)"`
+/// reads like a stutter.
+pub fn title_for(st: &ServerState) -> String {
+    let base = if st.name.is_empty() {
+        format!("{}:{}", st.host, st.port)
+    } else {
+        st.name.clone()
+    };
+    match st.link {
+        LinkState::Down(_) => format!("{base} (disconnected)"),
+        _ => base,
+    }
+}
+
+// =============================================================================
+// State -> widgets
+// =============================================================================
+
+/// Copy `st` onto the window's widgets. A no-op when the window is not there.
+///
+/// The `ui.desktop_mut().window_mut(win)` below is **the only place the client
+/// asks whether something is on screen** (app contract §3). Every caller may
+/// call this for any server at any time, including one whose window the person
+/// closed a minute ago.
+///
+/// `what` gates the two list rebuilds and NOTHING ELSE: the title, the enabled
+/// flags and the status line are recomputed on every call. They are three
+/// string writes and two booleans, against up to 300 rows of chat and one row
+/// per user, so the saving is not where the flags are useful — and the failure
+/// modes are not symmetrical. A missed `Change::chat` costs one stale line
+/// until the next event; a missed `Change::title` leaves a window claiming to
+/// be connected to a server that hung up. Only one of those is worth a flag.
+pub fn refresh(ui: &mut Ui, win: WidgetId, st: &ServerState, what: Change) {
+    let Some(w) = ui.desktop_mut().window_mut(win) else {
+        return;
+    };
+    w.title = title_for(st);
+    let live = matches!(st.link, LinkState::Up);
+    let c = w.content_mut();
+
+    if what.users {
+        set_user_rows(c, st);
+    }
+    if what.chat {
+        set_chat_rows(c, st);
+    }
+    if let Some(l) = widget_mut::<Label>(c, ids::srv_status(st.id)) {
+        l.set_text(st.status.clone());
+    }
+    // A dead link cannot carry a chat line, so the two things that would try
+    // are turned off. `Button` honours `enabled` — it draws itself grey and
+    // swallows the click. `TextArea` does NOT (see `handle`), so the refusal
+    // is repeated there; this flag is what it reads.
+    if let Some(b) = widget_mut::<Button>(c, ids::send_btn(st.id)) {
+        b.base_mut().enabled = live;
+    }
+    if let Some(t) = widget_mut::<TextArea>(c, ids::chat_entry(st.id)) {
+        t.base_mut().enabled = live;
+    }
+}
+
+/// The user list: name, id, and the colours that user picked for themselves.
+///
+/// `kdx_gui.py::refresh_users`, including its reason for drawing the colours at
+/// all: *"Each user picks their own two colours and an icon (§6.1); the
+/// original client draws all three, and a list of plain white names loses
+/// information the server is already sending us."*
+///
+/// The styles come from `ServerState::user_style` and are NOT touched by a
+/// theme change — `kdx_ui::theme::retheme` deliberately leaves row styles alone
+/// because they carry data, not decoration. Do not "fix" that here by remapping
+/// them: a user's colours are as much a part of their record as their name.
+fn set_user_rows(content: &mut Panel, st: &ServerState) {
+    let rows: Vec<Vec<Cell>> = st
+        .users
+        .iter()
+        .map(|u| {
+            vec![
+                Cell::from(display_name(u)),
+                Cell::from(u.user_id.to_string()),
+            ]
+        })
+        .collect();
+    let styles: Vec<RowStyle> = st.users.iter().map(|u| st.user_style(u)).collect();
+    if let Some(lv) = widget_mut::<ListView>(content, ids::user_list(st.id)) {
+        lv.set_rows(rows, styles);
+    }
+}
+
+/// A name for a row of the user list.
+///
+/// An invention, in one narrow case: the Python writes `u["name"]` straight
+/// into the row, and a record with an empty name — which is what a client that
+/// has never been given one sends — draws a blank row that looks like a drawing
+/// bug rather than like a person. `ServerState::user_name`'s "user 41" fallback
+/// already exists for chat lines and says the same thing; this is that fallback
+/// applied one place further.
+fn display_name(u: &UserRecord) -> String {
+    if u.name.is_empty() {
+        format!("user {}", u.user_id)
+    } else {
+        u.name.clone()
+    }
+}
+
+/// The chat log: the room's already-wrapped, already-styled rows.
+///
+/// The rows are built by `text::chat_rows` when the line arrives and stored in
+/// `ChatRoom::rows`, so this is a copy and not a re-render: wrapping needs a
+/// font and a width, and doing it here would re-wrap three hundred lines on
+/// every inbound message. It also means a line keeps the width it was wrapped
+/// at when the window is resized — as it does in the Python — which is visible
+/// as a ragged right edge in old lines after a drag and is the price of not
+/// re-measuring the whole log on every frame of a resize.
+fn set_chat_rows(content: &mut Panel, st: &ServerState) {
+    let Some(room) = st.chats.get(&PUBLIC_CHAT) else {
+        return;
+    };
+    let rows: Vec<Vec<Cell>> = room
+        .rows
+        .iter()
+        .map(|(t, _)| vec![Cell::from(t.as_str())])
+        .collect();
+    let styles: Vec<RowStyle> = room.rows.iter().map(|(_, s)| s.clone()).collect();
+    let Some(lv) = widget_mut::<ListView>(content, ids::chat_log(st.id)) else {
+        return;
+    };
+    // Stick to the bottom, but only when we were already there.
+    //
+    // A DELIBERATE DIVERGENCE. `kdx_gui.py::refresh_chat` calls
+    // `scroll_to_bottom()` unconditionally, which yanks a reader who has
+    // scrolled up back to the end every time anybody says anything — in a busy
+    // room, that is once a second and you cannot read the thing you scrolled up
+    // to read. The Python's behaviour is right for the common case and this
+    // keeps it: an empty log and a log already at its end both test true.
+    //
+    // What it does not survive is the 300-row cap trimming the front while you
+    // are scrolled up; those rows shift under you. Fixing that needs a stable
+    // row identity the log does not have, and the cap is `add_chat_line`'s.
+    let at_bottom = lv.top() + lv.visible_rows() >= lv.view().len() as i32;
+    lv.set_rows(rows, styles);
+    if at_bottom {
+        lv.scroll_to_bottom();
+    }
+}
+
+/// Put one line in the window's own status label.
+///
+/// Overwritten by the next [`refresh`], deliberately: the label belongs to the
+/// server, and anything worth keeping belongs in `ServerState::status`.
+pub fn set_status(ui: &mut Ui, server: ServerId, text: &str) {
+    let Some(w) = ui.desktop_mut().window_mut(ids::server_win(server)) else {
+        return;
+    };
+    set_status_in(w, server, text);
+}
+
+/// The same, for a caller that is already holding the window.
+fn set_status_in(w: &mut Window, server: ServerId, text: &str) {
+    if let Some(l) = widget_mut::<Label>(w.content_mut(), ids::srv_status(server)) {
+        l.set_text(text.to_string());
+    }
+}
+
+// =============================================================================
+// Geometry
+// =============================================================================
+
+/// Answer a `WindowResized` by fixing what [`Window::reflow`] cannot know.
+///
+/// Reflow has already run — the desktop calls it from `Window::resize`, before
+/// the event is emitted — and it has done everything that follows from "the
+/// chat log is the main area". Two things do not follow from that:
+///
+/// * the **user list's height**. It is beside the main area, not below it, so
+///   reflow moved it and left its height alone; nothing in the layout says it
+///   should be as tall as the log except that it is a column of names next to a
+///   column of speech.
+/// * the **entry's growth**. Reflow keeps a child's current height and puts it
+///   back at its design y plus the frame's growth, so a four-line entry ends up
+///   four lines tall with its TOP where a one-line entry's top belongs, and its
+///   bottom over the status line.
+///
+/// Both are handled by `fit`, which computes from the content height and is
+/// therefore idempotent — this may be called twice for one drag and must not
+/// walk anything down the window.
+pub fn relayout(ui: &mut Ui, win: WidgetId) {
+    let Some(s) = ids::server_of(win) else {
+        return;
+    };
+    let Some(w) = ui.desktop_mut().window_mut(win) else {
+        return;
+    };
+    fit(w, s);
+}
+
+/// The entry grew or shrank: `EventKind::Grew(n)` from a box that reports it.
+///
+/// `_make_chat_window`'s `on_grow` is `entry.h = THEME.row_h * min(n, 4) + 6`,
+/// ported here — and then the entry is anchored by its BOTTOM rather than its
+/// top, which the Python does not do. In the Python's window the entry grows
+/// downwards over the row of buttons beneath it; in ours it would grow over the
+/// status label and then past the bottom of the window, where the content clip
+/// cuts the line you are typing in half. Growing upwards into the log costs
+/// three rows of scrollback, which are still there, and keeps the caret on
+/// screen, which is the whole point of a box that grows.
+pub fn on_grew(ui: &mut Ui, server: ServerId, rows: usize) {
+    let th = ui.theme().clone();
+    let Some(w) = ui.desktop_mut().window_mut(ids::server_win(server)) else {
+        return;
+    };
+    let h = th.row_h * rows.clamp(1, MAX_ENTRY_ROWS) as i32 + 6;
+    if let Some(t) = widget_mut::<TextArea>(w.content_mut(), ids::chat_entry(server)) {
+        t.base_mut().rect.h = h;
+    }
+    fit(w, server);
+}
+
+/// Place the entry against the bottom and give the two lists what is left.
+///
+/// Everything is measured from the content panel's height, so calling this
+/// twice changes nothing the second time. `Window::reflow` has already set
+/// every x and every width; this only ever writes heights and the entry's y.
+fn fit(w: &mut Window, s: ServerId) {
+    let content_h = w.content_mut().base().rect.h;
+    let c = w.content_mut();
+
+    let entry_h = find(&*c, ids::chat_entry(s))
+        .map(|t| t.base().rect.h)
+        .unwrap_or(BASE_ENTRY_H);
+    // The floor keeps the log from being squeezed out of existence by a very
+    // tall entry in a very short window; the entry loses instead, since you can
+    // still see what you are typing in a box that is one line short.
+    let entry_y = (content_h - BOTTOM_RESERVE - entry_h).max(LOG.y + MIN_LOG_H + GAP);
+    let log_h = (entry_y - GAP - LOG.y).max(MIN_LOG_H);
+
+    if let Some(t) = widget_mut::<TextArea>(c, ids::chat_entry(s)) {
+        t.base_mut().rect.y = entry_y;
+    }
+    // The chat log goes back to the end of the conversation. **Always**, and
+    // unlike [`set_chat_rows`], which only sticks when it was already there.
+    //
+    // The asymmetry is the point. An inbound line is not the person's doing and
+    // arrives once a second in a busy room, so it must not yank a reader who
+    // has scrolled up. A resize or a grown entry IS their doing, and what they
+    // want to see afterwards is the end — which is also `refresh_chat`'s
+    // unconditional `scroll_to_bottom()`.
+    //
+    // It could not be conditional here even if that were wanted: `reflow` has
+    // already changed the log's height by the time a `WindowResized` is
+    // handled, so "were we showing the last row?" can no longer be asked — the
+    // row count that answers it is the one from before the drag. That was
+    // measured, not assumed: with the test in place, shrinking the window to
+    // 320x200 read `top=0 vis=5 len=17` and concluded "not at the bottom" from
+    // the size it had just become.
+    if let Some(lv) = widget_mut::<ListView>(c, ids::chat_log(s)) {
+        lv.base_mut().rect.h = log_h;
+        // The scrollbar is a child at a fixed offset inside the list's own
+        // rect, so it does not follow a height written straight into that
+        // rect. `on_stretch(0, 0)` is the toolkit's own "you moved me, fix
+        // your bar", and it takes its numbers from the rect it is given.
+        lv.on_stretch(0, 0);
+        lv.scroll_to_bottom();
+    }
+    if let Some(lv) = widget_mut::<ListView>(c, ids::user_list(s)) {
+        lv.base_mut().rect.h = log_h;
+        lv.on_stretch(0, 0);
+        // Not the same rule: a user list has no "end" to follow, so a
+        // selection stays where it is. It is only clamped, in case the list
+        // just grew past what it was scrolled to.
+        let max = (lv.view().len() as i32 - lv.visible_rows()).max(0);
+        if lv.top() > max {
+            lv.scroll_to_bottom();
+        }
+    }
+}
+
+/// How wide a chat line may be drawn in this server's log, in pixels.
+///
+/// The caller hands this to `text::chat_rows`, which is where the wrapping
+/// happens, because only that side knows the text is prose. It is
+/// `DEFAULT_LOG_W` when the window is shut, so a line that arrives for a
+/// closed window is wrapped at the width it will be read at.
+///
+/// **It is the COLUMN's drawable room, not the list's width, and the difference
+/// is visible.** `add_chat_line` wraps at `w.list.w - w.list.bar.w - 12` while
+/// its list draws each cell into `col.w - 6`, and its column is
+/// `w.list.w - 22`: three pixels narrower than it wraps to. A line wrapped to
+/// exactly the full width therefore loses its last character or two to the
+/// ellipsis `fit_text` puts on anything that does not fit — which is what the
+/// first render of `captures/rust9/gui-server.png` showed, with `…` at the end
+/// of every folded row of the longest message. Wrapping to what will actually
+/// be drawn is the fix, and it has to read the column because `reflow` widens
+/// the last column on every drag.
+pub fn log_width(ui: &Ui, server: ServerId) -> i32 {
+    ui.desktop()
+        .window(ids::server_win(server))
+        .and_then(|w| find(&w.content, ids::chat_log(server)))
+        .and_then(|w| w.as_any().downcast_ref::<ListView>())
+        .and_then(|lv| lv.columns().first().map(|c| c.w - CELL_MARGIN))
+        .unwrap_or(DEFAULT_LOG_W)
+        .max(80)
+}
+
+// =============================================================================
+// Widget events -> what the shell should do about them
+// =============================================================================
+
+/// What [`handle`] wants the shell to do. Everything else it did itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// The person pressed Send, or Return in the entry. The text is trimmed and
+    /// has already been taken out of the entry, which is also the reason there
+    /// is no local echo: the line appears when the server's 208 comes back. A
+    /// client that echoes locally and receives the echo shows every line twice.
+    ///
+    /// This window is the PUBLIC room, so the shell sends it with
+    /// `chat_id = PUBLIC_CHAT`.
+    Send(String),
+    /// A second-click on the chat log asked for commands.
+    ///
+    /// The shell opens `menu::chat_context_menu(row)` at `at` — it owns the
+    /// desktop and therefore the popup — and remembers `line` for
+    /// `Command::CopyLine`, which is the one command in that menu that needs to
+    /// know what was clicked on. The row travels too, because `menu.rs` greys
+    /// `Copy Line` rather than dropping it when the click landed past the end.
+    ChatContext {
+        at: Point,
+        row: Option<usize>,
+        line: Option<String>,
+    },
+    /// A second-click on the user list: `menu::user_context_menu(row)`.
+    ///
+    /// `user` is the `UserRecord::user_id` under the pointer, already resolved
+    /// through the same index convention `ListView` documents — an index into
+    /// the rows as they were given, never the display order. Every command in
+    /// that menu is a later slice (§9), and this is what each one will need.
+    UserContext {
+        at: Point,
+        row: Option<usize>,
+        user: Option<u32>,
+    },
+}
+
+/// One widget event that belongs to this server's window.
+///
+/// The shell routes here on `ids::server_of(e.id)`, so `st` is the state of the
+/// server whose window fired, and `e.id` is one of this window's ids. Anything
+/// this file can do to its own widgets it does here; anything that needs the
+/// desktop, the session or another server comes back as an [`Action`].
+pub fn handle(ui: &mut Ui, st: &ServerState, e: &Event) -> Option<Action> {
+    let s = st.id;
+    match (&e.kind, e.id) {
+        (EventKind::Clicked, id) if id == ids::send_btn(s) => send(ui, st),
+        (EventKind::Submitted, id) if id == ids::chat_entry(s) => send(ui, st),
+        (EventKind::Grew(n), id) if id == ids::chat_entry(s) => {
+            on_grew(ui, s, *n);
+            None
+        }
+        // A row of the user list: say who that is in full, since 109 pixels of
+        // column is not many characters of nickname and the status line a user
+        // sets for themselves (§6.1's string 2) has nowhere else to go.
+        (EventKind::Selected(i), id) if id == ids::user_list(s) => {
+            if let Some(u) = st.users.get(*i) {
+                let line = if u.status.is_empty() {
+                    format!("{} — user {}", display_name(u), u.user_id)
+                } else {
+                    format!("{} — {}", display_name(u), u.status)
+                };
+                set_status(ui, s, &line);
+            }
+            None
+        }
+        // Double-click. Private messages are a later slice (§9); saying so is
+        // what the sidebar's deferred buttons do, and is better than a
+        // double-click that does nothing at all.
+        (EventKind::Activated(i), id) if id == ids::user_list(s) => {
+            if let Some(u) = st.users.get(*i) {
+                set_status(
+                    ui,
+                    s,
+                    &format!("{}: private messages are a later slice", display_name(u)),
+                );
+            }
+            None
+        }
+        (EventKind::ContextRequested { row, at }, id) if id == ids::chat_log(s) => {
+            Some(Action::ChatContext {
+                at: *at,
+                row: *row,
+                line: row.and_then(|i| chat_line(st, i)),
+            })
+        }
+        (EventKind::ContextRequested { row, at }, id) if id == ids::user_list(s) => {
+            Some(Action::UserContext {
+                at: *at,
+                row: *row,
+                user: row.and_then(|i| st.users.get(i)).map(|u| u.user_id),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Take what is typed and hand it up, leaving the entry empty and one line tall.
+///
+/// `_make_chat_window`'s `send`: strip it, drop it if it is empty, clear the
+/// box and put its height back. The height is reset here as well as from the
+/// `Grew(1)` that follows, because the `Grew` is only reported from the next
+/// paint and the box would be four lines of nothing until then.
+fn send(ui: &mut Ui, st: &ServerState) -> Option<Action> {
+    let s = st.id;
+    let th = ui.theme().clone();
+    let body;
+    {
+        let w = ui.desktop_mut().window_mut(ids::server_win(s))?;
+        let t = widget_mut::<TextArea>(w.content_mut(), ids::chat_entry(s))?;
+        // `TextArea` does not test `Base::enabled` anywhere. `Button` honours
+        // it and so does `Desktop`'s default-button search; the text widgets do
+        // not, so a link that has gone down leaves a box you can still type
+        // into. Refusing here is what keeps the typing out of a socket that is
+        // not there. The toolkit-side fix is one line in `kdx-ui/src/list.rs`
+        // and is not ours to make — it is named in the report.
+        if !t.base().enabled {
+            set_status_in(w, s, "not connected");
+            return None;
+        }
+        body = t.text().trim().to_string();
+        t.set_text("");
+        t.base_mut().rect.h = th.row_h + 6;
+        fit(w, s);
+    }
+    if body.is_empty() {
+        return None;
+    }
+    Some(Action::Send(body))
+}
+
+/// The text of one row of the chat log, as it is drawn.
+fn chat_line(st: &ServerState, row: usize) -> Option<String> {
+    st.chats
+        .get(&PUBLIC_CHAT)
+        .and_then(|r| r.rows.get(row))
+        .map(|(t, _)| t.clone())
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+//
+// Headless, and they drive the same functions the shell drives — app contract
+// §6.2: *"driving `on_select` directly proves the handler works and nothing
+// about whether a click reaches it"*. What is checked here is the half that is
+// this file's own: that the geometry survives every size the window can be, and
+// that a Send takes the text exactly once.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kdx_ui::list::ListView;
+    use std::collections::BTreeMap;
+
+    use crate::state::ChatRoom;
+
+    fn state(link: LinkState) -> ServerState {
+        let mut chats = BTreeMap::new();
+        chats.insert(
+            PUBLIC_CHAT,
+            ChatRoom {
+                name: "Public Chat".into(),
+                members: vec![1, 2],
+                rows: (0..40)
+                    .map(|i| (format!("<who> line {i}"), RowStyle::default()))
+                    .collect(),
+            },
+        );
+        ServerState {
+            id: 1,
+            host: "127.0.0.1".into(),
+            port: 10600,
+            label: "board (127.0.0.1:10600)".into(),
+            name: "board".into(),
+            description: String::new(),
+            greeting: String::new(),
+            link,
+            users: vec![
+                UserRecord {
+                    user_id: 1,
+                    name: "sysop".into(),
+                    ..Default::default()
+                },
+                UserRecord {
+                    user_id: 2,
+                    name: String::new(),
+                    ..Default::default()
+                },
+            ],
+            chats,
+            status: "2 users online".into(),
+        }
+    }
+
+    fn ui() -> Ui {
+        let mut ui = Ui::new(1024, 768);
+        ui.set_clock(Some(0.0));
+        ui
+    }
+
+    /// `(chat log, user list, entry)` rects, in content coordinates.
+    fn rects(ui: &Ui, s: ServerId) -> (Rect, Rect, Rect) {
+        let w = ui.desktop().window(ids::server_win(s)).unwrap();
+        let get = |id| find(&w.content, id).unwrap().base().rect;
+        (
+            get(ids::chat_log(s)),
+            get(ids::user_list(s)),
+            get(ids::chat_entry(s)),
+        )
+    }
+
+    fn content_h(ui: &Ui, s: ServerId) -> i32 {
+        ui.desktop()
+            .window(ids::server_win(s))
+            .unwrap()
+            .content
+            .base()
+            .rect
+            .h
+    }
+
+    /// Everything [`fit`] promises, checked against whatever size the window is.
+    fn invariants(ui: &Ui, s: ServerId) {
+        let (log, users, entry) = rects(ui, s);
+        let ch = content_h(ui, s);
+        assert_eq!(
+            entry.bottom(),
+            ch - BOTTOM_RESERVE,
+            "the entry is anchored to the bottom, not to its own last position"
+        );
+        assert_eq!(log.bottom() + GAP, entry.y, "the entry sits under the log");
+        assert_eq!(users.h, log.h, "the user list is as tall as the log");
+        assert!(log.h >= MIN_LOG_H, "the log never disappears");
+        assert!(entry.bottom() < ch, "nothing is drawn past the content");
+    }
+
+    #[test]
+    fn a_new_window_is_laid_out_as_designed() {
+        let mut ui = ui();
+        let st = state(LinkState::Up);
+        open(&mut ui, &st, 0);
+        let (log, users, entry) = rects(&ui, st.id);
+        assert_eq!(log, LOG);
+        assert_eq!(users, USERS);
+        assert_eq!(entry, Rect::new(ENTRY_X, ENTRY_Y, ENTRY_W, BASE_ENTRY_H));
+        invariants(&ui, st.id);
+    }
+
+    /// The stagger, so the sixth window does not open exactly under the fifth.
+    #[test]
+    fn windows_stagger_and_wrap() {
+        let mut ui = ui();
+        for (nth, want) in [(0usize, 0i32), (1, 18), (5, 90), (6, 0)] {
+            let mut st = state(LinkState::Up);
+            st.id = nth as ServerId + 1;
+            let id = open(&mut ui, &st, nth);
+            let r = ui.desktop().window(id).unwrap().rect();
+            assert_eq!((r.x, r.y), (ORIGIN_X + want, ORIGIN_Y + want));
+        }
+    }
+
+    #[test]
+    fn the_entry_grows_upward_and_the_log_gives_way() {
+        let mut ui = ui();
+        let st = state(LinkState::Up);
+        open(&mut ui, &st, 0);
+        let (log0, _, entry0) = rects(&ui, st.id);
+
+        on_grew(&mut ui, st.id, 4);
+        let (log, _, entry) = rects(&ui, st.id);
+        assert_eq!(entry.h, 18 * 4 + 6, "row_h * min(n, 4) + 6");
+        assert_eq!(
+            entry.bottom(),
+            entry0.bottom(),
+            "it grew UP: the Python's grows down over what is beneath it"
+        );
+        assert_eq!(log.h, log0.h - (entry.h - entry0.h));
+        invariants(&ui, st.id);
+
+        // Four lines is where it stops.
+        on_grew(&mut ui, st.id, 9);
+        assert_eq!(rects(&ui, st.id).2.h, 18 * 4 + 6);
+
+        // And back down when the box is emptied.
+        on_grew(&mut ui, st.id, 1);
+        assert_eq!(rects(&ui, st.id).2, entry0);
+        assert_eq!(rects(&ui, st.id).0, log0);
+    }
+
+    /// Every size the window can be, including the ones a person can only reach
+    /// by dragging the grip into a corner.
+    #[test]
+    fn the_layout_survives_every_size() {
+        let mut ui = ui();
+        let st = state(LinkState::Up);
+        let id = open(&mut ui, &st, 0);
+        let th = ui.theme().clone();
+        for (w, h) in [
+            (320, 200),
+            (100, 60),
+            (660, 430),
+            (1000, 740),
+            (400, 210),
+            (320, 200),
+        ] {
+            ui.desktop_mut().window_mut(id).unwrap().resize(w, h, &th);
+            relayout(&mut ui, id);
+            invariants(&ui, st.id);
+            let r = rects(&ui, st.id);
+            assert!(r.0.w > 0 && r.1.w > 0 && r.2.w > 0, "nothing inverted");
+        }
+    }
+
+    /// Called twice for one drag — which happens, because a `WindowResized`
+    /// arrives from the mouse-up as well as from the drag — nothing moves.
+    #[test]
+    fn relayout_is_idempotent() {
+        let mut ui = ui();
+        let st = state(LinkState::Up);
+        let id = open(&mut ui, &st, 0);
+        let th = ui.theme().clone();
+        ui.desktop_mut()
+            .window_mut(id)
+            .unwrap()
+            .resize(500, 300, &th);
+        relayout(&mut ui, id);
+        on_grew(&mut ui, st.id, 3);
+        let before = rects(&ui, st.id);
+        relayout(&mut ui, id);
+        relayout(&mut ui, id);
+        assert_eq!(rects(&ui, st.id), before);
+    }
+
+    #[test]
+    fn send_takes_the_text_once_and_empties_the_box() {
+        let mut ui = ui();
+        let st = state(LinkState::Up);
+        open(&mut ui, &st, 0);
+        set_entry(&mut ui, st.id, "  hello there  ");
+        on_grew(&mut ui, st.id, 2);
+
+        let a = handle(
+            &mut ui,
+            &st,
+            &Event::new(ids::send_btn(1), EventKind::Clicked),
+        );
+        assert_eq!(a, Some(Action::Send("hello there".into())));
+        assert_eq!(entry_text(&ui, st.id), "");
+        assert_eq!(rects(&ui, st.id).2.h, BASE_ENTRY_H, "back to one line");
+        invariants(&ui, st.id);
+
+        // A second click sends nothing: there is nothing in the box, and the
+        // line only appears when the server's 208 comes back.
+        let b = handle(
+            &mut ui,
+            &st,
+            &Event::new(ids::send_btn(1), EventKind::Clicked),
+        );
+        assert_eq!(b, None);
+    }
+
+    /// Return in the entry is the same gesture as the button.
+    #[test]
+    fn return_in_the_entry_sends() {
+        let mut ui = ui();
+        let st = state(LinkState::Up);
+        open(&mut ui, &st, 0);
+        set_entry(&mut ui, st.id, "hi");
+        let a = handle(
+            &mut ui,
+            &st,
+            &Event::new(ids::chat_entry(1), EventKind::Submitted),
+        );
+        assert_eq!(a, Some(Action::Send("hi".into())));
+    }
+
+    #[test]
+    fn a_dead_link_says_so_and_sends_nothing() {
+        let mut ui = ui();
+        let mut st = state(LinkState::Up);
+        let id = open(&mut ui, &st, 0);
+        set_entry(&mut ui, st.id, "anybody there");
+
+        st.link = LinkState::Down("the server closed the connection".into());
+        refresh(&mut ui, id, &st, Change::default());
+
+        assert_eq!(
+            ui.desktop().window(id).unwrap().title,
+            "board (disconnected)"
+        );
+        let a = handle(
+            &mut ui,
+            &st,
+            &Event::new(ids::send_btn(1), EventKind::Clicked),
+        );
+        assert_eq!(a, None, "nothing is handed to a socket that is not there");
+        assert_eq!(entry_text(&ui, st.id), "anybody there", "and it is kept");
+        assert_eq!(status(&ui, st.id), "not connected");
+        // The log is still readable — which is the whole reason the window
+        // stays when the link goes (app contract §2).
+        assert_eq!(chat_rows_on_screen(&ui, st.id), 40);
+    }
+
+    /// The correction this slice exists for, from this file's side: a refresh
+    /// for a window that is not there must be a no-op and not a panic, because
+    /// the state behind it has been updated either way.
+    #[test]
+    fn refreshing_a_closed_window_does_nothing() {
+        let mut ui = ui();
+        let st = state(LinkState::Up);
+        let id = open(&mut ui, &st, 0);
+        let mut ev = Vec::new();
+        ui.desktop_mut().close_window(id, &mut ev);
+        refresh(&mut ui, id, &st, everything());
+        set_status(&mut ui, st.id, "gone");
+        relayout(&mut ui, id);
+        on_grew(&mut ui, st.id, 3);
+        assert!(ui.desktop().window(id).is_none());
+    }
+
+    #[test]
+    fn a_line_is_wrapped_to_what_will_be_drawn() {
+        let mut ui = ui();
+        let st = state(LinkState::Up);
+        // Shut: the design width.
+        assert_eq!(log_width(&ui, st.id), DEFAULT_LOG_W);
+        let id = open(&mut ui, &st, 0);
+        assert_eq!(log_width(&ui, st.id), LOG_COL_W - CELL_MARGIN);
+        // Open and dragged wider: the column follows the frame, and so does
+        // the width lines are wrapped to.
+        let th = ui.theme().clone();
+        ui.desktop_mut()
+            .window_mut(id)
+            .unwrap()
+            .resize(860, 430, &th);
+        relayout(&mut ui, id);
+        assert_eq!(log_width(&ui, st.id), LOG_COL_W - CELL_MARGIN + 200);
+    }
+
+    /// The user list is the SERVER's, and an empty name is still a person.
+    #[test]
+    fn users_are_drawn_with_a_name_and_an_id() {
+        let mut ui = ui();
+        let st = state(LinkState::Up);
+        let id = open(&mut ui, &st, 0);
+        let w = ui.desktop_mut().window_mut(id).unwrap();
+        let lv = widget_mut::<ListView>(w.content_mut(), ids::user_list(1)).unwrap();
+        assert_eq!(lv.rows().len(), 2);
+        assert_eq!(lv.rows()[0][0].as_str(), "sysop");
+        assert_eq!(lv.rows()[1][0].as_str(), "user 2");
+        assert_eq!(lv.rows()[1][1].as_str(), "2");
+    }
+
+    /// Selecting a user says who they are in full, since the column cannot.
+    #[test]
+    fn selecting_a_user_names_them_in_the_status_line() {
+        let mut ui = ui();
+        let mut st = state(LinkState::Up);
+        st.users[0].status = "kdx.example.org".into();
+        open(&mut ui, &st, 0);
+        handle(
+            &mut ui,
+            &st,
+            &Event::new(ids::user_list(1), EventKind::Selected(0)),
+        );
+        assert_eq!(status(&ui, st.id), "sysop — kdx.example.org");
+    }
+
+    #[test]
+    fn a_second_click_offers_the_line_it_was_over() {
+        let mut ui = ui();
+        let st = state(LinkState::Up);
+        open(&mut ui, &st, 0);
+        let at = Point::new(400, 200);
+        let a = handle(
+            &mut ui,
+            &st,
+            &Event::new(
+                ids::chat_log(1),
+                EventKind::ContextRequested { row: Some(3), at },
+            ),
+        );
+        let Some(Action::ChatContext { row, line, .. }) = a else {
+            panic!("no menu");
+        };
+        assert_eq!(row, Some(3));
+        assert_eq!(line.as_deref(), Some("<who> line 3"));
+        // The items themselves are `menu.rs`'s, and it greys Copy Line rather
+        // than dropping it — which it can only do because the row travels.
+        assert_eq!(menu::chat_context_menu(row).len(), 5);
+
+        // Off the end of the rows there is nothing to copy.
+        let b = handle(
+            &mut ui,
+            &st,
+            &Event::new(
+                ids::chat_log(1),
+                EventKind::ContextRequested { row: None, at },
+            ),
+        );
+        let Some(Action::ChatContext { row, line, .. }) = b else {
+            panic!("no menu");
+        };
+        assert_eq!(row, None);
+        assert_eq!(line, None);
+    }
+
+    /// A second-click on a user resolves the row to a user id, which is what
+    /// every deferred command on that menu needs.
+    #[test]
+    fn a_second_click_on_a_user_resolves_them() {
+        let mut ui = ui();
+        let st = state(LinkState::Up);
+        open(&mut ui, &st, 0);
+        let a = handle(
+            &mut ui,
+            &st,
+            &Event::new(
+                ids::user_list(1),
+                EventKind::ContextRequested {
+                    row: Some(1),
+                    at: Point::new(900, 40),
+                },
+            ),
+        );
+        assert_eq!(
+            a,
+            Some(Action::UserContext {
+                at: Point::new(900, 40),
+                row: Some(1),
+                user: Some(2),
+            })
+        );
+    }
+
+    /// One server's events never touch another server's window.
+    #[test]
+    fn two_servers_do_not_share_a_widget() {
+        let mut ui = ui();
+        let a = state(LinkState::Up);
+        let mut b = state(LinkState::Up);
+        b.id = 2;
+        b.name = "other".into();
+        b.users.clear();
+        b.chats.clear();
+        let wa = open(&mut ui, &a, 0);
+        let wb = open(&mut ui, &b, 1);
+        assert_ne!(wa, wb);
+        assert_eq!(chat_rows_on_screen(&ui, a.id), 40);
+        assert_eq!(chat_rows_on_screen(&ui, b.id), 0);
+        // Every id in one window is in the other server's block, so a click
+        // cannot be routed to the wrong server by a lookup that goes wrong.
+        for k in 0..6 {
+            assert_eq!(ids::server_of(ids::server_win(1) + k), Some(1));
+            assert_eq!(ids::server_of(ids::server_win(2) + k), Some(2));
+        }
+    }
+
+    // --- small helpers ----------------------------------------------------
+
+    fn set_entry(ui: &mut Ui, s: ServerId, t: &str) {
+        let w = ui.desktop_mut().window_mut(ids::server_win(s)).unwrap();
+        widget_mut::<TextArea>(w.content_mut(), ids::chat_entry(s))
+            .unwrap()
+            .set_text(t);
+    }
+
+    fn entry_text(ui: &Ui, s: ServerId) -> String {
+        let w = ui.desktop().window(ids::server_win(s)).unwrap();
+        find(&w.content, ids::chat_entry(s))
+            .unwrap()
+            .as_any()
+            .downcast_ref::<TextArea>()
+            .unwrap()
+            .text()
+    }
+
+    fn status(ui: &Ui, s: ServerId) -> String {
+        let w = ui.desktop().window(ids::server_win(s)).unwrap();
+        find(&w.content, ids::srv_status(s))
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Label>()
+            .unwrap()
+            .text()
+            .to_string()
+    }
+
+    fn chat_rows_on_screen(ui: &Ui, s: ServerId) -> usize {
+        let w = ui.desktop().window(ids::server_win(s)).unwrap();
+        find(&w.content, ids::chat_log(s))
+            .unwrap()
+            .as_any()
+            .downcast_ref::<ListView>()
+            .unwrap()
+            .rows()
+            .len()
+    }
+
+    fn everything() -> Change {
+        Change {
+            users: true,
+            chat: true,
+            title: true,
+            status: true,
+        }
+    }
+}

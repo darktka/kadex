@@ -1,0 +1,27 @@
+[package]
+name = "kdx-gui"
+version = "0.1.0"
+description = "The KDX client"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# A library AND a binary, and the library is not optional. The contract's §1
+# layout has three integration tests and an example, and every one of those
+# links against the LIBRARY: a bin-only crate has no `kdx_gui::` for them to
+# name. `main.rs` is the thin binary on top of it.
+[lib]
+name = "kdx_gui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kdx-gui"
+path = "src/main.rs"
+
+# kdx-ui's three crates arrive transitively and are argued in its own manifest.
+# Nothing new is taken here: no JSON, no time, no regex. The address book is a
+# tab-separated file for the same reason kdx-proto's tables are .bin.
+[dependencies]
+kdx-ui = { path = "../kdx-ui" }
+kdx-net = { path = "../kdx-net" }
+kdx-proto = { path = "../kdx-proto" }
