@@ -147,7 +147,7 @@ pub mod privileges {
     /// Grades, from the recovery notes: `C` corroborated both ways in the
     /// editor, `B` confirmed by behaviour against a real server, `L` the bit is
     /// certain and the label follows from the editor's row order.
-    pub const BITS: [(&str, usize, u8); 37] = [
+    pub const BITS: [(&str, usize, u8); 38] = [
         // File System — C. Captured with the list unscrolled, so the row order
         // was not in doubt.
         ("download", 1, 0x20),
@@ -196,6 +196,14 @@ pub mod privileges {
         ("view_processes", 10, 0x80),
         ("terminate_processes", 10, 0x40),
         ("launch_programs", 10, 0x20),
+        // Byte 3 bit 0x10, measured to gate 1106 Get Folder Access List. Named
+        // in the table (and so in `ALL`) rather than set by hand in
+        // `Account::owner` the way the still-unnamed bits are, because this one
+        // is not a mystery any more: a bit sweep found it, and the stock class
+        // bitmaps agree — byte 3 is 0x5b in Administrator, which has it, and
+        // 0x03 in User and Guest, which do not. That is the same split the
+        // sweep measured, arrived at from the other direction.
+        ("view_folder_access", 3, 0x10),
         // Passive and login — C for login, L for the colour override, B for
         // Protected Account.
         ("login", 0, 0x08),
@@ -301,6 +309,18 @@ pub mod privileges {
         /// out of [`super::BITS`] rather than being promoted to a named
         /// privilege on the strength of a guess.
         pub const UNNAMED_6_02: Bit = (6, 0x02);
+        /// Byte 3 bit `0x10`, the bit a stock server requires for
+        /// **1106 Get Folder Access List** (§7.8).
+        ///
+        /// Measured by sweep, not read off an editor row: one account per bit
+        /// of byte 3, each holding that bit and *Can Login* and nothing else,
+        /// and only this one got a 1107 back — the rest got `1/20`
+        /// (`captures/accounts/p13-sevenbits.txt`). The vendor's own label for
+        /// it is unknown, so the name here says what it gates rather than
+        /// inventing an editor caption; byte 3's other named bits are the chat
+        /// pair, which makes a folder-access bit here unexpected enough that a
+        /// guess would very likely have gone elsewhere.
+        pub const VIEW_FOLDER_ACCESS: Bit = (3, 0x10);
     }
 
     /// Is `name` granted by this bitmap?
@@ -5916,12 +5936,16 @@ mod tests {
             let bits: u32 = m.iter().map(|b| b.count_ones()).sum();
             assert_eq!(bits, 1, "{name} sets more than one bit");
         }
-        assert_eq!(BITS.len(), 37);
+        // 38 since `view_folder_access` was measured (byte 3 bit 0x10, the gate
+        // on 1106). The count is asserted so that adding a bit is a deliberate
+        // act with a measurement behind it, not a side effect.
+        assert_eq!(BITS.len(), 38);
     }
 
     #[test]
     fn the_named_constants_agree_with_the_table() {
-        let named: [(&str, bit::Bit); 37] = [
+        let named: [(&str, bit::Bit); 38] = [
+            ("view_folder_access", bit::VIEW_FOLDER_ACCESS),
             ("download", bit::DOWNLOAD),
             ("upload", bit::UPLOAD),
             ("empty_trash", bit::EMPTY_TRASH),

@@ -174,6 +174,37 @@ pub const GET_CHAT_LIST: u32 = 214;
 /// there is what stopped a newsgroup being created at all.
 pub const GET_ACCOUNT_CLASS_LIST: u32 = 505;
 
+/// The seven the vendor client offers that this server used to refuse, and the
+/// replies they are answered with. Named here rather than in `kdx-net` because
+/// they are server-side dispatch, exactly as `GET_ACCOUNT_CLASS_LIST` is.
+pub const OPEN_CONNECTION_MONITOR: u32 = 140;
+/// See [`OPEN_CONNECTION_MONITOR`].
+pub const CLOSE_CONNECTION_MONITOR: u32 = 141;
+/// See [`OPEN_CONNECTION_MONITOR`].
+pub const GET_CONNECTION_MONITOR_INFO: u32 = 142;
+/// See [`OPEN_CONNECTION_MONITOR`].
+pub const CONNECTION_MONITOR_INFO: u32 = 143;
+/// See [`on_450_generate_catalog`].
+pub const GENERATE_CATALOG: u32 = 450;
+/// See [`on_450_generate_catalog`]; pushed, not replied.
+pub const GENERATE_CATALOG_PROGRESS: u32 = 451;
+/// See [`on_502_get_account_class`].
+pub const GET_ACCOUNT_CLASS: u32 = 502;
+/// See [`on_504_set_account_class`].
+pub const SET_ACCOUNT_CLASS: u32 = 504;
+/// See [`on_550_change_own_password`].
+pub const CHANGE_OWN_PASSWORD: u32 = 550;
+/// See [`on_550_change_own_password`].
+pub const PASSWORD_CHANGED: u32 = 551;
+/// See [`on_802_get_process_list`].
+pub const GET_PROCESS_LIST: u32 = 802;
+/// See [`on_802_get_process_list`].
+pub const PROCESS_LIST: u32 = 803;
+/// See [`on_1106_get_folder_access_list`].
+pub const GET_FOLDER_ACCESS_LIST: u32 = 1106;
+/// See [`on_1106_get_folder_access_list`].
+pub const FOLDER_ACCESS_LIST: u32 = 1107;
+
 /// 512 Get Account List (§7.5, §7.2's request table) → 513 Account List.
 ///
 /// `records::op` names 513 — the *reply* — and 509, 510 and 511 either side of
@@ -403,6 +434,20 @@ impl<'a> Responder<'a> {
     /// flag only claims that a frame *was* written, and the caller writes it on
     /// the line above.
     fn answered_by_push(&mut self) {
+        self.answered = true;
+    }
+
+    /// Record that the measured answer to this request is **silence**.
+    ///
+    /// Distinct from [`Responder::answered_by_push`], which claims a frame was
+    /// written: this one claims none was, on purpose. The only callers are
+    /// [`on_140_open_connection_monitor`] and
+    /// [`on_141_close_connection_monitor`], where a stock server sends nothing
+    /// at all — no reply, no push, and no `0/0` ack — and eight seconds of
+    /// listening after a 140 confirms it (`captures/accounts/p15-monitor.txt`).
+    /// Without this the dispatcher's ack would put a frame on the wire that the
+    /// vendor never sends.
+    fn answered_by_silence(&mut self) {
         self.answered = true;
     }
 
@@ -730,6 +775,16 @@ pub struct Session {
     pub last_listed: Vec<String>,
     /// Flood budget for the opcodes that fan out.
     pub budget: Budget,
+    /// Whether this connection has opened the Connection Monitor (§7.7).
+    ///
+    /// Per session and **closed until a 140 opens it**, which is measured and
+    /// not assumed: a brand-new session's 142 answers `1/3` on a stock server,
+    /// as does one that has sent a 141 Close, and a second session's 142 is
+    /// refused while another session's monitor is open
+    /// (`captures/accounts/p15-monitor.txt`). An earlier reading of the same
+    /// sweep had it starting open, because that probe scored any reply that was
+    /// not `1/20` as success and never noticed the `1/3`.
+    pub monitor_open: bool,
 }
 
 impl Session {
@@ -1038,6 +1093,7 @@ pub fn serve(
         files,
         last_listed: Vec::new(),
         budget: Budget::new(),
+        monitor_open: false,
     };
 
     pump(&mut conn, &mut sess)
@@ -1128,7 +1184,16 @@ fn dispatch(
         records::op::SEND_PM => on_300_send_private_message(sess, body, r),
         files::op::GET_FILE_LIST => on_400_get_file_list(sess, body, r),
         files::op::GET_FILE_INFO => on_409_get_file_info(sess, body, r),
+        OPEN_CONNECTION_MONITOR => on_140_open_connection_monitor(sess, body, r),
+        CLOSE_CONNECTION_MONITOR => on_141_close_connection_monitor(sess, body, r),
+        GET_CONNECTION_MONITOR_INFO => on_142_get_connection_monitor_info(sess, body, r),
+        GENERATE_CATALOG => on_450_generate_catalog(sess, body, r),
+        GET_ACCOUNT_CLASS => on_502_get_account_class(sess, body, r),
+        SET_ACCOUNT_CLASS => on_504_set_account_class(sess, body, r),
         GET_ACCOUNT_CLASS_LIST => on_505_get_account_class_list(sess, body, r),
+        CHANGE_OWN_PASSWORD => on_550_change_own_password(sess, body, r),
+        GET_PROCESS_LIST => on_802_get_process_list(sess, body, r),
+        GET_FOLDER_ACCESS_LIST => on_1106_get_folder_access_list(sess, body, r),
         records::op::CREATE_ACCOUNT => on_507_create_account(sess, body, r),
         records::op::DELETE_ACCOUNT => on_508_delete_account(sess, body, r),
         records::op::GET_ACCOUNT => on_509_get_account(sess, body, r),
@@ -1530,6 +1595,314 @@ fn on_300_send_private_message(
     // connection boundary the bug is not expressible.
     let _ = target.push(records::op::RECV_PM, &out);
     r.ack()
+}
+
+// ===========================================================================
+// the seven the vendor client offers and this server used to refuse
+// ===========================================================================
+//
+// 502, 504, 550, 802, 450, 1106 and 140/141/142 were in no dispatch table, so
+// every one of them fell through to `1/20` — on screen, in the vendor client's
+// own menus, to the owner. The gates below were measured one bit at a time
+// against a stock 1.620 server rather than reasoned from the bits' names
+// (`captures/accounts/p12-seven.txt`, `p13-sevenbits.txt`, `p13b-bytes7-10.txt`,
+// `p14-five.txt`, `p15-monitor.txt`). Two of them would have been guessed
+// wrong: 1106 sits behind a byte-3 bit, next to the *chat* pair, and 450 sits
+// behind the bit this tree calls *Modify Server Settings*.
+//
+// One measured behaviour is deliberately **not** implemented here. An account
+// holding only *Protected Account* (byte 0 `0x80`) and *Can Login* passed every
+// one of these seven gates on a stock server. That is seven samples of one
+// condition, and turning it into a blanket "this bit grants everything" in
+// `State::may` would be exactly the extrapolation §1 of protocol.md exists to
+// stop — the more so because the failure mode is silent privilege escalation.
+// It is recorded in §7.5 with the experiment that would settle it.
+
+/// 502 Get Account Class (§7.5) → 503 Account Class Info.
+///
+/// The class id is a **`u8` at `+0x00`**, not a `u32be`. A probe that sent it
+/// as a `u32be` got the Administrator record back for classes 0, 1, 2 *and* 11
+/// and looked like a server that ignores the field — every one of those
+/// requests had a zero first byte (`captures/accounts/p12-seven.txt`).
+///
+/// A class id past the end is `1/12`, and an empty payload is `1/2` — measured
+/// at 12, 13, 200 and 255 on a server with twelve classes.
+fn on_502_get_account_class(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.may(privileges::bit::VIEW_ACCOUNTS) {
+        return r.denied();
+    }
+    let Some(&id) = body.first() else {
+        // Distinct from the out-of-range answer, and it is the server's own
+        // distinction: a malformed request is `1/2` where a well-formed request
+        // for something absent is `1/12`.
+        return r.bad_record();
+    };
+    match sess.state.class_info_payload(id) {
+        Some(payload) => r.reply(records::op::ACCOUNT_CLASS_INFO, &payload),
+        None => r.refuse(1, 12),
+    }
+}
+
+/// 504 Set Account Class (§7.5) → a type-1 `0/0`, and **nothing else**.
+///
+/// `impl/kdxsrv` answers this with a 506 Account Class List. It does not: a
+/// stock server replies with the eight-byte `00 00 00 00 00 00 01 f8` and
+/// pushes nothing to anybody (`captures/accounts/p15-monitor.txt`). A client
+/// that wants the new list asks for it.
+///
+/// The gate is *Can Modify Accounts*, which `impl/kdxsrv` also guesses — its
+/// own docstring says the guess is "inferred and not measured ... exactly the
+/// kind of 'looks right' that §1 warns about". It is measured now, across all
+/// eight bits of byte 6 plus the three neighbours a class editor might
+/// plausibly have sat behind: only `6:0x08` renamed the class.
+fn on_504_set_account_class(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.may(privileges::bit::MODIFY_ACCOUNTS) {
+        return r.denied();
+    }
+    let Some(edit) = records::parse_set_account_class(body) else {
+        return r.bad_record();
+    };
+    let login = sess.login.clone();
+    match sess.state.set_class(edit.class_id, edit.name, edit.perms, &login) {
+        Ok(()) => r.ack(),
+        // The id is an index into a fixed list, so the only way to miss is to
+        // name one past the end — the same shape 502 answers `1/12` for.
+        Err(_) => r.refuse(1, 12),
+    }
+}
+
+/// 550 Change Own Password (§7.5) → 551.
+///
+/// The payload is a bare 32-byte master key (§4.4): the server never sees a
+/// password, so "change my password" can only be the derived key. The gate is
+/// its own bit and there is no exemption for being an administrator.
+fn on_550_change_own_password(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.may(privileges::bit::CHANGE_OWN_PASSWORD) {
+        return r.denied();
+    }
+    let Ok(master) = <[u8; 32]>::try_from(body) else {
+        return r.bad_record();
+    };
+    // The masks a 510 hands out are not keys and must never become one. Without
+    // this, a client that read its own account and sent the masked field back
+    // as a 550 would leave itself with a key no password derives — the same
+    // password-destroying shape §7.5 records for 511, reached from the other
+    // side.
+    if master == records::MASKED_KEY_MARKER {
+        return r.bad_record();
+    }
+    let login = sess.login.clone();
+    match sess.state.set_own_master(&login, master) {
+        Ok(()) => r.reply(PASSWORD_CHANGED, &[]),
+        Err(_) => r.no_such_account(),
+    }
+}
+
+/// 802 Get Process List (§7.9) → 803 Process List.
+///
+/// The vendor's 803 is the **server host's** process table — this is a remote
+/// administration feature, and its neighbours 804/805 terminate and launch.
+/// This server reports only itself, and does so deliberately: handing a remote
+/// peer the host's process table is a disclosure no clean-room reimplementation
+/// should make by default, and nothing in this port can act on the list anyway.
+/// The record shape is the vendor's, so a client renders it; the contents are
+/// honest about being one row.
+fn on_802_get_process_list(
+    sess: &mut Session,
+    _body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.may(privileges::bit::VIEW_PROCESSES) {
+        return r.denied();
+    }
+    let rows = [("kdxd", "kdxd (this server)")];
+    r.reply(PROCESS_LIST, &records::build_process_list(&rows))
+}
+
+/// How many items one 450 will walk before it stops counting.
+///
+/// A catalogue is the one request that turns a small frame into a walk of the
+/// whole share, so it needs a ceiling for the same reason `MAX_LIST_ENTRIES`
+/// does. It is generous because the operation is admin-gated and rare, and it
+/// is a *stop*, not a refusal: the count that goes out is what was reached.
+const CATALOG_MAX_ITEMS: u32 = 100_000;
+
+/// How deep a catalogue walk will go. A share can contain a link that a walk
+/// would otherwise follow forever; `Tree` resolves those, but depth is the
+/// cheap backstop that does not depend on it being right.
+const CATALOG_MAX_DEPTH: usize = 32;
+
+/// One 451 payload: a `u32be` state and a `u32be` count (§7.3).
+fn catalog_frame(state: u32, count: u32) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out[0..4].copy_from_slice(&state.to_be_bytes());
+    out[4..8].copy_from_slice(&count.to_be_bytes());
+    out
+}
+
+/// Count what this caller can see, breadth-first and bounded.
+fn catalog_count(sess: &Session) -> u32 {
+    let mut counted: u32 = 0;
+    let mut frontier: Vec<Vec<String>> = vec![Vec::new()];
+    for _ in 0..CATALOG_MAX_DEPTH {
+        if frontier.is_empty() || counted >= CATALOG_MAX_ITEMS {
+            break;
+        }
+        let mut next = Vec::new();
+        for path in frontier.drain(..) {
+            let Ok(items) = sess.files.list(&sess.state, sess.user_id, &path) else {
+                // A folder this caller may not list is not an error here: it is
+                // simply not part of what a catalogue of theirs would hold.
+                continue;
+            };
+            for item in items {
+                counted = counted.saturating_add(1);
+                if counted >= CATALOG_MAX_ITEMS {
+                    return counted;
+                }
+                if item.is_folder() {
+                    let mut child = path.clone();
+                    child.push(item.name.clone());
+                    next.push(child);
+                }
+            }
+        }
+        frontier = next;
+    }
+    counted
+}
+
+/// 450 Generate Catalog (§7.3) → two **pushed** 451 progress frames.
+///
+/// Not a reply: both frames carry the server's own reference with counter 0
+/// (`field0` 0xd0c69df3 then 0xd0c69df4 in `captures/accounts/p12-seven.txt`),
+/// which is why a handler that answered one 451 as a reply would be framed
+/// wrongly even with the right bytes.
+///
+/// The payload is a `u32be` **state** and a `u32be` **count of items catalogued
+/// so far** — §7.3 is `CONFIRMED` on this, and on the observation that makes it
+/// a count rather than a percentage: adding four files to a share moved the
+/// finishing number from 11 to 15. So the counts here are real. The first draft
+/// of this handler pushed the two literal pairs from the capture and called
+/// their meaning `OPEN`, which would have shipped a server that reports the
+/// vendor's numbers for its own share.
+///
+/// The walk is **bounded** by [`CATALOG_MAX_ITEMS`] and by depth, and it is one
+/// `list` per folder through the same [`FileService`] a 400 uses — so it sees
+/// exactly what this caller may see, and a catalogue cannot become a way to
+/// count what a 400 would refuse to show.
+///
+/// Nothing is retained, because **452 File Search is not implemented**: there
+/// is nothing here to search yet. The count is honest about what is there; when
+/// search lands, this must stop discarding the walk.
+fn on_450_generate_catalog(
+    sess: &mut Session,
+    _body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.may(privileges::bit::MODIFY_SERVER_SETTINGS) {
+        return r.denied();
+    }
+    // The starting frame: state 0, nothing counted yet.
+    sess.peer.push(GENERATE_CATALOG_PROGRESS, &catalog_frame(0, 0))?;
+    let counted = catalog_count(sess);
+    sess.peer.push(GENERATE_CATALOG_PROGRESS, &catalog_frame(1, counted))?;
+    // The pushes are the whole answer; without this the dispatcher would add a
+    // `0/0` the vendor does not send.
+    r.answered_by_push();
+    Ok(())
+}
+
+/// 1106 Get Folder Access List (§7.8) → 1107 Folder Access List.
+///
+/// Gated on byte 3 bit `0x10`, which is [`privileges::bit::VIEW_FOLDER_ACCESS`]
+/// and which nothing here would have guessed: byte 3's other named bits are
+/// *Join Chat* and *Send Chat*. Found by sweeping all sixteen bytes and then
+/// all eight bits of the byte that answered.
+fn on_1106_get_folder_access_list(
+    sess: &mut Session,
+    _body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.may(privileges::bit::VIEW_FOLDER_ACCESS) {
+        return r.denied();
+    }
+    r.reply(FOLDER_ACCESS_LIST, &sess.state.folder_access_payload())
+}
+
+/// 140 / 141 Open and Close Connection Monitor (§7.9) — **no reply at all**.
+///
+/// Measured: a stock server sends nothing back to either, and eight seconds of
+/// silence after a 140 confirms it subscribes to nothing that pushes — the
+/// client polls with 142 while its window is open
+/// (`captures/accounts/p15-monitor.txt`). 140 is idempotent.
+fn on_140_open_connection_monitor(
+    sess: &mut Session,
+    _body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.may(privileges::bit::GET_USER_INFO) {
+        return r.denied();
+    }
+    sess.monitor_open = true;
+    r.answered_by_silence();
+    Ok(())
+}
+
+/// See [`on_140_open_connection_monitor`].
+fn on_141_close_connection_monitor(
+    sess: &mut Session,
+    _body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.may(privileges::bit::GET_USER_INFO) {
+        return r.denied();
+    }
+    sess.monitor_open = false;
+    r.answered_by_silence();
+    Ok(())
+}
+
+/// 142 Get Connection Monitor Info (§7.9) → 143, or `1/3` if the monitor is
+/// closed.
+///
+/// The `1/3` is not a guess and it is not `1/20`: a session that has never sent
+/// a 140, and a session that has sent a 141, both get `00 01 00 03 00 00 00 8e`
+/// from a stock server. The state is **per session** — one connection closing
+/// its monitor does not disturb another's.
+///
+/// Worth stating because an earlier reading of this project's own sweep had the
+/// monitor starting *open*: that probe scored every reply that was not `1/20`
+/// as a pass, so a `1/3` counted as success. The gate is still right, but for
+/// the other reason — the account it identified was the only one to get past
+/// the privilege check into the `1/3`.
+fn on_142_get_connection_monitor_info(
+    sess: &mut Session,
+    _body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.may(privileges::bit::GET_USER_INFO) {
+        return r.denied();
+    }
+    if !sess.monitor_open {
+        return r.refuse(1, 3);
+    }
+    r.reply(
+        CONNECTION_MONITOR_INFO,
+        &sess.state.connection_monitor_payload(),
+    )
 }
 
 /// 400 Get File List (§6.3, §7.3) → 401.
@@ -3584,6 +3957,7 @@ mod tests {
             files: no_share(),
             last_listed: Vec::new(),
             budget: Budget::new(),
+            monitor_open: false,
         }
     }
 
@@ -3973,6 +4347,130 @@ mod tests {
 
     /// 505 was in no dispatch table, so the vendor client's New Newsgroup
     /// dialog got `1/20` for the class list it opens with.
+    /// The seven opcodes this server used to refuse, each asserted against the
+    /// answer a stock 1.620 server gave (`captures/accounts/p12-seven.txt`,
+    /// `p13-sevenbits.txt`, `p13b-bytes7-10.txt`, `p14-five.txt`,
+    /// `p15-monitor.txt`). The gates are the measured bits, so a test that
+    /// passes with the wrong bit would have to be wrong in the same direction
+    /// as the sweep.
+    #[test]
+    fn the_seven_answer_what_a_stock_server_answers() {
+        // (opcode, payload, the bit that unlocks it, the reply opcode)
+        let cases: [(u32, &[u8], privileges::bit::Bit, u32); 5] = [
+            (GET_ACCOUNT_CLASS, &[0], privileges::bit::VIEW_ACCOUNTS, records::op::ACCOUNT_CLASS_INFO),
+            (GET_PROCESS_LIST, &[], privileges::bit::VIEW_PROCESSES, PROCESS_LIST),
+            (GET_FOLDER_ACCESS_LIST, &[], privileges::bit::VIEW_FOLDER_ACCESS, FOLDER_ACCESS_LIST),
+            (GET_ACCOUNT_CLASS_LIST, &[], privileges::bit::UNNAMED_9_40, records::op::ACCOUNT_CLASS_LIST),
+            (GET_ACCOUNT_LIST, &[], privileges::bit::VIEW_ACCOUNTS, records::op::ACCOUNT_LIST),
+        ];
+        for (op, payload, gate, reply) in cases {
+            for grant in [true, false] {
+                let (client, server) = pair();
+                let h = handle(server, 1, 0);
+                let mut rd = reader(client);
+                let state = Arc::new(State::in_memory(ServerConfig::default()));
+                let mut perms = [0u8; privileges::PERM_LEN];
+                privileges::set_bit(&mut perms, privileges::bit::LOGIN);
+                if grant {
+                    privileges::set_bit(&mut perms, gate);
+                }
+                let (uid, _) = state.admit(entry(&h, "tester", perms)).expect("admit");
+                let mut sess = session(&state, &h, uid);
+                let hdr = header(op, REF);
+                let mut r = Responder::new(&h, &hdr);
+                dispatch(&mut sess, &hdr, payload, &mut r).expect("dispatch");
+                let (got, body) = rd.read_frame().expect("a frame came back");
+                assert_eq!(got.field0, REF, "op {op} is answered as a reply");
+                assert_eq!(got.counter, 1);
+                if grant {
+                    assert_eq!(got.msgtype, reply, "op {op} with its bit");
+                } else {
+                    assert_eq!(got.msgtype, op::ERROR, "op {op} without its bit");
+                    assert_eq!(body, messages::build_error(1, 20, op).to_vec());
+                }
+            }
+        }
+    }
+
+    /// 502's two refusals are different, and the difference is the server's:
+    /// a class id past the end is `1/12`, an empty payload is `1/2`. Measured
+    /// at 12, 13, 200 and 255 against a server with twelve classes.
+    #[test]
+    fn a_502_tells_a_bad_request_apart_from_an_absent_class() {
+        for (payload, want) in [(&[200u8][..], (1u16, 12u16)), (&[][..], (1, 2))] {
+            let (client, server) = pair();
+            let h = handle(server, 1, 0);
+            let mut rd = reader(client);
+            let state = Arc::new(State::in_memory(ServerConfig::default()));
+            let (uid, _) = state
+                .admit(entry(&h, "tester", privileges::STOCK_ADMINISTRATOR))
+                .expect("admit");
+            let mut sess = session(&state, &h, uid);
+            let hdr = header(GET_ACCOUNT_CLASS, REF);
+            let mut r = Responder::new(&h, &hdr);
+            dispatch(&mut sess, &hdr, payload, &mut r).expect("dispatch");
+            let (got, body) = rd.read_frame().expect("a frame");
+            assert_eq!(got.msgtype, op::ERROR);
+            assert_eq!(
+                body,
+                messages::build_error(want.0, want.1, GET_ACCOUNT_CLASS).to_vec(),
+                "payload {payload:?}"
+            );
+        }
+    }
+
+    /// The Connection Monitor is per session and starts **closed**: 142 before
+    /// any 140 is `1/3`, not a 143 and not `1/20`. An earlier reading of this
+    /// project's own sweep had it starting open, because that probe scored
+    /// every reply that was not `1/20` as a pass and never saw the `1/3`.
+    #[test]
+    fn the_connection_monitor_starts_closed_and_is_per_session() {
+        let (client, server) = pair();
+        let h = handle(server, 1, 0);
+        let mut rd = reader(client);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid, _) = state
+            .admit(entry(&h, "tester", privileges::STOCK_ADMINISTRATOR))
+            .expect("admit");
+        let mut sess = session(&state, &h, uid);
+
+        let ask = |sess: &mut Session, op: u32| {
+            let hdr = header(op, REF);
+            let mut r = Responder::new(&h, &hdr);
+            dispatch(sess, &hdr, &[], &mut r).expect("dispatch");
+        };
+
+        ask(&mut sess, GET_CONNECTION_MONITOR_INFO);
+        let (got, body) = rd.read_frame().expect("a frame");
+        assert_eq!(got.msgtype, op::ERROR);
+        assert_eq!(
+            body,
+            messages::build_error(1, 3, GET_CONNECTION_MONITOR_INFO).to_vec(),
+            "a fresh session's 142 is 1/3"
+        );
+
+        // 140 is answered with silence -- no reply, no push, no ack -- so the
+        // next frame on the wire has to be the 143 that follows it.
+        ask(&mut sess, OPEN_CONNECTION_MONITOR);
+        assert!(sess.monitor_open);
+        ask(&mut sess, GET_CONNECTION_MONITOR_INFO);
+        let (got, _) = rd.read_frame().expect("a frame");
+        assert_eq!(
+            got.msgtype, CONNECTION_MONITOR_INFO,
+            "140 sent nothing of its own, so this is the 143"
+        );
+
+        ask(&mut sess, CLOSE_CONNECTION_MONITOR);
+        assert!(!sess.monitor_open);
+        ask(&mut sess, GET_CONNECTION_MONITOR_INFO);
+        let (got, body) = rd.read_frame().expect("a frame");
+        assert_eq!(got.msgtype, op::ERROR);
+        assert_eq!(
+            body,
+            messages::build_error(1, 3, GET_CONNECTION_MONITOR_INFO).to_vec()
+        );
+    }
+
     #[test]
     fn get_account_class_list_answers_506_for_the_bit_and_1_20_without_it() {
         for (perms, admin) in [

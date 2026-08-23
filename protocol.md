@@ -2576,8 +2576,8 @@ the runs, which the subsections below cite by name).
 
 | Request | Payload | Answer on success | Privilege |
 |---|---|---|---|
-| 502 Get Account Class | `u8` class id | 503 Account Class Info — reply | `OPEN` |
-| 504 Set Account Class | the 503 header + name + second string | type-1 `0/0` — reply | `OPEN` |
+| 502 Get Account Class | `u8` class id | 503 Account Class Info — reply | byte 6 `0x20` |
+| 504 Set Account Class | the 503 header + name + second string | type-1 `0/0` — reply | byte 6 `0x08` |
 | 505 Get Account Class List | empty | 506 Account Class List — reply | byte 9 `0x40`, below |
 | 507 Create Account | the account record | type-1 `0/0` — reply, **and nothing pushed to anybody** | byte 6 `0x10` |
 | 508 Delete Account | the raw login | **515 Account Deleted — pushed to the caller, and no type-1 at all** | byte 6 `0x08` |
@@ -2593,6 +2593,52 @@ named does not exist (an account here, a class for 502, a newsgroup in §7.6),
 `1/13` that login is already taken, `1/20` access denied. All but one have
 sixteen **zero** bytes after the opcode; the exception is under *Open questions*
 below and is the first non-zero tail this document has seen.
+
+##### Which bit gates what, measured rather than named
+
+`CONFIRMED` — the two `OPEN`s above, and five more gates outside this section,
+were settled by sweep against a stock 1.620 server
+(`captures/accounts/p12-seven.txt`, `p13-sevenbits.txt`, `p13b-bytes7-10.txt`,
+`p14-five.txt`). One account per **byte** of the bitmap, that byte `0xff` and
+the rest zero plus *Can Login*, asked every request; then one account per **bit**
+of whichever byte answered. Reading a gate off a bit's name would have got two
+of these wrong.
+
+| Request | Gate | This document's name for it |
+|---|---|---|
+| 502 Get Account Class | byte 6 `0x20` | *Can View Accounts* |
+| 504 Set Account Class | byte 6 `0x08` | *Can Modify Accounts* |
+| 802 Get Process List | byte 10 `0x80` | *Can View Processes* |
+| 450 Generate Catalog | byte 7 `0x04` | *Can Modify Server Settings* |
+| 1106 Get Folder Access List | byte 3 `0x10` | **unnamed — see below** |
+| 140 / 141 / 142 Connection Monitor | byte 5 `0x80` | *Can Get User Info* |
+
+Two of those are worth stating as surprises. **450 Generate Catalog is gated on
+the bit this document calls *Can Modify Server Settings***, which is also what
+the static note "the request needs the *file search* privilege (bit `0x04` at
+`conn+0x4b`)" describes if the bitmap begins at `conn+0x44` — two readings from
+opposite directions landing on the same bit. And **1106 sits behind byte 3 bit
+`0x10`**, whose only named neighbours in that byte are *Join Chat* and *Send
+Chat*; nothing about the surrounding names would have suggested a folder-access
+bit lives there. The stock class bitmaps agree independently: byte 3 is `0x5b`
+in Administrator, which sets `0x10`, and `0x03` in User and Guest, which do not.
+
+`OPEN` — **the vendor's own caption for byte 3 `0x10`.** It gates 1106 and the
+stock Administrator class carries it; the account editor's row label is
+unrecovered. *Experiment:* open the vendor client's Account Class editor on a
+custom class, tick one row at a time, and dump the 504 each tick produces.
+
+`LIKELY` — **byte 0 `0x80` (*Protected Account*) passes every gate above.** An
+account holding only that bit and *Can Login* got a 503, an 803, a 451, a 1107
+and a 143, and renamed a class with a 504. That is seven requests under one
+condition, so it is recorded and **not** implemented as a blanket "this bit
+grants everything" — the failure mode of guessing wrong here is silent privilege
+escalation, and §1's rule applies with more force, not less, when the stakes are
+that shape. *Experiment:* the same account against the file, chat and news
+gates, which share nothing with the seven above; if it passes those too, the bit
+is an administrator flag and not a passive one, and this document's name for it
+is wrong.
+
 
 `CONFIRMED` — **the account-class privilege bitmap is 16 bytes, and 38 of its
 bits are now identified** — 18 corroborated both ways in the vendor's class
@@ -3941,7 +3987,28 @@ class_privileges={class_id: mask}, owner_privileges=mask)`.
 | 450 Generate Catalog | empty | 451 Generate Catalog (S) progress |
 | 452 File Search | 0x58 header, term length at +0x54, term at +0x58 | 453 File Search (R) |
 | 802 Get Process List | empty | 803 Process List |
-| 142 Get Connection Monitor Info | empty (send 140 Open first) | 143 Connection Monitor Info |
+| 142 Get Connection Monitor Info | empty (send 140 Open first) | 143 Connection Monitor Info, or `1/3` if it is not open |
+
+`CONFIRMED` — **the Connection Monitor is a per-session subscription that
+starts closed.** A session that has never sent a 140 answers `1/3` to a 142, and
+so does one that has sent a 141 Close; between them a 140 makes 142 answer 143,
+and a second 140 changes nothing. The state does not leak across connections —
+one session closing its monitor leaves another's open, and opening one does not
+open the other's (`captures/accounts/p15-monitor.txt`).
+
+`1/3` is worth naming because it is neither of the two answers a reader would
+expect: not `1/20`, which would say the account lacks the privilege, and not a
+143 with no rows. A client that treats every type-1 as "denied" will report a
+permissions problem to a user whose only mistake was not opening the window.
+
+140 and 141 are answered with **silence** — no reply, no push, and no `0/0` ack.
+Eight seconds of listening after a 140 also produces nothing, which settles the
+other half: the subscription pushes nothing on its own, and the client's window
+is filled by polling 142.
+
+This project first read the same sweep as saying the monitor starts *open*. That
+probe scored every reply that was not `1/20` as a pass, so the `1/3` counted as
+success — the gate it identified was still right, but for the other reason.
 
 `CONFIRMED` — **451 Generate Catalog is 8 bytes: a `u32be` state and a `u32be`
 count of items catalogued so far.** A real 1.620 server sends `(0, 2)` as it
@@ -3951,6 +4018,12 @@ a percentage.
 
 There is therefore **no total to divide by**, so a client cannot honestly draw a
 proportional progress bar - only the running count and whether it has finished.
+
+Both 451s are **pushes**, not replies: each carries the server's own reference
+with counter 0 (`0xd0c69df3` then `0xd0c69df4` in
+`captures/accounts/p12-seven.txt`), and no type-1 ack follows them. A server
+that answered the first 451 as a reply to the 450 would be sending the right
+bytes in the wrong frame.
 `captures/` has both frames.
 
 **File search** requires a catalog: the server refuses 452 unless a catalog has
