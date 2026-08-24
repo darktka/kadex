@@ -69,23 +69,26 @@ license.workspace = true
 # The flags stay regardless of the smaller number: seven crates including a
 # whole 2D rasteriser is the wrong shape for a dependency budget this small.
 #
-# BUT THE OLD JUSTIFICATION FOR THE VISIBLE COST DOES NOT SURVIVE, and it is
-# rewritten here rather than quietly left in place. It used to read: "the
-# visible cost - an undecorated top-level window on Wayland - is arguably the
-# correct look for a client whose content is a canvas full of self-drawn
-# windows." The content is no longer a canvas full of self-drawn windows. Every
-# KDX window is now a real top-level OS window and the platform draws its frame,
-# which is what the vendor's client does and what our own harness proves it does
-# by finding its windows with `xdotool search --name`.
+# THE VISIBLE COST OF THAT FLAG HAS NOW BEEN ARGUED TWICE AND IS FINALLY NIL,
+# and the whole history is kept because each version was true when written.
 #
-# So the honest statement of the cost is: X11, macOS and Windows give every one
-# of those windows server-side decorations and this flag changes nothing there;
-# a Wayland session loses decorations entirely and keeps only whatever title the
-# compositor shows in its own switcher. Wayland is not a platform this project
-# tests on, and Wayland also refuses window positioning outright (see
-# `app.rs::Runner::reconcile`), so it is already the degraded target. That is a
-# reason to keep the flag with the cost named, not a reason to call the cost
-# correct.
+# It first read: "the visible cost - an undecorated top-level window on Wayland
+# - is arguably the correct look for a client whose content is a canvas full of
+# self-drawn windows." Right conclusion, wrong reason: there is no canvas.
+#
+# It was then rewritten to: every KDX window is a real top-level OS window and
+# the platform draws its frame, so X11, macOS and Windows decorate them and only
+# Wayland loses. That was the round that deleted our own title bar on the
+# premise that a native window implied native decorations. It does not, and the
+# vendor's client is the proof: it asks for a bare window and paints its own bar
+# into it.
+#
+# So: every window this client opens is created with `with_decorations(false)`
+# and draws its own frame (`window.rs::Window::paint_chrome`). sctk-adwaita
+# would be drawing decorations we ask for on no window at all. The flag costs
+# NOTHING on any platform, and the thirteen Linux crates it saves are pure
+# saving. Wayland still refuses window positioning outright (see
+# `app.rs::Runner::reconcile`), which is unrelated to this flag and unchanged.
 #
 # LICENCES, read off each crate's own manifest rather than remembered:
 #

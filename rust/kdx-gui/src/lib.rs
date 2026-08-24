@@ -35,6 +35,7 @@
 //!    ^
 //!   serverwin  the server window   connect  the connect box   book  the book
 //!   files news newspost pm transfer xferwin icon identity   slice 7's windows
+//!   banner     §6.1a's 106, decoded. No widget, no socket.
 //!    ^
 //!   shell      Client: the windows, the sidebar, the registry, on_frame
 //! ```
@@ -45,6 +46,7 @@
 
 use std::path::PathBuf;
 
+pub mod banner;
 pub mod book;
 pub mod connect;
 pub mod files;

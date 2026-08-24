@@ -31,14 +31,18 @@
 //! nothing tells reflow it should follow one), and the entry's grown height,
 //! which must stay anchored to the bottom rather than run off it.
 //!
+//! # User icons
+//!
+//! `state::user_style` fills [`RowStyle::icon`] and `ListView` draws it, so
+//! this file's whole part in it is two numbers: [`USER_ROW_H`], which is what
+//! decides whether the picture is drawn whole or by dropping every Nth pixel,
+//! and [`USERS`]'s width, which is what the name has left over once the picture
+//! has taken its 36. Both are argued where they are declared. The vendor's own
+//! user list was measured for them rather than guessed at, because the last
+//! thing this client inherited without looking survived five slices.
+//!
 //! # Deferred, and where each one attaches (app contract §9)
 //!
-//! * **User icons.** Nothing in this file has to change: `ListView` already
-//!   draws `RowStyle::icon`, decimating a 32x32 icon to fit an 18 px row, so
-//!   the icons appear the moment `state::user_style` fills that field. The
-//!   contract's `.row_h(34)` — *"room for a 32x32 user icon"* — is one call on
-//!   the [`ListView`] built in [`open`] and is deliberately not made yet,
-//!   because at 34 px a 330 px list shows nine users instead of eighteen.
 //! * **Private messages**, from a double-click on a user row: [`handle`]
 //!   already resolves that row to a user and says, in the status line, that it
 //!   is a later slice.
@@ -90,15 +94,38 @@ const ORIGIN_Y: i32 = 96;
 const GAP: i32 = 6;
 
 /// The chat log, in content coordinates.
-const LOG: Rect = Rect::new(GAP, GAP, 470, 330);
+const LOG: Rect = Rect::new(GAP, GAP, 434, 330);
 
 /// The user list, to its right.
-const USERS: Rect = Rect::new(482, GAP, 170, 330);
+///
+/// **36 px wider than it was**, and the 36 came off the log. A row of this list
+/// now carries a 32x32 user icon (§6.1) and the icon takes 36 of the row's
+/// width; at the old 170 the name column had 67 px left, which is nine
+/// characters of a nickname before the ellipsis. The vendor's own user list is
+/// this shape — `captures/chat-sent.png`, where a row is exactly 32 px tall
+/// with the icon drawn at 1:1 and the name beside it.
+///
+/// `Window::reflow` still does the right thing with it: the log is the biggest
+/// `Role::List` by a factor of two, so it stays the main area, and this list is
+/// past its right edge, so it moves rather than stretches.
+const USERS: Rect = Rect::new(446, GAP, 206, 330);
+
+/// A row of the user list, tall enough to draw a 32x32 icon at its own size.
+///
+/// `kdx_gui.py::user_list_window`'s `row_h=34`, with its comment — *"room for a
+/// 32x32 user icon"* — and its arithmetic: 32 plus the pixel `ListView` insets
+/// the icon by, top and bottom. The vendor's row is 32 (see [`USERS`]).
+///
+/// This is the number `ListView` divides the icon's height by to decide whether
+/// to draw every pixel or every Nth: at 34 the step is 1 and the picture is
+/// whole. It costs scrollback — nine users visible where eighteen names fitted
+/// — and that is the trade the vendor makes too.
+const USER_ROW_H: i32 = 34;
 
 /// The entry, under the log.
 const ENTRY_X: i32 = GAP;
 const ENTRY_Y: i32 = 342;
-const ENTRY_W: i32 = 470;
+const ENTRY_W: i32 = 434;
 
 /// One line of entry, at the default theme: `th.row_h + 6`, which is
 /// `_make_chat_window`'s own height for it. Written out as a number only where
@@ -107,7 +134,7 @@ const ENTRY_W: i32 = 470;
 const BASE_ENTRY_H: i32 = 24;
 
 /// Send, beside the entry.
-const SEND_X: i32 = 482;
+const SEND_X: i32 = 446;
 const SEND_W: i32 = 80;
 
 /// The status line, under both.
@@ -209,12 +236,17 @@ pub fn open(ui: &mut Ui, st: &ServerState, nth: usize) -> WidgetId {
     // which is what the original client shows anyway, and a list that empties
     // itself when somebody leaves the room while staying connected would be
     // lying about who is on the server.
+    // The column widths: 206 less the scrollbar's 13 and the 4 px the first
+    // cell is drawn in leaves 189, of which the id takes 40 and the name the
+    // rest. The name column is measured against `col.w - 6 - icon_w`, so a user
+    // with an icon has 103 px for their name and one without has 139.
     let users = ListView::new(
         ids::user_list(s),
         USERS,
-        vec![Column::new("Users", 109), Column::new("ID", 40)],
+        vec![Column::new("Users", 145), Column::new("ID", 40)],
         &th,
-    );
+    )
+    .row_h(USER_ROW_H);
 
     // One line to type into that grows when you ask for a newline with
     // alt-Return (command-Return on a Mac) — the shape every chat program has.
@@ -258,11 +290,15 @@ pub fn open(ui: &mut Ui, st: &ServerState, nth: usize) -> WidgetId {
         ui,
         id,
         st,
+        // Not `Change::all()`: `banner` is the SIDEBAR's flag and this window
+        // does not draw one. Naming the four it does read is what makes the
+        // compiler point here if a fifth is ever one of ours.
         Change {
             users: true,
             chat: true,
             title: true,
             status: true,
+            ..Change::default()
         },
     );
     id
@@ -391,6 +427,14 @@ fn set_user_rows(content: &mut Panel, st: &ServerState) {
         .collect();
     let styles: Vec<RowStyle> = st.users.iter().map(|u| st.user_style(u)).collect();
     if let Some(lv) = widget_mut::<ListView>(content, ids::user_list(st.id)) {
+        // The heading carries the count, as `refresh_chat_members`'s
+        // `"Users (%d)"` does. It is the same number the status line ends with
+        // and it is worth saying twice: the status line is one line for the
+        // whole window and gets overwritten by the last thing that happened,
+        // and this is the heading of the list the number is about.
+        if let Some(col) = lv.columns_mut().first_mut() {
+            col.title = format!("Users ({})", st.users.len());
+        }
         lv.set_rows(rows, styles);
     }
 }
@@ -774,6 +818,7 @@ fn chat_line(st: &ServerState, row: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kdx_net::messages::{ICON_H, ICON_W};
     use kdx_ui::list::ListView;
     use std::collections::BTreeMap;
 
@@ -938,6 +983,88 @@ mod tests {
             let r = rects(&ui, st.id);
             assert!(r.0.w > 0 && r.1.w > 0 && r.2.w > 0, "nothing inverted");
         }
+    }
+
+    /// The user list draws every user's own picture, at its own size.
+    ///
+    /// Three properties, and the row height is the one that makes the other two
+    /// worth having: `ListView` decides between drawing every pixel and
+    /// dropping every Nth from `row_h`, so a row shortened back to the theme's
+    /// default would quietly halve every face on the board.
+    #[test]
+    fn a_user_who_sent_an_icon_has_it_drawn_beside_their_name() {
+        let mut ui = ui();
+        let mut st = state(LinkState::Up);
+        let icon = kdx_net::messages::Icon {
+            version: 1,
+            bpp: 4,
+            palette: vec![[0, 0, 0], [0xEE, 0xEE, 0xEE]],
+            rows: vec![vec![1u8; ICON_W]; ICON_H],
+        };
+        let block = kdx_net::messages::build_icon_block(&icon).expect("well formed");
+        st.users[0].icon = kdx_net::messages::parse_icon_block(&block);
+        st.icons.insert(
+            1,
+            crate::icon::to_image(st.users[0].icon.as_ref().unwrap()),
+        );
+
+        let id = open(&mut ui, &st, 0);
+        refresh(&mut ui, id, &st, everything());
+        let w = ui.windows().window(id).unwrap();
+        let lv = find(&w.content, ids::user_list(1))
+            .unwrap()
+            .as_any()
+            .downcast_ref::<ListView>()
+            .unwrap();
+
+        // `row_h` has no getter, so it is read the one way the public surface
+        // allows: `visible_rows` is `(h - header - 2) / row_h` with the header
+        // one row tall. A list that quietly went back to the theme's row would
+        // show fifteen users where this shows eight.
+        assert_eq!(
+            lv.visible_rows(),
+            (USERS.h - USER_ROW_H - 2) / USER_ROW_H,
+            "the rows are not {USER_ROW_H} tall, so the pictures are halved"
+        );
+        assert!(
+            USER_ROW_H - 2 >= ICON_H as i32,
+            "a row this short makes ListView drop pixels"
+        );
+        let styles = lv.styles();
+        let with = styles[0].icon.as_ref().expect("user 1 sent an icon");
+        assert_eq!((with.w, with.h), (ICON_W, ICON_H));
+        assert!(
+            styles[1].icon.is_none(),
+            "user 2 sent none, and nothing is invented for them"
+        );
+    }
+
+    /// The name column has to still be a name column. The icon takes 36 px off
+    /// the first column's room, and the reason the list was widened is that
+    /// what was left at 170 was nine characters.
+    #[test]
+    fn the_name_column_has_room_for_a_name_beside_the_picture() {
+        let mut ui = ui();
+        let st = state(LinkState::Up);
+        let id = open(&mut ui, &st, 0);
+        let w = ui.windows().window(id).unwrap();
+        let lv = find(&w.content, ids::user_list(1))
+            .unwrap()
+            .as_any()
+            .downcast_ref::<ListView>()
+            .unwrap();
+        let name = lv.columns()[0].w;
+        // `ListView::paint`: `room = col.w - CELL_MARGIN - icon_w`, and
+        // `icon_w` is the icon's width plus 4 when it is drawn at 1:1.
+        let room = name - CELL_MARGIN - (ICON_W as i32 + 4);
+        assert!(room >= 100, "only {room} px left for a nickname");
+        // And every column plus the scrollbar still fits inside the list.
+        let total: i32 = lv.columns().iter().map(|c| c.w).sum();
+        assert!(
+            total + kdx_ui::widgets::Scrollbar::W <= USERS.w,
+            "{total} + a scrollbar does not fit in {}",
+            USERS.w
+        );
     }
 
     /// Called twice for one drag — which happens, because a `WindowResized`
@@ -1260,6 +1387,7 @@ mod tests {
             chat: true,
             title: true,
             status: true,
+            ..Change::default()
         }
     }
 }

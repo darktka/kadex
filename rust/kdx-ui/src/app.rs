@@ -270,7 +270,9 @@ impl Ui {
         self.wins.needs_redraw(win, self.now())
     }
 
-    /// A physical size, in logical pixels, for one window.
+    /// A physical size, in logical pixels, for one window. It is the FRAME
+    /// that the platform measures, so this is a frame size in and a frame size
+    /// out; [`Ui::content_size`] is the one that takes the chrome off.
     ///
     /// **FLOOR, never round**, and it is a named function so that the rule can
     /// be tested rather than trusted: 801 device pixels at 2.0 is 400.5 logical
@@ -284,16 +286,66 @@ impl Ui {
         )
     }
 
-    /// The physical size one window's buffer must be.
+    /// The physical size one window's buffer must be: the FRAME's, because
+    /// the frame is what an undecorated OS window's client area holds.
+    ///
+    /// This is the number that was short by a title bar for one whole round.
+    /// `Window::rect` is the CONTENT size and always has been; asking the
+    /// platform for that many pixels and then drawing chrome into them costs
+    /// the bottom `title_h + 2` rows of every window.
     pub fn physical_size(&self, win: WidgetId) -> (u32, u32) {
         let k = self.scale_of(win);
         match self.wins.window(win) {
-            Some(w) => (
-                ((w.rect().w as f32 * k).round().max(1.0)) as u32,
-                ((w.rect().h as f32 * k).round().max(1.0)) as u32,
-            ),
+            Some(w) => {
+                let (fw, fh) = w.frame_size(&self.theme);
+                (
+                    ((fw as f32 * k).round().max(1.0)) as u32,
+                    ((fh as f32 * k).round().max(1.0)) as u32,
+                )
+            }
             None => (1, 1),
         }
+    }
+
+    /// Where a window's content starts inside its OS window, in logical
+    /// pixels — [`crate::window::Window::content_origin`] against the live
+    /// theme, so that the platform-facing half of `app` never has to reach for
+    /// a `&Theme` it would then have to release before touching the `Ui` again.
+    pub fn content_origin(&self) -> Point {
+        crate::window::Window::content_origin(&self.theme)
+    }
+
+    /// A physical FRAME size turned into a logical CONTENT size — what
+    /// `WindowEvent::Resized` has to be run through before
+    /// [`crate::window::WindowSet::os_resized`] hears it.
+    ///
+    /// Floors first and subtracts second: the chrome is a fixed number of
+    /// logical pixels, so subtracting it from a physical measurement would
+    /// scale it by the display factor, and a window on a Retina panel would
+    /// lose twice the title bar it has.
+    pub fn content_size(&self, win: WidgetId, pw: u32, ph: u32) -> (i32, i32) {
+        let (lw, lh) = self.logical_size(win, pw, ph);
+        let (px, py) = crate::window::Window::chrome_pad(&self.theme);
+        ((lw - px).max(0), (lh - py).max(0))
+    }
+
+    /// A press in one window's FRAME coordinates — the platform's own — with
+    /// the chrome given first refusal. True when the chrome answered.
+    ///
+    /// [`Ui::mouse_down`] and every test that drives it keep taking CONTENT
+    /// coordinates, and that is on purpose: a widget rect is content-relative,
+    /// so a test that clicks a button at its declared position is clicking the
+    /// same pixel a user does. Only the winit shell speaks frame coordinates.
+    pub fn frame_mouse_down(
+        &mut self,
+        win: WidgetId,
+        p: Point,
+        b: MouseButton,
+        ev: &mut Vec<Event>,
+    ) -> bool {
+        let now = self.now();
+        let Ui { wins, theme, .. } = self;
+        wins.frame_mouse_down(win, p, b, &Ctx { theme, now }, ev)
     }
 
     /// Draw ONE window's client area into `buf`, which must already be its
@@ -333,6 +385,10 @@ impl Ui {
     /// as many words because in two years somebody will find this function and
     /// think it is the renderer.
     ///
+    /// It DOES draw the title bars, because they are ours again. What it
+    /// still cannot show is stacking: the windows go down in creation order,
+    /// where on screen the window manager decides.
+    ///
     /// It composites at [`Ui::user_scale`] and ignores per-window display
     /// factors, which is right for a sheet: a picture of two windows on two
     /// monitors at two densities is not a picture of anything.
@@ -350,10 +406,13 @@ impl Ui {
             let cx = Ctx { theme, now };
             let mut s = RasterSurface::new(&mut buf, fonts, k);
             s.clear(theme.black);
+            // FRAME rects: the sheet is a picture of what is on screen, and
+            // what is on screen is the frame. Clipping to `rect()` would cut
+            // the title bar off every window in the picture.
             let order: Vec<(WidgetId, Rect)> = wins
                 .iter()
                 .filter(|w| w.visible())
-                .map(|w| (w.id(), w.rect()))
+                .map(|w| (w.id(), w.frame_rect(theme)))
                 .collect();
             for (id, r) in order {
                 s.push_clip(r);
@@ -773,8 +832,10 @@ struct Applied {
     title: String,
     visible: bool,
     resizable: bool,
-    buttons: winit::window::WindowButtons,
-    /// Logical, outer position and client size.
+    /// Logical, outer position and CONTENT size — a mirror of `Window::rect`,
+    /// so the two can be compared without converting. Everything actually
+    /// pushed at the platform is the FRAME, and every such call multiplies
+    /// through `Window::frame_size` at the point of use.
     rect: Rect,
     attention: bool,
     scale: f32,
@@ -795,9 +856,11 @@ struct Host {
     /// `0x00RRGGBB`, which is the whole reason [`crate::theme::Color`] is that
     /// and not a struct of three bytes.
     buf: Buffer,
-    /// The last cursor position in THIS window, in logical pixels. winit
+    /// The last cursor position in THIS window, in logical FRAME pixels — the
+    /// coordinates the platform reports, with the chrome still on. winit
     /// reports presses without a position, unlike Tk, so the last move is what
-    /// a click is at.
+    /// a click is at, and `Runner::content_of` is what takes the chrome off on
+    /// the way to a widget.
     cursor: Point,
     occluded: bool,
     applied: Applied,
@@ -839,30 +902,15 @@ struct Runner {
     error: Option<AppError>,
 }
 
-/// Which title-bar buttons a window declares.
-///
-/// **This carries a finding forward, and that is why it is a named function.**
-/// `window.py::Window.maximize_hit` read `return self.minimizable and
-/// self._in_bar(...)`, so a window that was maximizable but *not* minimizable
-/// could never be maximized: the button was drawn and the hit test refused it.
-/// We used to fix that by making placement and hit testing read one function.
-/// There is no hit test any more — the platform draws the buttons — so the
-/// finding lives here instead: the two flags are independent, and each one maps
-/// to its own button with no `and` between them.
-fn buttons_for(w: &crate::window::Window) -> winit::window::WindowButtons {
-    use winit::window::WindowButtons as B;
-    let mut b = B::empty();
-    if w.closable {
-        b |= B::CLOSE;
-    }
-    if w.minimizable {
-        b |= B::MINIMIZE;
-    }
-    if w.maximizable {
-        b |= B::MAXIMIZE;
-    }
-    b
-}
+// `buttons_for` and `Window::set_enabled_buttons` are GONE, and their removal
+// is the same correction as everything else in this round. They told the
+// platform which of ITS title-bar buttons to enable, on windows the platform is
+// now asked not to decorate at all: a call with no effect, whose existence
+// implied the frame was somebody else's. The finding they carried —
+// `window.py::Window.maximize_hit` reading `self.minimizable and ...`, so that a
+// maximizable-but-not-minimizable window could never be maximized — lives where
+// it belongs and where it can still be wrong, in `window.rs::Window::maximize_x`,
+// which placement and hit testing both call.
 
 /// Open one OS window and the surface that presents to it.
 fn open_host(
@@ -945,25 +993,57 @@ impl Runner {
                 title: w.title.clone(),
                 visible: w.visible(),
                 resizable: w.resizable,
-                buttons: buttons_for(w),
                 rect: w.rect(),
                 attention: false,
                 scale: self.app.ui.user_scale() * guess,
             };
             let (min_w, min_h) = (w.min_w, w.min_h);
+            let (fw, fh) = w.frame_size(self.app.ui.theme());
             let k = want.scale;
             let attrs = WinitWindow::default_attributes()
                 .with_title(want.title.clone())
+                // UNDECORATED, and this is the line the whole round turns on.
+                // The vendor's client asks the window system for a bare window
+                // and paints its own bar into it: a close box, a broad striped
+                // window-menu button, zoom and minimize at the right, and a
+                // diagonal grip in the corner. The previous round read "real OS
+                // window" as "system title bar" and deleted ours.
+                //
+                // WHAT IT COSTS ON macOS, checked rather than assumed:
+                //
+                //  * The drop shadow SURVIVES. `NSWindow` shadows a borderless
+                //    window as it shadows any other, so the windows still sit
+                //    on the desktop rather than looking pasted onto it.
+                //  * The RESIZE EDGES DO NOT. AppKit's eight-way resize border
+                //    belongs to the frame view, and a borderless window has
+                //    none, so `with_resizable(true)` buys nothing the user can
+                //    grab. Our grip in the bottom-right corner is the only
+                //    way to resize with the mouse — which is also all the
+                //    vendor's client offers, so the loss and the fidelity
+                //    happen to point the same way.
+                //  * FOCUS still works for these, and that is worth stating
+                //    because it does NOT for the popup. A borderless window is
+                //    `canBecomeKeyWindow` = false only when it is also
+                //    non-activating or floating; a plain borderless window at
+                //    the normal level takes key on a click like any other, so
+                //    clicking a KDX window still delivers `Focused(true)` and
+                //    `set_active` still hears it. The popup keeps its own
+                //    `popup_was_focused` guard because it is BOTH borderless
+                //    and `AlwaysOnTop`, and that combination is what macOS
+                //    refuses to make key.
+                .with_decorations(false)
+                // The FRAME, not the content: an undecorated window's client
+                // area has to hold the title bar we are about to draw into it,
+                // or every window opens a title bar short.
                 .with_inner_size(PhysicalSize::new(
-                    (want.rect.w as f32 * k).max(1.0),
-                    (want.rect.h as f32 * k).max(1.0),
+                    (fw as f32 * k).max(1.0),
+                    (fh as f32 * k).max(1.0),
                 ))
                 .with_position(PhysicalPosition::new(
                     want.rect.x as f32 * k,
                     want.rect.y as f32 * k,
                 ))
                 .with_resizable(want.resizable)
-                .with_enabled_buttons(want.buttons)
                 .with_visible(want.visible);
             let mut host = match open_host(el, attrs, want) {
                 Ok(h) => h,
@@ -982,12 +1062,16 @@ impl Runner {
             self.app.ui.windows_mut().set_os_scale(id, sf);
             let k = self.app.ui.scale_of(id);
             host.applied.scale = k;
+            // The minimum is a CONTENT minimum, so the chrome goes on top of
+            // it too — otherwise a window can be dragged down to a frame the
+            // size of its own minimum content and the bottom rows go missing.
+            let (px, py) = crate::window::Window::chrome_pad(self.app.ui.theme());
             host.win.set_min_inner_size(Some(PhysicalSize::new(
-                (min_w as f32 * k).max(1.0),
-                (min_h as f32 * k).max(1.0),
+                ((min_w + px) as f32 * k).max(1.0),
+                ((min_h + py) as f32 * k).max(1.0),
             )));
             let inner = host.win.inner_size();
-            let (lw, lh) = self.app.ui.logical_size(id, inner.width, inner.height);
+            let (lw, lh) = self.app.ui.content_size(id, inner.width, inner.height);
             self.app
                 .ui
                 .windows_mut()
@@ -1001,6 +1085,7 @@ impl Runner {
         }
 
         // 3. Every pair: tell the platform only what changed.
+        let pad = crate::window::Window::chrome_pad(self.app.ui.theme());
         for id in live.iter().copied() {
             let (want, min) = {
                 let Some(w) = self.app.ui.windows().window(id) else {
@@ -1011,7 +1096,6 @@ impl Runner {
                         title: w.title.clone(),
                         visible: w.visible(),
                         resizable: w.resizable,
-                        buttons: buttons_for(w),
                         rect: w.rect(),
                         attention: w.attention,
                         scale: self.app.ui.scale_of(id),
@@ -1019,6 +1103,8 @@ impl Runner {
                     (w.min_w, w.min_h),
                 )
             };
+            // Read before the host is borrowed mutably: both want `self`.
+            let want_px = self.app.ui.physical_size(id);
             let Some(host) = self.hosts.get_mut(&id) else {
                 continue;
             };
@@ -1035,26 +1121,22 @@ impl Runner {
             if want.resizable != had.resizable {
                 host.win.set_resizable(want.resizable);
             }
-            if want.buttons != had.buttons {
-                host.win.set_enabled_buttons(want.buttons);
-            }
             let k = want.scale;
             if (want.scale - had.scale).abs() > f32::EPSILON {
                 // The MINIMUM is logical too, and it has to be re-sent whenever
                 // the factor moves, or a window on a Retina panel gets a
                 // minimum half the size it should be.
                 host.win.set_min_inner_size(Some(PhysicalSize::new(
-                    (min.0 as f32 * k).max(1.0),
-                    (min.1 as f32 * k).max(1.0),
+                    ((min.0 + pad.0) as f32 * k).max(1.0),
+                    ((min.1 + pad.1) as f32 * k).max(1.0),
                 )));
             }
             if (want.rect.w, want.rect.h) != (had.rect.w, had.rect.h)
                 || (want.scale - had.scale).abs() > f32::EPSILON
             {
-                let _ = host.win.request_inner_size(PhysicalSize::new(
-                    (want.rect.w as f32 * k).max(1.0),
-                    (want.rect.h as f32 * k).max(1.0),
-                ));
+                // `physical_size` and not the arithmetic again — see the
+                // `ScaleFactorChanged` arm for what a second copy of it cost.
+                let _ = host.win.request_inner_size(PhysicalSize::new(want_px.0, want_px.1));
             }
             if (want.rect.x, want.rect.y) != (had.rect.x, had.rect.y) {
                 // Unsupported on Wayland by design — the compositor owns
@@ -1082,6 +1164,47 @@ impl Runner {
         for id in self.app.ui.windows_mut().take_raises() {
             if let Some(h) = self.hosts.get(&id) {
                 h.win.focus_window();
+            }
+        }
+
+        // A title-bar or grip press, handed to the WINDOW MANAGER.
+        //
+        // **This is the winit gesture and not our own arithmetic, and the
+        // choice was made against how the original feels rather than on
+        // principle.** `window.py::Desktop.on_mouse_move` kept `self.drag =
+        // (win, dx, dy)` and assigned the window's rect on every motion event.
+        // That is exactly right when a "window" is a rectangle in a buffer you
+        // own and repaint yourself — which is what it was — and the drag feels
+        // perfect there because the pointer and the rectangle are drawn in the
+        // same frame. It is the wrong shape for a real OS window: the same code
+        // becomes `set_outer_position` once per `CursorMoved`, the window is
+        // moved by a second party a frame behind the pointer, and under a
+        // compositor that batches it visibly trails. Wayland refuses the call
+        // outright, which would be a title bar that cannot be dragged at all.
+        //
+        // `drag_window()` and `drag_resize_window()` hand the whole gesture to
+        // the window manager, which is already the thing that knows about
+        // snapping, edge resistance, multiple monitors and pointer capture, and
+        // which moves the window at the compositor's own rate. Dragged side by
+        // side with the vendor's client the difference is that ours snaps to
+        // screen edges and theirs does not; that is the platform being itself,
+        // and it is a better answer than a trailing window.
+        //
+        // The cost is stated on `WindowSet::take_drag`: the gesture ends
+        // without a mouse-up we ever hear, so nothing may be left waiting for
+        // one — which is why a chrome press never sets `mouse_target`. The
+        // failures are ignored deliberately: a backend that does not support
+        // the gesture (or a press that has already been released) returns
+        // `Err`, and there is nothing useful to do about it once a frame.
+        if let Some((id, kind)) = self.app.ui.windows_mut().take_drag() {
+            use crate::window::DragKind;
+            if let Some(h) = self.hosts.get(&id) {
+                let _ = match kind {
+                    DragKind::Move => h.win.drag_window(),
+                    DragKind::ResizeSouthEast => {
+                        h.win.drag_resize_window(winit::window::ResizeDirection::SouthEast)
+                    }
+                };
             }
         }
 
@@ -1118,14 +1241,23 @@ impl Runner {
             return;
         };
         let k = self.app.ui.scale_of(owner);
-        // Owner-client to screen, in PHYSICAL pixels. `inner_position` is the
-        // client area's own corner, which is what `at` is relative to; the
-        // window's outer position would be short by the frame.
+        // Owner-content to screen, in PHYSICAL pixels, and there are now TWO
+        // steps rather than one. `inner_position` is the OS client area's
+        // corner, which on an undecorated window is the FRAME's corner; `at` is
+        // relative to the CONTENT, which starts a title bar further in. Missing
+        // the second step puts every window menu a title bar too high — the
+        // same off-by-a-title-bar that the inner size had.
+        let o = self.app.ui.content_origin();
         let base = self
             .hosts
             .get(&owner)
             .and_then(|h| h.win.inner_position().ok())
-            .map(|p| (p.x, p.y))
+            .map(|p| {
+                (
+                    p.x + (o.x as f32 * k).round() as i32,
+                    p.y + (o.y as f32 * k).round() as i32,
+                )
+            })
             .unwrap_or((0, 0));
         let (sw, sh) = (
             (pw as f32 * k).round().max(1.0) as i32,
@@ -1164,7 +1296,6 @@ impl Runner {
             title: String::new(),
             visible: true,
             resizable: false,
-            buttons: winit::window::WindowButtons::empty(),
             rect: Rect::new(px, py, pw, ph),
             attention: false,
             scale: k,
@@ -1183,6 +1314,13 @@ impl Runner {
                 self.app.ui.windows_mut().close_menu();
             }
         }
+    }
+
+    /// A frame point from the platform, in the content coordinates every
+    /// widget below [`WindowSet::frame_mouse_down`] is measured in.
+    fn content_of(&self, p: Point) -> Point {
+        let o = self.app.ui.content_origin();
+        Point::new(p.x - o.x, p.y - o.y)
     }
 
     fn redraw(&mut self, id: WidgetId) {
@@ -1338,8 +1476,9 @@ impl winit::application::ApplicationHandler<UserEvent> for Runner {
 
             WindowEvent::Resized(size) => {
                 // FLOOR, never round: claiming more room than exists puts a
-                // widget off the edge.
-                let (lw, lh) = self.app.ui.logical_size(id, size.width, size.height);
+                // widget off the edge. And the chrome comes off, because what
+                // the platform just reported is the FRAME.
+                let (lw, lh) = self.app.ui.content_size(id, size.width, size.height);
                 self.app
                     .ui
                     .windows_mut()
@@ -1374,12 +1513,27 @@ impl winit::application::ApplicationHandler<UserEvent> for Runner {
                     .windows_mut()
                     .set_os_scale(id, scale_factor as f32);
                 let k = self.app.ui.scale_of(id);
-                if let Some(w) = self.app.ui.windows().window(id) {
-                    let r = w.rect();
-                    let _ = inner_size_writer.request_inner_size(winit::dpi::PhysicalSize::new(
-                        (r.w as f32 * k).round().max(1.0) as u32,
-                        (r.h as f32 * k).round().max(1.0) as u32,
-                    ));
+                // `physical_size`, and NOT the arithmetic spelled out again
+                // here — which is what it used to be, and which cost a live
+                // debugging session. It read `w.rect()`, the CONTENT size,
+                // where the platform is asking what INNER size this window
+                // wants at the new factor; an undecorated window's inner size
+                // is the FRAME. Every window came out exactly one `chrome_pad`
+                // short, and because macOS sends `ScaleFactorChanged` when a
+                // window lands on a Retina panel it fired on the FIRST frame of
+                // every window. `kdx-gui` then persisted the shrunken size to
+                // `~/.kdx/windows.tsv`, so every restart took another title bar
+                // off, compounding, for ever.
+                //
+                // No test could have caught it, because there is no
+                // scale-factor change without a platform — but having TWO
+                // places compute a platform size is what made it possible, and
+                // that is what is fixed here rather than the one number. The
+                // scale is set above, so this reads the new factor.
+                if self.app.ui.windows().window(id).is_some() {
+                    let (pw, ph) = self.app.ui.physical_size(id);
+                    let _ =
+                        inner_size_writer.request_inner_size(winit::dpi::PhysicalSize::new(pw, ph));
                 }
                 // NO reflow: the logical size did not change. The glyphs are a
                 // different physical size, so the picture is out of date.
@@ -1416,12 +1570,17 @@ impl winit::application::ApplicationHandler<UserEvent> for Runner {
                 };
             }
 
+            // From here to the wheel, `p` is in FRAME coordinates — the
+            // platform reports a position inside an undecorated window's client
+            // area, and that area is the frame. `Host::cursor` therefore holds
+            // a frame point, and `content_of` is the one conversion.
             WindowEvent::CursorMoved { position, .. } => {
                 let p = self.app.ui.logical(id, position.x, position.y);
                 if let Some(host) = self.hosts.get_mut(&id) {
                     host.cursor = p;
                 }
-                self.app.ui.mouse_move(id, p, &mut self.events);
+                let c = self.content_of(p);
+                self.app.ui.mouse_move(id, c, &mut self.events);
             }
 
             WindowEvent::MouseInput { state, button, .. } => {
@@ -1430,8 +1589,18 @@ impl winit::application::ApplicationHandler<UserEvent> for Runner {
                 };
                 let p = self.hosts.get(&id).map(|h| h.cursor).unwrap_or_default();
                 match state {
-                    ElementState::Pressed => self.app.ui.mouse_down(id, p, b, &mut self.events),
-                    ElementState::Released => self.app.ui.mouse_up(id, p, b, &mut self.events),
+                    // THE SEAM. The chrome gets first refusal and routes into
+                    // the content itself when it does not want the press; a
+                    // release is delivered as-is, because a chrome press
+                    // captures no widget and a widget that was captured wants
+                    // its release wherever the pointer ended up.
+                    ElementState::Pressed => {
+                        self.app.ui.frame_mouse_down(id, p, b, &mut self.events);
+                    }
+                    ElementState::Released => {
+                        let c = self.content_of(p);
+                        self.app.ui.mouse_up(id, c, b, &mut self.events);
+                    }
                 }
             }
 
@@ -1439,7 +1608,8 @@ impl winit::application::ApplicationHandler<UserEvent> for Runner {
                 let rows = wheel_rows(delta);
                 if rows != 0 {
                     let p = self.hosts.get(&id).map(|h| h.cursor).unwrap_or_default();
-                    self.app.ui.wheel(id, p, rows, &mut self.events);
+                    let c = self.content_of(p);
+                    self.app.ui.wheel(id, c, rows, &mut self.events);
                 }
             }
 
@@ -1763,22 +1933,116 @@ mod tests {
         assert_eq!(*seen.borrow(), vec![7, 8]);
     }
 
-    /// The four declared flags become the platform's title-bar buttons, and
-    /// each one answers only for itself. See [`buttons_for`] for the ported
-    /// defect this replaces.
+    // The test that used to sit here — `the_declared_flags_become_the_platforms
+    // _buttons` — asserted over `buttons_for`, which told the platform which of
+    // ITS title-bar buttons to enable. Both are gone with the decorations. The
+    // finding it carried is tested where it can still be broken, against the
+    // buttons we draw: `window.rs::the_three_buttons_hit_where_they_are_drawn`.
+
+    /// **The frame/content seam, at every scale** — the one number that was
+    /// wrong for a whole round and that nothing but a picture reported.
+    ///
+    /// A press arrives from the platform in FRAME coordinates. At scale 1 the
+    /// button in `one_window` sits at content `(8, 40)`, which is frame
+    /// `(9, 59)` with the default theme, and it must be found there and NOT at
+    /// `(8, 40)` — where the title bar is. Run at four scales, because the
+    /// chrome is a fixed number of LOGICAL pixels and multiplying it by the
+    /// display factor twice is the way this breaks quietly.
     #[test]
-    fn the_declared_flags_become_the_platforms_buttons() {
-        use winit::window::WindowButtons as B;
-        let w = Window::new(1, Rect::new(0, 0, 200, 120), "w");
-        assert_eq!(buttons_for(&w), B::CLOSE | B::MINIMIZE | B::MAXIMIZE);
-        // `window.py::maximize_hit` gated maximize on `minimizable`, so a window
-        // like this one could never be maximized. There is no `and` here.
-        let w = Window::new(1, Rect::new(0, 0, 200, 120), "w").minimizable(false);
-        assert_eq!(buttons_for(&w), B::CLOSE | B::MAXIMIZE);
-        let w = Window::new(1, Rect::new(0, 0, 200, 120), "w")
-            .closable(false)
-            .maximizable(false);
-        assert_eq!(buttons_for(&w), B::MINIMIZE);
+    fn a_frame_press_finds_the_button_below_the_title_bar_at_every_scale() {
+        for &k in &[1.0f32, 1.5, 2.0, 3.0] {
+            let mut ui = Ui::new(800, 600);
+            ui.set_clock(Some(0.0));
+            ui.set_scale(k);
+            one_window(&mut ui, 1);
+            let o = ui.content_origin();
+            // Physical, as winit reports it: the button's centre, in frame
+            // coordinates, times this window's factor.
+            let (fx, fy) = ((8 + 40 + o.x) as f32 * k, (40 + 10 + o.y) as f32 * k);
+            let p = ui.logical(1, fx as f64, fy as f64);
+
+            let mut ev = Vec::new();
+            assert!(
+                !ui.frame_mouse_down(1, p, MouseButton::Primary, &mut ev),
+                "scale {k}: the chrome swallowed a press meant for the content"
+            );
+            let c = Point::new(p.x - o.x, p.y - o.y);
+            ui.mouse_up(1, c, MouseButton::Primary, &mut ev);
+            assert!(
+                ev.iter()
+                    .any(|e| e.id == 11 && e.kind == crate::widgets::EventKind::Clicked),
+                "scale {k}: the click missed the button (frame {p:?})"
+            );
+
+            // And the rows the content NO LONGER occupies are the title bar's:
+            // bare bar, between the striped button and the zoom box, is a drag
+            // and never reaches a widget. Before this round those same rows
+            // were content, and the window was that much shorter than its
+            // layout.
+            let mut ev = Vec::new();
+            let bar = Point::new(100, 12);
+            assert!(
+                ui.frame_mouse_down(1, bar, MouseButton::Primary, &mut ev),
+                "scale {k}: {bar:?} is bare title bar in frame coordinates"
+            );
+            assert!(ev.is_empty(), "scale {k}: and no widget heard it");
+            assert_eq!(
+                ui.windows_mut().take_drag(),
+                Some((1, crate::window::DragKind::Move))
+            );
+        }
+    }
+
+    /// **The round trip that was broken on the real platform.** Whatever
+    /// [`Ui::physical_size`] hands the platform must come back through
+    /// [`Ui::content_size`] as the size the window started with, at every
+    /// scale — otherwise a window loses a little on every trip, and because
+    /// `kdx-gui` persists what comes back, it loses it for ever.
+    ///
+    /// That is not a hypothetical. Before the fix, `WindowEvent::ScaleFactorChanged`
+    /// answered the platform's "what inner size do you want?" with the CONTENT
+    /// size, and macOS asks that on the first frame of every window on a Retina
+    /// panel: every window opened exactly one `chrome_pad` short and wrote the
+    /// short size to `~/.kdx/windows.tsv`, so each restart took another title
+    /// bar off. It was found by running the client and diffing that file
+    /// against the geometry constants, not by a test — no test can make a
+    /// scale factor change. What a test CAN pin is the invariant the second
+    /// copy of the arithmetic broke, and there is now only one copy.
+    #[test]
+    fn a_platform_size_survives_the_round_trip_at_every_scale() {
+        for &k in &[1.0f32, 1.5, 2.0, 3.0] {
+            let mut ui = Ui::new(1024, 768);
+            ui.set_scale(k);
+            one_window(&mut ui, 1);
+            let before = ui.windows().window(1).unwrap().rect();
+            let (pw, ph) = ui.physical_size(1);
+            assert_eq!(
+                ui.content_size(1, pw, ph),
+                (before.w, before.h),
+                "scale {k}: the window came back {:?} instead of {}x{}",
+                ui.content_size(1, pw, ph),
+                before.w,
+                before.h
+            );
+        }
+    }
+
+    /// The buffer is the FRAME's size and a resize report is the FRAME's size,
+    /// and `content_size` is the single place the two meet. Floors first and
+    /// subtracts second: 801 physical at 2.0 is 400 logical frame pixels, and
+    /// the chrome comes off THOSE, not off 801.
+    #[test]
+    fn a_platform_size_becomes_a_content_size_exactly_once() {
+        let mut ui = Ui::new(1024, 768);
+        one_window(&mut ui, 1);
+        let (px, py) = crate::window::Window::chrome_pad(ui.theme());
+        assert_eq!(ui.content_size(1, 400, 300), (400 - px, 300 - py));
+        ui.set_scale(2.0);
+        assert_eq!(ui.logical_size(1, 801, 601), (400, 300));
+        assert_eq!(ui.content_size(1, 801, 601), (400 - px, 300 - py));
+        // A window smaller than its own chrome reports no content rather than
+        // negative content — which `set_screen` on a tiny display can ask for.
+        assert_eq!(ui.content_size(1, 2, 2), (0, 0));
     }
 
     fn one_window(ui: &mut Ui, id: WidgetId) {
@@ -1809,7 +2073,8 @@ mod tests {
         let mut ui = Ui::new(800, 600);
         one_window(&mut ui, 1);
         assert_eq!(ui.windows().window(1).unwrap().rect().w, 180);
-        assert_eq!(ui.physical_size(1), (180, 90));
+        let (cx, cy) = crate::window::Window::chrome_pad(ui.theme());
+        assert_eq!(ui.physical_size(1), ((180 + cx) as u32, (90 + cy) as u32));
 
         assert_eq!(ui.set_scale(2.0), 2.0);
         assert_eq!(
@@ -1817,7 +2082,12 @@ mod tests {
             180,
             "the LAYOUT does not move when the text size changes"
         );
-        assert_eq!(ui.physical_size(1), (360, 180), "the window does");
+        let (px, py) = crate::window::Window::chrome_pad(ui.theme());
+        assert_eq!(
+            ui.physical_size(1),
+            (2 * (180 + px) as u32, 2 * (90 + py) as u32),
+            "the window does"
+        );
         // And the screen the windows are placed on is untouched: it is a
         // property of the display, not of the text size.
         assert_eq!(ui.windows().screen(), (800, 600));
@@ -1913,9 +2183,14 @@ mod tests {
         let mut ui = Ui::new(400, 300);
         ui.set_clock(Some(0.0));
         one_window(&mut ui, 1);
-        assert_eq!(ui.physical_size(1), (180, 90));
+        // The FRAME: 180x90 of content plus (2, title_h + 2) of chrome. This
+        // number being the content's was the whole defect — every window on
+        // screen was a title bar short of the room its widgets were laid out
+        // for, and nothing but the picture said so.
+        let (px, py) = crate::window::Window::chrome_pad(ui.theme());
+        assert_eq!(ui.physical_size(1), ((180 + px) as u32, (90 + py) as u32));
         let one = ui.render_window(1, Some(&artifact_path("scale-1x.png")));
-        assert_golden("scale-1x", &one, 0x4c8a_9701_fbda_8149);
+        assert_golden("scale-1x", &one, 0x1be3_4879_f96c_d539);
 
         // Twice the scale: the same logical window, drawn larger. Nothing in
         // its layout is touched, and the buffer is twice the size because the
@@ -1925,9 +2200,12 @@ mod tests {
         ui.set_scale(2.0);
         one_window(&mut ui, 1);
         assert_eq!(ui.windows().window(1).unwrap().rect().w, 180);
-        assert_eq!(ui.physical_size(1), (360, 180));
+        assert_eq!(
+            ui.physical_size(1),
+            (2 * (180 + px) as u32, 2 * (90 + py) as u32)
+        );
         let two = ui.render_window(1, Some(&artifact_path("scale-2x.png")));
-        assert_golden("scale-2x", &two, 0x64ac_ffbe_caf9_6731);
+        assert_golden("scale-2x", &two, 0x0383_4c7a_1b5a_cdeb);
     }
 
     // --- the headless path -------------------------------------------------
@@ -1956,9 +2234,10 @@ mod tests {
             assert!(b.px.iter().any(|&p| p != 0), "{name} drew nothing");
             let _ = std::fs::remove_file(&path);
         }
-        // The window's own picture is the window's own size; the sheet is the
-        // screen's.
-        assert_eq!((ui.render_window(1, None).w), 180);
+        // The window's own picture is the window's own FRAME size; the sheet
+        // is the screen's.
+        let (px, _) = crate::window::Window::chrome_pad(ui.theme());
+        assert_eq!((ui.render_window(1, None).w), (180 + px) as u32);
         assert_eq!((ui.render_sheet(None).w), 200);
     }
 

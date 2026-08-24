@@ -1249,10 +1249,14 @@ packed two pixels per byte (512 bytes, high nibble first); more take a byte each
 (1024). Block length is `2 + 3*count + 3 + bitmap`, which reproduces all three
 captured sizes exactly (523, 541, 1794).
 
-`CONFIRMED` — **pixel indices are 1-based**: every captured icon's highest index
-equals its palette count exactly, so index 0 is unused and treated as
-transparent. `impl/` returns the palette with a `None` at index 0 so a pixel
-value indexes it directly.
+`SUPERSEDED` — an earlier revision read **pixel indices as 1-based**, reasoning
+that every captured icon's highest index equals its palette count exactly, so
+index 0 was unused and transparent. That observation is real and it is the trap:
+it is equally true of a 0-based index into a palette whose count byte is one
+less than the number of entries, which is what the table above records. The two
+readings cancel in the header size and differ by one entry in every colour. See
+the correction note above; this paragraph is kept because the old reasoning is
+what a reader will otherwise reconstruct from the same capture.
 
 `CONFIRMED` — the icon is 32x32; the 1.520 manual states it outright and every
 captured bitmap is exactly 1024 pixels.
@@ -1269,13 +1273,37 @@ the size as 152x40; the payload states it itself.
 | `+0x02` | `u8` | height |
 | `+0x03` | `u8` | bits per pixel |
 | `+0x04` | `u8` | `??` (0) |
-| `+0x05` | `u8` | palette entry count |
-| `+0x06` | | that many RGB triples, 3 pad bytes, then the bitmap |
+| `+0x05` | `u8` | **palette entries minus one** |
+| `+0x06` | | that many + 1 **RGB triples**, then the bitmap, **0-based** |
 
 `CONFIRMED` — a public server's banner is 6188 bytes: a 108-byte header
-(6 + 3x33 + 3) and 6080 pixels, which is exactly 152x40 at 8bpp
-(`captures/public/server-106.bin`). Indices are **1-based**, as in the user icon
-block, so index 0 is transparent.
+(`6 + 3x34`) and 6080 pixels, which is exactly 152x40 at 8bpp
+(`captures/public/server-106.bin`).
+
+**This table read `palette entry count`, `3 pad bytes` and 1-based indices until
+2026-08-24**, which is the pre-correction reading of §6.1 — the very thing §6.1's
+own note says of it: *"106 Server Icon (§6.1a) carries the same convention and
+had the same bug."* The note was written and the table it names was never
+changed, so this section outlived its own correction by six weeks. The header
+size is identical either way (`6 + 3n + 3` = `6 + 3(n+1)` = 108), which is why
+nothing caught it.
+
+Three independent proofs of the corrected reading, all on the one captured
+banner:
+
+* the three bytes the old table called padding are `8f 8f 8f` — a grey that
+  belongs to the ramp entries 25-33 form, not the `00 00 00` a pad would be;
+* every pixel then indexes a colour that exists, index 33 among them, where the
+  old reading leaves a hole;
+* the picture reads *"higher intellect @ altexxanetworks"*, and
+  `impl/kdx/messages.py::parse_server_icon` — written independently and earlier —
+  already decodes it this way, its docstring saying "palette entries **minus
+  one** … indices being 0-based".
+
+A one-entry palette shift is nearly invisible on a two-colour icon and obvious on
+a 34-entry ramp, which is why `captures/rust13/gui-banner-strip.png` draws the
+banner over its palette: a shift shows as a break in the ramp long before it
+shows in the picture.
 
 Note this is *not* the same header as the user icon block (§6.1), which omits
 width, height and depth because a user icon is always 32x32 and its depth

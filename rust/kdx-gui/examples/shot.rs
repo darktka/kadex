@@ -39,7 +39,7 @@ use kdx_gui::shell::Client;
 use kdx_gui::state::{ChatRoom, ServerState};
 use kdx_gui::text::Measurer;
 use kdx_gui::{ids, serverwin, Args};
-use kdx_net::messages::{UserRecord, PUBLIC_CHAT};
+use kdx_net::messages::{self, UserRecord, PUBLIC_CHAT};
 use kdx_ui::app::Ui;
 use kdx_ui::list::TextArea;
 use kdx_ui::widgets::{widget_mut, MouseButton};
@@ -277,7 +277,14 @@ fn sample(th: &Theme, width: i32) -> ServerState {
         name: "The Sample Board".to_string(),
         description: "a board that exists to be photographed".to_string(),
         greeting: String::new(),
+        // The banner is `None` here and photographed by `shot_banner.rs`, which
+        // has the real 106 to put in it.
+        banner: None,
         link: LinkState::Up,
+        icons: users
+            .iter()
+            .filter_map(|u| u.icon.as_ref().map(|i| (u.user_id, kdx_gui::icon::to_image(i))))
+            .collect(),
         users,
         chats,
         status: "8 users online".to_string(),
@@ -318,6 +325,52 @@ fn user(id: u32, name: &str, fg: [u8; 3], bg: [u8; 3], status: &str) -> UserReco
         status: status.to_string(),
         foreground: fg,
         background: bg,
+        icon: face(id),
         ..Default::default()
     }
+}
+
+/// A 32x32 §6.1 icon for user `id`, or `None` for the two who are drawn without
+/// one on purpose.
+///
+/// Built rather than captured, and built to be *judged*: a border, a diagonal
+/// and a solid block, so a picture drawn a row too high, a column too wide, or
+/// with its axes transposed is obvious rather than merely different. Two users
+/// have no icon because a list where every row has one would not show that a
+/// row without one still lines its name up with the others.
+///
+/// It goes through the real [`messages::build_icon_block`] and back through
+/// [`messages::parse_icon_block`], so what the picture below draws is what
+/// would have come off the wire — not a struct assembled beside the parser.
+fn face(id: u32) -> Option<messages::Icon> {
+    if id == 5 || id == 6 {
+        return None;
+    }
+    let hue = |n: u32| [(n * 53 % 256) as u8, (n * 97 % 256) as u8, (n * 29 % 256) as u8];
+    let palette = vec![[0x11, 0x11, 0x11], hue(id), hue(id + 7), [0xEE, 0xEE, 0xEE]];
+    let rows: Vec<Vec<u8>> = (0..32)
+        .map(|y: usize| {
+            (0..32)
+                .map(|x: usize| {
+                    if y == 0 || x == 0 || y == 31 || x == 31 {
+                        3
+                    } else if x == y || x + y == 31 {
+                        2
+                    } else if (8..24).contains(&x) && (8..24).contains(&y) {
+                        1
+                    } else {
+                        0
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let icon = messages::Icon {
+        version: 1,
+        bpp: 4,
+        palette,
+        rows,
+    };
+    let block = messages::build_icon_block(&icon).expect("a well-formed icon");
+    messages::parse_icon_block(&block)
 }

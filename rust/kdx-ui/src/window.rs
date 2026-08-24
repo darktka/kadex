@@ -1,31 +1,59 @@
 //! The client's windows, and the set that owns them.
 //!
-//! A port of `impl/kdxui/window.py`, **less its chrome**.
+//! A port of `impl/kdxui/window.py`, chrome included.
 //!
-//! # What changed in this round, and why it had to
+//! # One OS window per KDX window, and OUR frame inside each one
 //!
-//! Until now this file drew KDX's title bars, close boxes, striped window-menu
-//! buttons and resize grips into one pixel buffer, and every "window" the user
-//! saw lived inside a single operating-system window. That model came from
-//! `impl/kdxui/`, where a Tk canvas was a drawing target, and it was carried
-//! into Rust without anyone checking it against the thing being reproduced.
+//! Two corrections stack here and the second undoes half of the first, so both
+//! are written down.
 //!
-//! It does not match the vendor. The harness finds the vendor's windows with
-//! `xdotool search --name` and moves them one at a time, which it could not do
-//! if they were painted regions of one canvas, and a real window dump from the
-//! vendor's client lists fourteen separate top-level windows
+//! **The virtual desktop was wrong.** This file used to draw every KDX window
+//! into ONE pixel buffer inside ONE operating-system window. That model came
+//! from `impl/kdxui/`, where a Tk canvas was a drawing target, and it was
+//! carried into Rust without anyone checking it against the thing being
+//! reproduced. The harness finds the vendor's windows with `xdotool search
+//! --name` and moves them one at a time, which it could not do if they were
+//! painted regions of one canvas, and a real window dump from the vendor's
+//! client lists fourteen separate top-level windows
 //! (`captures/rustsrv-oracle/download-oracle.txt:13`). So: **one OS window per
-//! KDX window**, the platform draws the frame, and this file keeps only what a
-//! window *is* — a title, a content panel, a layout that reflows, a focus, and
-//! the commands behind its menu.
+//! KDX window**, and that stands.
 //!
-//! Everything the platform now supplies is gone: `paint_chrome`, `face`,
-//! `paint_grip`, the four hit tests, the button geometry constants,
-//! `toggle_maximize` and `content_extent` (the OS maximizes), the title-bar
-//! drag, the resize grip, the z-ordered pile, and `Desktop::children`. What is
-//! left is the part that was never chrome, and it is most of the file's value:
-//! [`Window::reflow`], the popup-menu machinery, focus and keyboard routing,
-//! and the redraw discipline.
+//! **"Native window" was then read as "native decorations", and that was
+//! wrong too.** The vendor's client asks the window system for an undecorated
+//! window and paints its OWN title bar into it: a bar with a close box, a broad
+//! striped window-menu button, and zoom and minimize boxes at the right, plus a
+//! diagonal-dash resize grip in the bottom-right corner. A user who has run
+//! both clients side by side reports exactly that. Deleting `paint_chrome` in
+//! the previous round therefore deleted the most recognisable thing about a KDX
+//! window, and this file gets it back — the code AND its reasoning, recovered
+//! from `a2ea7d9:rust/kdx-ui/src/window.rs`, which is itself the port of
+//! `impl/kdxui/window.py::Window.paint`.
+//!
+//! **So a KDX window has two rectangles, and confusing them is the bug to
+//! watch for:**
+//!
+//! ```text
+//!   +--------------------------------------------+  <- FRAME. The OS window's
+//!   | [x] [////] KDX Address Book      [+]  [-]  |     client area, and what
+//!   +--------------------------------------------+     the platform reports
+//!   |                                            |     positions and sizes in.
+//!   |  CONTENT. `Window::rect`'s size, and what  |
+//!   |  every widget's rect is relative to.       |
+//!   |                                        [/] |
+//!   +--------------------------------------------+
+//!   frame = content + (2, title_h + 2)
+//! ```
+//!
+//! [`Window::rect`] keeps the meaning it had when the platform drew the frame —
+//! **outer position and CONTENT size** — and the frame is derived from it by
+//! [`Window::frame_size`]. That is not an accident of convenience: every window
+//! the application builds is already specified in content pixels
+//! (`kdx-gui`'s geometry constants say so in as many words: *"folded from the
+//! old 460x340 outer by (-2, -title_h-2)"*), and every widget rect in the
+//! client is content-relative. Only three places speak frame coordinates: the
+//! chrome hit tests, [`WindowSet::draw_window_at`], and whatever is talking to
+//! the platform. [`WindowSet::frame_mouse_down`] is the seam — it takes a frame
+//! point, answers the chrome itself, and reports whether it did.
 //!
 //! # What survives from the Python, and how
 //!
@@ -64,11 +92,12 @@
 //! the OS keeps sending keys elsewhere) would be worse than not doing it. See
 //! [`WindowSet::set_active`].
 
-use crate::surface::{Point, Rect, Surface};
+use crate::surface::{Anchor, Point, Rect, Surface};
 use crate::theme::Theme;
 use crate::widgets::{
-    any_stale, draw_tree, find, largest_of_role, locate_mut, route_wheel, Button, Ctx, Event,
-    EventKind, Key, Menu, MenuIcon, MenuItem, Mods, MouseButton, Panel, Role, Widget, WidgetId,
+    any_stale, draw_tree, find, fit_text, largest_of_role, locate_mut, route_wheel, Button, Ctx,
+    Event, EventKind, Key, Menu, MenuIcon, MenuItem, Mods, MouseButton, Panel, Role, Widget,
+    WidgetId, DOUBLE_CLICK_S,
 };
 
 // =============================================================================
@@ -103,6 +132,10 @@ pub const DOCK_BUTTON_BASE: WidgetId = RESERVED_ID_BASE + 0x100;
 /// the application never sees it. Everything at or above it is the
 /// application's and arrives as [`EventKind::MenuPicked`].
 pub mod menu_action {
+    /// "Maximize" — the striped button's menu twin of the zoom box.
+    pub const MAXIMIZE: u32 = 0x01;
+    /// "Restore Size", the same command once the window is already maximized.
+    pub const RESTORE: u32 = 0x02;
     /// "Minimize To Dock".
     pub const MINIMIZE: u32 = 0x03;
     /// "Close Window".
@@ -120,9 +153,12 @@ pub mod menu_action {
     /// The first action the application may use.
     pub const APP_BASE: u32 = 0x1000;
 
-    // MAXIMIZE and RESTORE used to live here. The operating system maximizes a
-    // window now, and a menu command that duplicated its title-bar button would
-    // be a second, disagreeing authority over the same geometry.
+    // MAXIMIZE and RESTORE were deleted last round, on the theory that the
+    // operating system maximizes a window and a menu command would be a second,
+    // disagreeing authority over the same geometry. The premise was wrong: the
+    // vendor's client draws its own zoom box and its own window menu, and both
+    // run the SAME `Window::toggle_maximize`, so there is exactly one authority
+    // and the menu is the other way to reach it. They are back.
 }
 
 // =============================================================================
@@ -177,10 +213,13 @@ pub struct Window {
     /// This window wants to be noticed.
     ///
     /// Was `flash: u32`, a countdown of frames over a title bar we painted. We
-    /// do not paint the title bar, so the platform is asked instead
+    /// paint that title bar again and it flashes again — see
+    /// [`Window::paint_chrome`], which takes the phase off the frame clock
+    /// rather than a counter — and the platform is asked as WELL
     /// (`Window::request_user_attention`, which bounces a Dock icon on macOS and
-    /// flashes a taskbar button on Windows). The flag is what a headless test
-    /// reads, and what the platform mirror is computed from.
+    /// flashes a taskbar button on Windows), because an undecorated window on a
+    /// screen the user is not looking at flashes to nobody. The flag is what a
+    /// headless test reads, and what the platform mirror is computed from.
     pub attention: bool,
     /// Content: children of the window go here.
     ///
@@ -208,6 +247,17 @@ pub struct Window {
     os_scale: f32,
     /// Baseline geometry, captured on the first resize.
     layout0: Option<Layout0>,
+    /// Whether the zoom box has been pressed and not yet pressed again.
+    ///
+    /// Ours, not the platform's: [`Window::toggle_maximize`] is what the zoom
+    /// box and the window menu's Maximize both run, so there is one authority
+    /// over the geometry and this is its flag. `winit`'s own `set_maximized`
+    /// is deliberately never called — it would mean the same window had two
+    /// masters, and the OS's idea of "maximized" is the whole screen, not
+    /// KDX's *"expands the window to display all of its contents"*.
+    maximized: bool,
+    /// Where the window was before the zoom box was pressed. Content rect.
+    geom_before_max: Option<Rect>,
 }
 
 /// The client size a window was designed at, and where its content sat then.
@@ -224,11 +274,41 @@ struct Layout0 {
 }
 
 impl Window {
-    /// A window of `rect.w` x `rect.h` CLIENT pixels at `rect.x`, `rect.y`.
+    // --- the title bar's geometry, measured off screenshots of the vendor's
+    //     client and unchanged since. `impl/kdxui/window.py::Window` carries the
+    //     same six numbers; they are constants and not theme values because they
+    //     are a picture of somebody else's program, not a taste of ours.
+
+    /// Title-bar button size.
+    pub const BTN: i32 = 13;
+    /// The striped window-menu button is wider.
+    pub const MENU_W: i32 = 34;
+    /// Close box, from the left edge.
+    pub const CLOSE_X: i32 = 4;
+    /// Window menu, from the left edge.
+    pub const MENU_X: i32 = 20;
+    /// Maximize, from the RIGHT edge (so it is negative).
+    pub const MAX_X: i32 = -34;
+    /// Minimize, from the right edge.
+    pub const MIN_X: i32 = -18;
+    /// The resize grip is this square.
+    pub const GRIP: i32 = 12;
+
+    /// The frame is this much wider than the content: a one-pixel border down
+    /// each side. Height needs the theme (`title_h`); width does not.
+    pub const FRAME_W_PAD: i32 = 2;
+
+    /// A window of `rect.w` x `rect.h` CONTENT pixels at `rect.x`, `rect.y`.
     ///
-    /// The `&Theme` argument is gone. The only thing it was ever read for was
-    /// `title_h`, to inset the content panel below a title bar we drew; there is
-    /// no title bar, so the content panel starts at the origin.
+    /// The `&Theme` argument the Python and the first Rust port both took is
+    /// still gone, and for a better reason than "there is no title bar".
+    /// There is one again — but the content panel stays at `(0, 0, w, h)` and
+    /// the chrome inset is applied where it is needed, by
+    /// [`WindowSet::draw_window_at`] when drawing and by
+    /// [`WindowSet::frame_mouse_down`] when routing. So a window can be built
+    /// with no theme in the room, a widget rect means the same thing it always
+    /// did, and a theme whose `title_h` changes under a live window moves the
+    /// content without anybody having to remember to re-inset it.
     pub fn new(id: WidgetId, rect: Rect, title: impl Into<String>) -> Window {
         // The content panel carries the WINDOW's id, deliberately. A hit that
         // lands on bare content and on no child means "the window swallowed
@@ -255,6 +335,8 @@ impl Window {
             dirty: true,
             os_scale: 1.0,
             layout0: None,
+            maximized: false,
+            geom_before_max: None,
         }
     }
 
@@ -328,6 +410,119 @@ impl Window {
 
     pub fn dirty(&self) -> bool {
         self.dirty
+    }
+
+    // --- the frame ---------------------------------------------------------
+
+    /// How much bigger the frame is than the content: `(2, title_h + 2)`.
+    ///
+    /// Also the CONTENT ORIGIN in frame coordinates, halved — the border is one
+    /// pixel on every side, so content starts at `(1, title_h + 1)`. Both are
+    /// wanted often enough to be named rather than re-derived.
+    pub fn chrome_pad(th: &Theme) -> (i32, i32) {
+        (Self::FRAME_W_PAD, th.title_h + 2)
+    }
+
+    /// Where the content area starts inside the frame.
+    pub fn content_origin(th: &Theme) -> Point {
+        Point::new(1, th.title_h + 1)
+    }
+
+    /// The size of the OS window this KDX window needs: content plus chrome.
+    pub fn frame_size(&self, th: &Theme) -> (i32, i32) {
+        let (pw, ph) = Self::chrome_pad(th);
+        (self.rect.w + pw, self.rect.h + ph)
+    }
+
+    /// Outer position and FRAME size — what the platform is told, and what a
+    /// contact sheet composites.
+    pub fn frame_rect(&self, th: &Theme) -> Rect {
+        let (w, h) = self.frame_size(th);
+        Rect::new(self.rect.x, self.rect.y, w, h)
+    }
+
+    /// The frame width, which needs no theme. The chrome's own horizontal
+    /// geometry is all measured from it.
+    fn frame_w(&self) -> i32 {
+        self.rect.w + Self::FRAME_W_PAD
+    }
+
+    // --- the title bar's four controls ------------------------------------
+    //
+    // Placement and hit testing read the SAME two functions, which is the fix
+    // for the Python's `maximize_hit` bug (see `maximize_x`). Every point here
+    // is in FRAME coordinates — the origin is the window's top-left corner,
+    // which is also what the platform reports a click inside an undecorated
+    // window at. The first Rust port took desktop coordinates and added
+    // `self.base.rect.x`; there is no desktop to be at an offset from.
+
+    /// Where the maximize button's left edge sits, measured from the window's
+    /// left edge.
+    ///
+    /// **A fixed defect, and it has now been lost once and recovered once, so
+    /// it is worth being loud about.** `window.py::Window.maximize_hit` reads
+    /// `return self.minimizable and self._in_bar(...)`, so a window that is
+    /// maximizable but *not* minimizable could never be maximized: the button
+    /// was drawn at `MAX_X` and the hit test refused it. Reading the code, the
+    /// `and` is really a statement about *placement* — `MAX_X = -34` only makes
+    /// sense when minimize occupies `-18`. The honest fix is to make the layout
+    /// say so: with no minimize button, maximize moves into the slot at
+    /// `MIN_X`, and because [`Window::paint_chrome`] and
+    /// [`Window::maximize_hit`] both call this one function they cannot
+    /// disagree again.
+    fn maximize_x(&self) -> i32 {
+        self.frame_w()
+            + if self.minimizable {
+                Self::MAX_X
+            } else {
+                Self::MIN_X
+            }
+    }
+
+    /// Where the minimize button's left edge sits, from the window's left edge.
+    fn minimize_x(&self) -> i32 {
+        self.frame_w() + Self::MIN_X
+    }
+
+    /// The y of the button row inside the title bar.
+    fn button_y(th: &Theme) -> i32 {
+        (th.title_h - Self::BTN) / 2 + 1
+    }
+
+    fn in_bar(&self, p: Point, x0: i32, w: i32, th: &Theme) -> bool {
+        Rect::new(x0, Self::button_y(th), w, Self::BTN).contains(p)
+    }
+
+    /// `p` is in FRAME coordinates, and so is every hit test below it.
+    pub fn title_hit(&self, p: Point, th: &Theme) -> bool {
+        Rect::new(0, 0, self.frame_w(), th.title_h + 1).contains(p)
+    }
+
+    pub fn close_hit(&self, p: Point, th: &Theme) -> bool {
+        self.closable && self.in_bar(p, Self::CLOSE_X, Self::BTN, th)
+    }
+
+    pub fn menu_hit(&self, p: Point, th: &Theme) -> bool {
+        self.in_bar(p, Self::MENU_X, Self::MENU_W, th)
+    }
+
+    pub fn maximize_hit(&self, p: Point, th: &Theme) -> bool {
+        self.maximizable && self.in_bar(p, self.maximize_x(), Self::BTN, th)
+    }
+
+    pub fn minimize_hit(&self, p: Point, th: &Theme) -> bool {
+        self.minimizable && self.in_bar(p, self.minimize_x(), Self::BTN, th)
+    }
+
+    pub fn grip_hit(&self, p: Point, th: &Theme) -> bool {
+        let (fw, fh) = self.frame_size(th);
+        self.resizable
+            && Rect::new(fw - Self::GRIP, fh - Self::GRIP, Self::GRIP, Self::GRIP).contains(p)
+    }
+
+    /// Whether the zoom box has been pressed and not pressed again.
+    pub fn maximized(&self) -> bool {
+        self.maximized
     }
 
     // --- geometry ----------------------------------------------------------
@@ -456,17 +651,233 @@ impl Window {
         }
     }
 
-    /// The commands behind a second-click that nothing else wanted — *"It can
-    /// also be displayed by second-clicking anywhere in the title bar."*
+    /// How big the CONTENT would have to be to show all of it.
     ///
-    /// Maximize and Restore Size are no longer offered. The platform's own
-    /// maximize button does that job, and this menu would have been a second
-    /// authority over the same geometry that could disagree with it.
+    /// Folded from the first port's frame-sized `(w + 8, h + th.title_h + 10)`
+    /// by the chrome pad `(2, title_h + 2)`, so the window it produces is the
+    /// same size it always was.
+    pub fn content_extent(&self) -> (i32, i32) {
+        let mut w = 0;
+        let mut h = 0;
+        for c in self.content.base().children.iter() {
+            if c.base().visible {
+                w = w.max(c.base().rect.right());
+                h = h.max(c.base().rect.bottom());
+            }
+        }
+        (w + 6, h + 8)
+    }
+
+    /// Grow to fit the content, or go back to where it was.
+    ///
+    /// The documentation describes exactly this: Maximize *"expands the window
+    /// to display all of its contents"*, and second-clicking it *"returns the
+    /// window to its previous size/location"*. Which is why the platform's own
+    /// maximize is not used for it: a window manager's maximize means "fill the
+    /// screen", and that is a different command.
+    ///
+    /// `bounds` is the screen in logical pixels. The arithmetic is the Python's,
+    /// with the chrome pad subtracted once at each clamp so that the FRAME lands
+    /// where `window.py:280-292` put it.
+    ///
+    /// `window.py:289-292` has four lines of unreachable code after both
+    /// branches return; they are not ported.
+    pub fn toggle_maximize(&mut self, bounds: (i32, i32), th: &Theme) {
+        let (pw, ph) = Self::chrome_pad(th);
+        if self.maximized {
+            if let Some(g) = self.geom_before_max {
+                self.rect.x = g.x;
+                self.rect.y = g.y;
+                self.maximized = false;
+                self.resize(g.w, g.h);
+                return;
+            }
+        }
+        self.geom_before_max = Some(self.rect);
+        let (mut w, mut h) = self.content_extent();
+        if w <= self.rect.w && h <= self.rect.h {
+            // Nothing is clipped, so there is nothing to "expand to show". Take
+            // the free room instead, which is what a maximize button is for and
+            // what every window can now do.
+            w = bounds.0 - self.rect.x - 8 - pw;
+            h = bounds.1 - self.rect.y - 8 - ph;
+        }
+        w = w.min(bounds.0 - self.rect.x - 4 - pw);
+        h = h.min(bounds.1 - self.rect.y - 4 - ph);
+        let (cw, ch) = (self.rect.w, self.rect.h);
+        self.resize(cw.max(w), ch.max(h));
+        self.maximized = true;
+    }
+
+    // --- painting ----------------------------------------------------------
+
+    /// The frame, the title bar and its four controls, in FRAME coordinates
+    /// with `at` the window's top-left corner on the surface.
+    ///
+    /// `active` and `attention` are passed in rather than read off the window:
+    /// which window has the keyboard is [`WindowSet`]'s to know, and the flash
+    /// phase is the frame's clock.
+    pub fn paint_chrome(&self, s: &mut dyn Surface, at: Point, active: bool, cx: &Ctx) {
+        let th = cx.theme;
+        let (x, y) = (at.x, at.y);
+        let (w, h) = self.frame_size(th);
+        s.fill(Rect::new(x, y, w, h), th.body);
+        s.outline(Rect::new(x, y, w, h), th.border);
+
+        let mut bar = if active { th.accent_hi } else { th.chrome };
+        // THE FLASH. `window.py` counted frames down in `Window.flash` and
+        // alternated on `(flash // 8) % 2`; we have no per-frame counter — the
+        // platform is also asked to bounce a Dock icon — so the phase comes off
+        // the frame clock instead, at about four changes a second, and
+        // [`WindowSet::needs_redraw`] keeps asking for frames while it is set.
+        // A pinned clock makes it deterministic, which is what a golden needs.
+        if self.attention && !active && (cx.now * 4.0) as i64 % 2 == 0 {
+            bar = th.flash;
+        }
+        s.fill(Rect::new(x + 1, y + 1, w - 2, th.title_h), bar);
+
+        // The title lives between the controls, not across them. It used to be
+        // drawn at full length whatever its size, so a window named after a
+        // server ran under the window-menu button on one side and the minimize
+        // box on the other.
+        let left = Self::MENU_X + Self::MENU_W + 6;
+        let right = if self.maximizable {
+            self.maximize_x()
+        } else if self.minimizable {
+            self.minimize_x()
+        } else {
+            w
+        };
+        let room = (right - left - 6).max(20);
+        let fitted = fit_text(s, &self.title, room, th.font);
+        // Centre it in the room it HAS, not on the window: centring a truncated
+        // title on the whole width still pushed its start under the window-menu
+        // button on a narrow window. `div_euclid` and not `/` because these are
+        // Python `//` and a window narrower than its own chrome makes `right`
+        // negative — which `WindowSet::set_screen` can do on a very small
+        // display.
+        s.text(
+            Point::new(x + (left + right).div_euclid(2), y + 1 + th.title_h / 2),
+            &fitted,
+            th.title_text,
+            th.font,
+            Anchor::Center,
+        );
+
+        // The title bar carries four controls, in the places the original puts
+        // them: close and the window menu at the left, maximize and minimize at
+        // the right. Glyphs are drawn in the TEXT colour — the original's are
+        // white on dark grey, and drawing them in the bevel shadow made them
+        // almost invisible.
+        let b = Self::BTN;
+        let by = Self::button_y(th);
+
+        if self.closable {
+            let bx = x + Self::CLOSE_X;
+            self.face(s, bx, y + by, b, th);
+            // An X, drawn as points so neither stroke can leave the button.
+            for d in 0..(b - 7) {
+                for t in 0..2 {
+                    s.fill(Rect::new(bx + 3 + d + t, y + by + 3 + d, 1, 1), th.text);
+                    s.fill(Rect::new(bx + b - 4 - d - t, y + by + 3 + d, 1, 1), th.text);
+                }
+            }
+        }
+
+        // The window-menu button: broad and striped, as the original draws it.
+        let mx = x + Self::MENU_X;
+        self.face(s, mx, y + by, Self::MENU_W, th);
+        // The diagonals are clipped BY HAND, and they stay that way. The raster
+        // backend does clip for real, unlike `TkSurface`, whose `push_clip` only
+        // culled whole shapes — which is why these used to smear across the
+        // title bar and over the close box. They are kept because they are
+        // cheap, exact, and a golden image of them is a better regression test
+        // than trusting the clip.
+        let (l, r) = (mx + 2, mx + Self::MENU_W - 3);
+        let (top, bot) = (y + by + 2, y + by + b - 3);
+        let mut i = -b;
+        while i < Self::MENU_W {
+            // 45 degrees, up and to the right. `y0` is always `bot`, so two of
+            // the four bounds below are constants; they are written out anyway,
+            // exactly as the Python has them, so the two can be compared.
+            let (x0, y0) = (mx + i, bot);
+            let t0 = 0.max(l - x0).max(y0 - bot);
+            let t1 = b.min(r - x0).min(y0 - top);
+            for t in t0..=t1 {
+                s.fill(Rect::new(x0 + t, y0 - t, 1, 1), th.text);
+            }
+            i += 4;
+        }
+
+        // Bars as rectangles: exact, and they cannot slope.
+        let cy = y + by + b / 2;
+        if self.maximizable {
+            let bx = x + self.maximize_x(); // maximize: a plus
+            self.face(s, bx, y + by, b, th);
+            s.fill(Rect::new(bx + 3, cy - 1, b - 6, 2), th.text);
+            s.fill(Rect::new(bx + b / 2 - 1, y + by + 3, 2, b - 6), th.text);
+        }
+        if self.minimizable {
+            let bx = x + self.minimize_x(); // minimize: a bar
+            self.face(s, bx, y + by, b, th);
+            s.fill(Rect::new(bx + 3, cy - 1, b - 6, 2), th.text);
+        }
+    }
+
+    /// One title-bar button face: a raised bevel on the light body colour.
+    fn face(&self, s: &mut dyn Surface, bx: i32, by: i32, w: i32, th: &Theme) {
+        let r = Rect::new(bx, by, w, Self::BTN);
+        s.fill(r, th.body_light);
+        s.bevel(r, th.bevel_hi, th.bevel_lo, true);
+    }
+
+    /// The resize grip: a stack of diagonal dashes in the bottom-right corner.
+    ///
+    /// **It is now the ONLY way to resize with the mouse**, and that is a cost
+    /// of `with_decorations(false)` rather than a choice — an undecorated window
+    /// has no system resize border to drag. It is also what the vendor's client
+    /// gives you, so the loss and the fidelity happen to point the same way.
+    fn paint_grip(&self, s: &mut dyn Surface, at: Point, th: &Theme) {
+        let (fw, fh) = self.frame_size(th);
+        let gx = at.x + fw - Self::GRIP - 1;
+        let gy = at.y + fh - Self::GRIP - 1;
+        let mut i = 2;
+        while i < Self::GRIP - 1 {
+            for t in 0..=i {
+                s.fill(
+                    Rect::new(gx + Self::GRIP - 2 - t, gy + Self::GRIP - 2 - (i - t), 1, 1),
+                    th.bevel_hi,
+                );
+            }
+            i += 3;
+        }
+    }
+
+    /// The commands behind the striped button, and behind a second-click
+    /// anywhere in the title bar — *"It can also be displayed by
+    /// second-clicking anywhere in the title bar."*
+    ///
+    /// One divergence, and it is a small invention rather than a port: the
+    /// Python offered "Maximize" unconditionally, even on a window that declares
+    /// `maximizable = False` and therefore draws no maximize button. Since
+    /// [`Window::maximize_x`] makes the button and its hit test agree, a menu
+    /// command that the window says it does not support would be the one
+    /// remaining lie, so it is gated too.
     pub fn window_menu(&self) -> Vec<MenuItem> {
         let mut items: Vec<MenuItem> = Vec::new();
         if !self.extra_menu.is_empty() {
             items.extend(self.extra_menu.iter().cloned());
             items.push(MenuItem::separator());
+        }
+        if self.maximizable {
+            items.push(
+                if self.maximized {
+                    MenuItem::new("Restore Size", menu_action::RESTORE)
+                } else {
+                    MenuItem::new("Maximize", menu_action::MAXIMIZE)
+                }
+                .icon(MenuIcon::Gear),
+            );
         }
         if self.minimizable {
             items.push(
@@ -483,6 +894,21 @@ impl Window {
 // =============================================================================
 // WindowSet
 // =============================================================================
+
+/// A gesture the WINDOW MANAGER has to run, because it owns the window.
+///
+/// [`WindowSet`] holds no platform handle, so a title-bar press cannot move an
+/// OS window itself; it queues one of these and whatever is driving the
+/// platform turns it into `winit::Window::drag_window` or
+/// `drag_resize_window`. See [`WindowSet::take_drag`] for why that is better
+/// than computing positions ourselves.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DragKind {
+    /// The title bar was pressed: move the window with the pointer.
+    Move,
+    /// The grip was pressed: resize from the bottom-right corner.
+    ResizeSouthEast,
+}
 
 /// The open popup menu, and what it belongs to.
 struct Popup {
@@ -535,6 +961,15 @@ pub struct WindowSet {
     /// whatever is driving the platform. A queue and not a flag because two
     /// raises in one tick are two raises.
     raise_pending: Vec<WidgetId>,
+    /// A title-bar or grip press waiting to be handed to the window manager.
+    ///
+    /// At most one, and it is deliberately NOT a queue: a second drag before
+    /// the first has been picked up is not two drags, it is the same pointer,
+    /// and the newer press is the true one.
+    drag_pending: Option<(WidgetId, DragKind)>,
+    /// The last title-bar press: which window, and when. *"Double-clicking the
+    /// title bar is another way of minimizing."*
+    last_title_click: (Option<WidgetId>, f64),
     /// The last theme the set was drawn or driven with.
     ///
     /// A small piece of state the Python did not need, because `THEME` was a
@@ -570,6 +1005,8 @@ impl WindowSet {
             docked: Vec::new(),
             dock_open: false,
             raise_pending: Vec::new(),
+            drag_pending: None,
+            last_title_click: (None, 0.0),
             theme: Theme::default(),
             generation: 1,
         }
@@ -596,13 +1033,22 @@ impl WindowSet {
     pub fn set_screen(&mut self, w: i32, h: i32) {
         self.screen = (w, h);
         let (dw, dh) = self.screen;
+        // The screen bounds a FRAME, so the chrome comes off the room a
+        // window's CONTENT is allowed. Without this a window shrunk to fit a
+        // small display would still be two pixels and a title bar too big.
+        let (px, py) = Window::chrome_pad(&self.theme);
         for win in self.wins.iter_mut() {
             let r = win.rect;
-            let nw = r.w.min(dw.max(120));
-            let nh = r.h.min(dh.max(80));
+            let nw = r.w.min((dw - px).max(120));
+            let nh = r.h.min((dh - py).max(80));
             if nw != r.w || nh != r.h {
                 win.resize(nw, nh);
             }
+            // `dh - 20` was 20 pixels of client area left showing. It is now
+            // very nearly the whole title bar (`title_h + 2` = 20 by default),
+            // which is a better answer than it used to be and is why it is left
+            // as it is: what a window pushed off the bottom needs showing is
+            // the bar you can drag it back by.
             win.rect.x = win.rect.x.min(dw - 60).max(0);
             win.rect.y = win.rect.y.min(dh - 20).max(0);
             win.dirty = true;
@@ -690,6 +1136,30 @@ impl WindowSet {
     /// Take the raise requests. Empty is the normal answer.
     pub fn take_raises(&mut self) -> Vec<WidgetId> {
         std::mem::take(&mut self.raise_pending)
+    }
+
+    /// Take the pending drag. `None` is the normal answer.
+    ///
+    /// **Why the window manager and not us.** `window.py::Desktop.on_mouse_move`
+    /// tracked `self.drag = (win, dx, dy)` and set the window's rect on every
+    /// motion event, which was exactly right when a "window" was a rectangle in
+    /// a buffer we owned. It is wrong for a real OS window: our own move path is
+    /// `set_outer_position` once per motion event, which on macOS trails the
+    /// pointer visibly under a compositor that batches, and on Wayland is
+    /// refused outright — a title bar you could not drag at all. `drag_window()`
+    /// hands the gesture to the window manager, which is the thing that already
+    /// knows about snapping, multiple monitors and pointer capture, and which
+    /// drags at the compositor's own rate.
+    ///
+    /// What it costs: the drag ends without us hearing a mouse-up, so nothing
+    /// may be left waiting for one. That is why a title press never sets
+    /// `mouse_target` — it is not a widget press.
+    ///
+    /// The double-click-to-minimize gesture still works, because the SECOND
+    /// press is examined before this is queued: see
+    /// [`WindowSet::frame_mouse_down`].
+    pub fn take_drag(&mut self) -> Option<(WidgetId, DragKind)> {
+        self.drag_pending.take()
     }
 
     pub fn close_window(&mut self, id: WidgetId, ev: &mut Vec<Event>) {
@@ -949,21 +1419,54 @@ impl WindowSet {
         }
     }
 
-    /// Draw one window's client area. `s` is that window's own surface, so the
-    /// content panel is drawn at the origin.
+    /// Draw one whole window — FRAME and all. `s` is that window's own
+    /// surface, so the frame starts at the origin and the content starts at
+    /// [`Window::content_origin`].
+    ///
+    /// The surface must be the FRAME's size ([`Window::frame_size`]) and not
+    /// the content's, or the title bar is drawn across the top row of widgets.
     pub fn draw_window(&mut self, id: WidgetId, s: &mut dyn Surface, cx: &Ctx) {
         self.draw_window_at(id, Point::default(), s, cx);
     }
 
-    /// The same, into a surface where this window's client area does not start
-    /// at the origin — which happens in exactly one place, and it is not the
+    /// The same, into a surface where this window's frame does not start at
+    /// the origin — which happens in exactly one place, and it is not the
     /// running client: [`crate::app::Ui::render_sheet`].
+    ///
+    /// **Chrome, then content, then the grip, and that order is load-bearing.**
+    /// It is `a2ea7d9::Window::paint`'s order — *"Chrome, then content, then
+    /// the grip"* — and it is deliberately NOT the order this round was briefed
+    /// to write, which was for `paint_chrome` to draw the grip itself. It must
+    /// not, and the reason is arithmetic rather than taste: the grip is a
+    /// 12-pixel square in the frame's bottom-right corner and the content area
+    /// reaches to within a pixel of that same corner, so the two overlap by
+    /// eleven pixels each way. Drawn inside [`Window::paint_chrome`] the grip
+    /// would go down before the content panel's own background and never be
+    /// seen again — which is the same shape of mistake this file already
+    /// carries two scars from, so it is written down rather than discovered.
+    ///
+    /// The content is clipped to the frame's interior for the reason
+    /// `window.py` clipped it: a field wider than the window it is in has to
+    /// stop at the border instead of painting over it.
     pub fn draw_window_at(&mut self, id: WidgetId, at: Point, s: &mut dyn Surface, cx: &Ctx) {
         self.note_theme(cx);
+        // Which window has the keyboard is the SET's to know, so it is read
+        // here and handed to the window rather than kept on it.
+        let active = self.active_window() == Some(id);
+        let th = cx.theme;
+        let o = Window::content_origin(th);
         let Some(w) = self.wins.iter_mut().find(|w| w.id == id) else {
             return;
         };
-        draw_tree(&mut w.content, s, at, cx);
+        w.paint_chrome(s, at, active, cx);
+        let (cw, ch, resizable) = (w.rect.w, w.rect.h, w.resizable);
+        let co = Point::new(at.x + o.x, at.y + o.y);
+        s.push_clip(Rect::new(co.x, co.y, cw, ch));
+        draw_tree(&mut w.content, s, co, cx);
+        s.pop_clip();
+        if resizable {
+            w.paint_grip(s, at, th);
+        }
         // Nothing else clears this. See `needs_redraw`.
         w.dirty = false;
     }
@@ -1065,12 +1568,16 @@ impl WindowSet {
     pub fn popup_origin(&self) -> Option<Point> {
         let p = self.popup.as_ref()?;
         let o = self.window(p.owner).map(|w| w.rect).unwrap_or_default();
+        // `at` is in CONTENT coordinates and `rect` is the frame's corner, so
+        // the chrome inset goes between them — the same second step the winit
+        // shell takes in `reconcile_popup`, and for the same reason.
+        let c = Window::content_origin(&self.theme);
         let r = p.menu.base().rect;
         // `div`-free clamp, and `.max(0)` last so a menu taller than the screen
         // starts at the top rather than above it.
         Some(Point::new(
-            (o.x + p.at.x).min(self.screen.0 - r.w).max(0),
-            (o.y + p.at.y).min(self.screen.1 - r.h).max(0),
+            (o.x + c.x + p.at.x).min(self.screen.0 - r.w).max(0),
+            (o.y + c.y + p.at.y).min(self.screen.1 - r.h).max(0),
         ))
     }
 
@@ -1194,6 +1701,21 @@ impl WindowSet {
             return;
         };
         match action {
+            // The zoom box and this run the SAME code, which is the whole
+            // reason `toggle_maximize` exists as a method rather than as two
+            // copies of the arithmetic. Until this round they did not: the
+            // button was unreachable and this arm was missing, so "Maximize"
+            // was a menu row that did nothing at all.
+            menu_action::MAXIMIZE | menu_action::RESTORE => {
+                let bounds = self.screen;
+                let th = self.theme.clone();
+                if let Some(w) = self.wins.iter_mut().find(|w| w.id == owner) {
+                    w.toggle_maximize(bounds, &th);
+                }
+                self.generation += 1;
+                ev.push(Event::new(owner, EventKind::WindowResized));
+                self.mark_dirty_window(owner);
+            }
             menu_action::MINIMIZE => self.minimize(owner, ev),
             menu_action::CLOSE => self.close_window(owner, ev),
             _ => {}
@@ -1347,6 +1869,155 @@ impl WindowSet {
 // now all zero.
 
 impl WindowSet {
+    /// **THE SEAM.** A press in FRAME coordinates: the chrome gets first
+    /// refusal, and whatever it does not want is handed to the content.
+    ///
+    /// Everything the platform reports about an undecorated window is in these
+    /// coordinates — `CursorMoved` inside it, and the corner `Moved` reports —
+    /// so this is the ONE place a frame point exists in the input path.
+    /// [`WindowSet::on_mouse_down`] and every widget below it keep taking
+    /// CONTENT points, which is what makes a click in a test and a click on
+    /// screen the same click, and what let the whole application slice stay
+    /// untouched by this round.
+    ///
+    /// Returns **true when the chrome answered** — a button, a drag, or the
+    /// window menu — and false when the press was passed down. A caller that
+    /// only wants the routing can ignore the answer; it is returned because a
+    /// test that asserts a button was hit should not have to infer it from a
+    /// side effect.
+    ///
+    /// The order is the order the pixels are stacked in: the buttons sit inside
+    /// the title bar, so they are asked first, and the grip sits over the
+    /// content's corner, so it is asked before the content.
+    pub fn frame_mouse_down(
+        &mut self,
+        win: WidgetId,
+        p: Point,
+        b: MouseButton,
+        cx: &Ctx,
+        ev: &mut Vec<Event>,
+    ) -> bool {
+        self.note_theme(cx);
+        let th = cx.theme;
+        // Dismissal path three of four, hoisted above the chrome: a press
+        // ANYWHERE in any window closes an open menu and is swallowed. Letting
+        // the close box through here would close a window with one click of a
+        // gesture that everywhere else only dismisses the menu.
+        if self.popup.is_some() {
+            self.close_menu();
+            self.mark_dirty_window(win);
+            return true;
+        }
+        let Some(w) = self.window(win) else {
+            return false;
+        };
+        let (in_title, on_close, on_menu, on_max, on_min, on_grip) = (
+            w.title_hit(p, th),
+            w.close_hit(p, th),
+            w.menu_hit(p, th),
+            w.maximize_hit(p, th),
+            w.minimize_hit(p, th),
+            w.grip_hit(p, th),
+        );
+        let o = Window::content_origin(th);
+        let content = Point::new(p.x - o.x, p.y - o.y);
+
+        // A second-click in the title bar shows the window menu — *"It can also
+        // be displayed by second-clicking anywhere in the title bar."* Now that
+        // there IS a title bar again, that sentence has its literal target
+        // back; [`WindowSet::on_context`] keeps the in-content fallback.
+        if b != MouseButton::Primary {
+            if in_title {
+                self.open_window_menu(win, p.x - o.x);
+                return true;
+            }
+            self.on_context(win, content, cx, ev);
+            return false;
+        }
+
+        if on_close {
+            self.close_window(win, ev);
+            return true;
+        }
+        if on_menu {
+            self.open_window_menu(win, p.x - o.x);
+            return true;
+        }
+        if on_max {
+            let bounds = self.screen;
+            let theme = self.theme.clone();
+            if let Some(w) = self.wins.iter_mut().find(|w| w.id == win) {
+                w.toggle_maximize(bounds, &theme);
+            }
+            self.generation += 1;
+            ev.push(Event::new(win, EventKind::WindowResized));
+            self.mark_dirty_window(win);
+            return true;
+        }
+        if on_min {
+            self.minimize(win, ev);
+            return true;
+        }
+        // The grip before the content, because it is drawn over it.
+        if on_grip {
+            self.drag_pending = Some((win, DragKind::ResizeSouthEast));
+            return true;
+        }
+        if in_title {
+            // *"Double-clicking the title bar is another way of minimizing."*
+            // Examined BEFORE the drag is queued, because once
+            // `drag_window()` has the gesture we never hear the release — see
+            // [`WindowSet::take_drag`].
+            let (last, when) = self.last_title_click;
+            let double = last == Some(win) && cx.now - when < DOUBLE_CLICK_S;
+            self.last_title_click = (Some(win), cx.now);
+            if double {
+                // A second press inside the window that cannot be minimized is
+                // not half a gesture left hanging: it becomes a drag, which is
+                // what dragging the bar twice in quick succession means.
+                self.last_title_click = (None, 0.0);
+                if self.window(win).map(|w| w.minimizable) == Some(true) {
+                    self.minimize(win, ev);
+                    return true;
+                }
+            }
+            self.drag_pending = Some((win, DragKind::Move));
+            return true;
+        }
+        self.on_mouse_down(win, content, b, cx, ev);
+        false
+    }
+
+    /// The window menu, dropped from just under the title bar at `x` — the
+    /// striped button's own left edge, or wherever the title bar was
+    /// second-clicked.
+    ///
+    /// `at` is in the owner's CONTENT coordinates because that is what
+    /// [`WindowSet::popup_origin`] and the platform's popup placement both
+    /// take; `y = 0` puts the menu's top edge on the content's, which is
+    /// directly below the bar.
+    fn open_window_menu(&mut self, win: WidgetId, x: i32) {
+        let items = self.window(win).map(|w| w.window_menu()).unwrap_or_default();
+        if items.is_empty() {
+            return;
+        }
+        self.open_menu_inner(win, Some(win), Point::new(x.max(0), 0), items, Vec::new());
+        self.mark_dirty_window(win);
+    }
+
+    /// Frame coordinates in, content coordinates out — for the events that do
+    /// not need a hit test because [`WindowSet::frame_mouse_down`] already
+    /// decided who owns the gesture.
+    ///
+    /// A press captures a widget in `mouse_target`, and a chrome press captures
+    /// nothing, so a move or a release that lands in the chrome is delivered as
+    /// what it is: a point outside every widget. Nothing has to be told the
+    /// difference.
+    pub fn to_content(&self, p: Point, th: &Theme) -> Point {
+        let o = Window::content_origin(th);
+        Point::new(p.x - o.x, p.y - o.y)
+    }
+
     pub fn on_mouse_down(
         &mut self,
         win: WidgetId,
@@ -1427,10 +2098,11 @@ impl WindowSet {
             self.mark_dirty_window(win);
             return;
         }
-        // Nothing under the cursor offers commands; the window still does. "It
-        // can also be displayed by second-clicking anywhere in the title bar."
-        // We have no title bar to second-click, so anywhere in the window is
-        // where that gesture had to go.
+        // Nothing under the cursor offers commands; the window still does.
+        // *"It can also be displayed by second-clicking anywhere in the title
+        // bar."* The title bar is [`WindowSet::frame_mouse_down`]'s to handle
+        // and it does; this is the rest of the window, which is where the
+        // Python's outward walk ended up when no widget claimed the click.
         let items = self.window(win).map(|w| w.window_menu()).unwrap_or_default();
         self.open_menu_inner(win, Some(win), p, items, Vec::new());
         self.mark_dirty_window(win);
@@ -1878,15 +2550,47 @@ mod tests {
         assert_eq!(rect_of(&w, 9), Rect::new(8, 8, 0, 14));
     }
 
+    /// **THE ASSERTION IN HERE CHANGED, and which contract is right was a
+    /// decision rather than an accident, so it is written out.**
+    ///
+    /// It used to read `assert!(w.window_menu().is_empty())` for a window that
+    /// is neither closable nor minimizable, with the comment *"Maximize is the
+    /// platform's now, so a window that can neither be closed nor docked has no
+    /// window menu at all — where it used to offer a lone Maximize."* That was
+    /// true for exactly as long as the platform drew the frame. It does not:
+    /// the vendor's title bar has THREE buttons and the middle one is zoom, so
+    /// a window menu that cannot offer zoom is missing a third of what the bar
+    /// it drops from can do. The old assertion is therefore the half of the
+    /// half-finished work that was wrong, and a maximizable window offers
+    /// "Maximize" whether or not it can be closed or docked.
+    ///
+    /// What did NOT change: every row is still gated on the flag it names,
+    /// which is this port's one divergence from `window.py` — the Python
+    /// offered "Maximize" unconditionally, on windows that draw no zoom box.
     #[test]
     fn window_menu_offers_only_what_the_window_supports() {
-        // Maximize is the platform's now, so a window that can neither be
-        // closed nor docked has no window menu at all — where it used to offer
-        // a lone "Maximize".
         let w = Window::new(1, Rect::new(0, 0, 300, 200), "W")
             .closable(false)
             .minimizable(false);
-        assert!(w.window_menu().is_empty());
+        let actions: Vec<u32> = w.window_menu().iter().map(|i| i.action).collect();
+        assert_eq!(actions, vec![menu_action::MAXIMIZE]);
+
+        // Every flag off IS an empty menu, which is the case the old assertion
+        // was reaching for.
+        let bare = Window::new(1, Rect::new(0, 0, 300, 200), "W")
+            .closable(false)
+            .minimizable(false)
+            .maximizable(false);
+        assert!(bare.window_menu().is_empty());
+
+        // Maximized, the same row becomes "Restore Size" — the same command,
+        // and the zoom box's second press.
+        let mut zoomed = Window::new(1, Rect::new(0, 0, 300, 200), "W");
+        zoomed.toggle_maximize((640, 480), &Theme::default());
+        assert!(zoomed
+            .window_menu()
+            .iter()
+            .any(|i| i.action == menu_action::RESTORE && i.label == "Restore Size"));
 
         let mut w = Window::new(1, Rect::new(0, 0, 300, 200), "W").maximizable(false);
         w.extra_menu
@@ -1971,10 +2675,10 @@ mod tests {
         assert!(ev.is_empty());
     }
 
-    /// Was `double_click_on_the_title_bar_docks_and_the_dock_restores`. There is
-    /// no title bar to double-click, so the gesture is the window menu's
-    /// "Minimize To Dock"; the Dock itself is unchanged and is still what the
-    /// vendor has (`KDX Dock` is in its own window list).
+    /// The window menu's "Minimize To Dock", and the Dock button that brings
+    /// the window back. Double-clicking the title bar is another way in and has
+    /// its own test; the Dock itself is unchanged and is still what the vendor
+    /// has (`KDX Dock` is in its own window list).
     #[test]
     fn the_window_menu_docks_and_the_dock_restores() {
         let (mut d, th) = desk();
@@ -2152,8 +2856,9 @@ mod tests {
 
     /// Second-click with nothing offering commands falls back to the window
     /// menu — *"It can also be displayed by second-clicking anywhere in the
-    /// title bar."* We have no title bar, so anywhere in the window is where
-    /// that gesture went.
+    /// title bar."* The title bar itself is [`WindowSet::frame_mouse_down`]'s
+    /// and it handles it; this is the rest of the window, which is where the
+    /// Python's outward walk ended up when no widget claimed the click.
     #[test]
     fn second_click_falls_back_to_the_window_menu() {
         let (mut d, th) = desk();
@@ -2443,15 +3148,451 @@ mod tests {
         assert!(ui.needs_redraw(1));
     }
 
+    // --- THE FRAME ---------------------------------------------------------
+    //
+    // 494 lines of recovered chrome arrived in the previous round with zero
+    // tests and no callers, and three compiler warnings were the only thing
+    // saying so. These are the tests: every one of them fails on the tree as it
+    // was handed over, because on that tree nothing called any of it.
+
+    /// The three buttons hit exactly where they are drawn, at every combination
+    /// of flags — which is the ONE property that keeps `window.py`'s defect
+    /// fixed. `maximize_hit` there read `self.minimizable and self._in_bar(...)`
+    /// and refused a button it had already drawn.
+    ///
+    /// The hit tests and [`Window::paint_chrome`] read the same two functions,
+    /// so this walks the buttons' drawn geometry rather than repeating the
+    /// constants: the centre of each face must hit its own button and nothing
+    /// else's.
+    #[test]
+    fn the_three_buttons_hit_where_they_are_drawn() {
+        let th = Theme::default();
+        let by = Window::button_y(&th) + Window::BTN / 2;
+        for &(closable, minimizable, maximizable) in &[
+            (true, true, true),
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+            (false, false, false),
+        ] {
+            let w = Window::new(1, Rect::new(0, 0, 300, 200), "W")
+                .closable(closable)
+                .minimizable(minimizable)
+                .maximizable(maximizable);
+            let fw = w.rect.w + Window::FRAME_W_PAD;
+
+            let close = Point::new(Window::CLOSE_X + Window::BTN / 2, by);
+            let menu = Point::new(Window::MENU_X + Window::MENU_W / 2, by);
+            // The zoom box moves into the minimize slot when there is no
+            // minimize box, because `MAX_X = -34` only means anything when
+            // something occupies `-18`. Placement and hit test are one function.
+            let max_x = fw + if minimizable { Window::MAX_X } else { Window::MIN_X };
+            let zoom = Point::new(max_x + Window::BTN / 2, by);
+            let min = Point::new(fw + Window::MIN_X + Window::BTN / 2, by);
+
+            assert_eq!(w.close_hit(close, &th), closable, "close {closable:?}");
+            assert_eq!(
+                w.maximize_hit(zoom, &th),
+                maximizable,
+                "zoom, minimizable={minimizable}"
+            );
+            assert_eq!(w.minimize_hit(min, &th), minimizable, "minimize");
+            // The striped button is on every window: the window menu is how a
+            // window with no boxes at all is still commanded.
+            assert!(w.menu_hit(menu, &th), "the striped button is always there");
+
+            // No button answers for another, and none of them answers off the
+            // bar. `title_hit` is the whole bar and DOES cover the buttons —
+            // that is why `frame_mouse_down` asks it last.
+            assert!(!w.close_hit(menu, &th) && !w.menu_hit(close, &th));
+            assert!(!w.maximize_hit(min, &th) || !minimizable);
+            let below = Point::new(close.x, th.title_h + 4);
+            assert!(!w.close_hit(below, &th) && !w.menu_hit(below, &th));
+            assert!(w.title_hit(close, &th) && !w.title_hit(below, &th));
+        }
+    }
+
+    /// Pressing them does what the original's do: close, zoom, minimize, and
+    /// the striped one drops the window menu.
+    #[test]
+    fn the_three_buttons_do_what_the_originals_do() {
+        let th = Theme::default();
+        let by = Window::button_y(&th) + Window::BTN / 2;
+        let at = |x: i32| Point::new(x, by);
+
+        // Close.
+        let (mut d, _) = desk();
+        let mut ev = Vec::new();
+        d.add_window(Window::new(1, Rect::new(20, 20, 300, 200), "W"));
+        assert!(d.frame_mouse_down(
+            1,
+            at(Window::CLOSE_X + Window::BTN / 2),
+            MouseButton::Primary,
+            &ctx(&th, 0.0),
+            &mut ev
+        ));
+        assert!(d.window(1).is_none(), "the close box closed the window");
+        assert!(ev.iter().any(|e| e.kind == EventKind::WindowClosed));
+
+        // The striped button: the window menu, dropped from under the bar.
+        let (mut d, _) = desk();
+        let mut ev = Vec::new();
+        d.add_window(Window::new(1, Rect::new(20, 20, 300, 200), "W"));
+        assert!(d.frame_mouse_down(
+            1,
+            at(Window::MENU_X + Window::MENU_W / 2),
+            MouseButton::Primary,
+            &ctx(&th, 0.0),
+            &mut ev
+        ));
+        assert!(d.menu_open(), "the striped button opened the window menu");
+        assert_eq!(d.popup_owner(), Some(1));
+        // In the owner's CONTENT coordinates, and at its very top — the menu
+        // hangs directly below the bar it came out of.
+        assert_eq!(d.popup_at().map(|p| p.y), Some(0));
+
+        // Zoom: the same command as the menu's "Maximize", and a second press
+        // puts the window back. `toggle_maximize` is the one authority.
+        let (mut d, _) = desk();
+        let mut ev = Vec::new();
+        let mut w = Window::new(1, Rect::new(20, 20, 300, 200), "W");
+        w.content_mut().base_mut().add(Box::new(Stub::new(
+            9,
+            Rect::new(0, 0, 500, 400),
+            Role::List,
+        )));
+        d.add_window(w);
+        // Recomputed after the zoom, and that is the point rather than a
+        // nuisance: the box is measured from the window's RIGHT edge, so a
+        // window that has just grown has moved it. A test that reused the old
+        // x would be pressing empty title bar.
+        let zoom = |d: &WindowSet| {
+            let fw = d.window(1).unwrap().rect().w + Window::FRAME_W_PAD;
+            at(fw + Window::MAX_X + Window::BTN / 2)
+        };
+        let z = zoom(&d);
+        assert!(d.frame_mouse_down(1, z, MouseButton::Primary, &ctx(&th, 0.0), &mut ev));
+        assert!(d.window(1).unwrap().maximized());
+        assert!(d.window(1).unwrap().rect().w > 300, "it grew to its content");
+        assert!(ev.iter().any(|e| e.kind == EventKind::WindowResized));
+        let z = zoom(&d);
+        assert!(d.frame_mouse_down(1, z, MouseButton::Primary, &ctx(&th, 0.0), &mut ev));
+        assert!(!d.window(1).unwrap().maximized());
+        assert_eq!(d.window(1).unwrap().rect(), Rect::new(20, 20, 300, 200));
+
+        // Minimize: the Dock, the same as the menu's "Minimize To Dock".
+        let (mut d, _) = desk();
+        let mut ev = Vec::new();
+        d.add_window(Window::new(1, Rect::new(20, 20, 300, 200), "W"));
+        assert!(d.frame_mouse_down(
+            1,
+            at(300 + Window::FRAME_W_PAD + Window::MIN_X + Window::BTN / 2),
+            MouseButton::Primary,
+            &ctx(&th, 0.0),
+            &mut ev
+        ));
+        assert!(!d.window(1).unwrap().visible());
+        assert_eq!(d.docked().count(), 1);
+    }
+
+    /// **The content starts BELOW the title bar**, in the routing as well as in
+    /// the picture — which is the whole point of the frame/content split, and
+    /// the thing a half-wired frame gets wrong silently.
+    ///
+    /// A widget declared at content `(10, 12)` is pressed at frame `(11, 31)`
+    /// with the default theme, and a press at content `(10, 12)` — one that
+    /// would have hit it before this round — lands in the title bar instead.
+    #[test]
+    fn the_content_starts_below_the_title_bar() {
+        let th = Theme::default();
+        let o = Window::content_origin(&th);
+        assert_eq!(o, Point::new(1, th.title_h + 1));
+        assert_eq!(Window::chrome_pad(&th), (2, th.title_h + 2));
+
+        let (mut d, _) = desk();
+        let mut ev = Vec::new();
+        let mut w = Window::new(1, Rect::new(0, 0, 300, 200), "W");
+        w.content_mut().base_mut().add(Box::new(Stub::new(
+            9,
+            Rect::new(10, 12, 60, 20),
+            Role::List,
+        )));
+        assert_eq!(w.frame_size(&th), (302, 200 + th.title_h + 2));
+        assert_eq!(w.frame_rect(&th), Rect::new(0, 0, 302, 200 + th.title_h + 2));
+        d.add_window(w);
+
+        // The widget's own top-left, in frame coordinates.
+        let hit = Point::new(10 + o.x, 12 + o.y);
+        assert!(
+            !d.frame_mouse_down(1, hit, MouseButton::Primary, &ctx(&th, 0.0), &mut ev),
+            "the chrome passed it down"
+        );
+        assert_eq!(
+            d.window(1).unwrap().mouse_target,
+            Some(9),
+            "the press reached the widget at its declared position"
+        );
+
+        // And the same numbers read as frame coordinates are the title bar,
+        // which is exactly the bug an unwired content origin leaves behind.
+        assert!(d.window(1).unwrap().title_hit(Point::new(10, 12), &th));
+    }
+
+    /// A window that cannot be resized has no grip — no hit test for one, and
+    /// [`WindowSet::draw_window_at`] does not paint one.
+    ///
+    /// The grip is asked BEFORE the content because it is drawn OVER it, and
+    /// this pins that: the same point is the grip on a resizable window and the
+    /// widget underneath on a fixed one.
+    #[test]
+    fn a_window_that_cannot_be_resized_has_no_grip() {
+        let th = Theme::default();
+        let corner = |w: &Window| {
+            let (fw, fh) = w.frame_size(&th);
+            Point::new(fw - Window::GRIP / 2, fh - Window::GRIP / 2)
+        };
+
+        for &resizable in &[true, false] {
+            let (mut d, _) = desk();
+            let mut ev = Vec::new();
+            let mut w = Window::new(1, Rect::new(0, 0, 300, 200), "W").resizable(resizable);
+            // A widget under the grip, so that "the grip won" and "nothing
+            // happened" cannot be confused.
+            w.content_mut().base_mut().add(Box::new(Stub::new(
+                9,
+                Rect::new(240, 150, 60, 50),
+                Role::List,
+            )));
+            let g = corner(&w);
+            assert_eq!(w.grip_hit(g, &th), resizable);
+            d.add_window(w);
+
+            let took = d.frame_mouse_down(1, g, MouseButton::Primary, &ctx(&th, 0.0), &mut ev);
+            assert_eq!(took, resizable);
+            assert_eq!(
+                d.take_drag(),
+                if resizable {
+                    Some((1, DragKind::ResizeSouthEast))
+                } else {
+                    None
+                }
+            );
+            assert_eq!(
+                d.window(1).unwrap().mouse_target,
+                if resizable { None } else { Some(9) },
+                "the grip is over the content, and wins where it exists"
+            );
+        }
+    }
+
+    /// The title bar is a drag, and the drag is the WINDOW MANAGER's — see
+    /// [`WindowSet::take_drag`] for why we do not compute positions ourselves.
+    ///
+    /// A drag also captures no widget, and that is not an oversight: the
+    /// gesture ends without a mouse-up we ever hear, so anything left waiting
+    /// for one would wait for ever.
+    #[test]
+    fn a_press_on_the_title_bar_is_handed_to_the_window_manager() {
+        let th = Theme::default();
+        let (mut d, _) = desk();
+        let mut ev = Vec::new();
+        d.add_window(Window::new(1, Rect::new(40, 40, 300, 200), "W"));
+        let bar = Point::new(150, th.title_h / 2);
+        assert!(d.frame_mouse_down(1, bar, MouseButton::Primary, &ctx(&th, 0.0), &mut ev));
+        assert_eq!(d.take_drag(), Some((1, DragKind::Move)));
+        assert_eq!(d.take_drag(), None, "and it is taken exactly once");
+        assert_eq!(d.window(1).unwrap().mouse_target, None);
+        // The set does not move the window itself. `rect` is a mirror of what
+        // the platform reports, and the platform has not reported anything yet.
+        assert_eq!(d.window(1).unwrap().rect(), Rect::new(40, 40, 300, 200));
+    }
+
+    /// *"Double-clicking the title bar is another way of minimizing."* The
+    /// second press is examined before the drag is queued, which is the only
+    /// place it can be: after `drag_window()` there is no release to count.
+    #[test]
+    fn double_clicking_the_title_bar_docks_the_window() {
+        let th = Theme::default();
+        let bar = Point::new(150, th.title_h / 2);
+        let (mut d, _) = desk();
+        let mut ev = Vec::new();
+        d.add_window(Window::new(1, Rect::new(40, 40, 300, 200), "W"));
+
+        d.frame_mouse_down(1, bar, MouseButton::Primary, &ctx(&th, 0.0), &mut ev);
+        assert_eq!(d.take_drag(), Some((1, DragKind::Move)));
+        assert!(d.window(1).unwrap().visible(), "one click is a drag");
+
+        d.frame_mouse_down(1, bar, MouseButton::Primary, &ctx(&th, 0.2), &mut ev);
+        assert!(!d.window(1).unwrap().visible(), "two is a minimize");
+        assert_eq!(d.take_drag(), None, "and not also a drag");
+        assert!(ev.iter().any(|e| e.kind == EventKind::WindowMinimized));
+
+        // Slower than DOUBLE_CLICK_S is two separate drags.
+        let (mut d, _) = desk();
+        let mut ev = Vec::new();
+        d.add_window(Window::new(1, Rect::new(40, 40, 300, 200), "W"));
+        d.frame_mouse_down(1, bar, MouseButton::Primary, &ctx(&th, 0.0), &mut ev);
+        let _ = d.take_drag();
+        d.frame_mouse_down(
+            1,
+            bar,
+            MouseButton::Primary,
+            &ctx(&th, DOUBLE_CLICK_S + 0.01),
+            &mut ev,
+        );
+        assert!(d.window(1).unwrap().visible());
+        assert_eq!(d.take_drag(), Some((1, DragKind::Move)));
+    }
+
+    /// Second-clicking the title bar shows the window menu — *"It can also be
+    /// displayed by second-clicking anywhere in the title bar."* Which is a
+    /// sentence that had no literal target for one round, because there was no
+    /// title bar to second-click.
+    #[test]
+    fn second_clicking_the_title_bar_shows_the_window_menu() {
+        let th = Theme::default();
+        let (mut d, _) = desk();
+        let mut ev = Vec::new();
+        d.add_window(Window::new(1, Rect::new(40, 40, 300, 200), "W"));
+        assert!(d.frame_mouse_down(
+            1,
+            Point::new(150, th.title_h / 2),
+            MouseButton::Secondary,
+            &ctx(&th, 0.0),
+            &mut ev
+        ));
+        assert!(d.menu_open());
+        assert_eq!(d.popup_owner(), Some(1));
+    }
+
+    /// A press with a menu open dismisses it and is swallowed — chrome
+    /// included. A close box that closed the window on the same click that
+    /// dismissed a menu would be a window lost to a stray click.
+    #[test]
+    fn a_press_on_the_chrome_with_a_menu_open_only_dismisses_it() {
+        let th = Theme::default();
+        let (mut d, _) = desk();
+        let mut ev = Vec::new();
+        d.add_window(Window::new(1, Rect::new(0, 0, 300, 200), "W"));
+        d.open_menu(1, Point::new(10, 10), vec![MenuItem::new("X", menu_action::APP_BASE)]);
+        let close = Point::new(
+            Window::CLOSE_X + Window::BTN / 2,
+            Window::button_y(&th) + Window::BTN / 2,
+        );
+        assert!(d.frame_mouse_down(1, close, MouseButton::Primary, &ctx(&th, 0.0), &mut ev));
+        assert!(!d.menu_open(), "the menu is dismissed");
+        assert!(d.window(1).is_some(), "and the window is still open");
+    }
+
+    /// The window menu's "Maximize" and the zoom box run the same code, and
+    /// until this round the menu row ran none at all — `run_menu_action` had no
+    /// arm for it, so picking it did nothing.
+    #[test]
+    fn the_window_menus_maximize_zooms_the_window() {
+        let th = Theme::default();
+        let (mut d, _) = desk();
+        let mut ev = Vec::new();
+        let mut w = Window::new(1, Rect::new(10, 10, 200, 120), "W");
+        w.content_mut().base_mut().add(Box::new(Stub::new(
+            9,
+            Rect::new(0, 0, 400, 300),
+            Role::List,
+        )));
+        d.add_window(w);
+        d.on_mouse_down(1, Point::new(60, 60), MouseButton::Secondary, &ctx(&th, 0.0), &mut ev);
+        let n = d
+            .window(1)
+            .unwrap()
+            .window_menu()
+            .iter()
+            .position(|i| i.action == menu_action::MAXIMIZE)
+            .expect("a maximizable window offers Maximize");
+        let y = menu_row_y(&d, &th, n);
+        d.popup_mouse_down(Point::new(10, y), MouseButton::Primary, &ctx(&th, 0.0), &mut ev);
+        assert!(d.window(1).unwrap().maximized(), "the row ran the command");
+        assert!(d.window(1).unwrap().rect().w > 200);
+        assert!(
+            !ev.iter().any(|e| matches!(e.kind, EventKind::MenuPicked(_))),
+            "a toolkit action never reaches the application"
+        );
+    }
+
     // --- the round's artifact ---------------------------------------------
+
+    /// **THE ROUND'S OTHER ARTIFACT: the chrome itself, at every combination of
+    /// flags.** One window per row of the truth table, so that a change to any
+    /// button's placement, glyph or presence is one picture away rather than
+    /// buried in a sheet where the interesting pixels are twelve wide.
+    ///
+    /// What to look for, and what was looked at when this was blessed: a close
+    /// box at the far left; the broad striped window-menu button beside it on
+    /// EVERY window, including the one with no other buttons at all; the title
+    /// centred in the room between the controls and truncated rather than run
+    /// under them; a plus and a bar at the right; the zoom box sitting in the
+    /// MINIMIZE slot on the window that has no minimize box, which is
+    /// `window.py::maximize_hit`'s defect made visible; and a stack of diagonal
+    /// dashes in the bottom-right corner of every resizable window and none of
+    /// the fixed one.
+    #[test]
+    fn golden_frames() {
+        let mut ui = Ui::new(560, 300);
+        ui.set_clock(Some(0.0));
+        let mut ev = Vec::new();
+
+        let row = |n: i32| Rect::new(10, 10 + n * 70, 250, 44);
+        // Everything on, and active: the three buttons and the grip.
+        ui.windows_mut().add_window(Window::new(
+            1,
+            row(0),
+            "KDX Address Book — a title too long to fit",
+        ));
+        // No minimize box, so the zoom box moves into its slot.
+        ui.windows_mut()
+            .add_window(Window::new(2, row(1), "No Minimize").minimizable(false));
+        // The main window's shape: no zoom, and fixed, so no grip either.
+        ui.windows_mut().add_window(
+            Window::new(3, row(2), "Fixed, No Zoom")
+                .maximizable(false)
+                .resizable(false),
+        );
+        // Nothing but the striped button, which is how such a window is still
+        // commanded at all.
+        ui.windows_mut().add_window(
+            Window::new(4, row(3), "Menu Only")
+                .closable(false)
+                .minimizable(false)
+                .maximizable(false),
+        );
+        // Beside them, an inactive frame and a flashing one, so the three bar
+        // colours are in one picture.
+        let mut flash = Window::new(5, Rect::new(280, 10, 250, 44), "Wants Attention");
+        flash.attention = true;
+        ui.windows_mut().add_window(flash);
+        ui.windows_mut()
+            .add_window(Window::new(6, Rect::new(280, 80, 250, 44), "Inactive"));
+        // Window 1 has the keyboard; everything else is drawn inactive.
+        ui.windows_mut().set_active(Some(1), &mut ev);
+
+        let path = artifact_path("frames.png");
+        let buf = ui.render_sheet(Some(&path));
+        assert_golden("frames", &buf, 0x0bae_066a_ae48_bcea);
+    }
 
     /// The whole client on one contact sheet, drawn headless: four windows at
     /// their own places on the screen, an open popup menu, and the Dock.
     ///
     /// **This is not how the client draws.** Each of these windows is presented
-    /// to the platform on its own, with the platform's own frame around it; this
-    /// picture exists so that one image can be looked at instead of eight. Which
-    /// is why it has no title bars in it: they are not ours to draw any more.
+    /// to the platform on its own, in an undecorated OS window of its own; this
+    /// picture exists so that one image can be looked at instead of eight. What
+    /// it cannot show is stacking — the windows go down in creation order here,
+    /// where on screen the window manager decides.
+    ///
+    /// The title bars ARE in it, because they are ours: this golden was
+    /// re-blessed only after being looked at, and what was there was a close
+    /// box, a striped window-menu button, a centred and truncated title, a plus
+    /// and a bar, an accent-coloured bar on the window with the keyboard, a
+    /// flashing one on the window asking for attention, and a grip in every
+    /// resizable corner.
     #[test]
     fn golden_sheet() {
         let mut ui = Ui::new(640, 460);
@@ -2537,6 +3678,6 @@ mod tests {
         // inside the crate that nothing else uses and nobody would find.
         let path = artifact_path("sheet.png");
         let buf = ui.render_sheet(Some(&path));
-        assert_golden("sheet", &buf, 0x8851_fc96_75e6_a136);
+        assert_golden("sheet", &buf, 0x5ac0_0461_63d2_e22b);
     }
 }

@@ -39,7 +39,7 @@ use kdx_gui::session::{self, Inbound, NetCmd, NetEvent, ServerId, SessionHandle}
 use kdx_gui::shell::Client;
 use kdx_gui::state::ServerState;
 use kdx_gui::{ids, Args};
-use kdx_net::messages::{UserRecord, PUBLIC_CHAT};
+use kdx_net::messages::{self, UserRecord, PUBLIC_CHAT};
 use kdx_ui::app::Ui;
 use kdx_ui::list::{ListView, TextArea};
 use kdx_ui::raster::assert_golden;
@@ -101,8 +101,84 @@ fn user(id: u32, name: &str, fg: [u8; 3], bg: [u8; 3], status: &str) -> UserReco
         status: status.to_string(),
         foreground: fg,
         background: bg,
+        icon: face(id),
         ..Default::default()
     }
+}
+
+/// A 32x32 §6.1 icon for user `id`, or `None` for the three drawn without one.
+///
+/// Through the real [`messages::build_icon_block`] and back through
+/// [`messages::parse_icon_block`], so the pixels in the picture are pixels that
+/// survived the wire format rather than a struct assembled beside the parser.
+/// Three users have none, because a list where every row has a picture would
+/// not show what a row without one does.
+///
+/// The shape — a border, both diagonals and a centred block — is chosen to be
+/// *judged*: a picture drawn one row high, one column wide, or with its axes
+/// swapped is obvious in the golden rather than merely different from it.
+fn face(id: u32) -> Option<messages::Icon> {
+    if matches!(id, 4 | 5 | 7) {
+        return None;
+    }
+    let hue = |n: u32| [(n * 53 % 256) as u8, (n * 97 % 256) as u8, (n * 29 % 256) as u8];
+    let palette = vec![[0x11, 0x11, 0x11], hue(id), hue(id + 7), [0xEE, 0xEE, 0xEE]];
+    let rows: Vec<Vec<u8>> = (0..32)
+        .map(|y: usize| {
+            (0..32)
+                .map(|x: usize| {
+                    if y == 0 || x == 0 || y == 31 || x == 31 {
+                        3
+                    } else if x == y || x + y == 31 {
+                        2
+                    } else if (8..24).contains(&x) && (8..24).contains(&y) {
+                        1
+                    } else {
+                        0
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let icon = messages::Icon {
+        version: 1,
+        bpp: 4,
+        palette,
+        rows,
+    };
+    messages::parse_icon_block(&messages::build_icon_block(&icon).expect("well formed"))
+}
+
+/// A 152x40 §6.1a banner payload — the size the vendor's own is, built rather
+/// than read off disk so the goldens do not depend on a capture.
+///
+/// `captures/public/server-106.bin` is the real one and is decoded by
+/// `tests/banner.rs`; this is for the pictures.
+fn banner_payload() -> Vec<u8> {
+    let (w, h) = (152usize, 40usize);
+    let entries: usize = 16;
+    // The count byte is entries MINUS ONE (§6.1a, corrected by §6.1's own note),
+    // and 16 entries means 4bpp — two pixels to a byte, high nibble first.
+    let mut p = vec![1u8, w as u8, h as u8, 4, 0, (entries - 1) as u8];
+    for i in 0..entries {
+        let v = (i * 17) as u8;
+        p.extend_from_slice(&[v, (v / 2) + 0x40, 0x20]);
+    }
+    let mut px = Vec::with_capacity(w * h / 2);
+    for y in 0..h {
+        for x in (0..w).step_by(2) {
+            let idx = |x: usize, y: usize| -> u8 {
+                if y == 0 || x == 0 || y == h - 1 || x == w - 1 {
+                    15
+                } else {
+                    ((x / 8 + y / 8) % 15) as u8
+                }
+            };
+            px.push((idx(x, y) << 4) | idx(x + 1, y));
+        }
+    }
+    p.extend_from_slice(&px);
+    p
 }
 
 /// Attach a live-looking session whose worker is this test.
@@ -794,6 +870,18 @@ fn furnished(c: &mut Client, ui: &mut Ui) {
             user(8, "hob", [0x00, 0xCC, 0x44], [0, 0, 0], ""),
         ]),
     );
+    // 106 (§6.1a). Delivered as a raw frame, which is how it arrives: `kdx-net`
+    // decodes 100..=109 and skips this one, so `state::apply` takes it out of
+    // `NetEvent::Frame` and `banner::decode` reads it.
+    inbound(
+        c,
+        ui,
+        1,
+        NetEvent::Frame {
+            msgtype: kdx_gui::banner::SERVER_ICON,
+            payload: banner_payload(),
+        },
+    );
     for (who, what) in [
         (1u32, "**Welcome** to the board."),
         (1, "# House rules"),
@@ -824,13 +912,31 @@ fn furnished(c: &mut Client, ui: &mut Ui) {
     }
 }
 
+// ALL FOUR HASHES BELOW WERE RE-BLESSED IN THE ROUND THAT PUT THE WINDOW FRAME
+// BACK, and each picture was rendered and LOOKED AT first rather than
+// re-hashed. What was there: every window carries the vendor's own title bar
+// again — a close box at the far left, the broad striped window-menu button
+// beside it, the title centred in the room between the controls, and zoom and
+// minimize boxes at the right — over an undecorated OS window, with a
+// diagonal-dash resize grip in the bottom-right corner of every resizable one.
+//
+// Three details worth naming, because they are the ones that would be wrong if
+// the wiring were wrong. The KDX main window shows the striped button and a
+// LONE minimize bar: it declares `maximizable(false)` and `resizable(false)`,
+// so it draws no zoom box and no grip, which is the fixed button bar the
+// original has. The Chat window's grip is visible OVER its content's corner,
+// which is only true because the grip is painted after the content and not
+// inside `paint_chrome`. And in `gui-menu` the Commands menu still hangs
+// directly under the Commands button rather than a title bar too high, which
+// is the content-origin inset in `popup_origin` doing its job.
+
 #[test]
 fn golden_connect() {
     home("golden_connect");
     let mut ui = ui();
     let _c = client(&mut ui);
     let buf = ui.render_sheet(None);
-    assert_golden("gui-connect", &buf, 0xad41ae19acc10096);
+    assert_golden("gui-connect", &buf, 0x8bf530a841b96cd8);
 }
 
 #[test]
@@ -843,7 +949,13 @@ fn golden_server() {
     // client.
     furnished(&mut c, &mut ui);
     let buf = ui.render_sheet(None);
-    assert_golden("gui-server", &buf, 0x5741399c1b30e963);
+    // Re-blessed for slice 8, having looked at the picture: every user who
+    // sent an icon (§6.1) now has it drawn beside their name at 1:1 in a 34 px
+    // row, the user list is 36 px wider and the log 36 px narrower to pay for
+    // it, its heading carries the count as `refresh_chat_members` does, and the
+    // wordmark has been replaced by this board's 152x40 banner (§6.1a). That
+    // change IS the slice.
+    assert_golden("gui-server", &buf, 0x7309e32ffbc8f5fd);
 }
 
 #[test]
@@ -865,7 +977,9 @@ fn golden_menu() {
     // Browser…, File Transfers…, News… and Settings… are drawn live instead of
     // grey, and History…, Appearance… and Voice Controls… are still grey. That
     // change IS the slice.
-    assert_golden("gui-menu", &buf, 0xe668b532842d90f9);
+    // Re-blessed for slice 8: the banner over the sidebar's buttons. The menu
+    // itself is unchanged.
+    assert_golden("gui-menu", &buf, 0xe11daad397dfb5f8);
 }
 
 /// The whole client drawn twice as big: a doubled contact sheet at
@@ -894,7 +1008,11 @@ fn golden_scale_2x() {
     let buf = ui.render_sheet(None);
     assert_eq!(buf.w, 2048);
     assert_eq!(buf.h, 1536);
-    assert_golden("gui-scale-2x", &buf, 0xe69cd36b6c3267d0);
+    // Re-blessed for slice 8, for `golden_server`'s reasons at twice the size —
+    // which is the point of this one: an icon blitted at `scale` and a banner
+    // centred in a panel are both places a scaling seam could go wrong, and
+    // this picture is merely the other one doubled.
+    assert_golden("gui-scale-2x", &buf, 0xfd6b028e0be6fe4a);
 }
 
 /// The layouts are the same at both scales, which is the property the picture

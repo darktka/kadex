@@ -47,9 +47,11 @@ use kdx_net::files as netfiles;
 use kdx_ui::app::{Next, Ui, Waker};
 use kdx_ui::list::{Cell, RowStyle};
 use kdx_ui::theme::Theme;
-use kdx_ui::widgets::{widget_mut, Button, Event, EventKind, Label, Light, Panel, WidgetId};
+use kdx_ui::widgets::{
+    widget_mut, Button, Event, EventKind, Icon as IconView, Label, Light, Panel, WidgetId,
+};
 use kdx_ui::window::Window;
-use kdx_ui::{Anchor, Point, Rect, Widget};
+use kdx_ui::{Anchor, IndexedImage, Point, Rect, Widget};
 
 use crate::state::{self, Change, Compose, ServerState};
 use crate::store::{self, LogKind};
@@ -98,6 +100,15 @@ const GEOM_FLUSH_S: f64 = 1.0;
 /// Where the sidebar goes when nothing else decides. `impl/kdx_gui.py::Sidebar`.
 const SIDEBAR_ORIGIN: Point = Point { x: 10, y: 10 };
 
+/// The well at the top of the sidebar: the wordmark, or the active server's
+/// §6.1a banner when it has one.
+///
+/// `impl/kdx_gui.py::Sidebar.__init__`'s `Panel(1, 1, w - 2, logo_h)` with
+/// `logo_h = 52`. Named because three things now measure themselves against it:
+/// the panel, the banner's centring, and `banner::MAX_W`/`MAX_H`, which is the
+/// bound that keeps a server's picture off the ten buttons underneath.
+const LOGO_PANEL: Rect = Rect::new(1, 1, 162, 52);
+
 /// The grab strip: the top of a window's outer rect, which is where a window
 /// manager puts the title bar you drag it by.
 ///
@@ -110,6 +121,49 @@ const GRAB_H: i32 = 32;
 const GRAB_MIN_W: i32 = 100;
 /// See [`GRAB_MIN_W`].
 const GRAB_MIN_H: i32 = 24;
+
+/// Put a server's §6.1a banner over the wordmark, or take it away again.
+///
+/// `kdx_gui.py::_show_banner` — *"The wordmark, or this server's own banner when
+/// it has one"* — including its exactly-one-of rule: the two are never both
+/// visible, because the banner is drawn over the same 162x52 well the wordmark
+/// is centred in and half a word behind a picture looks like a drawing fault.
+///
+/// A free function and not a method because it touches one window and no state,
+/// which is what lets `refresh_sidebar` take the picture out of `self` first and
+/// then borrow `ui` — the two-borrow shape `Writer` exists for elsewhere.
+///
+/// The picture is **centred** rather than placed at the Python's literal
+/// `(6, 6)`. For the vendor's own 152x40 those are the same point to within a
+/// pixel — (162 - 152) / 2 = 5 — and the Python's constant is that arithmetic
+/// already done for the one size it had seen. A board with a 100x30 banner
+/// would hang it off the left under the constant.
+fn set_banner(w: &mut Window, img: Option<std::rc::Rc<IndexedImage>>) {
+    let c = w.content_mut();
+    let shown = match img {
+        Some(img) => {
+            let (iw, ih) = (img.w as i32, img.h as i32);
+            let Some(icon) = widget_mut::<IconView>(c, ids::SB_BANNER) else {
+                return;
+            };
+            icon.set_icon(img);
+            let r = icon.base_mut();
+            r.rect.x = LOGO_PANEL.x + (LOGO_PANEL.w - iw).max(0) / 2;
+            r.rect.y = LOGO_PANEL.y + (LOGO_PANEL.h - ih).max(0) / 2;
+            r.visible = true;
+            true
+        }
+        None => {
+            if let Some(icon) = widget_mut::<IconView>(c, ids::SB_BANNER) {
+                icon.base_mut().visible = false;
+            }
+            false
+        }
+    };
+    if let Some(l) = widget_mut::<Label>(c, ids::SB_LOGO) {
+        l.base_mut().visible = !shown;
+    }
+}
 
 /// How many conversation windows are on screen. See `Client::geom_key`.
 fn conversations(ui: &Ui) -> usize {
@@ -1075,7 +1129,7 @@ impl Client {
         {
             let p = panel.base_mut();
             p.add(Box::new(
-                Panel::new(ids::SIDEBAR_WIN + 0x901, Rect::new(1, 1, 162, 52)).color(th.chrome),
+                Panel::new(ids::SIDEBAR_WIN + 0x901, LOGO_PANEL).color(th.chrome),
             ));
             // 26 px, not 20. The Python names Tk POINT sizes and `theme.rs`
             // records that 9 pt is the 12 px this theme uses, so 20 pt is
@@ -1087,6 +1141,26 @@ impl Client {
                     .font(th.font.with_size(26))
                     .anchor(Anchor::Center),
             ));
+            // The active server's banner (§6.1a), which replaces the wordmark
+            // once one has arrived — `kdx_gui.py::Sidebar.banner`, built hidden
+            // for the same reason: *"A server's banner (152x40, §6.1a) replaces
+            // the wordmark once connected, which is where the original client
+            // shows it too."*
+            //
+            // Built with an empty picture and no border. `Icon::set_icon`
+            // resizes the widget to whatever arrives, and
+            // `Client::refresh_sidebar` centres it in the panel above; nothing
+            // else moves it. `border(false)` because the panel it sits in is
+            // already a bevelled well, and the Python's is `border=False` too.
+            let mut banner = IconView::new(
+                ids::SB_BANNER,
+                Point::new(LOGO_PANEL.x, LOGO_PANEL.y),
+                std::rc::Rc::new(IndexedImage::default()),
+                1,
+            )
+            .border(false);
+            banner.base_mut().visible = false;
+            p.add(Box::new(banner));
             p.add(Box::new(
                 Button::new(ids::SB_SERVER, Point::new(3, 55), 158, "no server ▾", &th).height(19),
             ));
@@ -1171,18 +1245,29 @@ impl Client {
         }
     }
 
-    /// The server picker's text — `kdx_gui.py::refresh_server_button`.
+    /// The server picker's text — `kdx_gui.py::refresh_server_button` — and the
+    /// banner over it.
     fn refresh_sidebar(&mut self, ui: &mut Ui) {
         let text = {
             let view = self.rows_view();
             menu::server_button_text(&self.facts(ui, &view))
         };
+        // Whichever server the sidebar ACTS on, which is the same rule its
+        // status line follows: the buttons underneath belong to that
+        // connection, so the picture over them has to be that connection's too.
+        // A 106 from a server in the background changes `ServerState::banner`
+        // and nothing on screen, which is this file's whole contract.
+        let banner = self
+            .active_server()
+            .and_then(|st| st.banner.as_ref())
+            .map(|b| b.image.clone());
         let Some(w) = ui.windows_mut().window_mut(ids::SIDEBAR_WIN) else {
             return;
         };
         if let Some(b) = widget_mut::<Button>(w.content_mut(), ids::SB_SERVER) {
             b.set_text(text);
         }
+        set_banner(w, banner);
     }
 
     // -------------------------------------------------------------------------

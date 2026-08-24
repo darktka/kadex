@@ -49,6 +49,8 @@ pub const SB_SERVER: WidgetId = SIDEBAR_WIN + 0x02;
 pub const SB_STATUS: WidgetId = SIDEBAR_WIN + 0x03;
 /// The indicator lamp over the Messages button.
 pub const SB_LAMP: WidgetId = SIDEBAR_WIN + 0x04;
+/// The active server's §6.1a banner, drawn over the wordmark when it has one.
+pub const SB_BANNER: WidgetId = SIDEBAR_WIN + 0x05;
 /// `SB_ITEM + i` for `i` in `0..SIDEBAR_ITEMS.len()`.
 pub const SB_ITEM: WidgetId = SIDEBAR_WIN + 0x10;
 
@@ -592,6 +594,7 @@ mod tests {
             SB_SERVER,
             SB_STATUS,
             SB_LAMP,
+            SB_BANNER,
             CONNECT_WIN,
             BOOK_WIN,
             BOOK_EDIT_WIN,

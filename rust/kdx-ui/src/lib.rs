@@ -5,11 +5,18 @@
 //! windows. It is what the vendor's client did on raw X11 and GDI, and it is
 //! why the whole look is ours to reproduce.
 //!
-//! **The chrome is the platform's.** Each KDX window is a real top-level
-//! operating-system window with the system's own title bar, close box and
-//! resize edges; this crate draws only what is inside one. It used to draw the
-//! title bars too, on a single canvas, and [`window`]'s module comment records
-//! why that was wrong and how it was found out.
+//! **The windows are the platform's; the chrome is ours.** Each KDX window is
+//! a real top-level operating-system window — the vendor's client has fourteen
+//! of them in a window dump, so a single canvas full of painted rectangles was
+//! never right — and it is asked for UNDECORATED, with our own title bar drawn
+//! inside it: a close box, a broad striped window-menu button, zoom and
+//! minimize at the right, and a diagonal grip in the corner. That is what the
+//! vendor draws and what a user running both clients side by side sees.
+//!
+//! Both halves of that sentence were got wrong once each, in consecutive
+//! rounds, and [`window`]'s module comment records both mistakes and how each
+//! was found out. The pattern they share is the one to watch for: something
+//! inherited from one source and never put next to the thing being reproduced.
 //!
 //! **Nothing here knows what KDX is.** That is the line `kdxui/__init__.py`
 //! already drew and it is the test for whether something belongs: a `ListView`

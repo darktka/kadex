@@ -21,10 +21,20 @@
 //!
 //! # This file names no widget and no socket
 //!
-//! One exception, argued: [`RowStyle`]. A chat row's style is **data the server
-//! sent** — a user's own two colours, §6.1 — and not decoration.
-//! `kdx_ui::theme::retheme` is documented as leaving row styles alone for
-//! exactly that reason; do not undo it.
+//! Two exceptions, argued, and they are the same argument twice.
+//!
+//! [`RowStyle`]. A chat row's style is **data the server sent** — a user's own
+//! two colours, §6.1 — and not decoration. `kdx_ui::theme::retheme` is
+//! documented as leaving row styles alone for exactly that reason; do not undo
+//! it.
+//!
+//! [`IndexedImage`], for the two pictures §6.1 and §6.1a put on the wire: a
+//! user's icon and a server's banner. Those are pixels a peer sent, as much
+//! part of a user's record as their name is, and the alternative is worse than
+//! the exception — the decode would then live in whichever window happened to
+//! draw it, and be redone on every refresh. A picture is held here, decoded
+//! once, and handed out by [`Rc`]. It is still not a widget: nothing in this
+//! file knows where either one is drawn, or whether it is.
 //!
 //! # Why [`apply`] takes a [`Compose`]
 //!
@@ -38,13 +48,16 @@
 //! and the *decision that a line exists* stays here.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use kdx_net::files::{op as filesop, FileItem};
 use kdx_net::news::{NewsMessage, Newsgroup};
 use kdx_net::messages::{UserRecord, PUBLIC_CHAT};
 use kdx_ui::list::RowStyle;
 use kdx_ui::theme::Color;
+use kdx_ui::IndexedImage;
 
+use crate::banner::{self, Banner, SERVER_ICON};
 use crate::files;
 use crate::session::{LinkState, NetEvent, Secret32, ServerId};
 use crate::store::LogKind;
@@ -133,12 +146,20 @@ pub struct Change {
     pub chat: bool,
     pub title: bool,
     pub status: bool,
+    /// This server's §6.1a banner arrived or changed.
+    ///
+    /// Not one of `serverwin::refresh`'s four: the banner is drawn on the
+    /// SIDEBAR, which belongs to no server, so nothing in the server window
+    /// reads this. It is here because the sidebar is refreshed from the same
+    /// drain loop and needs to know that a picture it is showing has been
+    /// replaced.
+    pub banner: bool,
 }
 
 impl Change {
     /// Nothing at all happened, so there is nothing to draw.
     pub fn any(self) -> bool {
-        self.users || self.chat || self.title || self.status
+        self.users || self.chat || self.title || self.status || self.banner
     }
 
     /// Both, for a tick that applied several events to one server before it
@@ -149,6 +170,7 @@ impl Change {
             chat: self.chat || o.chat,
             title: self.title || o.title,
             status: self.status || o.status,
+            banner: self.banner || o.banner,
         }
     }
 
@@ -159,6 +181,7 @@ impl Change {
             chat: true,
             title: true,
             status: true,
+            banner: true,
         }
     }
 }
@@ -256,9 +279,29 @@ pub struct ServerState {
     /// 107, the message of the day. Shown on request rather than shoved into
     /// the transcript: it can be forty lines of rules.
     pub greeting: String,
+    /// 106, this server's banner (§6.1a) — `kdx_gui.py::ServerState.icon`.
+    ///
+    /// `None` is both "this server sent no 106" and "it sent one this client
+    /// will not draw", and the two are deliberately the same on screen: the
+    /// wordmark stays up either way. See [`crate::banner`].
+    pub banner: Option<Banner>,
     pub link: LinkState,
     /// The SERVER's users (101/102/103/104).
     pub users: Vec<UserRecord>,
+    /// Each user's §6.1 icon as something the toolkit can blit, by user id.
+    ///
+    /// A cache, and it exists because the alternative is measurable: the user
+    /// list is rebuilt on **every** 101/102/103/104, and building the image
+    /// afresh in [`ServerState::user_style`] would flatten 1,024 indices and
+    /// rebuild a 256-entry palette per user per rebuild — on a busy board, on
+    /// every join. Held by [`Rc`], so handing it to a `RowStyle` copies a
+    /// pointer.
+    ///
+    /// **Kept exactly in step with `users`** by [`apply`], which is the only
+    /// thing that writes either: replaced wholesale on a 101, one entry on a
+    /// 102/103, and removed on a 104. A stale entry here would draw a departed
+    /// user's face beside whoever inherited their id.
+    pub icons: BTreeMap<u32, Rc<IndexedImage>>,
     pub chats: BTreeMap<u32, ChatRoom>,
     /// The last thing worth saying about this server in a status line.
     pub status: String,
@@ -338,8 +381,10 @@ impl ServerState {
             name: String::new(),
             description: String::new(),
             greeting: String::new(),
+            banner: None,
             link: LinkState::Dialling,
             users: Vec::new(),
+            icons: BTreeMap::new(),
             chats: BTreeMap::new(),
             status: String::new(),
             pm_threads: BTreeMap::new(),
@@ -385,15 +430,53 @@ impl ServerState {
     /// invisible, so leave the theme's own colours."* Hence `fg == bg` gives an
     /// empty style rather than two colours.
     ///
-    /// The icon (§9) fills [`RowStyle::icon`] at this same point once there is
-    /// an image to put in it; `ListView` already draws one.
+    /// The icon comes out of [`ServerState::icons`], which [`apply`] fills from
+    /// the same record this style is built from; `ListView` draws it at the
+    /// left of the first column, at 1:1 when the row is tall enough and by
+    /// dropping every Nth pixel when it is not.
+    ///
+    /// A user with no icon gets `None`, and their name then starts at the left
+    /// margin rather than where everyone else's begins.
+    ///
+    /// That ragged edge is what the Python shows and it is rarer than it looks:
+    /// the black-and-amber hatch beside most names in the vendor's own user
+    /// list (`captures/chat-sent.png`, `captures/rust13/gui-banner.png`) is not
+    /// a placeholder the client draws for the iconless — it is a real §6.1
+    /// block, the stock icon a client that has never been given one still
+    /// *sends*. So a record with no icon at all is a record from something
+    /// hand-rolled, and drawing nothing for it is honest. Reserving the 36 px
+    /// anyway would need an all-transparent image, which would make
+    /// [`RowStyle::icon`] mean "space" rather than "picture".
     pub fn user_style(&self, u: &UserRecord) -> RowStyle {
         let mut st = RowStyle::default();
         if u.foreground != u.background {
             st.fg = Some(rgb(u.foreground));
             st.bg = Some(rgb(u.background));
         }
+        st.icon = self.icons.get(&u.user_id).cloned();
         st
+    }
+
+    /// Remember one user's icon, or forget it if they now have none.
+    ///
+    /// `messages::parse_icon_block` is what produced the [`Icon`] and it admits
+    /// nothing but exactly [`ICON_W`] x [`ICON_H`], so the image this builds is
+    /// always that size; a palette index past the end of a short palette is
+    /// transparent by [`IndexedImage`]'s own rule, which is what a hostile icon
+    /// costs — a hole in its owner's face.
+    ///
+    /// Called from [`apply`] only. Nothing else may write this map: it is the
+    /// invariant that keeps a departed user's picture from being drawn beside
+    /// the next person to be given their id.
+    fn remember_icon(&mut self, u: &UserRecord) {
+        match &u.icon {
+            Some(ic) => {
+                self.icons.insert(u.user_id, crate::icon::to_image(ic));
+            }
+            None => {
+                self.icons.remove(&u.user_id);
+            }
+        }
     }
 
     /// The room, made if this is the first we have heard of it.
@@ -583,6 +666,12 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
         // --- who is here ---------------------------------------------------
         NetEvent::Users(list) => {
             st.users = list.clone();
+            // Rebuilt, not merged: a 101 is the whole list, so a user who is no
+            // longer in it must not keep an entry here.
+            st.icons.clear();
+            for u in list {
+                st.remember_icon(u);
+            }
             st.status = st.user_count_line();
             Change {
                 users: true,
@@ -600,6 +689,10 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
                 Some(u) => *u = rec.clone(),
                 None => st.users.push(rec.clone()),
             }
+            // A 102 is how an icon CHANGES as well as how a name does, and it
+            // is the whole record either way — so this replaces the cached
+            // picture, and removes it when the new record carries none.
+            st.remember_icon(rec);
             st.status = st.user_count_line();
             Change {
                 users: true,
@@ -611,6 +704,7 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
         // 104 carries only the id, not a record (§6.10).
         NetEvent::UserGone(uid) => {
             st.users.retain(|u| u.user_id != *uid);
+            st.icons.remove(uid);
             st.status = st.user_count_line();
             Change {
                 users: true,
@@ -888,6 +982,37 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
                 ..Change::default()
             }
         }
+
+        // 106 Server Icon (§6.1a): the banner a board shows its clients, which
+        // goes where the KDX wordmark is — `kdx_gui.py::on_server_icon`, whose
+        // own note is *"show the server's banner in place of the KDX
+        // wordmark"*.
+        //
+        // Decoded here rather than in `session::decode` because `kdx-net` has
+        // no parser for it and this round may not add one; [`crate::banner`] is
+        // the loan, and the seam is the same one `parse_private_message` sits
+        // on. A payload that will not decode leaves whatever banner was already
+        // up — NOT `None`. A server that renegotiates and sends a malformed
+        // second 106 should not be able to blank the first one, and "keep the
+        // last good picture" is the same rule the rest of this file applies to
+        // an empty 105 name.
+        NetEvent::Frame {
+            msgtype: SERVER_ICON,
+            payload,
+        } => match banner::decode(payload) {
+            // Refused HERE and not at the draw, so that a banner this client
+            // will not show costs one decode and is then never looked at
+            // again — and so that `st.banner` means "what the sidebar will
+            // draw" rather than "what arrived".
+            Some(b) if banner::fits(&b) => {
+                st.banner = Some(b);
+                Change {
+                    banner: true,
+                    ..Change::default()
+                }
+            }
+            _ => Change::default(),
+        },
 
         // Everything this slice does not decode. Deferred features (§9) grow an
         // arm above and take their case away from here; a message type nobody
@@ -1234,6 +1359,124 @@ mod tests {
         let styled = s.user_style(&u);
         assert_eq!(styled.fg, Some(Color(0x00FF_CC00)));
         assert_eq!(styled.bg, Some(Color(0)));
+    }
+
+    /// A 32x32 §6.1 icon, `fill`-coloured, through the real block codec — so
+    /// what these tests cache is what would have come off the wire.
+    fn face(fill: u8) -> kdx_net::messages::Icon {
+        let icon = kdx_net::messages::Icon {
+            version: 1,
+            bpp: 4,
+            palette: vec![[0, 0, 0], [fill, fill, fill]],
+            rows: vec![vec![1u8; 32]; 32],
+        };
+        let block = kdx_net::messages::build_icon_block(&icon).expect("well formed");
+        kdx_net::messages::parse_icon_block(&block).expect("round trip")
+    }
+
+    /// The cache is the user list, and it is kept in step by [`apply`] alone.
+    ///
+    /// The failure this pins is the one that would be invisible in every other
+    /// test: an entry left behind by a departed user, drawn beside whoever is
+    /// given their id next.
+    #[test]
+    fn the_icon_cache_follows_the_user_list_exactly() {
+        let mut s = st();
+        let mut c = Plain::default();
+
+        let mut a = user(1, "a");
+        a.icon = Some(face(0x11));
+        let mut b = user(2, "b");
+        b.icon = None;
+        apply(&mut s, &NetEvent::Users(vec![a.clone(), b.clone()]), &mut c);
+        assert_eq!(s.icons.len(), 1, "only the user who sent one");
+        assert!(s.icons.contains_key(&1));
+        assert!(s.user_style(&a).icon.is_some());
+        assert!(s.user_style(&b).icon.is_none(), "and none for the other");
+
+        // A 102 is how an icon CHANGES and how it goes away.
+        let mut a2 = user(1, "a");
+        a2.icon = Some(face(0x22));
+        apply(&mut s, &NetEvent::UserChanged(a2.clone()), &mut c);
+        assert_eq!(s.icons.len(), 1);
+        let img = s.user_style(&a2).icon.expect("still there");
+        assert_eq!(
+            img.palette[1],
+            Some(Color::rgb(0x22, 0x22, 0x22)),
+            "the NEW picture, not the one it replaced"
+        );
+        let mut bare = user(1, "a");
+        bare.icon = None;
+        apply(&mut s, &NetEvent::UserChanged(bare), &mut c);
+        assert!(s.icons.is_empty(), "a record with no icon takes it away");
+
+        // A 101 is the whole list, so it replaces the map rather than adding to
+        // it: user 1 is gone from the list and must be gone from here.
+        let mut d = user(4, "d");
+        d.icon = Some(face(0x33));
+        apply(&mut s, &NetEvent::Users(vec![d]), &mut c);
+        assert_eq!(s.icons.keys().copied().collect::<Vec<_>>(), vec![4]);
+
+        // And a 104 takes one away.
+        apply(&mut s, &NetEvent::UserGone(4), &mut c);
+        assert!(s.icons.is_empty(), "a departed user leaves nothing behind");
+    }
+
+    /// A peer's icon whose pixels index past its own palette costs its owner a
+    /// hole and costs us nothing — [`IndexedImage`]'s rule, asserted here
+    /// because this is the path a stranger's bytes take to the screen.
+    #[test]
+    fn an_icon_that_indexes_past_its_palette_is_drawn_with_holes() {
+        let mut s = st();
+        let mut c = Plain::default();
+        let mut u = user(1, "a");
+        // Two colours, and a pixel that names the eighth. `parse_icon_block`
+        // does not police indices — only `build_icon_block` does — so this is
+        // exactly what a hand-rolled client could put on the wire.
+        let mut ic = face(0x11);
+        ic.rows[0][0] = 7;
+        u.icon = Some(ic);
+        apply(&mut s, &NetEvent::Users(vec![u.clone()]), &mut c);
+        let img = s.user_style(&u).icon.expect("an image all the same");
+        assert_eq!(img.at(0, 0), None, "the bad pixel is transparent");
+        assert!(img.at(1, 0).is_some(), "and the rest still draws");
+    }
+
+    /// 106 (§6.1a) is decoded out of `NetEvent::Frame`, and a malformed one
+    /// leaves whatever was there.
+    #[test]
+    fn a_106_becomes_a_banner_and_a_broken_one_does_not_erase_it() {
+        let mut s = st();
+        let mut c = Plain::default();
+        let good = |w: u8, h: u8| -> NetEvent {
+            let mut p = vec![1u8, w, h, 8, 0, 1, 0, 0, 0, 9, 9, 9];
+            p.extend(vec![1u8; w as usize * h as usize]);
+            NetEvent::Frame {
+                msgtype: SERVER_ICON,
+                payload: p,
+            }
+        };
+        assert!(apply(&mut s, &good(152, 40), &mut c).banner);
+        assert_eq!(s.banner.as_ref().map(|b| (b.w(), b.h())), Some((152, 40)));
+
+        let ch = apply(
+            &mut s,
+            &NetEvent::Frame {
+                msgtype: SERVER_ICON,
+                payload: vec![1, 200, 200, 8, 0, 0],
+            },
+            &mut c,
+        );
+        assert!(!ch.banner, "a malformed 106 is not a change");
+        assert_eq!(
+            s.banner.as_ref().map(|b| (b.w(), b.h())),
+            Some((152, 40)),
+            "and does not take the good one away"
+        );
+
+        // Nor does one that is well formed and too big for the sidebar's well.
+        assert!(!apply(&mut s, &good(200, 60), &mut c).banner);
+        assert_eq!(s.banner.as_ref().map(|b| b.w()), Some(152));
     }
 
     /// An undecoded frame is not an error and is not a change.
