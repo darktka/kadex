@@ -417,3 +417,296 @@ fn the_client_logs_into_our_own_kdxd_and_holds_a_conversation() {
     }
     print!("{log}");
 }
+
+// =============================================================================
+// The rooms, against the same daemon
+// =============================================================================
+
+/// Rows of a list in any window of ours, as they are drawn.
+fn list_rows(ui: &Ui, win: kdx_ui::WidgetId, list: kdx_ui::WidgetId) -> Vec<Vec<String>> {
+    let Some(w) = ui.windows().window(win) else {
+        return Vec::new();
+    };
+    find(&w.content, list)
+        .and_then(|w| w.as_any().downcast_ref::<ListView>())
+        .map(|lv| {
+            lv.rows()
+                .iter()
+                .map(|r| r.iter().map(|c| c.as_str().to_string()).collect())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn label_text(ui: &Ui, win: kdx_ui::WidgetId, id: kdx_ui::WidgetId) -> String {
+    let Some(w) = ui.windows().window(win) else {
+        return String::new();
+    };
+    find(&w.content, id)
+        .and_then(|w| w.as_any().downcast_ref::<kdx_ui::widgets::Label>())
+        .map(|l| l.text().to_string())
+        .unwrap_or_default()
+}
+
+/// Press a button the way a person does: move, press, release, in the window
+/// the button lives in.
+fn press(c: &mut Client, ui: &mut Ui, win: kdx_ui::WidgetId, id: kdx_ui::WidgetId) {
+    let r = abs_rect(ui, win, id);
+    let p = Point::new(r.x + r.w / 2, r.y + r.h / 2);
+    let mut ev: Vec<Event> = Vec::new();
+    ui.mouse_move(win, p, &mut ev);
+    ui.mouse_down(win, p, MouseButton::Primary, &mut ev);
+    ui.mouse_up(win, p, MouseButton::Primary, &mut ev);
+    c.on_frame(ui, &ev);
+}
+
+/// Click into a text widget and type into it, through `Ui` — so the WindowSet
+/// does the hit-testing and the focus, and what is exercised is the routing.
+fn type_into(c: &mut Client, ui: &mut Ui, win: kdx_ui::WidgetId, id: kdx_ui::WidgetId, s: &str) {
+    let r = abs_rect(ui, win, id);
+    let p = Point::new(r.x + 8, r.y + r.h / 2);
+    let mut ev: Vec<Event> = Vec::new();
+    ui.mouse_move(win, p, &mut ev);
+    ui.mouse_down(win, p, MouseButton::Primary, &mut ev);
+    ui.mouse_up(win, p, MouseButton::Primary, &mut ev);
+    for ch in s.chars() {
+        ui.key(win, Key::Char, Some(ch), Mods::default(), &mut ev);
+    }
+    c.on_frame(ui, &ev);
+}
+
+/// Click one row of a list, the way a person selects a room.
+fn press_row(
+    c: &mut Client,
+    ui: &mut Ui,
+    win: kdx_ui::WidgetId,
+    list: kdx_ui::WidgetId,
+    row: i32,
+) {
+    let r = abs_rect(ui, win, list);
+    let rh = ui.theme().row_h;
+    let p = Point::new(r.x + 20, r.y + rh + 1 + row * rh + rh / 2);
+    let mut ev: Vec<Event> = Vec::new();
+    ui.mouse_move(win, p, &mut ev);
+    ui.mouse_down(win, p, MouseButton::Primary, &mut ev);
+    ui.mouse_up(win, p, MouseButton::Primary, &mut ev);
+    c.on_frame(ui, &ev);
+}
+
+/// Make a room, join it, speak in it, retitle it and leave — against `kdxd`
+/// from this tree, through the widgets, with a real socket underneath.
+///
+/// This is the join `tests/rooms.rs` cannot make: that one proves the client
+/// puts the right bytes on a channel, and `kdx-server`'s own tests prove the
+/// server answers them; only this proves the two agree about §6.8, §7.6 and
+/// §7.11 end to end.
+///
+/// **`kdxd` and never a public server.** 217 creates a room and 209 retitles
+/// one; both are writes, and a public KDX server is read-only for this project.
+#[test]
+fn the_client_makes_a_room_on_our_own_kdxd_and_talks_in_it() {
+    let mut log = String::from(
+        "kdx-gui against kdxd from this tree: the chat rooms, real socket,\n\
+         real widgets, no window.\n\n",
+    );
+
+    let Some((_daemon, port)) = start(&mut log) else {
+        println!("SKIP: no kdxd beside this test binary — `cargo build -p kdx-server` first");
+        return;
+    };
+    log.push_str(&format!("\nkdxd is on 127.0.0.1:{port}\n"));
+
+    let home = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/test-home/live_rooms");
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    store::set_root(Some(home.clone()));
+
+    let mut ui = ui();
+    let mut c = Client::new_headless(
+        &mut ui,
+        Args {
+            connect: Some(("127.0.0.1".to_string(), port)),
+            login: Some("admin".to_string()),
+            password: Some("adminpass".to_string()),
+            name: Some("integrator".to_string()),
+            ..Args::default()
+        },
+    );
+    assert!(
+        pump_until(&mut c, &mut ui, "the server window", |_, ui| ui
+            .windows()
+            .window(ids::server_win(1))
+            .is_some()),
+        "the client never opened a window for the connection"
+    );
+
+    // --- 1. the room list, from the chat window's own Rooms… button --------
+    let srv = ids::server_win(1);
+    press(&mut c, &mut ui, srv, ids::srv_btn(1, 0));
+    let rooms_win = ids::rooms_win(1);
+    assert!(
+        ui.windows().window(rooms_win).is_some(),
+        "Rooms… opened nothing"
+    );
+    assert!(
+        pump_until(&mut c, &mut ui, "a 215", |_, ui| !list_rows(
+            ui,
+            rooms_win,
+            ids::rooms_list(1)
+        )
+        .is_empty()),
+        "no 215 came back"
+    );
+    let listed = list_rows(&ui, rooms_win, ids::rooms_list(1));
+    log.push_str("the room list on screen:\n");
+    for r in &listed {
+        log.push_str(&format!("  | {}\n", r.join("  ")));
+    }
+    assert!(
+        listed.iter().any(|r| r[0] == "Public Chat"),
+        "the stock Public Chat is not in the list: {listed:?}"
+    );
+
+    // --- 2. make one, through the New Room… box ---------------------------
+    press(&mut c, &mut ui, rooms_win, ids::rooms_btn(1, 2));
+    let new_win = ids::NEW_ROOM_WIN;
+    assert!(
+        ui.windows().window(new_win).is_some(),
+        "New Room… opened nothing"
+    );
+    type_into(&mut c, &mut ui, new_win, new_win + 0x01, "The Snug");
+    type_into(&mut c, &mut ui, new_win, new_win + 0x02, "somewhere quieter");
+    press(&mut c, &mut ui, new_win, new_win + 0x04);
+
+    // **A 217 produces no 215.** The client sends a 214 of its own the moment
+    // the request has gone; without that, this room would never appear.
+    assert!(
+        pump_until(&mut c, &mut ui, "the room in the list", |_, ui| list_rows(
+            ui,
+            rooms_win,
+            ids::rooms_list(1)
+        )
+        .iter()
+        .any(|r| r[0] == "The Snug")),
+        "the created room never appeared: {:?}",
+        list_rows(&ui, rooms_win, ids::rooms_list(1))
+    );
+    let listed = list_rows(&ui, rooms_win, ids::rooms_list(1));
+    let row = listed.iter().position(|r| r[0] == "The Snug").unwrap();
+    let made: u32 = listed[row][2].parse().expect("the id column");
+    log.push_str(&format!(
+        "\n217 made {:?}, and the 214 that followed found it as chat {made}\n",
+        listed[row][0]
+    ));
+    assert_eq!(listed[row][3], "somewhere quieter");
+
+    // --- 3. join it -------------------------------------------------------
+    press_row(&mut c, &mut ui, rooms_win, ids::rooms_list(1), row as i32);
+    press(&mut c, &mut ui, rooms_win, ids::rooms_btn(1, 0));
+    let room = ids::room_win(1, 0);
+    assert!(ui.windows().window(room).is_some(), "Join opened no window");
+    assert_eq!(
+        ui.windows().window(room).unwrap().title,
+        format!("Chat: 127.0.0.1:{port} #{made}"),
+        "the title is the address and the id"
+    );
+    assert!(
+        pump_until(&mut c, &mut ui, "the 203", |_, ui| !list_rows(
+            ui,
+            room,
+            room + 0x02
+        )
+        .is_empty()),
+        "no 203 filled the member list"
+    );
+    log.push_str(&format!(
+        "joined; the window is titled {:?} and its members are {:?}\n",
+        ui.windows().window(room).unwrap().title,
+        list_rows(&ui, room, room + 0x02)
+    ));
+    assert!(
+        label_text(&ui, room, room + 0x06).starts_with("The Snug"),
+        "the room's NAME belongs on the status line: {:?}",
+        label_text(&ui, room, room + 0x06)
+    );
+
+    // --- 4. speak in it, and hear it back --------------------------------
+    let said = "in the snug — **ünïcödé**";
+    type_into(&mut c, &mut ui, room, room + 0x03, said);
+    let before = list_rows(&ui, room, room + 0x01).len();
+    press(&mut c, &mut ui, room, room + 0x04);
+    // No local echo here either: the 208 is what puts the line on screen.
+    assert_eq!(
+        list_rows(&ui, room, room + 0x01).len(),
+        before,
+        "the client echoed its own line locally"
+    );
+    assert!(
+        pump_until(&mut c, &mut ui, "the 208", |_, ui| list_rows(
+            ui,
+            room,
+            room + 0x01
+        )
+        .iter()
+        .any(|r| r[0].contains("in the snug"))),
+        "the line never came back: {:?}",
+        list_rows(&ui, room, room + 0x01)
+    );
+    // And it went into THIS room and not the public one, which is the whole
+    // reason a room has a window.
+    assert!(
+        !rows(&ui, ids::chat_log(1), 1)
+            .iter()
+            .any(|t| t.contains("in the snug")),
+        "the line landed in the public transcript"
+    );
+    log.push_str("\nthe room's transcript:\n");
+    for r in list_rows(&ui, room, room + 0x01) {
+        log.push_str(&format!("  | {}\n", r[0]));
+    }
+
+    // --- 5. set a topic, and see the 210 come back ------------------------
+    press(&mut c, &mut ui, room, room + ids::CHAT_BTN + 1);
+    let topic_win = ids::TOPIC_WIN;
+    assert!(
+        ui.windows().window(topic_win).is_some(),
+        "Topic… opened nothing"
+    );
+    type_into(&mut c, &mut ui, topic_win, topic_win + 0x01, "quiet, please");
+    press(&mut c, &mut ui, topic_win, topic_win + 0x03);
+    assert!(
+        pump_until(&mut c, &mut ui, "the 210", |_, ui| label_text(
+            ui,
+            room,
+            room + 0x05
+        )
+        .contains("quiet, please")),
+        "no 210 came back: {:?}",
+        label_text(&ui, room, room + 0x05)
+    );
+    log.push_str(&format!(
+        "the topic line reads {:?}\n",
+        label_text(&ui, room, room + 0x05)
+    ));
+
+    // --- 6. and leave -----------------------------------------------------
+    press(&mut c, &mut ui, room, room + ids::CHAT_BTN + 3);
+    assert!(
+        ui.windows().window(room).is_none(),
+        "Leave left the window open"
+    );
+    assert!(
+        c.server(1).is_some_and(|s| !s.chats.contains_key(&made)),
+        "a room we have left keeps no transcript"
+    );
+    log.push_str("left it; the window and its transcript went with it.\n");
+
+    // The narration is the artifact, and it is written beside this round's
+    // pictures rather than into `target/` so that it survives a `cargo clean`.
+    let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../captures/rust17");
+    let _ = std::fs::create_dir_all(&out);
+    if let Ok(mut f) = std::fs::File::create(out.join("live-rooms.txt")) {
+        let _ = f.write_all(log.as_bytes());
+    }
+    print!("{log}");
+}

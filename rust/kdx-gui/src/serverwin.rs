@@ -79,7 +79,9 @@ use crate::text::{self, CLIP_CELL};
 /// Client size of a server window at scale 1.0 — the OS supplies the frame
 /// now, so these are the drawable area, not the outer rectangle.
 const WIN_W: i32 = 658;
-const WIN_H: i32 = 410;
+/// 22 px taller than it was, and the 22 is the button row plus the topic line
+/// this slice adds — see [`BOTTOM_RESERVE`]. The log keeps the height it had.
+const WIN_H: i32 = 432;
 
 /// Each new window is offset by this much, wrapping after six, so the sixth
 /// connection does not open exactly under the fifth — `_make_chat_window`'s
@@ -137,20 +139,35 @@ const BASE_ENTRY_H: i32 = 24;
 const SEND_X: i32 = 446;
 const SEND_W: i32 = 80;
 
-/// The status line, under both.
-const STATUS_Y: i32 = 374;
+/// The four commands, under the entry. `_make_chat_window` puts three of them
+/// in exactly this place.
+const BTN_H: i32 = 20;
+const BTN_W: i32 = 72;
+const BTN_STEP: i32 = BTN_W + GAP;
+const BUTTONS_Y: i32 = 372;
 
-/// What is reserved BELOW the entry: the status label and the margin under it.
+/// The topic, under the buttons — the vendor's Chat Window draws one *"at the
+/// bottom of the window"*.
+const TOPIC_Y: i32 = BUTTONS_Y + BTN_H + 4;
+
+/// The status line, under it.
+const STATUS_Y: i32 = TOPIC_Y + 16;
+
+/// What is reserved BELOW the entry: the button row, the topic line, the status
+/// label and the margin under them.
 ///
-/// The content panel of a 430 px window under an 18 px title bar is 410 tall,
-/// and the entry's bottom edge sits at 342 + 24 = 366, so 44 px are left. Every
-/// vertical fixup in this file measures the entry's bottom from
-/// `content.h - BOTTOM_RESERVE` rather than from its own last position, which
-/// is what makes [`relayout`] idempotent: run it twice on an unchanged window
-/// and nothing moves. Computing it from "where the entry is now" was the
-/// obvious thing to write and it walks the entry up the window one growth at a
-/// time.
-const BOTTOM_RESERVE: i32 = 44;
+/// The entry's bottom edge sits at 342 + 24 = 366 in a 432-tall content panel,
+/// so 66 px are left: a gap, a 20 px button row, a 16 px topic line, a 16 px
+/// status line and 4 px of margin. Every vertical fixup in this file measures
+/// the entry's bottom from `content.h - BOTTOM_RESERVE` rather than from its own
+/// last position, which is what makes [`relayout`] idempotent: run it twice on
+/// an unchanged window and nothing moves. Computing it from "where the entry is
+/// now" was the obvious thing to write and it walks the entry up the window one
+/// growth at a time.
+const BOTTOM_RESERVE: i32 = 66;
+const _: () = assert!(BOTTOM_RESERVE == GAP + BTN_H + 4 + 16 + 16 + 4);
+/// Four buttons and the margins have to fit the narrowest the window can be.
+const _: () = assert!(MIN_W - 2 * GAP >= 4 * BTN_STEP - GAP);
 
 /// The log never shrinks below this, whatever the frame does.
 const MIN_LOG_H: i32 = 40;
@@ -222,7 +239,9 @@ pub fn open(ui: &mut Ui, st: &ServerState, nth: usize) -> WidgetId {
     // window whose menu you are looking at is the active one. It is stated
     // because it is the one path by which a second server's transcript could be
     // cleared instead of this one.
-    win.extra_menu = menu::server_window_menu();
+    // `true` — this window is the PUBLIC room, and `Leave Chat` is greyed in
+    // it for the reason `menu::chat_window_menu` gives.
+    win.extra_menu = menu::chat_window_menu(true);
 
     // The chat log: one column, no header band. It is prose, not a table, and
     // `ListView` only filters lists that have headers for exactly that reason.
@@ -277,11 +296,37 @@ pub fn open(ui: &mut Ui, st: &ServerState, nth: usize) -> WidgetId {
         .font(th.font_small)
         .max_w(640);
 
+    // The topic, in the theme's ordinary text colour and NOT in `accent_hi`.
+    // The first draft used the highlight and the picture settled it: in this
+    // client red means a refusal, and a room with no topic yet drew a red
+    // `No topic` that reads as an error. A topic is content — it is brighter
+    // than the status line beneath it and quieter than a warning.
+    // Built WITH a colour for `status`'s reason (app contract §5).
+    let topic = Label::new(ids::srv_topic(s), Point::new(GAP, TOPIC_Y), "")
+        .color(th.text)
+        .font(th.font_small)
+        .max_w(640);
+
     let c = win.content_mut().base_mut();
     c.add(Box::new(log));
     c.add(Box::new(users));
     c.add(Box::new(entry));
     c.add(Box::new(send));
+    // The three buttons this window was missing, plus Invite — the row
+    // `_make_chat_window` draws under its entry, ported. `Leave` is here and
+    // permanently disabled: the public room cannot be left, which is a property
+    // of the room and not of the build, and grey-not-absent is this client's
+    // rule for exactly that.
+    for (i, name) in ids::CHAT_BUTTONS.iter().enumerate() {
+        c.add(Box::new(Button::new(
+            ids::srv_btn(s, i),
+            Point::new(GAP + i as i32 * BTN_STEP, BUTTONS_Y),
+            BTN_W,
+            *name,
+            &th,
+        )));
+    }
+    c.add(Box::new(topic));
     c.add(Box::new(status));
 
     let id = ui.windows_mut().add_window(win);
@@ -356,6 +401,23 @@ pub fn status_line(st: &ServerState) -> String {
     }
 }
 
+/// The topic line: what 210 last said about the public room.
+///
+/// The room's topic is peer text and was clipped by `state::apply` on the way
+/// in; it is clipped again here on the way out, because a bound applied in one
+/// place is a bound that stops being applied the moment somebody adds a second
+/// writer. `Label` measures its whole string on every paint.
+pub fn topic_line(st: &ServerState) -> String {
+    match st.chats.get(&PUBLIC_CHAT) {
+        Some(r) if !r.topic.is_empty() && !r.topic_by.is_empty() => text::clip(
+            &format!("Topic: {} — set by {}", r.topic, r.topic_by),
+            CLIP_CELL,
+        ),
+        Some(r) if !r.topic.is_empty() => text::clip(&format!("Topic: {}", r.topic), CLIP_CELL),
+        _ => "No topic".to_string(),
+    }
+}
+
 // =============================================================================
 // State -> widgets
 // =============================================================================
@@ -375,11 +437,13 @@ pub fn status_line(st: &ServerState) -> String {
 /// until the next event; a missed `Change::title` leaves a window claiming to
 /// be connected to a server that hung up. Only one of those is worth a flag.
 pub fn refresh(ui: &mut Ui, win: WidgetId, st: &ServerState, what: Change) {
+    let th = ui.theme().clone();
     let Some(w) = ui.windows_mut().window_mut(win) else {
         return;
     };
     w.title = title_for(st);
     let live = matches!(st.link, LinkState::Up);
+    let cap = (w.content_mut().base().rect.w - 2 * GAP).max(40);
     let c = w.content_mut();
 
     if what.users {
@@ -388,8 +452,26 @@ pub fn refresh(ui: &mut Ui, win: WidgetId, st: &ServerState, what: Change) {
     if what.chat {
         set_chat_rows(c, st);
     }
-    if let Some(l) = widget_mut::<Label>(c, ids::srv_status(st.id)) {
-        l.set_text(status_line(st));
+    // `text::relabel` and not `Label::set_text`: the cap a label elides at is
+    // fixed when the label is built and this window resizes, so a long status
+    // line or a long topic would be drawn out of the frame at any width below
+    // the design one. `text::relabel` has the picture that found it.
+    text::relabel(
+        c,
+        ids::srv_status(st.id),
+        &status_line(st),
+        th.text_dim,
+        th.font_small,
+        cap,
+    );
+    text::relabel(c, ids::srv_topic(st.id), &topic_line(st), th.text, th.font_small, cap);
+    // Rooms is always available — it is the window that says which rooms there
+    // ARE. Topic and Invite need a live link. Leave is refused outright: see
+    // the row's own comment in `open`.
+    for (i, on) in [(0, true), (1, live), (2, live), (3, false)] {
+        if let Some(b) = kdx_ui::widgets::find_mut(c, ids::srv_btn(st.id, i)) {
+            b.base_mut().enabled = on;
+        }
     }
     // A dead link cannot carry a chat line, so the two things that would try
     // are turned off. `Button` honours `enabled` — it draws itself grey and
@@ -517,10 +599,16 @@ pub fn set_status(ui: &mut Ui, server: ServerId, text: &str) {
 }
 
 /// The same, for a caller that is already holding the window.
-fn set_status_in(w: &mut Window, server: ServerId, text: &str) {
-    if let Some(l) = widget_mut::<Label>(w.content_mut(), ids::srv_status(server)) {
-        l.set_text(text.to_string());
-    }
+fn set_status_in(w: &mut Window, server: ServerId, line: &str) {
+    // The theme is not to hand here — `set_status_in` is called with the window
+    // already borrowed — so the two values `relabel` needs are taken from the
+    // label that is there, which is where they were put by `open`.
+    let cap = (w.content_mut().base().rect.w - 2 * GAP).max(40);
+    let (color, font) = {
+        let th = kdx_ui::theme::Theme::default();
+        (th.text_dim, th.font_small)
+    };
+    text::relabel(w.content_mut(), ids::srv_status(server), line, color, font, cap);
 }
 
 // =============================================================================
@@ -549,10 +637,31 @@ pub fn relayout(ui: &mut Ui, win: WidgetId) {
     let Some(s) = ids::server_of(win) else {
         return;
     };
+    let th = ui.theme().clone();
     let Some(w) = ui.windows_mut().window_mut(win) else {
         return;
     };
     fit(w, s);
+    recap(w, s, &th);
+}
+
+/// Re-elide the topic and status lines for the width the window has now.
+///
+/// From here and not only from [`refresh`]: a cap corrected by the next inbound
+/// message is a cap that is wrong for as long as nobody says anything, and a
+/// label whose cap is too wide is drawn OUT of the window — `text::relabel` has
+/// the picture.
+fn recap(w: &mut Window, s: ServerId, th: &kdx_ui::theme::Theme) {
+    let cap = (w.content_mut().base().rect.w - 2 * GAP).max(40);
+    for (id, color) in [
+        (ids::srv_topic(s), th.text),
+        (ids::srv_status(s), th.text_dim),
+    ] {
+        let now = widget_mut::<Label>(w.content_mut(), id)
+            .map(|l| l.text().to_string())
+            .unwrap_or_default();
+        text::relabel(w.content_mut(), id, &now, color, th.font_small, cap);
+    }
 }
 
 /// The entry grew or shrank: `EventKind::Grew(n)` from a box that reports it.
@@ -634,6 +743,26 @@ fn fit(w: &mut Window, s: ServerId) {
             lv.scroll_to_bottom();
         }
     }
+    // The three rows under the entry, all measured from the entry's bottom so
+    // that this stays idempotent. `Window::reflow` moves a bottom-anchored
+    // child by the frame's growth, which is right for one row and wrong for a
+    // stack of three that has a grown entry above it — so all three are written
+    // outright rather than adjusted.
+    let buttons_y = entry_y + entry_h + GAP;
+    for i in 0..ids::CHAT_BUTTONS.len() {
+        if let Some(b) = kdx_ui::widgets::find_mut(c, ids::srv_btn(s, i)) {
+            let h = b.base().rect.h;
+            b.base_mut().rect = Rect::new(GAP + i as i32 * BTN_STEP, buttons_y, BTN_W, h);
+        }
+    }
+    for (id, y) in [
+        (ids::srv_topic(s), buttons_y + BTN_H + 4),
+        (ids::srv_status(s), buttons_y + BTN_H + 4 + 16),
+    ] {
+        if let Some(l) = widget_mut::<Label>(c, id) {
+            l.base_mut().rect.y = y;
+        }
+    }
 }
 
 /// How wide a chat line may be drawn in this server's log, in pixels.
@@ -701,6 +830,14 @@ pub enum Action {
         row: Option<usize>,
         user: Option<u32>,
     },
+    /// `Rooms…` — open (or raise) this server's room list.
+    Rooms,
+    /// `Topic…` — open the topic box on the PUBLIC room, which is the only
+    /// room this window shows.
+    Topic,
+    /// `Invite…` — open the invite box on the public room, which lists the
+    /// people on the server who are not in it.
+    Invite,
 }
 
 /// One widget event that belongs to this server's window.
@@ -745,6 +882,12 @@ pub fn handle(ui: &mut Ui, st: &ServerState, e: &Event) -> Option<Action> {
             }
             None
         }
+        // The button row `_make_chat_window` draws under the entry. `Leave` is
+        // built disabled — the public room cannot be left — and a disabled
+        // `Button` swallows its click, so there is deliberately no arm for it.
+        (EventKind::Clicked, id) if ids::srv_btn_of(id) == Some(0) => Some(Action::Rooms),
+        (EventKind::Clicked, id) if ids::srv_btn_of(id) == Some(1) => Some(Action::Topic),
+        (EventKind::Clicked, id) if ids::srv_btn_of(id) == Some(2) => Some(Action::Invite),
         (EventKind::ContextRequested { row, at }, id) if id == ids::chat_log(s) => {
             Some(Action::ChatContext {
                 at: *at,
@@ -834,6 +977,9 @@ mod tests {
                 rows: (0..40)
                     .map(|i| (format!("<who> line {i}"), RowStyle::default()))
                     .collect(),
+                // Everything slice 9 added to `ChatRoom`, so this fixture does
+                // not have to be edited again for a field it does not exercise.
+                ..ChatRoom::default()
             },
         );
         ServerState {

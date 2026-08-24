@@ -266,6 +266,12 @@ fn sample(th: &Theme, width: i32) -> ServerState {
             name: "Public Chat".to_string(),
             members: users.iter().map(|u| u.user_id).collect(),
             rows,
+            // A topic, because the window now draws one at its foot — the
+            // vendor's Chat Window does, and a picture of an empty topic line
+            // would not show whether it is drawn at all.
+            topic: "the shape of the window, and nothing else".to_string(),
+            topic_by: "sysop".to_string(),
+            joined: true,
         },
     );
 
@@ -297,6 +303,10 @@ fn sample(th: &Theme, width: i32) -> ServerState {
         pm_threads: Default::default(),
         pm_unread: Default::default(),
         pm_order: Vec::new(),
+        // Slice 9's two, empty for the same reason: this example photographs
+        // the public chat window, and the room list is a window of its own.
+        rooms: Vec::new(),
+        room_order: Vec::new(),
         newsgroups: Vec::new(),
         news_open: false,
         news_msgs: Default::default(),

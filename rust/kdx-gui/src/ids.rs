@@ -102,6 +102,29 @@ pub const MESSAGES_WIN: WidgetId = 0x0008_0000;
 /// Our own name, colours and icon.
 pub const IDENTITY_WIN: WidgetId = 0x0009_0000;
 
+// -----------------------------------------------------------------------------
+// The three chat dialogs, and why all three are global
+// -----------------------------------------------------------------------------
+//
+// Each of these is a form with one verb on it, and each is global for the same
+// reason `NEWS_COMPOSE_WIN` is: **there is exactly one draft.** Two topic boxes
+// with one Set button between them is a way to set the wrong room's topic, and
+// two invite boxes are a way to invite the wrong person. Which room, and which
+// person, is therefore not in the window's identity at all — it is remembered
+// in `shell::Client` when the dialog is opened, exactly as `Context` remembers
+// which file a menu was opened over.
+//
+// They are NOT keyed by connection either, for the same reason: a form that is
+// on screen is a form somebody is filling in, and a second connection must not
+// be able to replace its contents underneath them.
+
+/// Name and description for a room that does not exist yet (217).
+pub const NEW_ROOM_WIN: WidgetId = 0x000A_0000;
+/// One line of topic for one room (209).
+pub const TOPIC_WIN: WidgetId = 0x000B_0000;
+/// Who to invite, or what to invite them to (211).
+pub const INVITE_WIN: WidgetId = 0x000C_0000;
+
 // =============================================================================
 // The sidebar's buttons
 // =============================================================================
@@ -199,6 +222,54 @@ pub fn srv_status(s: ServerId) -> WidgetId {
     server_win(s) + 0x05
 }
 
+/// The topic line under it — the vendor's Chat Window draws a topic *"at the
+/// bottom of the window"*, and 210 is what fills it in.
+pub fn srv_topic(s: ServerId) -> WidgetId {
+    server_win(s) + 0x06
+}
+
+/// The four commands the vendor keeps on a chat window, in the Python's order.
+///
+/// `impl/kdx_gui.py::_make_chat_window` has three of them as buttons —
+/// `Rooms…`, `Topic…`, `Leave` — and offers `Invite Users To This Chat` only on
+/// the window menu. Invite is a button here as well, because it is the one
+/// command in the set that is *about the room you are looking at* and cannot be
+/// reached from anywhere else once the server's user list is a different
+/// window's.
+///
+/// One array for BOTH chat windows — the server's public room and a named
+/// room's — so the two cannot come to offer different commands, and one offset
+/// ([`CHAT_BTN`]) for both, so a reader of either file finds the same numbers.
+pub const CHAT_BUTTONS: [&str; 4] = ["Rooms\u{2026}", "Topic\u{2026}", "Invite\u{2026}", "Leave"];
+
+/// Where a chat window's button row starts, inside the server window's slot
+/// range and inside a room window's stride alike.
+pub const CHAT_BTN: WidgetId = 0x10;
+
+/// The id of the `i`-th button of `s`'s PUBLIC chat window. A room window's is
+/// `room_win(s, slot) + CHAT_BTN + i`, which `chatwin.rs` computes itself
+/// because it also holds the slot.
+///
+/// # Panics
+///
+/// Past [`CHAT_BUTTONS`] — [`files_btn`]'s judgement, for its reason.
+pub fn srv_btn(s: ServerId, i: usize) -> WidgetId {
+    assert!(i < CHAT_BUTTONS.len(), "chat window button {i} does not exist");
+    server_win(s) + CHAT_BTN + i as WidgetId
+}
+
+/// Which chat-window button, if this is one. Answers for the PUBLIC window
+/// only: a room window's ids are inside its own slot and route by
+/// [`room_slot_of`] before they ever reach here.
+pub fn srv_btn_of(id: WidgetId) -> Option<usize> {
+    server_of(id)?;
+    if room_slot_of(id).is_some() {
+        return None;
+    }
+    let n = slot_of(id).checked_sub(CHAT_BTN)? as usize;
+    (n < CHAT_BUTTONS.len()).then_some(n)
+}
+
 // -----------------------------------------------------------------------------
 // Slot blocks inside one connection's 0x10000 ids
 // -----------------------------------------------------------------------------
@@ -211,7 +282,9 @@ pub fn srv_status(s: ServerId) -> WidgetId {
 //   0x0000..0x00FF   the server window itself   -> `serverwin`
 //   0x0100..0x01FF   the file browser           -> `files::on_event`
 //   0x0200..0x02FF   the upload dialog          -> `files::on_upload_event`
+//   0x0300..0x03FF   the chat-room list         -> `rooms::on_event`
 //   0x8000..0x9FFF   the private conversations  -> `pm::on_event`
+//   0xA000..0xBFFF   the chat-room windows      -> `chatwin::on_event`
 //
 // A block and not a packed run because the alternative is renumbering every
 // window below whenever one of them grows a widget, and a renumbered id is a
@@ -225,6 +298,10 @@ pub const FILES_SLOT_END: WidgetId = 0x0200;
 pub const UPLOAD_SLOT: WidgetId = 0x0200;
 /// One past the last.
 pub const UPLOAD_SLOT_END: WidgetId = 0x0300;
+/// The first slot of the chat-room list's block.
+pub const ROOMS_SLOT: WidgetId = 0x0300;
+/// One past the last.
+pub const ROOMS_SLOT_END: WidgetId = 0x0400;
 
 /// The file browser for one connection.
 pub fn files_win(s: ServerId) -> WidgetId {
@@ -316,6 +393,110 @@ pub fn upload_cancel(s: ServerId) -> WidgetId {
 }
 
 // -----------------------------------------------------------------------------
+// The chat-room list — one window per connection
+// -----------------------------------------------------------------------------
+//
+// Per connection and not global, for `Role::Files`'s reason at §5.1: the room
+// list is a 215 answering a 214, and a second server's 215 arriving while you
+// are looking at the first server's rooms would replace the list under you.
+// Keyed by server, that cannot be asked.
+
+/// The room list for one connection.
+pub fn rooms_win(s: ServerId) -> WidgetId {
+    server_win(s) + ROOMS_SLOT
+}
+
+/// Its listing: name, id, how many are in it, what it is for.
+pub fn rooms_list(s: ServerId) -> WidgetId {
+    rooms_win(s) + 0x01
+}
+
+/// Its own status line — where "the public room cannot be left" is read.
+pub fn rooms_status(s: ServerId) -> WidgetId {
+    rooms_win(s) + 0x02
+}
+
+/// The room list's one row of buttons, in order.
+///
+/// `impl/kdx_gui.py::_make_rooms_window`'s four, in its order. The list is here
+/// rather than in `rooms.rs` for [`FILE_BUTTONS`]'s reason: the ids are derived
+/// from its length, so a button added to the array is a button with an id and
+/// the two can never be one apart.
+pub const ROOM_BUTTONS: [&str; 4] = ["Join", "Leave", "New Room\u{2026}", "Refresh"];
+
+/// Where the room list's buttons start, `+ i` for the `i`-th.
+pub const ROOMS_BTN: WidgetId = 0x0310;
+
+/// The id of the `i`-th button of `s`'s room list.
+///
+/// # Panics
+///
+/// Past [`ROOM_BUTTONS`] — [`files_btn`]'s judgement, for the same reason: an
+/// id past the block's end is another window's.
+pub fn rooms_btn(s: ServerId, i: usize) -> WidgetId {
+    assert!(i < ROOM_BUTTONS.len(), "room list button {i} does not exist");
+    server_win(s) + ROOMS_BTN + i as WidgetId
+}
+
+/// Which room-list button, if this is one.
+pub fn rooms_btn_of(id: WidgetId) -> Option<usize> {
+    server_of(id)?;
+    let n = slot_of(id).checked_sub(ROOMS_BTN)? as usize;
+    (n < ROOM_BUTTONS.len()).then_some(n)
+}
+
+// -----------------------------------------------------------------------------
+// The rooms themselves — a strided block, as the conversations are
+// -----------------------------------------------------------------------------
+//
+// A room other than the public one gets its own OS window, because a client
+// with one transcript can only ever show one conversation: `kdx_gui.py`'s
+// `open_chat` says it out loud — *"folding several conversations into one log
+// made it impossible to tell who was talking to whom"*.
+//
+// The slot rule is [`MAX_PM_WINDOWS`]'s, verbatim and for the same reason: a
+// slot is allocated on first open and **never reused within a run**, so a
+// window cannot quietly become a different room because the first one was
+// deleted while its window was still up. `ServerState::room_slot_alloc` hands
+// them out in first-open order, keyed by CHAT ID — which is the one thing about
+// a room that 220 Set Chat cannot change.
+
+/// Where the room windows begin inside a connection's block. Above the
+/// conversations, which end at `PM_SLOT_BASE + MAX_PM_WINDOWS * PM_SLOT_STRIDE`.
+pub const ROOM_SLOT_BASE: WidgetId = 0xA000;
+/// Eight widgets each, rounded up to 0x40 as a conversation's are.
+pub const ROOM_SLOT_STRIDE: WidgetId = 0x40;
+/// How many rooms one connection may have open windows for in one run.
+pub const MAX_ROOM_WINDOWS: usize = 128;
+
+/// The window for the room at `slot` on server `s`.
+///
+/// The slot is **not** a chat id: a chat id is a `u32` a stock server assigns
+/// unsequenced (one created room came back as `1_993_642_396`), so it cannot
+/// index anything. It comes from `ServerState::room_slot_alloc`.
+///
+/// # Panics
+///
+/// Above [`MAX_ROOM_WINDOWS`] — [`pm_win`]'s judgement. An id folded past the
+/// block's end is a window quietly receiving another room's chat.
+pub fn room_win(s: ServerId, slot: usize) -> WidgetId {
+    assert!(
+        slot < MAX_ROOM_WINDOWS,
+        "room slot {slot} is past the {MAX_ROOM_WINDOWS} the id block holds"
+    );
+    server_win(s) + ROOM_SLOT_BASE + slot as WidgetId * ROOM_SLOT_STRIDE
+}
+
+/// Which room slot a widget belongs to, if it belongs to one. Total, like
+/// [`pm_slot_of`].
+pub fn room_slot_of(id: WidgetId) -> Option<usize> {
+    server_of(id)?;
+    let n = slot_of(id).checked_sub(ROOM_SLOT_BASE)?;
+    let slot = (n / ROOM_SLOT_STRIDE) as usize;
+    (slot < MAX_ROOM_WINDOWS).then_some(slot)
+}
+
+// -----------------------------------------------------------------------------
 // Private conversations — a strided block of their own
 // -----------------------------------------------------------------------------
 
@@ -378,6 +559,10 @@ pub enum Block {
     Upload,
     /// One private conversation: `pm::on_event`, with this slot.
     Pm(usize),
+    /// The chat-room list: `rooms::on_event`.
+    Rooms,
+    /// One chat room's own window: `chatwin::on_event`, with this slot.
+    Room(usize),
 }
 
 /// Route one widget id. See [`Block`].
@@ -386,10 +571,14 @@ pub fn block_of(id: WidgetId) -> Option<(ServerId, Block)> {
     let slot = slot_of(id);
     let what = if let Some(p) = pm_slot_of(id) {
         Block::Pm(p)
+    } else if let Some(r) = room_slot_of(id) {
+        Block::Room(r)
     } else if (FILES_SLOT..FILES_SLOT_END).contains(&slot) {
         Block::Files
     } else if (UPLOAD_SLOT..UPLOAD_SLOT_END).contains(&slot) {
         Block::Upload
+    } else if (ROOMS_SLOT..ROOMS_SLOT_END).contains(&slot) {
+        Block::Rooms
     } else if slot < FILES_SLOT {
         Block::Server
     } else {
@@ -546,6 +735,34 @@ pub mod act {
     /// Open a draft quoting the post the menu was opened on.
     pub const NEWS_REPLY: u32 = APP_BASE + 0x3E;
 
+    // -------------------------------------------------------------------------
+    // Slice 9: the chat rooms
+    // -------------------------------------------------------------------------
+    //
+    // At `APP_BASE + 0x40`, above slice 8's block and below the picker's.
+    //
+    // **None of these carries its room either**, for the reason slice 8's block
+    // states at length: `EventKind::MenuPicked` hands back the popup's id and
+    // nothing else. Which room the second-click landed on — and, for `Join`,
+    // which row of a list a 215 can rewrite at any moment — is resolved WHEN
+    // THE MENU OPENS and remembered in `shell::Context::Room`.
+
+    /// Open (or raise) the ACTIVE server's chat-room list. Per-server, so it is
+    /// unavailable without a connection, exactly as `FILE_BROWSER` is.
+    pub const ROOMS: u32 = APP_BASE + 0x40;
+    /// 202 into the room the menu was opened on, and open its window.
+    pub const CHAT_JOIN: u32 = APP_BASE + 0x41;
+    /// 204 out of it, and close the window.
+    pub const CHAT_LEAVE: u32 = APP_BASE + 0x42;
+    /// Open the topic box on it (209).
+    pub const CHAT_TOPIC: u32 = APP_BASE + 0x43;
+    /// Open the invite box (211) — from a user row, or from a room's window.
+    pub const CHAT_INVITE: u32 = APP_BASE + 0x44;
+    /// Open the new-room box (217).
+    pub const CHAT_NEW: u32 = APP_BASE + 0x45;
+    /// 214 again: re-read the room list.
+    pub const CHAT_REFRESH: u32 = APP_BASE + 0x46;
+
     /// `PICK_SERVER + n` makes `servers[n]` the active one — an INDEX into the
     /// slice the menu was built from, not a [`crate::session::ServerId`].
     pub const PICK_SERVER: u32 = APP_BASE + 0x100;
@@ -579,7 +796,28 @@ const _: () = assert!(FILES_SLOT_END <= UPLOAD_SLOT);
 const _: () = assert!(FILES_BTN >= FILES_SLOT);
 const _: () = assert!(FILES_BTN + (FILE_BUTTONS.len() as u32) < FILES_SLOT_END);
 const _: () = assert!(UPLOAD_SLOT_END <= PM_SLOT_BASE);
-const _: () = assert!(PM_SLOT_BASE + (MAX_PM_WINDOWS as u32) * PM_SLOT_STRIDE <= SERVER_STRIDE);
+const _: () = assert!(PM_SLOT_BASE + (MAX_PM_WINDOWS as u32) * PM_SLOT_STRIDE <= ROOM_SLOT_BASE);
+// The room list sits between the upload dialog and the conversations, and the
+// room windows above the conversations. Written as arithmetic for the reason
+// the global blocks are: "they look spaced out" is how two windows come to
+// share a range after one of them is edited.
+const _: () = assert!(UPLOAD_SLOT_END <= ROOMS_SLOT);
+// The chat window's button row is inside the server window's own slot range,
+// and the same offset is inside a room's 0x40 stride.
+const _: () = assert!(CHAT_BTN + (CHAT_BUTTONS.len() as u32) < FILES_SLOT);
+const _: () = assert!(CHAT_BTN + (CHAT_BUTTONS.len() as u32) < ROOM_SLOT_STRIDE);
+const _: () = assert!(ROOMS_BTN >= ROOMS_SLOT);
+const _: () = assert!(ROOMS_BTN + (ROOM_BUTTONS.len() as u32) < ROOMS_SLOT_END);
+const _: () = assert!(ROOMS_SLOT_END <= PM_SLOT_BASE);
+const _: () =
+    assert!(ROOM_SLOT_BASE + (MAX_ROOM_WINDOWS as u32) * ROOM_SLOT_STRIDE <= SERVER_STRIDE);
+const _: () = assert!(NEW_ROOM_WIN == IDENTITY_WIN + SERVER_STRIDE);
+const _: () = assert!(TOPIC_WIN == NEW_ROOM_WIN + SERVER_STRIDE);
+const _: () = assert!(INVITE_WIN == TOPIC_WIN + SERVER_STRIDE);
+const _: () = assert!(INVITE_WIN < SERVER_BASE);
+// Slice 9's actions, above slice 8's and below the picker's.
+const _: () = assert!(act::ROOMS > act::NEWS_REPLY);
+const _: () = assert!(act::CHAT_REFRESH < act::PICK_SERVER);
 // And the new actions must be inside the gap the two existing blocks leave.
 const _: () = assert!(act::MESSAGES > act::SCALE + SCALES_LEN);
 const _: () = assert!(act::SEND_MESSAGE < act::PICK_SERVER);
@@ -776,13 +1014,33 @@ mod tests {
                 (pm_win(s, 0), Block::Pm(0)),
                 (pm_win(s, 1) + 0x05, Block::Pm(1)),
                 (pm_win(s, MAX_PM_WINDOWS - 1), Block::Pm(MAX_PM_WINDOWS - 1)),
+                (rooms_win(s), Block::Rooms),
+                (rooms_list(s), Block::Rooms),
+                (rooms_status(s), Block::Rooms),
+                (rooms_btn(s, 0), Block::Rooms),
+                (rooms_btn(s, ROOM_BUTTONS.len() - 1), Block::Rooms),
+                (room_win(s, 0), Block::Room(0)),
+                (room_win(s, 1) + 0x05, Block::Room(1)),
+                (
+                    room_win(s, MAX_ROOM_WINDOWS - 1),
+                    Block::Room(MAX_ROOM_WINDOWS - 1),
+                ),
             ] {
                 assert_eq!(block_of(id), Some((s, want)), "{id:#x}");
             }
-            // The gap between the upload dialog and the conversations belongs
-            // to nobody, and must keep belonging to nobody.
+            // The gap between the room list and the conversations belongs to
+            // nobody, and must keep belonging to nobody.
             assert_eq!(block_of(server_win(s) + 0x0400), None);
             assert_eq!(block_of(server_win(s) + PM_SLOT_BASE - 1), None);
+            // The room windows end below the top of the connection's stride,
+            // and the room left over belongs to nobody — the same rule as the
+            // gap under them, and the one that stops a future window from being
+            // reached by an id that already routes somewhere.
+            assert_eq!(
+                block_of(room_win(s, MAX_ROOM_WINDOWS - 1) + ROOM_SLOT_STRIDE),
+                None
+            );
+            assert_eq!(block_of(server_win(s) + SERVER_STRIDE - 1), None);
         }
         // And nothing outside a connection routes at all.
         for id in [0, SIDEBAR_WIN, CONNECT_WIN, MESSAGES_WIN, IDENTITY_WIN] {

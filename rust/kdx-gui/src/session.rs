@@ -73,7 +73,7 @@ use std::time::Duration;
 use std::{fmt, io};
 
 use kdx_net::conn::{self, Conn, ConnError, Dir, Trace};
-use kdx_net::messages::{self, op, UserRecord, PUBLIC_CHAT};
+use kdx_net::messages::{self, op, ChatListEntry, UserRecord, PUBLIC_CHAT};
 use kdx_proto::keyderive::MASTER_LEN;
 use kdx_ui::app::Waker;
 
@@ -258,6 +258,41 @@ pub enum NetEvent {
         sender: u32,
         text: String,
     },
+    /// 215 Chat List (§6.8) — every room this account may see.
+    ///
+    /// A **reply and never a push**: a stock server sends one only in answer to
+    /// a 214, and not on 217, 220 or 201 (`captures/rust15/c1-ops.txt` §1). So
+    /// the list a client holds is as old as the last 214 it sent, which is why
+    /// `rooms.rs` asks again after every change it makes.
+    ChatList(Vec<ChatListEntry>),
+    /// 210 Chat Topic Changed (§6.10) — the push a 209 produces, to every
+    /// member of the room **including the setter**.
+    ChatTopic {
+        chat_id: u32,
+        /// Who set it. The topic box shows the name, not the id.
+        user: u32,
+        /// May be empty: a 209 with a zero length clears the topic and the
+        /// push still goes out.
+        topic: String,
+        /// The setter's Set Identity nickname, as the server saw it. Peer text
+        /// — see `state::apply`, which clips it before anything measures it.
+        nickname: String,
+    },
+    /// 212 Chat Invitation (§7.6) — somebody is asking us into a room.
+    ///
+    /// **Nothing opens a window for this**, for `NetEvent::Pm`'s reason: a
+    /// window appearing over what you were doing because somebody else clicked
+    /// is what makes a messenger unpleasant to leave running. It lands in the
+    /// public transcript as a notice naming the room and its id.
+    ChatInvitation {
+        chat_id: u32,
+        inviter: u32,
+        /// The room's name. Peer text, clipped by `state::apply`.
+        name: String,
+    },
+    /// 221 Chat Deleted (§7.11) — pushed to the members of the room that has
+    /// gone, and to nobody else.
+    ChatDeleted { chat_id: u32 },
     /// 301 Incoming Private Message (§7.7), read as who wrote and what they
     /// said.
     ///
@@ -854,6 +889,54 @@ pub const SEND_PRIVATE_MESSAGE: u32 = 300;
 /// 301 Incoming Private Message (§7.7).
 pub const PRIVATE_MESSAGE_IN: u32 = 301;
 
+// --- the chat rooms, until `kdx_net::messages::op` has them ------------------
+//
+// `kdx_net::messages::op` names 202..208 and stops. The eleven below are the
+// rest of §6.8/§6.9/§7.6 — every one of them has a measured codec in
+// `kdx_net::messages` and a handler in `kdx-server`, and neither crate names
+// the *numbers*. They are named here rather than written as bare integers in
+// [`decode`] and in `rooms.rs`, for `SEND_PRIVATE_MESSAGE`'s reason: a bare
+// 215 in one file and a bare 215 in another is a number nothing compares.
+//
+// **`captures/rust15/EVIDENCE.txt` is the authority for what each one does**,
+// not `analysis/router-map.json` — 201, 204, 217 and 220 are absent from that
+// map and all four demonstrably work against a stock 1.620 server.
+
+/// 200 Create Private Chat → 216. An empty request.
+pub const CREATE_PRIVATE_CHAT: u32 = 200;
+/// 201 Delete Chat — a bare chat id. The stock Public Chat is refused `1/20`.
+pub const DELETE_CHAT: u32 = 201;
+/// 209 Set Chat Topic. **Answers nothing**: it produces a pushed 210 to every
+/// member of the room including the sender, and a bad id produces silence.
+pub const SET_CHAT_TOPIC: u32 = 209;
+/// 210 Chat Topic Changed — the push 209 produces.
+pub const CHAT_TOPIC_CHANGED: u32 = 210;
+/// 211 Chat Invite — a chat id and a `u16be`-counted list of user ids.
+pub const CHAT_INVITE: u32 = 211;
+/// 212 Chat Invitation — the push 211 produces, to the invitees and nobody
+/// else. The inviter gets no reply either way.
+pub const CHAT_INVITATION: u32 = 212;
+/// 214 Get Chat List → 215. The payload is ignored, so ours is empty.
+pub const GET_CHAT_LIST: u32 = 214;
+/// 215 Chat List. **A reply and never a push** — creating, changing or
+/// deleting a room does not produce one, so a client that waits for a 215
+/// after a 217 waits forever and a rooms window is refreshed by asking.
+pub const CHAT_LIST: u32 = 215;
+/// 216 Create Private Chat (R) — a 203 record with a zero timestamp.
+pub const PRIVATE_CHAT: u32 = 216;
+/// 217 Create Chat — the 0x30-byte chat record with the id left at 0. The
+/// reply is an 8-byte type-1 `0/0`, **not** a 215 and not a 219.
+pub const CREATE_CHAT: u32 = 217;
+/// 218 Get Chat → 219.
+pub const GET_CHAT: u32 = 218;
+/// 219 Chat Info — the same 0x30-byte record 217 and 220 send.
+pub const CHAT_INFO: u32 = 219;
+/// 220 Set Chat — 219's record, edited.
+pub const SET_CHAT: u32 = 220;
+/// 221 Chat Deleted — pushed to the members of the deleted room and to nobody
+/// else, not even to the session that sent the 201.
+pub const CHAT_DELETED: u32 = 221;
+
 /// One inbound frame as the event the UI reads.
 ///
 /// The `_ =>` arm is not a hole: it is [`NetEvent::Frame`], which carries the
@@ -921,6 +1004,31 @@ pub(crate) fn decode(msgtype: u32, payload: Vec<u8>) -> NetEvent {
                 sender: c.sender_id,
                 text: c.text,
             },
+            None => NetEvent::Frame { msgtype, payload },
+        },
+        // The chat rooms. Every codec here is `kdx-net`'s, measured against a
+        // stock 1.620 server in `captures/rust15`; a payload that refuses to
+        // parse falls through to `NetEvent::Frame` as everything else does.
+        CHAT_LIST => NetEvent::ChatList(messages::parse_chat_list(&payload).chats),
+        CHAT_TOPIC_CHANGED => match messages::parse_chat_topic(&payload) {
+            Some(t) => NetEvent::ChatTopic {
+                chat_id: t.chat_id,
+                user: t.user_id,
+                topic: t.topic,
+                nickname: t.nickname,
+            },
+            None => NetEvent::Frame { msgtype, payload },
+        },
+        CHAT_INVITATION => match messages::parse_chat_invitation(&payload) {
+            Some(i) => NetEvent::ChatInvitation {
+                chat_id: i.chat_id,
+                inviter: i.inviter_id,
+                name: i.name,
+            },
+            None => NetEvent::Frame { msgtype, payload },
+        },
+        CHAT_DELETED => match messages::parse_chat_deleted(&payload) {
+            Some(chat_id) => NetEvent::ChatDeleted { chat_id },
             None => NetEvent::Frame { msgtype, payload },
         },
         // 301 (§7.7). The codec is on loan in `state.rs` until `kdx-net` grows

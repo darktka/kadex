@@ -197,6 +197,23 @@ fn describe(ev: &NetEvent) -> String {
             sender,
             text,
         } => format!("Chat {chat_id} from {sender}: {text:?}"),
+        NetEvent::ChatList(c) => format!(
+            "ChatList({}) {:?}",
+            c.len(),
+            c.iter().map(|x| x.name.as_str()).collect::<Vec<_>>()
+        ),
+        NetEvent::ChatTopic {
+            chat_id,
+            user,
+            topic,
+            nickname,
+        } => format!("ChatTopic {chat_id} by {user} ({nickname:?}): {topic:?}"),
+        NetEvent::ChatInvitation {
+            chat_id,
+            inviter,
+            name,
+        } => format!("ChatInvitation {chat_id} {name:?} from {inviter}"),
+        NetEvent::ChatDeleted { chat_id } => format!("ChatDeleted {chat_id}"),
         NetEvent::Error { opcode, text } => format!("Error answering {opcode}: {text}"),
         // Slice 7's two. `TransferReady` names no secret on purpose: the whole
         // reason `Secret32` writes its own `Debug` is that this line is one of

@@ -1554,9 +1554,18 @@ mod tests {
         assert_eq!(rows[2].0, "");
         // A hundred kilobytes of somebody else's prose must not stall the
         // window. The fixed wrapper does 1 MB in 429 ms; this is 8 KiB after
-        // the clip, and the bound is loose enough for a loaded CI machine and
-        // tight enough that a re-introduced quadratic walk fails it.
-        assert!(dt.as_millis() < 500, "{dt:?}");
+        // the clip.
+        //
+        // Five seconds, not the 500 ms this asked for at first. It measured
+        // 635 ms inside `cargo test --workspace` while passing on its own,
+        // because the suite runs in parallel and a wall-clock assertion is
+        // competing for a core with everything else. What this guards is a
+        // re-introduced QUADRATIC walk — 19.1 s for a single line, and worse
+        // the longer the line — so the gap between correct and broken is three
+        // orders of magnitude and the bound may be loose without losing
+        // anything. Precision here buys nothing and costs a suite people can
+        // trust.
+        assert!(dt.as_secs_f32() < 5.0, "{dt:?}");
     }
 
     /// A post with no title, no login and no timestamp still reads as a post

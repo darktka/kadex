@@ -147,7 +147,7 @@ pub mod privileges {
     /// Grades, from the recovery notes: `C` corroborated both ways in the
     /// editor, `B` confirmed by behaviour against a real server, `L` the bit is
     /// certain and the label follows from the editor's row order.
-    pub const BITS: [(&str, usize, u8); 38] = [
+    pub const BITS: [(&str, usize, u8); 39] = [
         // File System — C. Captured with the list unscrolled, so the row order
         // was not in doubt.
         ("download", 1, 0x20),
@@ -164,6 +164,11 @@ pub mod privileges {
         ("create_private_chat", 4, 0x20),
         ("set_chat_topic", 4, 0x10),
         ("join_chat_on_connect", 4, 0x08),
+        // B, and the one row in this table that was never in §7.5's: byte 4
+        // bit 0x04 is *Can Create/Modify Chats*. It is the bit `has`'s own
+        // comment names as unmapped, and it was found by sweeping one account
+        // per bit against a stock 1.620 — see [`bit::CREATE_MODIFY_CHATS`].
+        ("create_modify_chats", 4, 0x04),
         // Users — B. An account was created carrying a single bit plus Can
         // Login and asked a real server to do things; what it was then
         // permitted is what the bit means. A better oracle than the editor for
@@ -233,6 +238,33 @@ pub mod privileges {
         pub const SEND_MESSAGES: Bit = (4, 0x80);
         pub const CREATE_PRIVATE_CHAT: Bit = (4, 0x20);
         pub const SET_CHAT_TOPIC: Bit = (4, 0x10);
+        /// **Byte 4 bit `0x04` — *Can Create/Modify Chats*, and it gates four
+        /// opcodes on its own: 217 Create Chat, 218 Get Chat, 220 Set Chat and
+        /// 201 Delete Chat.**
+        ///
+        /// This is the bit [`super::has`]'s comment used to name as one of the
+        /// thirteen editor rows nobody had mapped, and §7.5's table still does
+        /// not carry it. Measured rather than guessed, which mattered: the
+        /// obvious candidates in this byte are all *labelled* — *Can Send
+        /// Messages*, *Can Create Private Chat*, *Can Set Chat Topic*, *Join
+        /// Chat On Connect* — so a reader picking the plausible one would have
+        /// picked a named neighbour and been wrong four times.
+        ///
+        /// One account per bit of bytes 0 and 4, each carrying that bit plus
+        /// *Can Login* and nothing else, class 2, against a stock
+        /// `KDXServer.lexe` 1.620: this bit answered all four opcodes, every
+        /// other bit in both bytes answered `1/20` to all four, and so did a
+        /// control account holding *Can Login* alone
+        /// (`captures/rust16/g1-bits.txt`).
+        ///
+        /// It also **bypasses the room's `read_mask`**: an account of class 2
+        /// carrying it listed, read, edited, joined and deleted a room whose
+        /// `+0x14` excludes class 2 (`captures/rust16/g2-scope.txt` §3). It
+        /// bypasses neither of the other two masks — the same bit added to
+        /// *Can Set Chat Topic* was still refused `1/20` on a 209 into a room
+        /// excluding its class at `+0x1c`, and added to *Can Send Chat* still
+        /// refused on a 207 at `+0x18` (`g3-bypass.txt`).
+        pub const CREATE_MODIFY_CHATS: Bit = (4, 0x04);
         pub const JOIN_CHAT_ON_CONNECT: Bit = (4, 0x08);
         pub const GET_USER_INFO: Bit = (5, 0x80);
         pub const DISCONNECT_USERS: Bit = (5, 0x40);
@@ -327,9 +359,10 @@ pub mod privileges {
     ///
     /// `None` means **"we have not mapped this bit"** and is deliberately
     /// distinct from `Some(false)`: a gate we cannot check must not silently
-    /// forbid something nobody forbade. Thirteen of the editor's fifty rows are
-    /// unmapped, among them *Can Broadcast Messages*, *Can Ban Users*, *Can
-    /// Create/Modify Chats* and *Can Create/Modify Newsgroups*.
+    /// forbid something nobody forbade. Twelve of the editor's fifty rows are
+    /// unmapped, among them *Can Broadcast Messages*, *Can Ban Users* and *Can
+    /// Create/Modify Newsgroups*. *Can Create/Modify Chats* was the thirteenth
+    /// and is mapped now — [`bit::CREATE_MODIFY_CHATS`], measured by sweep.
     pub fn has(mask: &[u8], name: &str) -> Option<bool> {
         let (_, index, bit) = BITS.iter().find(|(n, _, _)| *n == name)?;
         // A short mask is a definite no rather than a panic: the caller may be
@@ -633,14 +666,20 @@ pub mod records {
         pub const HISTORY_ADDED: u32 = 183;
         pub const CREATE_PRIVATE_CHAT: u32 = 200;
         pub const DELETE_CHAT: u32 = 201;
+        pub const SET_CHAT_TOPIC: u32 = 209;
         pub const CHAT_TOPIC_CHANGED: u32 = 210;
         pub const CHAT_INVITE: u32 = 211;
         pub const CHAT_INVITATION: u32 = 212;
         pub const CHAT_LIST: u32 = 215;
         pub const PRIVATE_CHAT: u32 = 216;
         pub const CREATE_CHAT: u32 = 217;
+        pub const GET_CHAT: u32 = 218;
         pub const CHAT_INFO_RECORD: u32 = 219;
         pub const SET_CHAT: u32 = 220;
+        /// 221 Chat Deleted — a **push**, and it goes to the members of the
+        /// deleted room and to nobody else, not even the session that sent the
+        /// 201 if it was not in the room (`captures/rust15/c3-layout.txt` §6).
+        pub const CHAT_DELETED: u32 = 221;
         pub const SEND_PM: u32 = 300;
         pub const RECV_PM: u32 = 301;
         pub const ACCOUNT_CLASS_INFO: u32 = 503;
@@ -728,118 +767,30 @@ pub mod records {
     }
 
     // -- chat (§6.8, §6.9, §7.6) --------------------------------------------
-
-    /// 215 Chat List (§6.8): `u32be` count, then a 20-byte header per chat.
-    ///
-    /// | `+0x00` | `u32be` | chat id |
-    /// | `+0x04` | 14 | `??` flags/state |
-    /// | `+0x12` | `u8` | name length |
-    /// | `+0x13` | `u8` | description length |
-    /// | `+0x14` | | name, then description |
-    ///
-    /// **Not padded.** §6.8 does not state padding either way and the Python
-    /// does not pad; that agreement is the only evidence there is, so it is
-    /// matched and recorded here as unverified.
-    pub fn build_chat_list(chats: &[Chat]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + chats.len() * 24);
-        out.extend_from_slice(&u32sat(chats.len()).to_be_bytes());
-        for c in chats {
-            let name = wire_capped(&c.name, 255);
-            let desc = wire_capped(&c.description, 255);
-            let mut rec = vec![0u8; 0x14];
-            rec[0x00..0x04].copy_from_slice(&c.id.to_be_bytes());
-            rec[0x12] = u8len(&name);
-            rec[0x13] = u8len(&desc);
-            rec.extend_from_slice(&name);
-            rec.extend_from_slice(&desc);
-            out.extend_from_slice(&rec);
-        }
-        out
-    }
-
-    /// 216 Create Private Chat (R) (§6.9): an 8-byte chat token at `+0x08`
-    /// whose first `u32be` **is the chat id**, a `u8` name length at `+0x20`
-    /// and the name at `+0x28`. 49 bytes for `"Private 1"`.
-    ///
-    /// Joining that id with 202 and sending 207 to it works normally, which is
-    /// why the token is simply the id: the rest of the protocol addresses a
-    /// chat by its id and nothing else.
-    pub fn build_private_chat_created(chat_id: ChatId, name: &str) -> Vec<u8> {
-        let nb = wire_capped(name, 255);
-        let mut body = vec![0u8; 0x28];
-        body[0x08..0x0c].copy_from_slice(&chat_id.to_be_bytes());
-        body[0x20] = u8len(&nb);
-        body.extend_from_slice(&nb);
-        body
-    }
-
-    /// 219 Chat Info — the record 220 Set Chat sends back edited, in the 217
-    /// request's shape (§7.6).
-    ///
-    /// | `+0x00` | `u32be` | chat id |
-    /// | `+0x14` | `u32be` | read mask, **bit 31 = class 0** |
-    /// | `+0x18` | `u32be` | send mask |
-    /// | `+0x1c` | `u32be` | set-topic mask |
-    /// | `+0x2a` | `u8` | name length |
-    /// | `+0x2b` | `u8` | description length |
-    /// | `+0x30` | | name, then description |
-    ///
-    /// The `u32be` bit-31-is-class-0 convention here is **not** the news
-    /// bitmaps' byte `id/8` bit `1 << (id%8)` (§7.6). One message family uses
-    /// each, and crossing them silently grants or denies the wrong classes.
-    pub fn build_chat_info(chat: &Chat) -> Vec<u8> {
-        let name = wire_capped(&chat.name, 255);
-        let desc = wire_capped(&chat.description, 255);
-        let mut body = vec![0u8; 0x30];
-        body[0x00..0x04].copy_from_slice(&chat.id.to_be_bytes());
-        body[0x14..0x18].copy_from_slice(&chat.read_mask.to_be_bytes());
-        body[0x18..0x1c].copy_from_slice(&chat.send_mask.to_be_bytes());
-        body[0x1c..0x20].copy_from_slice(&chat.topic_mask.to_be_bytes());
-        body[0x2a] = u8len(&name);
-        body[0x2b] = u8len(&desc);
-        body.extend_from_slice(&name);
-        body.extend_from_slice(&desc);
-        body
-    }
-
-    /// What a 217 Create Chat or 220 Set Chat carries.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct ChatSpec {
-        /// Meaningful on 220; ignored on 217.
-        pub chat_id: ChatId,
-        pub read_mask: u32,
-        pub send_mask: u32,
-        pub topic_mask: u32,
-        pub name: String,
-        pub description: String,
-    }
-
-    /// Parse the 0x30-byte header 217 and 220 share.
-    ///
-    /// `None` on anything shorter than the header, or whose declared strings
-    /// overrun the payload. The Python checks `len(body) < 0x30` and then
-    /// slices `body[0x30:0x30+nl]`, which in Python silently yields a short
-    /// string; here a lying length is a refusal.
-    pub fn parse_chat_spec(payload: &[u8]) -> Option<ChatSpec> {
-        if payload.len() < 0x30 {
-            return None;
-        }
-        let nl = *payload.get(0x2a)? as usize;
-        let dl = *payload.get(0x2b)? as usize;
-        let name_end = 0x30usize.checked_add(nl)?;
-        let end = name_end.checked_add(dl)?;
-        if end > payload.len() {
-            return None;
-        }
-        Some(ChatSpec {
-            chat_id: messages::be32(payload, 0x00)?,
-            read_mask: messages::be32(payload, 0x14)?,
-            send_mask: messages::be32(payload, 0x18)?,
-            topic_mask: messages::be32(payload, 0x1c)?,
-            name: messages::text(payload.get(0x30..name_end)?),
-            description: messages::text(payload.get(name_end..end)?),
-        })
-    }
+    //
+    // **The chat codecs are `kdx_net::messages`' and are no longer written
+    // twice.** Nine of them stood here, hand-built from §6.8 and §6.10's
+    // tables, and three were wrong in ways nothing in this tree could catch
+    // because nothing read them back:
+    //
+    // * `build_chat_topic` emitted the **209 request's** layout as a 210. A
+    //   real 210 is a 0x1c-byte record — timestamp, chat id, the setter's user
+    //   id, two `u8` lengths at `+0x18`/`+0x19` and the bodies from `+0x1c` —
+    //   and no vendor client can read the other shape.
+    // * `build_chat_invite` put the inviter at `+0x04` and the name at
+    //   `+0x18`; measured, they are `+0x08` and `+0x1c` with the length at
+    //   `+0x19`.
+    // * `build_chat_list` wrote records **unpadded**. 215 records are 4-byte
+    //   aligned, and all three stock rooms are accidentally aligned already —
+    //   so an unpadded list reads back perfectly until somebody creates a
+    //   room, and then every record after it is garbage.
+    //
+    // Each of the replacements has a parser beside it in `kdx-net`, which is
+    // the point: a codec with a writer on one side and no reader on the other
+    // drifts, and these three had drifted. See `captures/rust15/` for the
+    // bytes and `kdx_net::messages::parse_chat_topic` for the corrections.
+    //
+    // What is left here is the one record `kdx-net` has no builder for.
 
     /// 205 Chat User Joined / 206 Chat User Departed (§6.10) — **twelve
     /// bytes**: chat id, user id, and a zero flags word.
@@ -854,79 +805,6 @@ pub mod records {
         out[0..4].copy_from_slice(&chat_id.to_be_bytes());
         out[4..8].copy_from_slice(&user_id.to_be_bytes());
         out
-    }
-
-    /// 209 Set Chat Topic, inbound: chat id at `+0x00`, a **`u16be`** topic
-    /// length at `+0x0a`, the topic at `+0x0c`.
-    ///
-    /// The length is 16-bit here, as it is for a 608 body and a 611 body — one
-    /// of the three places where writing or reading only the low byte
-    /// truncates silently and the two readings agree until the text passes 255
-    /// bytes (§4.6).
-    pub fn parse_set_topic(payload: &[u8]) -> Option<(ChatId, String)> {
-        if payload.len() < 0x0c {
-            return None;
-        }
-        let len = messages::be16(payload, 0x0a)? as usize;
-        let end = 0x0cusize.checked_add(len)?;
-        if end > payload.len() {
-            return None;
-        }
-        Some((
-            messages::be32(payload, 0x00)?,
-            messages::text(payload.get(0x0c..end)?),
-        ))
-    }
-
-    /// 210 Chat Topic Changed, in the 209 request's shape.
-    pub fn build_chat_topic(chat_id: ChatId, topic: &str) -> Vec<u8> {
-        let tb = wire_capped(topic, 0xffff);
-        let mut body = vec![0u8; 0x0c];
-        body[0x00..0x04].copy_from_slice(&chat_id.to_be_bytes());
-        body[0x0a..0x0c].copy_from_slice(&u16sat(tb.len()).to_be_bytes());
-        body.extend_from_slice(&tb);
-        body
-    }
-
-    /// 211 Chat Invite: chat reference at `+0x00`, a **`u16be`** user count at
-    /// `+0x08`, then `u32be` user ids from `+0x10` with a 4-byte stride.
-    ///
-    /// The count is attacker-controlled and sizes nothing: the walk is bounded
-    /// by the payload and stops early, exactly as `kdx-net`'s list parsers do
-    /// (§6.12).
-    pub fn parse_chat_invite(payload: &[u8]) -> Option<(ChatId, Vec<UserId>)> {
-        if payload.len() < 0x10 {
-            return None;
-        }
-        let count = messages::be16(payload, 0x08)? as usize;
-        let mut ids = Vec::new();
-        for i in 0..count {
-            let off = match 0x10usize.checked_add(i.checked_mul(4)?) {
-                Some(o) => o,
-                None => break,
-            };
-            match messages::be32(payload, off) {
-                Some(id) => ids.push(id),
-                None => break,
-            }
-        }
-        Some((messages::be32(payload, 0x00)?, ids))
-    }
-
-    /// 212 Chat Invitation: which room, who asked, and what it is called.
-    ///
-    /// | `+0x00` | `u32be` | chat id |
-    /// | `+0x04` | `u32be` | inviter's user id |
-    /// | `+0x14` | `u8` | name length |
-    /// | `+0x18` | | the name |
-    pub fn build_chat_invite(chat_id: ChatId, from_user: UserId, name: &str) -> Vec<u8> {
-        let nb = wire_capped(name, 255);
-        let mut body = vec![0u8; 0x18];
-        body[0x00..0x04].copy_from_slice(&chat_id.to_be_bytes());
-        body[0x04..0x08].copy_from_slice(&from_user.to_be_bytes());
-        body[0x14] = u8len(&nb);
-        body.extend_from_slice(&nb);
-        body
     }
 
     // -- private messages (§7.7) --------------------------------------------
@@ -2053,6 +1931,22 @@ pub const OUTBOX_MAX_FRAMES: usize = 512;
 /// ceiling for the same reason 606 is an amplifier: every create pushes the
 /// whole list to everyone.
 pub const MAX_NEWSGROUPS: usize = 256;
+
+/// The largest number of chat rooms this server will hold, stock three
+/// included.
+///
+/// A stock server has no ceiling anybody found: it accepted every 217 put to
+/// it, duplicate names and all, and answered `1/20` only for the account
+/// privilege (`captures/rust16/g1-bits.txt`). That is a table an operator with
+/// the *Can Create/Modify Chats* bit can grow without bound, and every entry
+/// is carried in every 215 that anybody asks for — the same amplifier
+/// [`MAX_NEWSGROUPS`] exists for, minus the push.
+///
+/// 256 rather than something larger for one reason: 215 is a single frame, and
+/// 256 rooms with maximal names and descriptions is about 130 KiB, which is
+/// already twice `MAX_CONTROL_PAYLOAD`. A ceiling that lets the list outgrow
+/// the frame that carries it is not a ceiling.
+pub const MAX_CHATS: usize = 256;
 
 /// The id a group's **first** post is given.
 ///
@@ -3364,12 +3258,47 @@ pub struct Chat {
     pub name: String,
     pub description: String,
     pub topic: String,
-    /// A private chat (200/216) is absent from the 215 list.
+    /// A private chat, the kind 200 makes — the `0x0001` bit of the flags
+    /// half-word a 215 record carries at `+0x0c` and a 219 record at `+0x28`.
+    ///
+    /// **This server keeps a private room out of the 215 list; a stock server
+    /// does not**, and that is a deliberate divergence rather than an
+    /// oversight. `captures/rust15/c3-layout.txt` §8 lists a 200-created
+    /// `Private 1` in a plain 215 alongside the permanent rooms, and
+    /// `c3-layout.txt` §5 shows an outsider who was never invited joining it
+    /// with a bare 202 and getting its 203 — so on the vendor, "private" names
+    /// a checkbox and buys no privacy at all. Listing the room would make the
+    /// id, which is the whole of its protection, readable by everyone. The
+    /// cost of the divergence is one thing: a member cannot find the room
+    /// again from the rooms window after closing it. See [`State::public_chats`].
     pub private: bool,
-    /// §7.6, `u32be`, **bit 31 = class 0** — 217 Create Chat's masks at
-    /// `+0x14`/`+0x18`/`+0x1c`, and the same convention a newsgroup's two use.
+    /// A voice chat — the `0x0002` bit of that same half-word, and the stock
+    /// *Voice Chat* holds it. Carried because 220 can move it and a client's
+    /// rooms window shows it (§8.3); this server does nothing else with it.
+    pub voice: bool,
+    /// **`+0x14` — the classes that may SEE and JOIN this room** (§7.6,
+    /// `u32be`, bit 31 = class 0, the same convention a newsgroup's two use).
+    ///
+    /// The name is the vendor's behaviour and not a guess: a room whose mask
+    /// omits a class is **absent from that class's own 215** as well as
+    /// refusing its 202 (`captures/rust15/c4-masks.txt`). Both halves are
+    /// enforced here — see [`State::chat_list_payload`] and
+    /// [`State::join_chat`] — because filtering only one of them advertises a
+    /// room nobody may enter, or hides one anybody may.
     pub read_mask: u32,
+    /// `+0x18` — the classes that may **send text** (`c6-send.txt`).
     pub send_mask: u32,
+    /// `+0x1c` — the classes that may **set the topic**.
+    ///
+    /// `CONFIRMED`, and it was `LIKELY, by elimination only` until this round.
+    /// The reason it resisted measurement is worth keeping: the only
+    /// non-administrator account a stock server ships is Guest, and Guest is
+    /// refused 209 by the *account* privilege *Can Set Chat Topic* before any
+    /// room's mask is consulted, so the mask could never be isolated. An
+    /// account carrying that privilege **and nothing else** removes the
+    /// obstacle, and then a room excluding its class here — and nowhere else —
+    /// refuses its 209 `1/20`, while a room naming its class here and nowhere
+    /// else accepts it (`captures/rust16/g2-scope.txt` §1).
     pub topic_mask: u32,
 }
 
@@ -3386,10 +3315,83 @@ impl Chat {
             description: description.to_string(),
             topic: String::new(),
             private: false,
+            voice: false,
             read_mask: FULL_ACCESS,
             send_mask: FULL_ACCESS,
             topic_mask: FULL_ACCESS,
         }
+    }
+
+    /// The flags half-word 215 and 219 carry (§6.8).
+    pub fn flags(&self) -> u16 {
+        let mut f = 0u16;
+        if self.private {
+            f |= messages::CHAT_FLAG_PRIVATE as u16;
+        }
+        if self.voice {
+            f |= messages::CHAT_FLAG_VOICE as u16;
+        }
+        f
+    }
+
+    /// This room as the record 219 replies with and 217/220 carry (§7.6).
+    ///
+    /// `token` stays 0. A stock server puts a private room's second token word
+    /// there and this server's private rooms are addressed by their id alone,
+    /// which is what the rest of the protocol addresses a chat by (§6.9) —
+    /// inventing a second word would be inventing a field.
+    pub fn to_info(&self) -> messages::ChatInfo {
+        messages::ChatInfo {
+            chat_id: self.id,
+            token: 0,
+            join_mask: self.read_mask,
+            send_mask: self.send_mask,
+            topic_mask: self.topic_mask,
+            flags: self.flags(),
+            name: self.name.clone(),
+            description: self.description.clone(),
+        }
+    }
+
+    /// This room as one 215 record. `members` is how many people are in it
+    /// **now** — the "Users" column, and the field §6.8 had inside its
+    /// "14 bytes ??".
+    pub fn list_entry(&self, members: u16) -> messages::ChatListEntry {
+        messages::ChatListEntry {
+            chat_id: self.id,
+            token: 0,
+            flags: u32::from(self.flags()),
+            members,
+            name: self.name.clone(),
+            description: self.description.clone(),
+        }
+    }
+
+    /// Take a 217 or a 220's record, **without touching the id or the topic**.
+    ///
+    /// The id is the caller's business: 217 assigns a fresh one and ignores
+    /// what the record said, 220 has already used it to find this room. The
+    /// topic is not in the record at all — 209 is the only thing that moves it,
+    /// and a 220 that reset it would silently clear the topic every time an
+    /// operator edited a description.
+    ///
+    /// A 220 that moves the flags word is honoured, because a stock server
+    /// honours it: a 220 setting the word to 2 turned a plain room into one
+    /// that lists as a voice chat (`captures/rust15/c7-tail.txt`).
+    pub fn apply(&mut self, info: &messages::ChatInfo) {
+        // An empty name would make the room unnameable in every client's list,
+        // and a 220 built by hand from a truncated 219 is the way that
+        // happens. The vendor accepts it; this keeps the last good name, the
+        // same choice `set_chat` has always made.
+        if !info.name.is_empty() {
+            self.name = info.name.clone();
+        }
+        self.description = info.description.clone();
+        self.read_mask = info.join_mask;
+        self.send_mask = info.send_mask;
+        self.topic_mask = info.topic_mask;
+        self.private = info.flags & messages::CHAT_FLAG_PRIVATE as u16 != 0;
+        self.voice = info.flags & messages::CHAT_FLAG_VOICE as u16 != 0;
     }
 }
 
@@ -3430,7 +3432,14 @@ impl Chat {
 pub fn stock_chats() -> Vec<Chat> {
     vec![
         Chat::new(PUBLIC_CHAT, "Public Chat", "For all users"),
-        Chat::new(2, "Voice Chat", "Voice Chat with anyone who joins this chat"),
+        // The flag is not decoration: `captures/rust15/c3-layout.txt` §8 shows
+        // the stock *Voice Chat* listing with `+0x0c = 00000002`, and a client
+        // that meshes over DCC (§8.3) picks the room by that bit and not by
+        // its name.
+        Chat {
+            voice: true,
+            ..Chat::new(2, "Voice Chat", "Voice Chat with anyone who joins this chat")
+        },
         Chat {
             read_mask: ADMIN_ONLY_ACCESS,
             send_mask: ADMIN_ONLY_ACCESS,
@@ -4612,9 +4621,9 @@ impl State {
         records::build_connection_monitor(&rows)
     }
 
-    /// The 219 payload for one room.
+    /// The 219 payload for one room (§7.6).
     pub fn chat_info_payload(&self, id: ChatId) -> Option<Vec<u8>> {
-        Some(records::build_chat_info(&self.inner().chats.get(&id)?.clone()))
+        Some(messages::build_chat_info(&self.inner().chats.get(&id)?.to_info()))
     }
 
     /// Note the folder a user last listed, so a later operation can refresh it.
@@ -4683,6 +4692,25 @@ impl State {
     ///
     /// For callers that must build a distinct payload per recipient — a
     /// privilege-filtered push, say. Everything else uses [`State::push`].
+    /// The handles for a **named list** of users, silently dropping any that
+    /// have gone.
+    ///
+    /// [`Audience`] cannot express this: 201's 221 goes to the people who were
+    /// in a room that no longer exists, and 211's 212 goes to a list the
+    /// sender chose. Both are resolved once and then delivered through
+    /// [`State::push_to`], for the reason that method exists — the audience a
+    /// budget prices and the audience a frame reaches have to be the same list.
+    ///
+    /// Order follows the caller's list, and duplicates in it produce duplicate
+    /// handles; callers dedupe before they price.
+    pub fn recipients_of(&self, ids: &[UserId]) -> Vec<(UserId, Arc<Handle>)> {
+        let inner = self.inner();
+        ids.iter()
+            .filter_map(|id| inner.users.get(id))
+            .map(|u| (u.handle.user_id, Arc::clone(&u.handle)))
+            .collect()
+    }
+
     pub fn recipients(&self, to: Audience) -> Vec<(UserId, Arc<Handle>)> {
         let inner = self.inner();
         let take = |u: &UserEntry| (u.handle.user_id, Arc::clone(&u.handle));
@@ -4904,7 +4932,10 @@ impl State {
         self.inner().chats.get(&id).cloned()
     }
 
-    /// Every listed room, in id order. Private chats are absent from 215.
+    /// Every listed room, in id order.
+    ///
+    /// Private rooms are excluded. A stock server includes them — see
+    /// [`Chat::private`] for the capture and for why this server does not.
     pub fn public_chats(&self) -> Vec<Chat> {
         self.inner()
             .chats
@@ -4914,9 +4945,57 @@ impl State {
             .collect()
     }
 
-    /// The 215 payload.
-    pub fn chat_list_payload(&self) -> Vec<u8> {
-        records::build_chat_list(&self.public_chats())
+    /// The 215 payload **as one class may see it** (§6.8, §7.6).
+    ///
+    /// # Why this takes a class
+    ///
+    /// `read_mask` governs seeing as well as joining, and both halves have to
+    /// be enforced or neither is worth anything: a room this class may not
+    /// enter, listed, is an invitation to a `1/20`, and a room it may enter,
+    /// hidden, is unreachable from any client's rooms window. A stock server
+    /// filters — a chat whose `+0x14` omits the guest's class was **absent
+    /// from the guest's own 215** and present in the administrator's
+    /// (`captures/rust15/c4-masks.txt`).
+    ///
+    /// This mattered nothing while 214 was the only chat opcode a client could
+    /// reach, because all three stock rooms are open to everybody bar the
+    /// Admin Lounge. 217 Create Chat is what makes it reachable: the moment an
+    /// operator can build a room with a narrow mask, an unfiltered list hands
+    /// its id to exactly the people it was narrowed against.
+    ///
+    /// `unrestricted` is for a caller holding
+    /// [`privileges::bit::CREATE_MODIFY_CHATS`], which a stock server exempts
+    /// from **this filter and this filter only**. Without the exemption an
+    /// operator could create a room and then be unable to see it.
+    ///
+    /// It does **not** carry a join with it, and the note this comment used to
+    /// make — "along with the join it drives", on the strength of
+    /// `captures/rust16/g2-scope.txt` §3 — was wrong. Measured again in
+    /// `captures/rust18/v1-vendor.txt` with one account per privilege: an
+    /// account of class 2 holding that bit SEES `R_nojoin` and `R_admin` in its
+    /// own 215 and is refused `1/20` on a 202 into either. [`State::join_chat`]
+    /// is right to check `read_mask` for everybody, and the two halves of
+    /// `read_mask` genuinely do come apart for this one bit.
+    pub fn chat_list_payload(&self, class_id: ClassId, unrestricted: bool) -> Vec<u8> {
+        let inner = self.inner();
+        let entries: Vec<messages::ChatListEntry> = inner
+            .chats
+            .values()
+            .filter(|c| !c.private)
+            .filter(|c| unrestricted || class_allowed(c.read_mask, class_id))
+            .map(|c| {
+                // The "Users" column, counted from the same roster snapshot the
+                // record is built from: two walks under two acquisitions could
+                // report a count for a room that had emptied in between.
+                let members = inner
+                    .users
+                    .values()
+                    .filter(|u| u.chats.contains(&c.id))
+                    .count();
+                c.list_entry(u16::try_from(members).unwrap_or(u16::MAX))
+            })
+            .collect();
+        messages::build_chat_list(&entries)
     }
 
     /// A room's name, with the Python's `"Chat %d"` fallback.
@@ -5023,8 +5102,18 @@ impl State {
     ///
     /// `spec.id` is ignored — see [`State::next_chat_id`] for why the id is not
     /// sequential.
-    pub fn create_chat(&self, spec: Chat) -> ChatId {
+    ///
+    /// `None` past [`MAX_CHATS`]. 217 is a request that **grows a table**, and
+    /// a stock server has no visible ceiling on it: it accepted every room
+    /// asked of it, duplicate names included. A table with no bound is one
+    /// 215 that grows without bound too, sent to every client that asks, so
+    /// the ceiling is this server's and the caller has to answer for it — the
+    /// same shape as [`MAX_NEWSGROUPS`] and 600.
+    pub fn create_chat(&self, spec: Chat) -> Option<ChatId> {
         let mut inner = self.inner();
+        if inner.chats.len() >= MAX_CHATS {
+            return None;
+        }
         let id = Self::pick_chat_id(&inner.chats);
         let mut chat = spec;
         chat.id = id;
@@ -5033,7 +5122,7 @@ impl State {
         }
         inner.chats.insert(id, chat);
         inner.dirty = true;
-        id
+        Some(id)
     }
 
     /// 200 Create Private Chat: a room with no place in the 215 list, joined by
@@ -5042,8 +5131,14 @@ impl State {
     /// The 216 reply's first word is the reference used to invite people to it
     /// and to address it afterwards; ours is simply the chat id, which is what
     /// the rest of the protocol addresses chats by (§6.9).
-    pub fn create_private_chat(&self, owner: UserId) -> Chat {
+    pub fn create_private_chat(&self, owner: UserId) -> Option<Chat> {
         let mut inner = self.inner();
+        // The same table and therefore the same ceiling as 217's. 200 is the
+        // cheaper of the two to spam — it needs no record and no name — so
+        // leaving it uncapped would make [`MAX_CHATS`] decorative.
+        if inner.chats.len() >= MAX_CHATS {
+            return None;
+        }
         let n = 1 + inner.chats.values().filter(|c| c.private).count();
         let id = Self::pick_chat_id(&inner.chats);
         let chat = Chat {
@@ -5052,6 +5147,7 @@ impl State {
             description: String::new(),
             topic: String::new(),
             private: true,
+            voice: false,
             read_mask: FULL_ACCESS,
             send_mask: FULL_ACCESS,
             topic_mask: FULL_ACCESS,
@@ -5060,11 +5156,20 @@ impl State {
         if let Some(u) = inner.users.get_mut(&owner) {
             u.chats.insert(id);
         }
-        chat
+        Some(chat)
     }
 
-    /// Delete a room. The stock Public Chat is refused.
-    pub fn delete_chat(&self, id: ChatId) -> Result<(), ChatError> {
+    /// Delete a room, and return **who was in it** so 221 can be pushed.
+    ///
+    /// The stock Public Chat is refused: §7.10/§7.11 says so and a stock
+    /// server was measured saying `1/20` to it (`captures/rust15/c1-ops.txt`).
+    ///
+    /// The membership list is taken here rather than by a second call, because
+    /// between removing the room and asking who was in it there is nobody in
+    /// it: `chat_members` would answer the empty set and 221 would reach
+    /// nobody. Every client with that window open would be left holding a room
+    /// that no longer exists.
+    pub fn delete_chat(&self, id: ChatId) -> Result<Vec<UserId>, ChatError> {
         if id == PUBLIC_CHAT {
             return Err(ChatError::NotDeletable);
         }
@@ -5072,31 +5177,33 @@ impl State {
         if inner.chats.remove(&id).is_none() {
             return Err(ChatError::NoSuchChat);
         }
+        let mut told = Vec::new();
         for u in inner.users.values_mut() {
-            u.chats.remove(&id);
+            if u.chats.remove(&id) {
+                told.push(u.handle.user_id);
+            }
         }
         inner.dirty = true;
-        Ok(())
+        Ok(told)
     }
 
-    /// Apply a 220 Set Chat.
-    pub fn set_chat(&self, id: ChatId, spec: &records::ChatSpec) -> Result<Chat, ChatError> {
+    /// Apply a 220 Set Chat — the record 218 returned, edited (§7.11).
+    pub fn set_chat(&self, id: ChatId, info: &messages::ChatInfo) -> Result<Chat, ChatError> {
         let mut inner = self.inner();
         let Some(c) = inner.chats.get_mut(&id) else {
             return Err(ChatError::NoSuchChat);
         };
-        if !spec.name.is_empty() {
-            c.name = spec.name.clone();
-        }
-        c.description = spec.description.clone();
-        c.read_mask = spec.read_mask;
-        c.send_mask = spec.send_mask;
-        c.topic_mask = spec.topic_mask;
+        c.apply(info);
         let out = c.clone();
         inner.dirty = true;
         Ok(out)
     }
 
+    /// Apply a 209 Set Chat Topic.
+    ///
+    /// An empty topic is a topic: a 209 with a zero length clears it and the
+    /// 210 still goes out (`captures/rust15/c3-layout.txt` §7), which is how a
+    /// client removes one.
     pub fn set_topic(&self, id: ChatId, topic: String) -> Result<(), ChatError> {
         let mut inner = self.inner();
         let Some(c) = inner.chats.get_mut(&id) else {
@@ -6043,15 +6150,17 @@ mod tests {
             let bits: u32 = m.iter().map(|b| b.count_ones()).sum();
             assert_eq!(bits, 1, "{name} sets more than one bit");
         }
-        // 38 since `view_folder_access` was measured (byte 3 bit 0x10, the gate
-        // on 1106). The count is asserted so that adding a bit is a deliberate
-        // act with a measurement behind it, not a side effect.
-        assert_eq!(BITS.len(), 38);
+        // 39 since `create_modify_chats` was measured (byte 4 bit 0x04, the
+        // gate on 217/218/220/201 — `captures/rust16/g1-bits.txt`); it was 38
+        // when `view_folder_access` was the newest. The count is asserted so
+        // that adding a bit is a deliberate act with a measurement behind it,
+        // not a side effect.
+        assert_eq!(BITS.len(), 39);
     }
 
     #[test]
     fn the_named_constants_agree_with_the_table() {
-        let named: [(&str, bit::Bit); 38] = [
+        let named: [(&str, bit::Bit); 39] = [
             ("view_folder_access", bit::VIEW_FOLDER_ACCESS),
             ("download", bit::DOWNLOAD),
             ("upload", bit::UPLOAD),
@@ -6066,6 +6175,7 @@ mod tests {
             ("create_private_chat", bit::CREATE_PRIVATE_CHAT),
             ("set_chat_topic", bit::SET_CHAT_TOPIC),
             ("join_chat_on_connect", bit::JOIN_CHAT_ON_CONNECT),
+            ("create_modify_chats", bit::CREATE_MODIFY_CHATS),
             ("get_user_info", bit::GET_USER_INFO),
             ("disconnect_users", bit::DISCONNECT_USERS),
             ("cannot_be_disconnected", bit::CANNOT_BE_DISCONNECTED),
@@ -6106,6 +6216,23 @@ mod tests {
         assert_eq!(bit::DISCONNECT_USERS, (5, 0x40));
         assert_eq!(bit::CANNOT_BE_DISCONNECTED, (5, 0x20));
         assert_eq!(bit::PROTECTED_ACCOUNT, (0, 0x80));
+        // Measured by the same method, one account per bit against a stock
+        // 1.620: this one and no other opens 217, 218, 220 and 201
+        // (`captures/rust16/g1-bits.txt`).
+        assert_eq!(bit::CREATE_MODIFY_CHATS, (4, 0x04));
+        // And the stock classes agree from the other direction, which is the
+        // cross-check that caught two wrong labels the last time: byte 4 is
+        // 0xf4 in Administrator — the bit is set — and 0xf0 in User and 0x80
+        // in Guest, neither of which has it. So a stock User cannot create a
+        // room, which is what the vendor's own class editor shows.
+        assert_eq!(privileges::STOCK_ADMINISTRATOR[4] & 0x04, 0x04);
+        assert_eq!(privileges::STOCK_USER[4] & 0x04, 0);
+        assert_eq!(privileges::STOCK_GUEST[4] & 0x04, 0);
+        // The two neighbours a reader would have reached for instead are set
+        // in stock User, so a gate misplaced onto either would have let every
+        // ordinary account create and delete rooms.
+        assert_eq!(privileges::STOCK_USER[4] & 0x20, 0x20, "create_private_chat");
+        assert_eq!(privileges::STOCK_USER[4] & 0x10, 0x10, "set_chat_topic");
         // The three tests in the vendor's 150 handler land on this bitmap with
         // byte 0 at +0x44: actor+0x49 & 0x40, target+0x49 & 0x20, actor+0x44 &
         // 0x80. Byte 5 is +0x49 and byte 0 is +0x44, three ways over.
@@ -6236,21 +6363,28 @@ mod tests {
         assert_eq!(records::parse_broadcast(&out), "\0".repeat(12) + "hello");
     }
 
+    /// Was `the_chat_spec_refuses_a_lying_length`, asserting the same four
+    /// refusals against `records::parse_chat_spec`. That parser is gone —
+    /// the 217/220 record is `kdx_net::messages::parse_chat_info` now, so that
+    /// this server and this project's client cannot disagree about it — and
+    /// the assertions are unchanged, retargeted at the survivor. A stock
+    /// server answers `1/2` to every one of these
+    /// (`captures/rust16/g2-scope.txt` §4).
     #[test]
-    fn the_chat_spec_refuses_a_lying_length() {
+    fn the_chat_record_refuses_a_lying_length() {
         let mut good = vec![0u8; 0x30];
         good[0x2a] = 4;
         good[0x2b] = 2;
         good.extend_from_slice(b"roomhi");
-        let spec = records::parse_chat_spec(&good).expect("well-formed");
+        let spec = messages::parse_chat_info(&good).expect("well-formed");
         assert_eq!(spec.name, "room");
         assert_eq!(spec.description, "hi");
 
         let mut bad = vec![0u8; 0x30];
         bad[0x2a] = 255;
-        assert!(records::parse_chat_spec(&bad).is_none());
-        assert!(records::parse_chat_spec(&[]).is_none());
-        assert!(records::parse_chat_spec(&[0u8; 0x2f]).is_none());
+        assert!(messages::parse_chat_info(&bad).is_none());
+        assert!(messages::parse_chat_info(&[]).is_none());
+        assert!(messages::parse_chat_info(&[0u8; 0x2f]).is_none());
     }
 
     #[test]
@@ -6376,21 +6510,35 @@ mod tests {
         let mut body = vec![0u8; 0x10];
         body[0x09] = 0xff;
         body[0x08] = 0xff;
-        let (_, ids) = records::parse_chat_invite(&body).expect("header fits");
+        let (_, ids) = messages::parse_chat_invite(&body).expect("header fits");
         assert!(ids.is_empty());
         body.extend_from_slice(&7u32.to_be_bytes());
-        let (_, ids) = records::parse_chat_invite(&body).expect("header fits");
+        let (_, ids) = messages::parse_chat_invite(&body).expect("header fits");
         assert_eq!(ids, vec![7]);
     }
 
+    /// Replaces `the_topic_length_is_sixteen_bits`, which asserted that a
+    /// 300-byte topic round-tripped through `records::build_chat_topic` /
+    /// `parse_set_topic` with a `u16be` 300 at `+0x0a`.
+    ///
+    /// **Both halves of that were wrong.** The length is a `u8` at `+0x0a`,
+    /// not a `u16be`: the two readings cannot be told apart by any topic short
+    /// enough to fit in a byte, because `+0x0b` is zero, and the 210 the
+    /// request produces settles it — it carries two `u8` lengths at `+0x18`
+    /// and `+0x19` in exactly that relationship to its bodies. And the builder
+    /// under test was emitting the **request's** shape as a 210, which no
+    /// vendor client can read. The measured codecs are in `kdx-net`; what this
+    /// keeps is the property the old test was reaching for, that a topic too
+    /// long for the field is capped rather than wrapped into a small one.
     #[test]
-    fn the_topic_length_is_sixteen_bits() {
+    fn a_topic_too_long_for_its_length_byte_is_capped() {
         let long = "x".repeat(300);
-        let built = records::build_chat_topic(2, &long);
-        assert_eq!(messages::be16(&built, 0x0a), Some(300));
-        let (id, back) = records::parse_set_topic(&built).expect("round trip");
+        let built = messages::build_set_chat_topic(2, &long);
+        assert_eq!(built[0x0a], 255, "the length byte saturates, never wraps");
+        let (id, back) = messages::parse_set_chat_topic(&built).expect("round trip");
         assert_eq!(id, 2);
-        assert_eq!(back, long);
+        assert_eq!(back.len(), 255);
+        assert!(long.starts_with(&back));
     }
 
     /// Replaces `the_connection_monitor_pads_to_eight`, which asserted a
@@ -7006,10 +7154,12 @@ mod tests {
     fn a_class_outside_the_read_mask_cannot_join() {
         // §5.5: the Python never checks read_mask on 202 at all.
         let s = State::in_memory(ServerConfig::default());
-        let id = s.create_chat(Chat {
+        let id = s
+            .create_chat(Chat {
             read_mask: 1 << 31, // class 0 only
             ..Chat::new(0, "Admins", "")
-        });
+        })
+            .expect("room to spare");
         let (e, _k) = entry(1, "a", 2, privileges::STOCK_GUEST);
         s.admit(e).expect("admitted");
         assert_eq!(s.join_chat(1, id), Err(ChatError::Denied));
@@ -7061,10 +7211,10 @@ mod tests {
         // ids are a fingerprint and collide with the stock 1/2/3 after a
         // delete-and-recreate.
         let s = State::in_memory(ServerConfig::default());
-        let id = s.create_chat(Chat::new(0, "Somewhere", ""));
+        let id = s.create_chat(Chat::new(0, "Somewhere", "")).expect("room to spare");
         assert!(id > 3);
         assert_ne!(id, s.next_chat_id());
-        let private = s.create_private_chat(1);
+        let private = s.create_private_chat(1).expect("room to spare");
         assert!(private.private);
         assert!(!s.public_chats().iter().any(|c| c.id == private.id));
     }
@@ -7271,10 +7421,10 @@ mod tests {
         assert_eq!(messages::be32(&mon, 0), Some(1), "connection id first");
 
         let chat = s.chat_info_payload(PUBLIC_CHAT).expect("stock room");
-        let spec = records::parse_chat_spec(&chat).expect("round trip");
+        let spec = messages::parse_chat_info(&chat).expect("round trip");
         assert_eq!(spec.chat_id, PUBLIC_CHAT);
         assert_eq!(spec.name, "Public Chat");
-        assert_eq!(spec.read_mask, FULL_ACCESS);
+        assert_eq!(spec.join_mask, FULL_ACCESS);
 
         let acct = s.account_info_payload("bob").expect("stored");
         let rec = records::parse_account_record(&acct).expect("round trip");
@@ -7283,7 +7433,10 @@ mod tests {
         assert!(s.account_info_payload("nobody").is_none());
 
         // And the two list payloads walk cleanly.
-        assert_eq!(messages::be32(&s.chat_list_payload(), 0), Some(3));
+        assert_eq!(
+            messages::be32(&s.chat_list_payload(privileges::ADMIN_CLASS, false), 0),
+            Some(3)
+        );
         assert_eq!(messages::be32(&s.account_list_payload(), 0), Some(1));
         assert_eq!(
             messages::be32(&s.class_list_payload(), 0),
@@ -8080,7 +8233,9 @@ mod tests {
         {
             let s = State::new(ServerConfig::default(), Box::new(Shared(Arc::clone(&store))))
                 .expect("fresh");
-            chat_id = s.create_chat(Chat::new(0, "Backstage", "for the crew"));
+            chat_id = s
+                .create_chat(Chat::new(0, "Backstage", "for the crew"))
+                .expect("room to spare");
             s.set_class(2, "Visitor".into(), privileges::STOCK_GUEST, "admin")
                 .expect("renamed");
             s.create_account(Account::from_password("bob", b"pw", "Bob"))

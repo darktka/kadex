@@ -52,7 +52,7 @@ use std::rc::Rc;
 
 use kdx_net::files::{op as filesop, FileItem};
 use kdx_net::news::{NewsMessage, Newsgroup};
-use kdx_net::messages::{UserRecord, PUBLIC_CHAT};
+use kdx_net::messages::{ChatListEntry, UserRecord, PUBLIC_CHAT};
 use kdx_ui::list::RowStyle;
 use kdx_ui::theme::Color;
 use kdx_ui::IndexedImage;
@@ -154,12 +154,27 @@ pub struct Change {
     /// drain loop and needs to know that a picture it is showing has been
     /// replaced.
     pub banner: bool,
+    /// The room LIST changed — a 215 arrived, or a 221 took a room out of it.
+    ///
+    /// Not one of the server window's either: it is read by `rooms.rs`, which
+    /// is a window of its own. Kept here rather than as a second return value
+    /// because `merge` is what folds a tick's worth of events together, and a
+    /// flag outside `Change` would need its own copy of that.
+    pub rooms: bool,
+    /// A room's NAME, TOPIC or MEMBERSHIP changed, so a room window's title
+    /// bar, topic line and member list are stale.
+    ///
+    /// Separate from `chat`, which is about the transcript: a 205 adds a row
+    /// to one list and a line to the other, but a 210 changes the topic and
+    /// says so in the transcript, and a 203 for a room whose window is shut
+    /// changes neither thing on screen.
+    pub room: bool,
 }
 
 impl Change {
     /// Nothing at all happened, so there is nothing to draw.
     pub fn any(self) -> bool {
-        self.users || self.chat || self.title || self.status || self.banner
+        self.users || self.chat || self.title || self.status || self.banner || self.rooms || self.room
     }
 
     /// Both, for a tick that applied several events to one server before it
@@ -171,6 +186,8 @@ impl Change {
             title: self.title || o.title,
             status: self.status || o.status,
             banner: self.banner || o.banner,
+            rooms: self.rooms || o.rooms,
+            room: self.room || o.room,
         }
     }
 
@@ -182,6 +199,8 @@ impl Change {
             title: true,
             status: true,
             banner: true,
+            rooms: true,
+            room: true,
         }
     }
 }
@@ -229,6 +248,24 @@ pub struct ChatRoom {
     /// Display rows, already wrapped and already styled, capped at
     /// [`CHAT_MAX`].
     pub rows: Vec<(String, RowStyle)>,
+    /// From 210 — *"text that appears at the bottom of the window … a short
+    /// description of what is currently being discussed"* (the vendor manual's
+    /// Chat Window, `Topic`).
+    ///
+    /// May be empty in two different ways that look the same and are: a room
+    /// nobody has set one for, and a room somebody cleared it for. A 209 with a
+    /// zero length is legal and the 210 that follows carries an empty string.
+    pub topic: String,
+    /// Who set it, for the line the topic is drawn on. Already clipped.
+    pub topic_by: String,
+    /// Whether a 203 has ever arrived for this room, i.e. whether **we** are in
+    /// it rather than merely knowing it exists.
+    ///
+    /// A 215 tells us about every room this account may see, and a client that
+    /// treated "listed" as "joined" would offer Leave for rooms it was never
+    /// in — and, worse, would draw an empty member list as though the room were
+    /// empty.
+    pub joined: bool,
 }
 
 // =============================================================================
@@ -303,6 +340,23 @@ pub struct ServerState {
     /// user's face beside whoever inherited their id.
     pub icons: BTreeMap<u32, Rc<IndexedImage>>,
     pub chats: BTreeMap<u32, ChatRoom>,
+    /// Every room this account may see, as the last 215 listed them (§6.8).
+    ///
+    /// **As old as the last 214 we sent**, and that is not a defect to work
+    /// around: a stock server pushes a 215 for nothing at all — not for a 217,
+    /// not for a 220, not for a 201 (`captures/rust15/c1-ops.txt` §1) — so a
+    /// client that waited for one to arrive would wait for ever. `rooms.rs`
+    /// asks again after every change it makes, and the window has a Refresh.
+    ///
+    /// Separate from `chats`, which is the rooms we are *in*: the two overlap
+    /// and neither contains the other. A private chat somebody invited us into
+    /// is in `chats` and is absent from `kdxd`'s 215 by that server's own
+    /// choice, and every room on a big board is in this and in no `chats`.
+    pub rooms: Vec<ChatListEntry>,
+    /// Rooms in first-open order — the room-window slot map, exactly as
+    /// `pm_order` is the conversation windows'. Keyed by CHAT ID, which is the
+    /// one thing about a room a 220 cannot change.
+    pub room_order: Vec<u32>,
     /// The last thing worth saying about this server in a status line.
     pub status: String,
 
@@ -386,6 +440,8 @@ impl ServerState {
             users: Vec::new(),
             icons: BTreeMap::new(),
             chats: BTreeMap::new(),
+            rooms: Vec::new(),
+            room_order: Vec::new(),
             status: String::new(),
             pm_threads: BTreeMap::new(),
             pm_unread: BTreeMap::new(),
@@ -514,6 +570,64 @@ impl ServerState {
         }
     }
 
+
+    // --- the rooms --------------------------------------------------------
+
+    /// Which window slot this room already has, if it has one.
+    pub fn room_slot(&self, cid: u32) -> Option<usize> {
+        self.room_order.iter().position(|c| *c == cid)
+    }
+
+    /// The same, allocating one on first open.
+    ///
+    /// `None` past [`crate::ids::MAX_ROOM_WINDOWS`], which is
+    /// [`ServerState::pm_slot_alloc`]'s refusal for its reason: `ids::room_win`
+    /// **panics** above that rather than folding into the next server's ids, so
+    /// the refusal has to happen here, where there is a status line to say it
+    /// on. A slot is never reused within a run, so a window cannot silently
+    /// become a different room after the first one is deleted.
+    pub fn room_slot_alloc(&mut self, cid: u32) -> Option<usize> {
+        if let Some(i) = self.room_slot(cid) {
+            return Some(i);
+        }
+        if self.room_order.len() >= crate::ids::MAX_ROOM_WINDOWS {
+            return None;
+        }
+        self.room_order.push(cid);
+        Some(self.room_order.len() - 1)
+    }
+
+    /// Which room a window slot belongs to.
+    pub fn room_at(&self, slot: usize) -> Option<u32> {
+        self.room_order.get(slot).copied()
+    }
+
+    /// The 215 record for one room, if the last list held it.
+    pub fn listed(&self, cid: u32) -> Option<&ChatListEntry> {
+        self.rooms.iter().find(|r| r.chat_id == cid)
+    }
+
+    /// A name to show for a room: what the 203 called it, else what the last
+    /// 215 called it, else `chatN`.
+    ///
+    /// Two sources because neither is always there — a room we are in but that
+    /// is filtered out of our 215 has only the 203, and a room in the list we
+    /// have never joined has only the 215 — and one function so that a room
+    /// cannot be called two different things in two windows of the same client.
+    ///
+    /// **Already clipped**, at [`crate::text::CLIP_CELL`]: a 215 name is a `u8`
+    /// length so it is bounded at 255 bytes, but a 203's is not bounded by the
+    /// frame at all, and both end up in a cell and in a window title.
+    pub fn room_name(&self, cid: u32) -> String {
+        let joined = self.chats.get(&cid).map(|r| r.name.as_str()).unwrap_or("");
+        if !joined.is_empty() {
+            return crate::text::clip(joined, crate::text::CLIP_CELL);
+        }
+        match self.listed(cid) {
+            Some(e) if !e.name.is_empty() => crate::text::clip(&e.name, crate::text::CLIP_CELL),
+            _ => default_room_name(cid),
+        }
+    }
 
     // --- private messages -------------------------------------------------
 
@@ -758,9 +872,20 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
             {
                 let room = st.room(*chat_id);
                 if !name.is_empty() {
-                    room.name = name.clone();
+                    // CLIPPED. A 203's name is a `u8` length inside the record
+                    // but the record itself is only bounded by the frame, and
+                    // this string becomes a window title, a cell of the room
+                    // list and the byline of every history file the room
+                    // writes. App contract §4.1: no peer string reaches a
+                    // measuring function at its wire length.
+                    room.name = crate::text::clip(name, crate::text::CLIP_CELL);
                 }
                 room.members = members.clone();
+                // A 203 is what says we are IN the room, as opposed to knowing
+                // from a 215 that it exists. Nothing ever clears this: leaving
+                // is `chats.remove`, because a room we have left has no
+                // membership and no transcript worth keeping on screen.
+                room.joined = true;
             }
             let shown = st.room_log_name(*chat_id);
             let n = members.len();
@@ -773,6 +898,7 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
             Change {
                 chat: true,
                 title: true,
+                room: true,
                 ..Change::default()
             }
         }
@@ -793,6 +919,7 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
             st.push_rows(*chat_id, rows);
             Change {
                 chat: true,
+                room: true,
                 ..Change::default()
             }
         }
@@ -809,6 +936,134 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
             st.push_rows(*chat_id, rows);
             Change {
                 chat: true,
+                room: true,
+                ..Change::default()
+            }
+        }
+
+        // 215, the answer to a 214. **A reply and never a push**: nothing else
+        // produces one, so this is the only thing that writes `rooms` and the
+        // list is exactly as old as the last 214.
+        //
+        // Nothing here is drawn without being clipped first — every name and
+        // every description in the list is a `u8`-counted string chosen by
+        // whoever created the room, which on a public board is anybody with
+        // the privilege. `rooms::rows` clips at the point it builds the cell;
+        // this arm keeps the records verbatim because they are also what a 211
+        // is addressed with, and truncating an id is not a thing.
+        NetEvent::ChatList(list) => {
+            st.rooms = list.clone();
+            Change {
+                rooms: true,
+                ..Change::default()
+            }
+        }
+
+        // 210, the push a 209 produces — to every member INCLUDING the setter,
+        // which is why there is no local echo of a topic anywhere in the
+        // client. `kdx_gui.py::chat_topic_window` writes its own
+        // `"* topic set to ... *"` line the moment Set is pressed; ours does
+        // not, for `send_chat`'s reason: a client that echoes and also receives
+        // shows every topic twice.
+        NetEvent::ChatTopic {
+            chat_id,
+            user,
+            topic,
+            nickname,
+        } => {
+            // Both peer strings, and both measured: the topic is drawn on the
+            // window's bottom line and the nickname is drawn beside it. The
+            // topic is a `u8` length on the wire, so 255 bytes — but that is a
+            // bound in a document, and `parse_chat_topic` is the only thing
+            // enforcing it. CLIP_CELL either way.
+            let topic = crate::text::clip(topic, crate::text::CLIP_CELL);
+            // The 210 carries the setter's nickname, so `user_name`'s lookup is
+            // only the fallback for a server that sent an empty one.
+            let who = if nickname.is_empty() {
+                st.user_name(*user)
+            } else {
+                nickname.clone()
+            };
+            let who = crate::text::clip(&who, crate::text::CLIP_CELL);
+            let shown = st.room_name(*chat_id);
+            {
+                let room = st.room(*chat_id);
+                room.topic = topic.clone();
+                room.topic_by = who.clone();
+            }
+            // An empty topic is a CLEARED topic and says so, rather than
+            // reading as "the topic is now nothing", which looks like a bug.
+            let note = if topic.is_empty() {
+                format!("* {who} cleared the topic of {shown} *")
+            } else {
+                format!("* {who} set the topic: {topic} *")
+            };
+            let name = st.room_log_name(*chat_id);
+            c.log(&name, LogKind::Note, "", &note);
+            let rows = c.rows(*chat_id, &note, "", false);
+            st.push_rows(*chat_id, rows);
+            Change {
+                chat: true,
+                room: true,
+                ..Change::default()
+            }
+        }
+
+        // 212, somebody asking us into a room.
+        //
+        // **It opens nothing**, which is `NetEvent::Pm`'s rule and for its
+        // reason: a window appearing over what you were doing, because somebody
+        // else clicked, is what makes a client unpleasant to leave running. It
+        // lands in the PUBLIC transcript — the window a person is looking at —
+        // and names the room and its id, which is everything Rooms ▸ Join
+        // needs.
+        NetEvent::ChatInvitation {
+            chat_id,
+            inviter,
+            name,
+        } => {
+            let who = crate::text::clip(&st.user_name(*inviter), crate::text::CLIP_CELL);
+            let room = crate::text::clip(name, crate::text::CLIP_CELL);
+            let note = if room.is_empty() {
+                format!("* {who} invites you to chat {chat_id} — Rooms… to join *")
+            } else {
+                format!("* {who} invites you to {room} (chat {chat_id}) — Rooms… to join *")
+            };
+            let log_name = st.room_log_name(PUBLIC_CHAT);
+            c.log(&log_name, LogKind::Note, "", &note);
+            let rows = c.rows(PUBLIC_CHAT, &note, "", false);
+            st.push_rows(PUBLIC_CHAT, rows);
+            Change {
+                chat: true,
+                ..Change::default()
+            }
+        }
+
+        // 221, pushed to the members of a room that has gone and to nobody
+        // else — not even to the session that deleted it, which gets its `0/0`
+        // and no push. So this is the ONLY notice a member ever gets.
+        //
+        // The transcript is kept and the room is not removed from `chats`: the
+        // window stays up with a line saying what happened, because a window
+        // that vanishes with its conversation in it is how a person loses the
+        // thing they were reading. What goes is the 215 entry, so the room
+        // stops being offered for joining.
+        NetEvent::ChatDeleted { chat_id } => {
+            let shown = st.room_name(*chat_id);
+            st.rooms.retain(|r| r.chat_id != *chat_id);
+            if let Some(room) = st.chats.get_mut(chat_id) {
+                room.members.clear();
+                room.joined = false;
+            }
+            let note = format!("* {shown} has been deleted *");
+            let name = st.room_log_name(*chat_id);
+            c.log(&name, LogKind::Note, "", &note);
+            let rows = c.rows(*chat_id, &note, "", false);
+            st.push_rows(*chat_id, rows);
+            Change {
+                chat: true,
+                rooms: true,
+                room: true,
                 ..Change::default()
             }
         }

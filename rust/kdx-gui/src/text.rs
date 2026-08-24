@@ -33,7 +33,8 @@
 use kdx_ui::list::RowStyle;
 use kdx_ui::raster::NullSurface;
 use kdx_ui::theme::{FontSpec, Theme};
-use kdx_ui::Surface;
+use kdx_ui::widgets::{Label, Panel};
+use kdx_ui::{Color, Point, Surface, Widget, WidgetId};
 
 use crate::markdown;
 
@@ -534,6 +535,60 @@ pub fn now_secs() -> i64 {
 // Tests
 // =============================================================================
 
+// =============================================================================
+// Re-capping a label that has to fit a window that resizes
+// =============================================================================
+
+/// Replace the [`Label`] `id` in `panel` with the same label carrying `text`
+/// and a **fresh** `max_w`.
+///
+/// [`Label::max_w`] is a builder and there is no setter, so a label built for a
+/// window's design width goes on eliding at that width after the window has
+/// been dragged narrower — and `Label::paint` does not clip, so the tail is
+/// drawn straight out of the window and over whatever is behind it. That is not
+/// a hypothetical: `captures/rust17/gui-room-narrow.png` was taken with a room
+/// window at its minimum size and a topic set, and both the topic line and the
+/// status line ran about 50 px past the right edge of the frame, over the room
+/// list underneath. `Label`'s own doc names the same defect from the other
+/// direction — *"a server's error message in the sidebar ran straight out of
+/// its window — that was a real report"*.
+///
+/// Rebuilding the widget is the whole fix and it is exact, which an estimate of
+/// "how many characters fit" would not be: the cap is applied by the same
+/// [`kdx_ui::widgets::fit_text`] that draws it. The position, the size and the
+/// id are carried over, so nothing that finds this widget by id notices.
+///
+/// **The real fix is one line in `kdx-ui`** — a `Label::set_max_w` — and it is
+/// not this crate's to make; it is named in the report. Until it exists, every
+/// label on a resizable window that carries text of unbounded width goes
+/// through here, and there are four: a room window's topic and status, the
+/// server window's, and the room list's.
+///
+/// A no-op when the panel holds no widget with that id.
+pub fn relabel(
+    panel: &mut Panel,
+    id: WidgetId,
+    text: &str,
+    color: Color,
+    font: FontSpec,
+    max_w: i32,
+) {
+    let kids = &mut panel.base_mut().children;
+    let Some(slot) = kids.iter().position(|w| w.base().id == id) else {
+        return;
+    };
+    let rect = kids[slot].base().rect;
+    let mut fresh = Label::new(id, Point::new(rect.x, rect.y), text)
+        .color(color)
+        .font(font)
+        // A cap of 0 means "no cap" to `Label`, which is the very thing this
+        // function exists to avoid, so a degenerate width still caps at one
+        // pixel and draws an ellipsis.
+        .max_w(max_w.max(1));
+    fresh.base_mut().rect = rect;
+    kids[slot] = Box::new(fresh);
+}
+
 #[cfg(test)]
 mod wrap_cost_tests {
     use super::*;
@@ -583,15 +638,26 @@ mod wrap_cost_tests {
     fn bisection_agrees_with_the_linear_walk() {
         let mut m = Measurer::new(1.0);
         let font = Theme::default().font;
+        // Deliberately SHORT. The reference below is the superseded quadratic
+        // walk, so every character costs it dearly in a debug build — at 801
+        // characters this test alone ran for over a minute and starved the
+        // wall-clock assertion in `pm::tests::a_log_written_by_an_older_build_
+        // cannot_freeze_the_replay`, which then failed in the suite while
+        // passing alone. A test that makes another test flaky is worse than a
+        // slow test.
+        //
+        // The property under test is EQUIVALENCE, and it does not need length:
+        // 200 characters at width 40 is already a dozen mid-word breaks, which
+        // is where the two searches could disagree. Size is the cost test's
+        // job, and it keeps its 6,400.
         let samples = [
             "".to_string(),
             "x".to_string(),
             "x".repeat(200),
-            "x".repeat(801),
-            "日本語のテキストです".repeat(9),
-            "\u{1D11E}".repeat(40),
-            "e\u{301}".repeat(150),
-            "https://example.com/".to_string() + &"a".repeat(400),
+            "日本語のテキストです".repeat(4),
+            "\u{1D11E}".repeat(20),
+            "e\u{301}".repeat(60),
+            "https://example.com/".to_string() + &"a".repeat(120),
         ];
         for s in samples {
             for w in [40, 97, 200] {
@@ -652,6 +718,46 @@ mod wrap_cost_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`relabel`] replaces the widget and keeps everything that identifies it.
+    ///
+    /// The cap itself is not observable from here — `Label::max_w` is private
+    /// and `Label::paint` does not report what it drew — so what is asserted is
+    /// what can be: the id, the position and the size survive, the text is the
+    /// new one, and a panel that does not hold the id is left alone. The cap is
+    /// proved by the picture, which is this project's own standard for a
+    /// drawing bug: `captures/rust17/gui-room-narrow.png` was taken before and
+    /// after, and the before has two lines of text outside the window.
+    #[test]
+    fn relabel_replaces_a_label_and_keeps_where_it_was() {
+        use kdx_ui::widgets::{find, Label, Panel};
+        use kdx_ui::{Color, Point, Rect, Widget};
+
+        let th = Theme::default();
+        let mut p = Panel::new(1, Rect::new(0, 0, 200, 100));
+        let mut l = Label::new(42, Point::new(7, 9), "before")
+            .color(Color(0x00ff0000))
+            .font(th.font_small)
+            .max_w(500);
+        l.base_mut().rect.w = 180;
+        p.base_mut().add(Box::new(l));
+
+        relabel(&mut p, 42, "after", th.text_dim, th.font_small, 40);
+
+        let got = find(&p, 42).expect("the label is still there");
+        assert_eq!(got.base().rect, Rect::new(7, 9, 180, 14));
+        assert_eq!(
+            got.as_any()
+                .downcast_ref::<Label>()
+                .expect("still a Label")
+                .text(),
+            "after"
+        );
+        // An id that is not there is a no-op rather than a panic: the caller is
+        // a `refresh` that may run against a window built by an older layout.
+        relabel(&mut p, 43, "nothing", th.text_dim, th.font_small, 40);
+        assert!(find(&p, 43).is_none());
+    }
 
     fn m() -> Measurer {
         Measurer::new(1.0)

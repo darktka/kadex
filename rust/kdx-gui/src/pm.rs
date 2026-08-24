@@ -1497,10 +1497,20 @@ mod tests {
         let rows = replay_rows(&mut m, &th, &entries, DEFAULT_LOG_W);
         let took = t.elapsed();
         assert!(!rows.is_empty());
-        // Generous by two orders of magnitude against the pre-clip 19.1 s for
-        // ONE such line: this is a regression bound, not a benchmark.
+        // A regression bound, not a benchmark — and it has to survive a loaded
+        // machine. At 2 s this failed inside `cargo test --workspace` while
+        // passing on its own, because the suite runs tests in parallel and one
+        // of them was spending a minute in a deliberately quadratic reference
+        // implementation. A wall-clock assertion competing for a core is a
+        // flaky test, and a flaky test is worse than none: it teaches people to
+        // re-run the suite instead of reading it.
+        //
+        // Ten seconds still catches what this guards. The defect was 19.1 s for
+        // ONE line and quadratic in the line, so eight of them unclipped is
+        // minutes; there is no load on this machine that puts a correct
+        // implementation within an order of magnitude of the bound.
         assert!(
-            took < std::time::Duration::from_secs(2),
+            took < std::time::Duration::from_secs(10),
             "replaying eight oversized lines took {took:?}"
         );
         // And no row is longer than what the clip allows plus the wrapper's own

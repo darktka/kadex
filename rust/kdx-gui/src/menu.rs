@@ -152,7 +152,7 @@ pub struct Deferred {
 ///
 /// `static`, not `const`: [`decode`] hands out `&'static Deferred`, and a
 /// `const` has no address to borrow.
-pub static DEFERRED: [&Deferred; 31] = [
+pub static DEFERRED: [&Deferred; 34] = [
     &HISTORY,
     &APPEARANCE,
     &VOICE,
@@ -167,7 +167,6 @@ pub static DEFERRED: [&Deferred; 31] = [
     &EMPTY_TRASH,
     &COPY_ALL,
     &OPEN_URL,
-    &INVITE,
     &GET_INFO,
     &COPY_DESCRIPTION,
     &KICK_BAN,
@@ -189,6 +188,17 @@ pub static DEFERRED: [&Deferred; 31] = [
     &EDIT_NEWSGROUP,
     &DELETE_NEWSGROUP,
     &DELETE_MESSAGE,
+    // Slice 9: the four parts of §6.8/§7.6 the chat-room UI still cannot do.
+    //
+    // **This entry is the whole reason the slice exists.** Rooms were missing
+    // from the client AND from this table, so a reader of the deferred list
+    // would have concluded that chat was finished. Three of the four below are
+    // writes whose privilege gate has been measured (`captures/rust16`), and
+    // the fourth is a peer-to-peer feature that is not in this crate at all.
+    &DELETE_ROOM,
+    &ROOM_SETTINGS,
+    &PRIVATE_CHAT,
+    &VOICE_CONFERENCE,
 ];
 
 static HISTORY: Deferred = Deferred {
@@ -296,14 +306,6 @@ static OPEN_URL: Deferred = Deferred {
     name: "Open URL",
     seam: "kdx_gui.py::URL_RE over a chat row, plus a platform opener; \
            `open`/`xdg-open` is a process spawn, which is a decision of its own",
-};
-
-static INVITE: Deferred = Deferred {
-    action: LATER_BASE + 14,
-    label: "Invite To Chat",
-    name: "Invite To Chat",
-    seam: "200/202/214/215/216; ChatRoom is already keyed by chat id and \
-           state::apply already handles 203/205/206 for any id",
 };
 
 static GET_INFO: Deferred = Deferred {
@@ -435,6 +437,59 @@ static DELETE_NEWSGROUP: Deferred = Deferred {
     name: "Delete Newsgroup",
     seam: "601 Delete Newsgroup, a bare u32be group id. The tree needs nothing \
            else: a 605 already re-reads it",
+};
+
+static DELETE_ROOM: Deferred = Deferred {
+    action: LATER_BASE + 31,
+    label: "Delete Room\u{2026}",
+    name: "Delete Room",
+    seam: "201 Delete Chat over NetCmd::Raw — a bare u32be chat id, and \
+           `messages::build_delete_chat` is written and measured. What it \
+           needs is the confirmation box: 201 is not undoable, the stock \
+           Public Chat is refused 1/20, and the 221 push that follows goes to \
+           the room's MEMBERS and not to the session that sent the 201 \
+           (captures/rust15/c3-layout.txt §6), so the deleter's own room list \
+           is stale until it sends another 214. `state::apply` already \
+           handles the 221",
+};
+
+static ROOM_SETTINGS: Deferred = Deferred {
+    action: LATER_BASE + 32,
+    label: "Room Settings\u{2026}",
+    name: "Room Settings",
+    seam: "218 Get Chat -> 219 to read the record and 220 Set Chat to write \
+           it back — the fetch-modify-send idiom §7.11 names, and \
+           `messages::ChatInfo` is that record. The window is the three §7.6 \
+           access masks (see and join / send text / set topic, bit 31 = class \
+           0) plus the private and voice flags, so the grid is CheckBoxes over \
+           the account classes — the same grid Folder Access wants, and worth \
+           building once for both. Measured caution: the masks are THREE \
+           u32be and not the newsgroups' two",
+};
+
+static PRIVATE_CHAT: Deferred = Deferred {
+    action: LATER_BASE + 33,
+    label: "Invite To New Chat\u{2026}",
+    name: "Invite To New Chat",
+    seam: "200 Create Private Chat -> 216, then a 211 into the id the 216 \
+           carries — `kdx_gui.py::private_chat_with` and \
+           `on_private_chat_created` are the two halves, and the second one \
+           notes that 211 takes its reference from the 216 reply. Both codecs \
+           exist (`build_create_private_chat`, `parse_private_chat`); what is \
+           missing is the 216 arm in `session::decode` and the pending-invite \
+           slot to remember who asked for it. Note that kdxd deliberately \
+           keeps a private chat OUT of its 215 while a stock server lists it",
+};
+
+static VOICE_CONFERENCE: Deferred = Deferred {
+    action: LATER_BASE + 34,
+    label: "Voice Conference With This Room",
+    name: "Voice Conference",
+    seam: "§8.3's DCC mesh — a peer connection per member, not a session. Not \
+           in this crate at all, and impl/kdxui/sounds.py must never enter \
+           kdx-ui. The protocol half is already visible: a room created with \
+           CHAT_FLAG_VOICE lists as a voice room and `rooms::rows` says so, \
+           which is the honest part of this deferral",
 };
 
 static DELETE_MESSAGE: Deferred = Deferred {
@@ -588,6 +643,31 @@ pub enum Command {
     NewsRefresh,
     /// Open a draft quoting the post the menu was opened on.
     NewsReply,
+
+    // -------------------------------------------------------------------------
+    // Slice 9: the chat rooms
+    // -------------------------------------------------------------------------
+    //
+    // Same discipline again: **not one of these names its room.** Which room
+    // the second-click landed on is resolved when the menu opens and kept in
+    // `shell::Context::Room`, because a 215 answering somebody else's Refresh
+    // rewrites the room list exactly as a 401 rewrites a file listing.
+
+    /// The ACTIVE server's room list.
+    Rooms,
+    /// 202 into the room the menu was opened on, and open its window.
+    ChatJoin,
+    /// 204 out of it, and close its window.
+    ChatLeave,
+    /// Open the topic box on it.
+    ChatTopic,
+    /// Open the invite box - on a person, from the user list; on a room, from
+    /// that room's own window.
+    ChatInvite,
+    /// Open the new-room box.
+    ChatNew,
+    /// 214 again.
+    ChatRefresh,
     /// A command that is in the menu to say it is not built. Unreachable by
     /// clicking — [`kdx_ui::widgets::Menu`] does not emit a pick for a disabled
     /// item — and decodable anyway, so a sidebar button can share the table and
@@ -636,6 +716,13 @@ pub fn decode(action: u32) -> Option<Command> {
         act::NEWS_POST => Some(Command::NewsPost),
         act::NEWS_REFRESH => Some(Command::NewsRefresh),
         act::NEWS_REPLY => Some(Command::NewsReply),
+        act::ROOMS => Some(Command::Rooms),
+        act::CHAT_JOIN => Some(Command::ChatJoin),
+        act::CHAT_LEAVE => Some(Command::ChatLeave),
+        act::CHAT_TOPIC => Some(Command::ChatTopic),
+        act::CHAT_INVITE => Some(Command::ChatInvite),
+        act::CHAT_NEW => Some(Command::ChatNew),
+        act::CHAT_REFRESH => Some(Command::ChatRefresh),
         NOTICE => Some(Command::Notice),
         a if (act::SCALE..SCALE_END).contains(&a) => {
             Some(Command::Scale(act::SCALES[(a - act::SCALE) as usize]))
@@ -794,6 +881,11 @@ pub fn commands_menu(f: &Facts) -> Vec<MenuItem> {
         // browser with no server to browse would open on an empty listing and
         // a path of nothing.
         browser_item(f),
+        // The second per-server command on this menu, and greyed for
+        // `browser_item`'s reason: a room list with no connection to list is a
+        // window that opens empty. `Chat` on the button bar raises the public
+        // room; this is the rest of them (§6.8).
+        rooms_item(f),
         MenuItem::new("File Transfers…", act::TRANSFERS).icon(MenuIcon::Down),
         MenuItem::new("News…", act::NEWS).icon(MenuIcon::News),
         later(&HISTORY, MenuIcon::Info),
@@ -830,6 +922,20 @@ pub fn commands_menu(f: &Facts) -> Vec<MenuItem> {
 /// twice is a rule that gets applied once.
 fn browser_item(f: &Facts) -> MenuItem {
     let it = MenuItem::new("File Browser…", act::FILE_BROWSER).icon(MenuIcon::File);
+    if f.active_row().is_some() {
+        it
+    } else {
+        it.disabled()
+    }
+}
+
+/// `Chat Rooms…`, greyed when there is no connection whose rooms to list.
+///
+/// [`browser_item`]'s twin, and its own function for the same reason: the rule
+/// is "shown and disabled, never absent", and a rule written twice is a rule
+/// that gets applied once.
+fn rooms_item(f: &Facts) -> MenuItem {
+    let it = MenuItem::new("Chat Rooms…", act::ROOMS).icon(MenuIcon::Chat);
     if f.active_row().is_some() {
         it
     } else {
@@ -1055,7 +1161,13 @@ pub fn user_context_menu(row: Option<usize>) -> Vec<MenuItem> {
             later(&GET_INFO, MenuIcon::Info),
             MenuItem::new("Send Message…", act::SEND_MESSAGE).icon(MenuIcon::Chat),
             later(&COPY_DESCRIPTION, MenuIcon::File),
-            later(&INVITE, MenuIcon::User),
+            // The vendor's User List window offers ONE invite command, `Invite
+            // To New Chat`, which makes a private room and asks the person into
+            // it (200 -> 216 -> 211). We offer two, and the split is honest:
+            // inviting somebody into a room that already exists is 211 alone
+            // and is built; making the room first is 200, which is not.
+            MenuItem::new("Invite To Chat…", act::CHAT_INVITE).icon(MenuIcon::User),
+            later(&PRIVATE_CHAT, MenuIcon::User),
             MenuItem::separator(),
             later(&KICK_BAN, MenuIcon::Delete),
             MenuItem::separator(),
@@ -1237,18 +1349,26 @@ pub fn news_posts_context_menu(row: Option<usize>) -> Vec<MenuItem> {
     ]
 }
 
-/// The extra commands on a server window's own window menu.
+/// The extra commands on a chat window's own window menu — the server's public
+/// room, and a named room's window alike.
 ///
 /// [`kdx_ui::window::Window::extra_menu`] prepends these to Maximize / Minimize
 /// / Close, which is where the vendor client puts a chat window's commands too:
 /// `Show Files`, `Show News`, `Show User List`, `Invite Users To This Chat`,
 /// `Clear Text`.
 ///
-/// `Show User List` is not among them, and that is this slice's one structural
-/// divergence showing through: the user list is *inside* this window, so there
-/// is nothing to show. The rest are the same features as the sidebar's, under
-/// the vendor's window-menu wording.
-pub fn server_window_menu() -> Vec<MenuItem> {
+/// `Show User List` is not among them, and that is this client's one structural
+/// divergence showing through: the server's user list is *inside* the server
+/// window, so there is nothing to show.
+///
+/// `public` is the one thing the two menus disagree about. **The public room
+/// cannot be left** — `kdx_gui.py::chat_leave` refuses it outright, and that is
+/// the Python's policy rather than the protocol's, kept because the public room
+/// is where our own notices and every 212 invitation are announced: a client
+/// that could leave it would have somewhere for those to be lost. So the
+/// command is present and grey there, which is this file's rule everywhere
+/// else and says both things at once.
+pub fn chat_window_menu(public: bool) -> Vec<MenuItem> {
     vec![
         // The same two commands as the sidebar's, under the vendor's
         // window-menu wording: one feature, one action number, two labels.
@@ -1257,8 +1377,58 @@ pub fn server_window_menu() -> Vec<MenuItem> {
         // window menu, so the window whose menu this is is the active one.
         MenuItem::new("Show Files", act::FILE_BROWSER).icon(MenuIcon::File),
         MenuItem::new("Show News", act::NEWS).icon(MenuIcon::News),
-        later_as(&INVITE, "Invite Users To This Chat", MenuIcon::User),
+        MenuItem::new("Chat Rooms…", act::ROOMS).icon(MenuIcon::Chat),
+        MenuItem::separator(),
+        MenuItem::new("Set Topic…", act::CHAT_TOPIC).icon(MenuIcon::Info),
+        // The vendor's own wording for this one, from its Chat Window menu.
+        MenuItem::new("Invite Users To This Chat…", act::CHAT_INVITE).icon(MenuIcon::User),
+        later(&VOICE_CONFERENCE, MenuIcon::Chat),
+        live_if(
+            !public,
+            MenuItem::new("Leave Chat", act::CHAT_LEAVE).icon(MenuIcon::Delete),
+        ),
+        MenuItem::separator(),
         MenuItem::new("Clear Text", act::CLEAR_CHAT).icon(MenuIcon::Delete),
+    ]
+}
+
+/// A second-click on the room list.
+///
+/// `impl/kdx_gui.py` has no context menu on its rooms window — it has four
+/// buttons and nothing else — so this is the Haxial convention applied to the
+/// same four commands plus the two that are not built: *the client "relies
+/// heavily on Context Menus", and without them "it might seem like the program
+/// is missing functions"*.
+///
+/// `room` is `None` for a click past the last row, which leaves only the two
+/// commands that are not about one room. `joined` says whether we are IN the
+/// room under the pointer, which is what decides between Join and Leave —
+/// **both are shown either way**, because a menu whose shape changes with the
+/// row under the pointer makes a missing command harder to find than a disabled
+/// one does.
+pub fn rooms_context_menu(room: Option<usize>, joined: bool, public: bool) -> Vec<MenuItem> {
+    let on = room.is_some();
+    vec![
+        live_if(
+            on && !joined,
+            MenuItem::new("Join", act::CHAT_JOIN).icon(MenuIcon::Chat),
+        ),
+        // Not merely "are we in it": the public room is refused for the reason
+        // [`chat_window_menu`] gives.
+        live_if(
+            on && joined && !public,
+            MenuItem::new("Leave", act::CHAT_LEAVE).icon(MenuIcon::Delete),
+        ),
+        live_if(
+            on,
+            MenuItem::new("Set Topic…", act::CHAT_TOPIC).icon(MenuIcon::Info),
+        ),
+        MenuItem::separator(),
+        later(&ROOM_SETTINGS, MenuIcon::Gear),
+        live_if(on, later(&DELETE_ROOM, MenuIcon::Delete)),
+        MenuItem::separator(),
+        MenuItem::new("New Room…", act::CHAT_NEW).icon(MenuIcon::Chat),
+        MenuItem::new("Refresh", act::CHAT_REFRESH).icon(MenuIcon::Gear),
     ]
 }
 
@@ -1389,7 +1559,12 @@ mod tests {
             chat_context_menu(None),
             user_context_menu(Some(0)),
             user_context_menu(None),
-            server_window_menu(),
+            chat_window_menu(true),
+            chat_window_menu(false),
+            rooms_context_menu(Some(0), false, false),
+            rooms_context_menu(Some(0), true, false),
+            rooms_context_menu(Some(0), true, true),
+            rooms_context_menu(None, false, false),
             // Slice 8's five, each in every shape it has. The sweeps below are
             // the reason: a menu not listed here is a menu whose actions were
             // never checked for decoding, for range, or for being enabled and
@@ -1470,15 +1645,26 @@ mod tests {
         }
     }
 
+    /// It used to assert `d.action == LATER_BASE + i` — that the table's ORDER
+    /// was its numbering. That contradicted the table's own doc, which promises
+    /// that deleting a command is deleting its `static` and its line and that
+    /// **nothing renumbers**; slice 9 deleted `Invite To Chat` (it is built
+    /// now), which left a hole at `LATER_BASE + 14` and failed a test that was
+    /// enforcing the opposite of the documented design.
+    ///
+    /// What is asserted instead is what actually matters and what the doc
+    /// actually promises: every action is inside this file's own block, they
+    /// are distinct, and the table reads in increasing order so that a new
+    /// entry goes at the end.
     #[test]
     fn the_deferred_table_has_no_duplicate_actions_and_no_collisions() {
-        for (i, d) in DEFERRED.iter().enumerate() {
-            assert_eq!(
-                d.action,
-                LATER_BASE + i as u32,
-                "{} is out of order",
-                d.name
-            );
+        let mut last: Option<u32> = None;
+        for d in DEFERRED {
+            assert!(d.action >= LATER_BASE, "{} is below the block", d.name);
+            if let Some(prev) = last {
+                assert!(prev < d.action, "{} is out of order", d.name);
+            }
+            last = Some(d.action);
             // Nothing in the table may decode as one of the shell's own.
             assert!(matches!(decode(d.action), Some(Command::Later(_))));
         }
@@ -1836,18 +2022,50 @@ mod tests {
         }
     }
 
-    /// Slice 7 turned two of these on. `Invite Users To This Chat` is the one
-    /// still deferred, and it must stay visibly present rather than vanish.
+    /// Slice 7 turned two of these on and slice 9 turned three more on.
+    ///
+    /// It used to assert exactly `Show Files / Show News / Clear Text` live and
+    /// `Invite Users To This Chat` deferred. Invite is now built, so it is live
+    /// and its label gained the ellipsis every window-opening command in this
+    /// file carries; `Chat Rooms…`, `Set Topic…` and `Leave Chat` are new.
+    /// **`Leave Chat` is the one that differs between the two windows** — grey
+    /// in the public room, live in a named one — which is what the second half
+    /// checks, and `Voice Conference With This Room` is the one still deferred.
     #[test]
-    fn the_server_windows_menu_shows_files_news_and_clear_text() {
-        let items = server_window_menu();
+    fn the_chat_windows_menu_shows_files_news_and_clear_text() {
+        let items = chat_window_menu(true);
         let live: Vec<&str> = items
             .iter()
             .filter(|i| i.enabled && !i.is_separator())
             .map(|i| i.label.as_str())
             .collect();
-        assert_eq!(live, vec!["Show Files", "Show News", "Clear Text"]);
-        assert!(labels(&items).contains(&"Invite Users To This Chat"));
+        assert_eq!(
+            live,
+            vec![
+                "Show Files",
+                "Show News",
+                "Chat Rooms…",
+                "Set Topic…",
+                "Invite Users To This Chat…",
+                "Clear Text",
+            ]
+        );
+        assert!(labels(&items).contains(&"Leave Chat"), "shown and grey");
+        assert!(labels(&items).contains(&"Voice Conference With This Room"));
+
+        // A named room can be left, and that is the ONLY difference.
+        let named = chat_window_menu(false);
+        assert_eq!(labels(&items), labels(&named));
+        let leaves: Vec<bool> = [&items, &named]
+            .iter()
+            .map(|m| {
+                m.iter()
+                    .find(|i| i.label == "Leave Chat")
+                    .map(|i| i.enabled)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(leaves, vec![false, true]);
         // One feature, two labels, one action number: `Show Files` and the
         // sidebar's `File Browser…` must not drift into two commands.
         assert_eq!(
@@ -2158,7 +2376,7 @@ mod tests {
              `(grey)` is an item that is present and disabled: the feature is a\n\
              later slice, and the seam it attaches to is printed after it.\n",
         );
-        let sheets: [(&str, Vec<MenuItem>); 20] = [
+        let sheets: [(&str, Vec<MenuItem>); 24] = [
             (
                 "Commands - two servers, the first active, a greeting",
                 commands_menu(&f),
@@ -2182,8 +2400,24 @@ mod tests {
                 user_context_menu(Some(0)),
             ),
             (
-                "Server window menu (before Maximize/Minimize/Close)",
-                server_window_menu(),
+                "Chat window menu, public room (before Maximize/Minimize/Close)",
+                chat_window_menu(true),
+            ),
+            (
+                "Chat window menu, a named room",
+                chat_window_menu(false),
+            ),
+            (
+                "Room list, second-clicked on a room we are not in",
+                rooms_context_menu(Some(0), false, false),
+            ),
+            (
+                "Room list, second-clicked on a room we are in",
+                rooms_context_menu(Some(0), true, false),
+            ),
+            (
+                "Room list, second-clicked past the end",
+                rooms_context_menu(None, false, false),
             ),
             // Slice 8's five, each in every shape it has. The point of putting
             // them here is the same as the point of the file: a reader can see

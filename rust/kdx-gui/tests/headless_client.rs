@@ -953,9 +953,16 @@ fn golden_server() {
     // sent an icon (§6.1) now has it drawn beside their name at 1:1 in a 34 px
     // row, the user list is 36 px wider and the log 36 px narrower to pay for
     // it, its heading carries the count as `refresh_chat_members` does, and the
-    // wordmark has been replaced by this board's 152x40 banner (§6.1a). That
-    // change IS the slice.
-    assert_golden("gui-server", &buf, 0x7309e32ffbc8f5fd);
+    // wordmark has been replaced by this board's 152x40 banner (§6.1a).
+    //
+    // Re-blessed for slice 9, having looked at it again: the window is 22 px
+    // taller and carries the row of commands `_make_chat_window` draws under
+    // its entry — `Rooms…`, `Topic…`, `Invite…` live and `Leave` GREY, because
+    // the public room cannot be left — and a topic line under them, reading
+    // `No topic` because this fixture's room has none. The log, the user list
+    // and the entry are untouched: the 22 px came off the bottom of the frame
+    // and not off the transcript. That change IS the slice.
+    assert_golden("gui-server", &buf, 0xa6fe885148a533fb);
 }
 
 #[test]
@@ -979,7 +986,10 @@ fn golden_menu() {
     // change IS the slice.
     // Re-blessed for slice 8: the banner over the sidebar's buttons. The menu
     // itself is unchanged.
-    assert_golden("gui-menu", &buf, 0xe11daad397dfb5f8);
+    // Re-blessed for slice 9, having looked at the picture: `Chat Rooms…` is
+    // drawn live between `File Browser…` and `File Transfers…`, which is the
+    // one new line, and the chat window behind it carries its button row.
+    assert_golden("gui-menu", &buf, 0x6878fd7982760f69);
 }
 
 /// The whole client drawn twice as big: a doubled contact sheet at
@@ -1012,7 +1022,11 @@ fn golden_scale_2x() {
     // which is the point of this one: an icon blitted at `scale` and a banner
     // centred in a panel are both places a scaling seam could go wrong, and
     // this picture is merely the other one doubled.
-    assert_golden("gui-scale-2x", &buf, 0xfd6b028e0be6fe4a);
+    // Re-blessed for slice 9, for `golden_server`'s reasons at twice the size.
+    // The button row and the topic line are the new things to check here, and
+    // they are drawn at exactly twice the size with the same layout — which is
+    // what this picture is for.
+    assert_golden("gui-scale-2x", &buf, 0x5b1b2a8c0ba20d26);
 }
 
 /// The layouts are the same at both scales, which is the property the picture

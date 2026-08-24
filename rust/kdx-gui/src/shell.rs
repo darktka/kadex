@@ -57,8 +57,8 @@ use crate::state::{self, Change, Compose, ServerState};
 use crate::store::{self, LogKind};
 use crate::transfer::{self, Transfer, TransferId, XferMsg};
 use crate::{
-    book, connect, files, identity, ids, menu, news, newspost, pm, serverwin, session, text,
-    xferwin, Args,
+    book, chatwin, connect, files, identity, ids, menu, news, newspost, pm, rooms, serverwin,
+    session, text, xferwin, Args,
 };
 
 use crate::session::{Inbound, LinkState, NetCmd, NetEvent, ServerId, SessionHandle};
@@ -188,6 +188,15 @@ fn conversations(ui: &Ui) -> usize {
 /// dragged, a window that cannot be reached cannot — and it is the same rule
 /// `WindowSet::set_screen` applies with no display at all, which is why the
 /// whole thing is testable headless.
+/// How many ROOM windows are on screen. [`conversations`]'s twin, for
+/// `Client::geom_key`'s one-line rule — see the `Block::Room` arm there.
+fn room_windows(ui: &Ui) -> usize {
+    ui.windows()
+        .iter()
+        .filter(|w| ids::room_slot_of(w.id()).is_some())
+        .count()
+}
+
 fn reachable(x: i32, y: i32, w: i32, screen: (i32, i32)) -> bool {
     let (sw, sh) = screen;
     let ix = (x + w).min(sw) - x.max(0);
@@ -222,9 +231,15 @@ const NO_CREDS_YET: &str = "waiting for the server's 105";
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Role {
     /// One connection's window: its user list and its public chat, side by
-    /// side. §9's deferred per-room windows are `Chat(ServerId, u32)`, a
-    /// variant added here and a slot block added in `ids.rs`.
+    /// side.
     Server(ServerId),
+    /// One ROOM's window, keyed by **chat id** — not by the window slot, which
+    /// is an id-space detail (`ids::room_win`), and not by the room's name,
+    /// which 220 Set Chat can change under us. The public room is NOT one of
+    /// these: it is `Server`, because it shares its window with the user list.
+    Chat(ServerId, u32),
+    /// That server's room list (214 → 215).
+    Rooms(ServerId),
 
     // -- keyed by connection, because the state they show is ----------------
     /// That server's file browser. **Per server and not global**: the Python
@@ -252,6 +267,14 @@ pub enum Role {
     NewsCompose,
     /// Our own name, colours and icon.
     Identity,
+    /// The one new-room box. Global for `NewsCompose`'s reason: there is
+    /// exactly one form, and two of them with one Create button between them is
+    /// a way to make the wrong room on the wrong server.
+    NewRoom,
+    /// The one topic box.
+    ChatTopic,
+    /// The one invite box.
+    ChatInvite,
 }
 
 /// Role -> window id, checked against the window set on every read.
@@ -295,7 +318,19 @@ impl Registry {
 struct Writer<'a> {
     m: &'a mut text::Measurer,
     th: &'a Theme,
+    /// The PUBLIC room's log width — the fallback for every room that has no
+    /// window of its own open.
     width: i32,
+    /// The width of each open ROOM window's transcript, by chat id.
+    ///
+    /// Wrapping happens once, when the line arrives, and the rows are stored
+    /// wrapped (`state::ChatRoom::rows`); so a line for a room whose own window
+    /// is open must be wrapped to THAT window and not to the public one's. It
+    /// was measured going wrong first: a named room's window is narrower than
+    /// the server window, so every line in it lost its tail to the ellipsis
+    /// `ListView::fit_text` adds — the same defect `serverwin::log_width`'s
+    /// comment records for the public room.
+    room_widths: BTreeMap<u32, i32>,
     /// `None` when history is off, which is a decision the person made in the
     /// settings file (`DEFAULT_IDENTITY["history"]`).
     log_dir: Option<std::path::PathBuf>,
@@ -307,12 +342,13 @@ struct Writer<'a> {
 impl Compose for Writer<'_> {
     fn rows(
         &mut self,
-        _room: u32,
+        room: u32,
         body: &str,
         prefix: &str,
         markup: bool,
     ) -> Vec<(String, RowStyle)> {
-        text::chat_rows(self.m, self.th, body, prefix, markup, self.width)
+        let width = self.room_widths.get(&room).copied().unwrap_or(self.width);
+        text::chat_rows(self.m, self.th, body, prefix, markup, width)
     }
 
     fn log(&mut self, room: &str, kind: LogKind, who: &str, text: &str) {
@@ -369,6 +405,12 @@ pub struct Client {
     /// different sizes and staggering them together would put a conversation
     /// exactly on a server window's title bar.
     pm_opened: usize,
+    /// How many ROOM windows have been opened this run, for `chatwin`'s
+    /// stagger. A third counter beside [`Client::opened`] and
+    /// [`Client::pm_opened`] for their reason: the three windows are different
+    /// sizes, and staggering them from one counter would put a room window
+    /// exactly on a conversation's title bar.
+    room_opened: usize,
 
     // -------------------------------------------------------------------------
     // Transfers
@@ -439,9 +481,14 @@ pub struct Client {
 /// one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Context {
-    /// A second-click on the transcript. `line` is `None` past the last row.
+    /// A second-click on a transcript — the public room's or a named room's.
+    ///
+    /// `chat` is which room's, so `Clear Text` and `Copy Line` act on the
+    /// window the menu was opened over rather than always on the public one.
+    /// `line` is `None` past the last row.
     Chat {
         server: ServerId,
+        chat: u32,
         line: Option<String>,
     },
     /// A second-click on the user list. `user` is `None` past the last row.
@@ -479,6 +526,14 @@ enum Context {
     NewsTree { node: Option<news::TreeRow> },
     /// A second-click on the post list, by [`news::PostKey`].
     NewsPost { post: Option<news::PostKey> },
+    /// A second-click on the room list, **by chat id**: a 215 answering
+    /// somebody else's Refresh rewrites that list exactly as a 401 rewrites a
+    /// file listing, so a row number resolved when the menu is picked would act
+    /// on whatever moved into that row. `room` is `None` past the last row.
+    Room {
+        server: ServerId,
+        room: Option<u32>,
+    },
 }
 
 impl Context {
@@ -491,7 +546,9 @@ impl Context {
     /// nothing to do with chat.
     fn server(&self) -> Option<ServerId> {
         match *self {
-            Context::Chat { server, .. } | Context::User { server, .. } => Some(server),
+            Context::Chat { server, .. }
+            | Context::User { server, .. }
+            | Context::Room { server, .. } => Some(server),
             _ => None,
         }
     }
@@ -536,6 +593,7 @@ impl Client {
             pm_replayed: HashSet::new(),
             opened: 0,
             pm_opened: 0,
+            room_opened: 0,
             transfers: Vec::new(),
             next_transfer: 1,
             xfer_tx,
@@ -677,13 +735,22 @@ impl Client {
             }
 
             // STATE FIRST, ALWAYS, WITH NO REFERENCE TO ANY WINDOW.
+            //
+            // The widths are the one thing read off the screen here, and they
+            // are read BEFORE the state is borrowed: they are a property of
+            // where a line will be drawn, not of whether anything is drawn, and
+            // a room with no window falls back to the public log's width so
+            // that a line arriving for a shut window is wrapped at the width it
+            // will be read at.
             let width = serverwin::log_width(ui, msg.server);
+            let room_widths = self.room_widths(ui, msg.server);
             let th = ui.theme().clone();
             let st = &mut self.servers[i];
             let mut w = Writer {
                 m: &mut self.measure,
                 th: &th,
                 width,
+                room_widths,
                 log_dir: self.settings.history.then(store::history_dir),
                 key: store::history_key(&st.host, st.port),
             };
@@ -731,7 +798,7 @@ impl Client {
             *e = e.merge(ch);
         }
 
-        let ids: Vec<ServerId> = touched.keys().copied().collect();
+        let ids: Vec<(ServerId, Change)> = touched.iter().map(|(k, v)| (*k, *v)).collect();
         for (id, ch) in &touched {
             self.refresh(ui, *id, *ch);
             // The sidebar's one line belongs to whichever server the sidebar
@@ -747,9 +814,24 @@ impl Client {
         // the module's own `window_mut`, which stays the only "is it on screen"
         // test in the client — so a server with no browser open costs a lookup
         // and nothing else.
-        for id in ids {
+        for (id, ch) in ids {
             self.refresh_files(ui, id);
             self.refresh_pms(ui, id);
+            // The two flags slice 9 added, and they are read HERE and nowhere
+            // else. `refresh_files` and `refresh_pms` are ungated because their
+            // windows are rebuilt from one small table either way; a room
+            // window holds up to 300 wrapped rows and a room list is rebuilt
+            // whole, so a 301 for a background server has no business
+            // rebuilding either of them.
+            if ch.rooms {
+                self.refresh_rooms(ui, id);
+            }
+            // `chat` as well as `room`: a 208 puts a line in a transcript
+            // without touching a name, a topic or a membership, and the window
+            // it lands in is still stale until this runs.
+            if ch.room || ch.chat {
+                self.refresh_room_windows(ui, id);
+            }
         }
         // And the three that span servers, once, if anything at all changed.
         if touched.values().any(|c| c.any()) {
@@ -822,6 +904,61 @@ impl Client {
             .collect();
         for (slot, win) in open {
             pm::refresh(ui, win, &self.servers[i], slot as usize);
+        }
+    }
+
+    /// How wide each of this server's OPEN room windows draws a chat line.
+    ///
+    /// Read before `state::apply` runs and handed to [`Writer`]; see the field
+    /// it fills in. A room with no window is absent from the map and falls back
+    /// to the public log's width.
+    fn room_widths(&self, ui: &Ui, id: ServerId) -> BTreeMap<u32, i32> {
+        let mut out = BTreeMap::new();
+        let Some(st) = self.server(id) else {
+            return out;
+        };
+        for (slot, cid) in st.room_order.iter().enumerate() {
+            if self.registry.win(ui, Role::Chat(id, *cid)).is_some() {
+                out.insert(*cid, chatwin::log_width(ui, id, slot));
+            }
+        }
+        out
+    }
+
+    /// Copy one server's room list onto its window, if it has one.
+    fn refresh_rooms(&mut self, ui: &mut Ui, id: ServerId) {
+        if self.registry.win(ui, Role::Rooms(id)).is_none() {
+            return;
+        }
+        let Some(i) = self.servers.iter().position(|s| s.id == id) else {
+            return;
+        };
+        // Split so the immutable borrow of the state ends before `rooms::refresh`
+        // takes `ui` mutably; `ui` and `self.servers` are disjoint fields, which
+        // is the same trick `Writer` exists for.
+        let st = &self.servers[i];
+        let st: &ServerState = st;
+        rooms::refresh(ui, st);
+    }
+
+    /// The same for every ROOM window of one server that is on screen.
+    ///
+    /// Every one of them, not the active one: a 208 for a room lands in its
+    /// transcript whether or not anything is open, and the window that *is*
+    /// open must show it — `refresh_pms`'s rule, applied to rooms.
+    fn refresh_room_windows(&mut self, ui: &mut Ui, id: ServerId) {
+        let Some(i) = self.servers.iter().position(|s| s.id == id) else {
+            return;
+        };
+        let open: Vec<(usize, u32)> = self.servers[i]
+            .room_order
+            .iter()
+            .enumerate()
+            .filter(|(_, cid)| self.registry.win(ui, Role::Chat(id, **cid)).is_some())
+            .map(|(slot, cid)| (slot, *cid))
+            .collect();
+        for (slot, cid) in open {
+            chatwin::refresh(ui, &self.servers[i], cid, slot);
         }
     }
 
@@ -990,6 +1127,8 @@ impl Client {
                     Some((_, ids::Block::Server)) => serverwin::relayout(ui, id),
                     Some((_, ids::Block::Files)) => files::relayout(ui, id),
                     Some((_, ids::Block::Pm(_))) => pm::relayout(ui, id),
+                    Some((_, ids::Block::Rooms)) => rooms::relayout(ui, id),
+                    Some((_, ids::Block::Room(_))) => chatwin::relayout(ui, id),
                     // The upload dialog is fixed-size, and an id in the gaps
                     // belongs to nobody.
                     _ => {}
@@ -1049,6 +1188,14 @@ impl Client {
                 self.on_identity_action(ui, act);
                 true
             }
+            // The three chat boxes, beside the other global windows and guarded
+            // the same way. All three are one block because all three answer
+            // one function — see `rooms::on_dialog_event`.
+            (_, id) if rooms::owns_dialog(id) => {
+                let act = rooms::on_dialog_event(ui, e);
+                self.on_dialog_action(ui, act);
+                true
+            }
             (_, id) if ids::server_of(id).is_some() => self.on_server_block(ui, e),
             (EventKind::Clicked, ids::SB_SERVER) => {
                 self.open_server_menu(ui);
@@ -1095,6 +1242,23 @@ impl Client {
                 self.on_pm_action(ui, act);
                 true
             }
+            ids::Block::Rooms => {
+                let act = rooms::on_event(ui, &self.servers[i], e);
+                self.on_rooms_action(ui, s, act);
+                true
+            }
+            // A room window whose slot the state has forgotten routes NOWHERE,
+            // deliberately: a fall-through would let a stray id send text into
+            // whichever room happened to be first. The slot map only grows, so
+            // this can only be an id from a run that has been torn down.
+            ids::Block::Room(slot) => match self.servers[i].room_at(slot) {
+                Some(cid) => {
+                    let act = chatwin::on_event(ui, &self.servers[i], slot, cid, e);
+                    self.on_room_action(ui, s, slot, act);
+                    true
+                }
+                None => false,
+            },
         }
     }
 
@@ -1103,13 +1267,29 @@ impl Client {
         let act = serverwin::handle(ui, &self.servers[i], e);
         match act {
             Some(serverwin::Action::Send(body)) => {
-                self.send_chat(ui, s, &body);
+                self.send_chat(ui, s, PUBLIC_CHAT, &body);
                 true
             }
             Some(serverwin::Action::ChatContext { at, row, line }) => {
-                self.context = Some(Context::Chat { server: s, line });
+                self.context = Some(Context::Chat {
+                    server: s,
+                    chat: PUBLIC_CHAT,
+                    line,
+                });
                 ui.windows_mut()
                     .open_menu(ids::server_win(s), at, menu::chat_context_menu(row));
+                true
+            }
+            Some(serverwin::Action::Rooms) => {
+                self.open_rooms(ui, s);
+                true
+            }
+            Some(serverwin::Action::Topic) => {
+                self.open_topic(ui, s, PUBLIC_CHAT);
+                true
+            }
+            Some(serverwin::Action::Invite) => {
+                self.open_invite(ui, s, rooms::InviteWhat::Room(PUBLIC_CHAT));
                 true
             }
             Some(serverwin::Action::UserContext { at, row, .. }) => {
@@ -1133,15 +1313,32 @@ impl Client {
     /// **No local echo.** The line appears when the server's 208 comes back; a
     /// client that echoes locally and also receives the echo shows every line
     /// twice, and this one is on a server that echoes.
-    fn send_chat(&mut self, ui: &mut Ui, s: ServerId, body: &str) {
+    fn send_chat(&mut self, ui: &mut Ui, s: ServerId, chat_id: u32, body: &str) {
         let ok = self.link(s).is_some_and(|l| {
             l.send(NetCmd::Chat {
-                chat_id: PUBLIC_CHAT,
+                chat_id,
                 text: body.to_string(),
             })
         });
         if !ok {
-            serverwin::set_status(ui, s, "not connected");
+            // Where the refusal is read depends on which window it was typed
+            // in, which is `kdx_gui.py::ERROR_WINDOWS`'s whole point: a message
+            // in the window you are not looking at is a message you do not see.
+            self.say_in_room(ui, s, chat_id, "not connected");
+        }
+    }
+
+    /// Put one line on whichever window shows `chat_id` — the server window for
+    /// the public room, that room's own window otherwise.
+    fn say_in_room(&mut self, ui: &mut Ui, s: ServerId, chat_id: u32, text: &str) {
+        if chat_id == PUBLIC_CHAT {
+            serverwin::set_status(ui, s, text);
+            return;
+        }
+        if let Some(slot) = self.server(s).and_then(|st| st.room_slot(chat_id)) {
+            chatwin::set_status(ui, s, slot, text);
+        } else {
+            self.status(ui, text);
         }
     }
 
@@ -1425,6 +1622,28 @@ impl Client {
             Command::NewsPost => self.news_post_from_context(ui),
             Command::NewsReply => self.news_reply_from_context(ui),
 
+            // --- slice 9: the chat rooms ------------------------------------
+            //
+            // Each of these reads its ROOM out of `self.context` for the reason
+            // slice 8's block gives: a 215 rewrites the room list under an open
+            // menu exactly as a 401 rewrites a file listing.
+            Command::Rooms => match self.active {
+                Some(s) => self.open_rooms(ui, s),
+                None => self.status(ui, "not connected"),
+            },
+            Command::ChatJoin => self.chat_join_from_context(ui),
+            Command::ChatLeave => self.chat_leave_from_context(ui),
+            Command::ChatTopic => self.chat_topic_from_context(ui),
+            Command::ChatInvite => self.chat_invite_from_context(ui),
+            Command::ChatNew => match self.context_server() {
+                Some(s) => self.open_new_room(ui, s),
+                None => self.status(ui, "not connected"),
+            },
+            Command::ChatRefresh => match self.context_server() {
+                Some(s) => self.ask_chat_list(ui, s),
+                None => self.status(ui, "not connected"),
+            },
+
             Command::Later(d) => self.status(ui, &format!("{}: a later slice", d.name)),
             Command::Notice => {}
         }
@@ -1561,20 +1780,42 @@ impl Client {
     /// entry is filled and left alone. A real system clipboard is the seam
     /// (`kdx-ui` would grow it, not this file).
     fn copy_line(&mut self, ui: &mut Ui) {
-        let Some(Context::Chat { server: s, line }) = self.context.clone() else {
+        let Some(Context::Chat {
+            server: s,
+            chat,
+            line,
+        }) = self.context.clone()
+        else {
             return;
         };
         let Some(line) = line else {
-            serverwin::set_status(ui, s, "nothing under the pointer to copy");
+            self.say_in_room(ui, s, chat, "nothing under the pointer to copy");
             return;
         };
-        let Some(w) = ui.windows_mut().window_mut(ids::server_win(s)) else {
+        // WHICH window's box: the public room's is the server window's entry,
+        // a named room's is its own. Writing into the server window's entry for
+        // a line copied out of a room window is how a client comes to send a
+        // line into the wrong conversation.
+        let (win, entry) = match self.room_entry(s, chat) {
+            Some(pair) => pair,
+            None => return,
+        };
+        let Some(w) = ui.windows_mut().window_mut(win) else {
             return;
         };
-        if let Some(t) = widget_mut::<kdx_ui::list::TextArea>(w.content_mut(), ids::chat_entry(s)) {
+        if let Some(t) = widget_mut::<kdx_ui::list::TextArea>(w.content_mut(), entry) {
             t.set_text(&line);
         }
-        serverwin::set_status(ui, s, "the line is in the box, to edit or to send");
+        self.say_in_room(ui, s, chat, "the line is in the box, to edit or to send");
+    }
+
+    /// `(window, entry box)` for whichever window shows one room.
+    fn room_entry(&self, s: ServerId, chat: u32) -> Option<(WidgetId, WidgetId)> {
+        if chat == PUBLIC_CHAT {
+            return Some((ids::server_win(s), ids::chat_entry(s)));
+        }
+        let slot = self.server(s)?.room_slot(chat)?;
+        Some((ids::room_win(s, slot), ids::room_win(s, slot) + 0x03))
     }
 
     /// Empty the transcript on screen. Does **not** touch the history log —
@@ -1589,12 +1830,31 @@ impl Client {
         let Some(s) = self.context.as_ref().and_then(Context::server).or(self.active) else {
             return;
         };
+        // WHICH room: the one the window in front is showing. `Clear Text` used
+        // to empty the public transcript whatever window it was picked in,
+        // which was invisible while there was only one chat window per server.
+        //
+        // `focused_chat` and not `Context`, and the difference is the window
+        // menu: `Clear Text` is on it, and a window menu leaves no context — so
+        // reading the context would empty whichever transcript was
+        // second-clicked last, which could be another room's or another
+        // server's.
+        let chat = self
+            .focused_chat(ui)
+            .filter(|(srv, _)| *srv == s)
+            .map(|(_, c)| c)
+            .or(match self.context.as_ref() {
+                Some(Context::Chat { chat, .. }) => Some(*chat),
+                _ => None,
+            })
+            .unwrap_or(PUBLIC_CHAT);
         if let Some(i) = self.servers.iter().position(|x| x.id == s) {
-            if let Some(room) = self.servers[i].chats.get_mut(&PUBLIC_CHAT) {
+            if let Some(room) = self.servers[i].chats.get_mut(&chat) {
                 room.rows.clear();
             }
-            self.replayed.insert((s, PUBLIC_CHAT));
+            self.replayed.insert((s, chat));
             self.refresh(ui, s, Change::all());
+            self.refresh_room_windows(ui, s);
         }
     }
 
@@ -1781,6 +2041,18 @@ impl Client {
                 ids::Block::Pm(_) => {
                     return (conversations(ui) == 1).then(|| ("pm".to_string(), String::new()))
                 }
+                ids::Block::Rooms => "rooms",
+                // ONE line for every room window, and only while it is the ONLY
+                // one on screen — `Block::Pm`'s rule and its reasoning,
+                // unchanged. A chat id is not stable across servers or runs, so
+                // there is no honest per-room key; what a person arranges is
+                // "where my room windows go". Two of them are a CASCADE
+                // (`chatwin::STAGGER`, six deep) and a cascade has no single box
+                // to be, so writing one would mean the second window silently
+                // overruled where the first was dragged.
+                ids::Block::Room(_) => {
+                    return (room_windows(ui) == 1).then(|| ("room".to_string(), String::new()))
+                }
             };
             let st = self.server(s)?;
             return Some((role.to_string(), store::history_key(&st.host, st.port)));
@@ -1795,6 +2067,13 @@ impl Client {
             ids::NEWS_WIN => "news",
             ids::NEWS_COMPOSE_WIN => "news.compose",
             ids::IDENTITY_WIN => "identity",
+            // The three chat boxes are fixed-size forms, so only their POSITION
+            // is ever restored — `place` skips the size of a window that is not
+            // resizable, because a remembered size from a run with a different
+            // `.hap` would cut a button in half.
+            ids::NEW_ROOM_WIN => "room.new",
+            ids::TOPIC_WIN => "room.topic",
+            ids::INVITE_WIN => "room.invite",
             _ => return None,
         };
         Some((role.to_string(), String::new()))
@@ -1961,6 +2240,14 @@ impl Client {
             let _ = newspost::on_event(ui, e);
         } else if identity::owns(id) {
             let _ = identity::on_event(ui, e);
+        } else if rooms::owns_dialog(id) {
+            // Which room the topic box was about, and which person the invite
+            // box was about, live outside the widget tree — so the box has to
+            // be told when its window has gone, exactly as `newspost::forget`
+            // is. `forget_dialogs` only drops the ones that are really shut,
+            // because opening a box closes the previous one and the
+            // `WindowClosed` that produces arrives AFTER the replacement.
+            rooms::forget_dialogs(ui);
         } else if xferwin::owns(id) {
             // What the transfers window was showing is not what the next one
             // will be built with, and `poll_transfers` compares against this.
@@ -2406,6 +2693,11 @@ impl Client {
             m,
             th: &th,
             width,
+            // A conversation is not a room, so there is no room window whose
+            // width could apply: `Compose::rows` is called with `PUBLIC_CHAT`
+            // by `pm_append` and falls back to `width`, which is this
+            // conversation's own.
+            room_widths: BTreeMap::new(),
             log_dir,
             key: store::history_key(&st.host, st.port),
         };
@@ -2786,6 +3078,440 @@ impl Client {
     // -------------------------------------------------------------------------
     // The six windows the sidebar and the Commands menu open
     // -------------------------------------------------------------------------
+
+    // -------------------------------------------------------------------------
+    // The chat rooms (§6.8, §6.9, §7.6)
+    // -------------------------------------------------------------------------
+
+    /// Which room the window in front is showing, if it is showing one.
+    ///
+    /// **This, and not `Context`, is what a WINDOW MENU's commands act on.** A
+    /// context menu leaves a `Context` behind; a window menu — the striped
+    /// button in a title bar, where the vendor keeps `Clear Text` and
+    /// `Invite Users To This Chat` — leaves nothing at all, so a command picked
+    /// there would otherwise act on whatever list was second-clicked last,
+    /// possibly in another window and another room.
+    ///
+    /// [`kdx_ui::window::WindowSet`] raises a window before it opens either
+    /// kind of menu, so the window in front is the window whose menu is on
+    /// screen — which makes this right for a context menu too, and is why
+    /// `clear_chat` prefers it outright.
+    fn focused_chat(&self, ui: &Ui) -> Option<(ServerId, u32)> {
+        let id = ui.windows().active_window()?;
+        let (s, block) = ids::block_of(id)?;
+        match block {
+            ids::Block::Server => Some((s, PUBLIC_CHAT)),
+            ids::Block::Room(slot) => self.server(s)?.room_at(slot).map(|c| (s, c)),
+            _ => None,
+        }
+    }
+
+    /// Which server a room command acts on: the one whose window the menu was
+    /// opened over, else the active one.
+    ///
+    /// The fallback is not laziness — `WindowSet::on_context` raises the window
+    /// under the pointer before it opens its menu, so the two agree — but the
+    /// context is preferred because a command picked from a *button* leaves no
+    /// context behind and must still land on the right connection.
+    fn context_server(&self) -> Option<ServerId> {
+        self.context.as_ref().and_then(Context::server).or(self.active)
+    }
+
+    /// Open (or raise) one server's room list, and ask for the list.
+    ///
+    /// The order is `chat_rooms_window`'s: open the window, then send the 214.
+    /// The window is on screen while the answer is in flight, so the person can
+    /// see that something was asked rather than watching nothing happen.
+    fn open_rooms(&mut self, ui: &mut Ui, s: ServerId) {
+        if self.server(s).is_none() {
+            self.status(ui, "not connected");
+            return;
+        }
+        self.show(ui, Role::Rooms(s), move |c, ui, ev| {
+            let st = c.server(s).expect("checked above");
+            rooms::open(ui, st, ev)
+        });
+        self.ask_chat_list(ui, s);
+    }
+
+    /// 214 Get Chat List.
+    ///
+    /// Sent by hand after every change this client makes to the set of rooms,
+    /// because **no 215 is ever pushed** — see `rooms.rs`'s module comment,
+    /// which has the measurement.
+    fn ask_chat_list(&mut self, ui: &mut Ui, s: ServerId) {
+        if !self.send_raw(s, session::GET_CHAT_LIST, wiremsg::build_get_chat_list().to_vec()) {
+            rooms::set_status(ui, s, "not connected");
+        }
+    }
+
+    /// Open (or raise) one room's own window.
+    ///
+    /// The public room is NOT one of these — it lives in the server window, and
+    /// asking for it raises that instead. Without this the client would have
+    /// two windows for one transcript and a person would type into whichever
+    /// was in front.
+    fn open_room_window(&mut self, ui: &mut Ui, s: ServerId, cid: u32) {
+        if cid == PUBLIC_CHAT {
+            self.raise_server(ui, s);
+            return;
+        }
+        let Some(i) = self.servers.iter().position(|x| x.id == s) else {
+            return;
+        };
+        // The slot is allocated here and never reused within the run, so a
+        // window cannot quietly become a different room after the first one was
+        // deleted while its window was up.
+        let Some(slot) = self.servers[i].room_slot_alloc(cid) else {
+            self.status(
+                ui,
+                &format!(
+                    "this connection has opened {} room windows this run, which is all the id \
+                     space holds",
+                    ids::MAX_ROOM_WINDOWS
+                ),
+            );
+            return;
+        };
+        let nth = self.room_opened;
+        if self.registry.win(ui, Role::Chat(s, cid)).is_none() {
+            self.room_opened += 1;
+        }
+        self.show(ui, Role::Chat(s, cid), move |c, ui, _ev| {
+            let st = c.server(s).expect("checked above");
+            chatwin::open(ui, st, cid, slot, nth)
+        });
+        // History first, then draw: `replay` pushes rows into the room and
+        // `refresh` copies them out, so the other order shows an empty window
+        // until the next event.
+        self.replay(ui, s, cid);
+        self.refresh_room_windows(ui, s);
+    }
+
+    /// 202 Join Chat, and open the room's window.
+    ///
+    /// The window is opened **before** the 203 comes back, which is
+    /// `chat_join_selected`'s order: the 203 is what fills in the membership,
+    /// and a window that appears only once the server has answered looks like a
+    /// click that did nothing.
+    fn join_chat(&mut self, ui: &mut Ui, s: ServerId, cid: u32) {
+        let ok = self
+            .link(s)
+            .is_some_and(|l| l.send(NetCmd::Join { chat_id: cid }));
+        if !ok {
+            rooms::set_status(ui, s, "not connected");
+            return;
+        }
+        self.open_room_window(ui, s, cid);
+        let name = self
+            .server(s)
+            .map(|st| st.room_name(cid))
+            .unwrap_or_default();
+        self.say(ui, s, cid, &format!("* joining {name} (chat {cid}) *"), false);
+        self.refresh_room_windows(ui, s);
+    }
+
+    /// 204 Leave Chat, close the window, and forget the transcript.
+    ///
+    /// `chat_leave`, ported including its refusal of the public room and its
+    /// three consequences: the room leaves `chats`, so `joined` is false and
+    /// the room list stops offering Leave for it; the window is closed, which
+    /// takes the registry entry with it; and the replay flag is cleared, so
+    /// re-joining replays the history again rather than showing an empty log.
+    fn leave_chat(&mut self, ui: &mut Ui, s: ServerId, cid: u32) {
+        if cid == PUBLIC_CHAT {
+            rooms::set_status(ui, s, "the public room cannot be left");
+            return;
+        }
+        let ok = self
+            .link(s)
+            .is_some_and(|l| l.send(NetCmd::Leave { chat_id: cid }));
+        if !ok {
+            rooms::set_status(ui, s, "not connected");
+            return;
+        }
+        if let Some(win) = self.registry.win(ui, Role::Chat(s, cid)) {
+            self.close_window(ui, win);
+        }
+        if let Some(i) = self.servers.iter().position(|x| x.id == s) {
+            self.servers[i].chats.remove(&cid);
+        }
+        self.replayed.remove(&(s, cid));
+        self.refresh_rooms(ui, s);
+        let name = self
+            .server(s)
+            .map(|st| st.room_name(cid))
+            .unwrap_or_default();
+        rooms::set_status(ui, s, &format!("left {name}"));
+    }
+
+    /// Open the new-room box on one server.
+    fn open_new_room(&mut self, ui: &mut Ui, s: ServerId) {
+        if self.server(s).is_none() {
+            self.status(ui, "not connected");
+            return;
+        }
+        // NOT through `show`: these three boxes are re-opened on a different
+        // subject all the time, and `show` would raise the one that is up
+        // rather than re-target it. Each `open_*` closes the previous box
+        // itself, which is `newspost::open`'s arrangement.
+        let mut ev = Vec::new();
+        let win = rooms::open_new(ui, s, &mut ev);
+        self.scratch.append(&mut ev);
+        self.registry.remember(Role::NewRoom, win);
+    }
+
+    /// Open the topic box on one room.
+    fn open_topic(&mut self, ui: &mut Ui, s: ServerId, cid: u32) {
+        let Some(i) = self.servers.iter().position(|x| x.id == s) else {
+            self.status(ui, "not connected");
+            return;
+        };
+        let mut ev = Vec::new();
+        let win = rooms::open_topic(ui, &self.servers[i], cid, &mut ev);
+        self.scratch.append(&mut ev);
+        self.registry.remember(Role::ChatTopic, win);
+    }
+
+    /// Open the invite box, either way round — see [`rooms::InviteWhat`].
+    fn open_invite(&mut self, ui: &mut Ui, s: ServerId, what: rooms::InviteWhat) {
+        let Some(i) = self.servers.iter().position(|x| x.id == s) else {
+            self.status(ui, "not connected");
+            return;
+        };
+        let mut ev = Vec::new();
+        let win = rooms::open_invite(ui, &self.servers[i], what, &mut ev);
+        self.scratch.append(&mut ev);
+        self.registry.remember(Role::ChatInvite, win);
+    }
+
+    /// What the room list asked for.
+    fn on_rooms_action(&mut self, ui: &mut Ui, s: ServerId, act: rooms::Action) {
+        match act {
+            rooms::Action::None => {}
+            rooms::Action::Status(t) => rooms::set_status(ui, s, &t),
+            rooms::Action::Refresh => self.ask_chat_list(ui, s),
+            rooms::Action::Join(cid) => self.join_chat(ui, s, cid),
+            rooms::Action::Leave(cid) => self.leave_chat(ui, s, cid),
+            rooms::Action::New => self.open_new_room(ui, s),
+            rooms::Action::Context { at, room } => {
+                let joined = room
+                    .and_then(|c| self.server(s).and_then(|st| st.chats.get(&c)))
+                    .is_some_and(|r| r.joined);
+                let public = room == Some(PUBLIC_CHAT);
+                self.context = Some(Context::Room { server: s, room });
+                // `rooms_context_menu` takes an `Option<usize>` only to say
+                // "was a row hit"; the identity travels in `Context::Room`.
+                let items = menu::rooms_context_menu(room.map(|_| 0), joined, public);
+                ui.windows_mut().open_menu(ids::rooms_win(s), at, items);
+            }
+        }
+    }
+
+    /// What one room's window asked for.
+    fn on_room_action(&mut self, ui: &mut Ui, s: ServerId, slot: usize, act: chatwin::Action) {
+        match act {
+            chatwin::Action::None => {}
+            chatwin::Action::Status(t) => chatwin::set_status(ui, s, slot, &t),
+            chatwin::Action::Send { chat_id, body } => self.send_chat(ui, s, chat_id, &body),
+            chatwin::Action::Rooms => self.open_rooms(ui, s),
+            chatwin::Action::Topic(cid) => self.open_topic(ui, s, cid),
+            chatwin::Action::Invite(cid) => {
+                self.open_invite(ui, s, rooms::InviteWhat::Room(cid))
+            }
+            chatwin::Action::Leave(cid) => self.leave_chat(ui, s, cid),
+            chatwin::Action::ChatContext {
+                at,
+                chat_id,
+                row,
+                line,
+            } => {
+                self.context = Some(Context::Chat {
+                    server: s,
+                    chat: chat_id,
+                    line,
+                });
+                ui.windows_mut().open_menu(
+                    ids::room_win(s, slot),
+                    at,
+                    menu::chat_context_menu(row),
+                );
+            }
+            // A member row. A double-click arrives here with `at` at the origin
+            // and a row in hand — `menu::open_menu` would put a popup in the
+            // corner of the window, so a double-click writes to the person
+            // instead, which is `_chat_member_message`.
+            chatwin::Action::MemberContext { at, row, user } => {
+                self.context = Some(Context::User { server: s, user });
+                if at == Point::new(0, 0) {
+                    if let Some(uid) = user {
+                        self.open_pm(ui, s, uid);
+                    }
+                    return;
+                }
+                ui.windows_mut().open_menu(
+                    ids::room_win(s, slot),
+                    at,
+                    menu::user_context_menu(row),
+                );
+            }
+        }
+    }
+
+    /// What one of the three boxes asked for.
+    ///
+    /// Each of them closes itself on success, which is what every dialog in
+    /// this client does; a refusal keeps the window up with the reason on its
+    /// own message line, so that what was typed is still there to be corrected.
+    fn on_dialog_action(&mut self, ui: &mut Ui, act: rooms::DialogAction) {
+        let request = act.request();
+        match act {
+            rooms::DialogAction::None => {}
+            rooms::DialogAction::Close(win) => self.close_window(ui, win),
+            rooms::DialogAction::Create { server, name, .. } => {
+                let Some((op, payload)) = request else { return };
+                if !self.send_raw(server, op, payload) {
+                    self.status(ui, "not connected");
+                    return;
+                }
+                self.close_window(ui, ids::NEW_ROOM_WIN);
+                self.status(ui, &format!("asked for a room called {name}"));
+                // **A 217 does not produce a 215**, so the new room would never
+                // appear without this. `chat_create_window` waits 0.8 s and
+                // then asks; asking on the acknowledgement would be better
+                // still, and asking now is both sooner than the timer and not a
+                // race — a stock server assigns the id before it answers.
+                self.ask_chat_list(ui, server);
+            }
+            rooms::DialogAction::SetTopic { server, chat_id, .. } => {
+                let Some((op, payload)) = request else { return };
+                if !self.send_raw(server, op, payload) {
+                    self.status(ui, "not connected");
+                    return;
+                }
+                self.close_window(ui, ids::TOPIC_WIN);
+                // Nothing is written into the transcript here: a 209 produces a
+                // 210 to every member INCLUDING the setter, so a local echo
+                // would show the change twice. `kdx_gui.py::chat_topic_window`
+                // writes its own line and does show it twice.
+                let _ = chat_id;
+            }
+            rooms::DialogAction::Invite {
+                server,
+                chat_id,
+                users,
+            } => {
+                let Some((op, payload)) = request else { return };
+                if !self.send_raw(server, op, payload) {
+                    self.status(ui, "not connected");
+                    return;
+                }
+                self.close_window(ui, ids::INVITE_WIN);
+                // 211 is answered with SILENCE — no reply to the inviter, and a
+                // user id that does not exist is ignored just as silently
+                // (`captures/rust15/c2-invite.txt`). So this line is the only
+                // sign the person gets, and it says what was asked rather than
+                // what happened.
+                let who = self
+                    .server(server)
+                    .map(|st| {
+                        users
+                            .iter()
+                            .map(|u| st.user_name(*u))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                let room = self
+                    .server(server)
+                    .map(|st| st.room_name(chat_id))
+                    .unwrap_or_default();
+                self.say_in_room(
+                    ui,
+                    server,
+                    chat_id,
+                    &format!("invited {who} to {room} — 211 is not answered either way"),
+                );
+            }
+        }
+    }
+
+    /// `Join`, from the room list's context menu.
+    fn chat_join_from_context(&mut self, ui: &mut Ui) {
+        let Some(Context::Room { server, room }) = self.context.clone() else {
+            return;
+        };
+        match room {
+            Some(cid) => self.join_chat(ui, server, cid),
+            None => rooms::set_status(ui, server, "nothing under the pointer to join"),
+        }
+    }
+
+    /// `Leave`, from the room list's context menu or a room window's own menu.
+    fn chat_leave_from_context(&mut self, ui: &mut Ui) {
+        // The room list's menu names a room outright; everywhere else the
+        // command came off a chat window's own menu, and the window in front is
+        // the one whose menu it was — see `focused_chat`.
+        if let Some(Context::Room { server, room: Some(cid) }) = self.context.clone() {
+            self.leave_chat(ui, server, cid);
+            return;
+        }
+        if let Some((s, cid)) = self.focused_chat(ui) {
+            self.leave_chat(ui, s, cid);
+        }
+    }
+
+    /// `Set Topic…`, from either menu.
+    fn chat_topic_from_context(&mut self, ui: &mut Ui) {
+        match self.context.clone() {
+            Some(Context::Room { server, room: Some(cid) }) => {
+                self.open_topic(ui, server, cid);
+                return;
+            }
+            Some(Context::Room { server, room: None }) => {
+                rooms::set_status(ui, server, "select a room first");
+                return;
+            }
+            _ => {}
+        }
+        match self.focused_chat(ui) {
+            Some((s, cid)) => self.open_topic(ui, s, cid),
+            None => match self.active {
+                Some(s) => self.open_topic(ui, s, PUBLIC_CHAT),
+                None => self.status(ui, "not connected"),
+            },
+        }
+    }
+
+    /// `Invite…`, from either direction — a person from the user list, or a
+    /// room from that room's window.
+    fn chat_invite_from_context(&mut self, ui: &mut Ui) {
+        // A person picked in the user list wins: that is the one direction
+        // where the subject is not a room, and `Invite To Chat…` on a user row
+        // is what the vendor's own User List window offers.
+        match self.context.clone() {
+            Some(Context::User { server, user: Some(uid) }) => {
+                self.open_invite(ui, server, rooms::InviteWhat::User(uid));
+                return;
+            }
+            Some(Context::User { server, user: None }) => {
+                serverwin::set_status(ui, server, "select somebody to invite");
+                return;
+            }
+            Some(Context::Room { server, room: Some(cid) }) => {
+                self.open_invite(ui, server, rooms::InviteWhat::Room(cid));
+                return;
+            }
+            _ => {}
+        }
+        match self.focused_chat(ui) {
+            Some((s, cid)) => self.open_invite(ui, s, rooms::InviteWhat::Room(cid)),
+            None => match self.active {
+                Some(s) => self.open_invite(ui, s, rooms::InviteWhat::Room(PUBLIC_CHAT)),
+                None => self.status(ui, "not connected"),
+            },
+        }
+    }
 
     /// The inbox: every conversation, on every server.
     fn open_messages(&mut self, ui: &mut Ui) {

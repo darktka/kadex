@@ -1447,12 +1447,27 @@ Sent when a client joins a chat, describing the room it landed in.
 |---|---|---|
 | `+0x00` | `u64be` | timestamp (ms since 1900, §6.3) |
 | `+0x08` | `u32be` | chat id |
-| `+0x14` | `u32be` | **member count** |
+| `+0x14` | `u16be` | **flags** — 1 private, 2 voice |
+| `+0x16` | `u16be` | **member count** |
 | `+0x20` | `u8` | name length |
 | `+0x24` | `u32be` × count | the members' **user ids** |
 | after | | the chat name |
 
 Length is `0x24 + 4*count + name_len`.
+
+`CONFIRMED` — **the member count is a `u16be` at `+0x16`, not a `u32be` at
+`+0x14`**, and the half-word in front of it is the flags. Both readings agree on
+every capture in this tree, because every one of them is a **permanent** room,
+where the flags are zero and a `u32be` at `+0x14` is the count with two leading
+zero bytes. They part on the first private or voice room: a private 203 reads
+`00 01 00 02` there and a voice one `00 02 00 01`, so the old reading sees a
+member count of 65,538 or 131,073, fails its own bounds check, and the record is
+**dropped in silence**. A client reading it that way loses the 203 for every
+private and every voice chat it joins, and shows an empty room.
+
+This is the same shape as §6.1a and §7.9: a field whose two readings agree on
+every sample anyone happened to take. The condition that separates them here is
+not size or spelling but the *kind* of room, and nothing in the tree had one.
 
 `CONFIRMED` against two servers. An earlier draft recorded a **fixed 51 bytes**,
 which is that formula with one member and an 11-character name — the only case
@@ -1672,8 +1687,16 @@ guesses and needs a GUI capture or handler read. Recorded as open.
 
 `CONFIRMED` — the server routes decrypted inbound messages in
 `fcn.0804fdac`, a long `cmp <type>` chain that maps each request opcode to its
-handler. The map (38 entries) is in `analysis/router-map.json`; it is the
-authoritative source for **which requests exist** and where their parsers live.
+handler. The map (38 entries) is in `analysis/router-map.json`.
+
+**It is NOT the authoritative list of which requests exist**, though this
+paragraph said so until 2026-08-24. **201 Delete Chat, 204 Leave Chat, 217
+Create Chat and 220 Set Chat are absent from it and all four demonstrably
+work** against a stock server. Whatever `fcn.0804fdac` is, it is not the whole
+dispatch — a second router, an inlined range, or a table this extraction missed.
+Treat the map as *evidence that an opcode exists*, never as evidence that one
+does not: a request missing from it has to be tried before it is called
+unsupported. The four above were, and the absence meant nothing.
 Extracted with the recipe in `analysis/asm-router-0804fdac.txt`.
 
 This resolved a long-standing confusion: several requests appeared to be
@@ -3517,15 +3540,42 @@ still has them):
 | 602 Get Newsgroup | `u32be` group id | 603 Newsgroup Info |
 | 609 Get News Message | `u32be` group id, `u32be` message id (1-based) | 610 News Message — **the bare record**, no 608 header (below) |
 | 612 Delete News Message | `u32be` group id, `u32be` message id | a **pushed** 614 (below) |
-| 209 Set Chat Topic | `u32be` chat id, topic len at +0x0a, topic at +0x0c | 210 Chat Topic Changed |
+| 209 Set Chat Topic | `u32be` chat id, topic len at +0x0a, topic at +0x0c | a **pushed** 210 to every member including the sender, and no reply |
 | 218 Get Chat | `u32be` chat id | 219 Chat Info |
-| 217 Create Chat | 0x30 header (access masks at +0x14/+0x18/+0x1c, name len at +0x2a, desc len at +0x2b), then name + description | 215 refresh |
+| 217 Create Chat | 0x30 header (access masks at +0x14/+0x18/+0x1c, flags `u16be` at +0x28, name len at +0x2a, desc len at +0x2b), then name + description at +0x30 | type-1 `0/0` — **not** a 215 |
 | 211 Chat Invite | chat ref (u32be) at +0x00, user count (u16be) at +0x08, u32be user ids from +0x10 | invitees get 212 Chat Invitation |
 
 **217 Create Chat** is the client's *Create Permanent Chat* (Chat window → right-click
 the server → Create Permanent Chat…). The three `u32be` masks are per-account-class
 access masks — read, send, and set-topic — with bit 31 = class 0 (Administrator).
 Verified live: the new chat appears in the 215 Chat List.
+
+`CONFIRMED` — **what each of the three masks actually gates**, measured by
+permission rather than by echo, which is the distinction that matters: a server
+storing a word and handing it back proves only that it stored it.
+
+| Mask | Gates |
+|---|---|
+| `+0x14` | **see and join.** A chat omitting a class is absent from that class's own 215 *and* its 202 is refused. |
+| `+0x18` | **send.** Of three rooms all admitting class 2 at `+0x14`, only the one naming it here accepted that account's 207. |
+| `+0x1c` | **set topic** — by elimination only, and therefore weaker. Guest is refused a 209 even in an all-`ffffffff` room because it lacks the *account* privilege, so the chat mask could never be isolated. |
+
+An **administrator is refused by none of the three**.
+
+`CONFIRMED` — **three masks here is a real difference from §7.6's newsgroups, not
+the same mistake twice.** Newsgroups carry *two* `u32be` at `+0x18`/`+0x1c`, and
+that entry was wrong for months (documented as two 8-byte per-class bitmaps),
+so three masks at `+0x14`/`+0x18`/`+0x1c` deserved the same suspicion. It
+survives it: a 217 carrying `80000000`/`40000000`/`20000000`, plus `deadbeef` at
+`+0x20` and `cafebabe` at `+0x24`, came back from a 218 with all three words
+intact and **both extras zeroed**. The server keeps exactly three and owns the
+rest.
+
+`CONFIRMED` — **215 records are padded to a 4-byte boundary.** All three rooms a
+stock server ships happen to be 44, 72 and 60 bytes, so an unpadded walk reads
+the whole stock list correctly and then desynchronises on the first room anyone
+creates. That is the fourth entry in this document to survive because every
+sample shared one accidental property; see §1.
 
 The chat reference for 211 is the `u32be` at +0x08 of the 216 Create-Private-Chat
 reply (the first word of the chat's 8-byte token); user ids come from the user

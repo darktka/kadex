@@ -90,8 +90,8 @@ use crate::accept::{same_login, Accepted, Identity, OsRandom};
 // [`FileService`] seam stays the only way this module reaches the filesystem.
 use crate::files_srv;
 use crate::state::{
-    class_allowed, privileges, records, Account, AccountError, AdmitError, Audience, ClassId,
-    Handle, Post, SendError, State, UserEntry, UserId,
+    class_allowed, privileges, records, Account, AccountError, AdmitError, Audience, Chat,
+    ChatError, ClassId, Handle, Post, SendError, State, UserEntry, UserId,
 };
 
 /// Public Chat, re-exported rather than restated (§6.8).
@@ -164,6 +164,15 @@ pub const WRITE_TIMEOUT: Option<Duration> = Some(crate::state::WRITE_TIMEOUT);
 /// *request* side of §6.8 — they name 215, the reply — so it is named here
 /// rather than written as a bare integer in the dispatch table.
 pub const GET_CHAT_LIST: u32 = 214;
+
+// 217 Create Chat, 218 Get Chat, 220 Set Chat, 201 Delete Chat, 200 Create
+// Private Chat, 209 Set Chat Topic and 211 Chat Invite are named in
+// `records::op`, with the rest of the records this server builds.
+//
+// **`analysis/router-map.json` does not list 201, 204, 217 or 220** and all
+// four demonstrably work against a stock server, so the router map is not
+// authoritative for which requests exist (`captures/rust15/EVIDENCE.txt`).
+// This server dispatches what a capture shows a server answering.
 
 /// 505 Get Account Class List (§7.5, §7.2's request table). `records::op`
 /// names 503, 504 and 506 — the two info messages and the *reply* — but not
@@ -485,11 +494,22 @@ impl<'a> Responder<'a> {
     /// Record that the measured answer to this request is **silence**.
     ///
     /// Distinct from [`Responder::answered_by_push`], which claims a frame was
-    /// written: this one claims none was, on purpose. The only callers are
+    /// written: this one claims none was, on purpose. Every caller has a
+    /// capture behind it.
+    ///
     /// [`on_140_open_connection_monitor`] and
-    /// [`on_141_close_connection_monitor`], where a stock server sends nothing
-    /// at all — no reply, no push, and no `0/0` ack — and eight seconds of
+    /// [`on_141_close_connection_monitor`]: a stock server sends nothing at
+    /// all — no reply, no push, and no `0/0` ack — and eight seconds of
     /// listening after a 140 confirms it (`captures/accounts/p15-monitor.txt`).
+    ///
+    /// [`on_209_set_chat_topic`]: a 209 is answered by a pushed 210 and by no
+    /// reply, and its "no such chat", "you are not in it" and "I could not
+    /// parse that" refusals are answered by **nothing at all** — which is a
+    /// measured behaviour and not a dropped request, see that handler's table.
+    ///
+    /// [`on_211_chat_invite`]: a 211 puts a 212 on each invitee's link and
+    /// nothing whatever on the inviter's.
+    ///
     /// Without this the dispatcher's ack would put a frame on the wire that the
     /// vendor never sends.
     fn answered_by_silence(&mut self) {
@@ -557,6 +577,28 @@ impl<'a> Responder<'a> {
     /// whose identifying third string is absent or names nobody gets the same
     /// code.
     pub fn no_such_account(&mut self) -> Result<(), SessionError> {
+        self.refuse(1, 12)
+    }
+
+    /// `1/12` — **no chat by that id** (§7.6).
+    ///
+    /// The same code 509 uses for an absent account, and it is kept as its own
+    /// method rather than folded into [`Responder::no_such_account`] so that a
+    /// reader of a chat handler is not sent to an account capture for the
+    /// evidence. `CONFIRMED` for chat specifically: a stock server answers
+    /// `1/12` to a 218, a 220 or a 201 naming a chat id that does not exist,
+    /// and `1/2` — not this — to an empty payload
+    /// (`captures/rust16/g2-scope.txt` §4, `captures/rust15/c3-layout.txt`).
+    ///
+    /// **A chat id is enumerable and this code says so**, which is a real
+    /// trade and not an oversight. Every other chat refusal in this file is
+    /// `1/20` precisely so that "there is no such room" and "you may not" look
+    /// alike; `1/12` gives that distinction away for three opcodes. It is sent
+    /// anyway because the vendor sends it and because all three are already
+    /// behind [`privileges::bit::CREATE_MODIFY_CHATS`] — the caller can list
+    /// every room on the server with a 214 regardless, exempt from the filter
+    /// that hides rooms from everybody else.
+    pub fn no_such_chat(&mut self) -> Result<(), SessionError> {
         self.refuse(1, 12)
     }
 
@@ -1509,10 +1551,17 @@ fn dispatch(
         op::SET_IDENTITY => on_100_set_identity(sess, body, r),
         op::PING => on_108_ping(sess, body, r),
         GET_SERVER_GREETING => on_112_get_server_greeting(sess, body, r),
+        records::op::CREATE_PRIVATE_CHAT => on_200_create_private_chat(sess, body, r),
+        records::op::DELETE_CHAT => on_201_delete_chat(sess, body, r),
         op::JOIN_CHAT => on_202_join_chat(sess, body, r),
         op::LEAVE_CHAT => on_204_leave_chat(sess, body, r),
         op::SEND_CHAT_TEXT => on_207_send_chat_text(sess, body, r),
+        records::op::SET_CHAT_TOPIC => on_209_set_chat_topic(sess, body, r),
+        records::op::CHAT_INVITE => on_211_chat_invite(sess, body, r),
         GET_CHAT_LIST => on_214_get_chat_list(sess, body, r),
+        records::op::CREATE_CHAT => on_217_create_chat(sess, body, r),
+        records::op::GET_CHAT => on_218_get_chat(sess, body, r),
+        records::op::SET_CHAT => on_220_set_chat(sess, body, r),
         records::op::SEND_PM => on_300_send_private_message(sess, body, r),
         files::op::GET_FILE_LIST => on_400_get_file_list(sess, body, r),
         files::op::GET_FILE_INFO => on_409_get_file_info(sess, body, r),
@@ -1902,17 +1951,560 @@ fn on_207_send_chat_text(
     Ok(())
 }
 
-/// 214 Get Chat List (§6.8) → 215.
+/// 214 Get Chat List (§6.8) → 215, **filtered to what this class may see**.
 fn on_214_get_chat_list(
     sess: &mut Session,
     _body: &[u8],
     r: &mut Responder<'_>,
 ) -> Result<(), SessionError> {
-    // Private chats are excluded from the list. Chat ids are **not**
+    // The payload is ignored, not merely expected to be empty: a stock server
+    // answered a four-byte `ffffffff` with the list
+    // (`captures/rust15/c3-layout.txt` §7).
+    //
+    // Private chats are excluded from the list, which is this server's
+    // divergence and is argued at `state::Chat::private`. Chat ids are **not**
     // sequential — §6.8 records a 217-created room coming back as
     // `1993642396` — so a client must take ids from the record and never
     // assume 1, 2, 3 continues.
-    r.reply(records::op::CHAT_LIST, &sess.state.chat_list_payload())
+    //
+    // **The filter is new and it is what makes 217's masks mean anything.**
+    // Until 217 was dispatched, every room on this server was one of the stock
+    // three and the only narrow one was the Admin Lounge, so an unfiltered
+    // list was very nearly the right list. Now an operator can build a room
+    // whose `read_mask` names one class, and a list that shows it to everybody
+    // hands its id to exactly the people it was narrowed against — who cannot
+    // join it, but who can see it exists and who it is for.
+    r.reply(
+        records::op::CHAT_LIST,
+        &sess
+            .state
+            .chat_list_payload(sess.class_id(), sess.may(privileges::bit::CREATE_MODIFY_CHATS)),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// the seven chat opcodes §7.6 and §7.11 describe and this server used to refuse
+// ---------------------------------------------------------------------------
+//
+// # What gates them, and how that was settled
+//
+// Every gate below is a **measured** bit, not a plausible one. The reason for
+// the insistence is in the answer: 217, 218, 220 and 201 are gated by byte 4
+// bit `0x04`, which had no name in §7.5's table at all and which
+// `privileges::has` listed among the rows nobody had mapped. The plausible
+// candidates were its four labelled neighbours in the same byte — *Can Send
+// Messages*, *Can Create Private Chat*, *Can Set Chat Topic*, *Join Chat On
+// Connect* — so a reader picking the likely one would have picked a named bit
+// and been wrong for all four opcodes at once. One account per bit of bytes 0
+// and 4, each carrying that bit plus *Can Login* and nothing else, against a
+// stock `KDXServer.lexe` 1.620 (`captures/rust16/g1-bits.txt`).
+//
+// | opcode | account privilege | the room's own masks |
+// | 200 Create Private Chat | `CREATE_PRIVATE_CHAT` (4, `0x20`) | — |
+// | 201 Delete Chat | `CREATE_MODIFY_CHATS` (4, `0x04`) | none |
+// | 209 Set Chat Topic | `SET_CHAT_TOPIC` (4, `0x10`) | `topic_mask` |
+// | 211 Chat Invite | **none** | none |
+// | 217 Create Chat | `CREATE_MODIFY_CHATS` | — |
+// | 218 Get Chat | `CREATE_MODIFY_CHATS` | none |
+// | 220 Set Chat | `CREATE_MODIFY_CHATS` | none |
+//
+// Two rows in that table are the kind of thing this project has been bitten by
+// and are therefore stated rather than left implicit:
+//
+// * **211 carries no privilege gate on a stock server.** The control account —
+//   *Can Login* and nothing else — invited a session successfully. What it
+//   does require is membership of the room, which is enforced below.
+// * **202 Join Chat carries no privilege gate either**, which this server
+//   nonetheless applies (`join_chat`). That is pre-existing hardening; it is
+//   now known to be a deviation rather than a match, and it is recorded at
+//   `captures/rust16/EVIDENCE.txt` rather than quietly changed here.
+//
+// # The one vendor behaviour this server deliberately does not copy
+//
+// Byte 0 bit `0x80` — which this tree calls `protected_account` on the
+// strength of it blocking a 508 — is a **superuser bit** on a stock server. An
+// account of class 2 whose entire bitmap is `0x88` and fifteen zero bytes
+// answered OK to all seven of these opcodes, and joined, spoke in and set the
+// topic of rooms that exclude class 2 at `+0x14`, `+0x18` and `+0x1c`
+// respectively (`captures/rust16/g4-superbit.txt`, `g1-bits.txt`). That also
+// explains `captures/rust15/c5-slots.txt`'s "an administrator is refused by
+// none of the three masks", which recorded the effect and attributed it to the
+// class: the stock owner ships exactly `8000000000000200`.
+//
+// It is not implemented. A bit whose editor row says *Protected Account*, and
+// which silently grants every chat operation and walks through every room's
+// access mask, is precisely the trap `state::stock_chats` describes for the
+// Admin Lounge — a default an operator reads once, believes, and never checks.
+// An operator who wants an account to do these things ticks the boxes that do
+// them. This is a divergence, and it is here so that it is not a silent one.
+
+/// 200 Create Private Chat (§6.9) → 216 to the caller, and nothing to anyone
+/// else.
+fn on_200_create_private_chat(
+    sess: &mut Session,
+    _body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    // Metered: 200 takes an empty payload and grows the chat table, so it is
+    // the cheapest request on this server that costs it memory. Same bucket
+    // and same reasoning as 600's.
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    if !sess.may(privileges::bit::CREATE_PRIVATE_CHAT) {
+        return r.denied();
+    }
+    let Some(chat) = sess.state.create_private_chat(sess.user_id) else {
+        // Past `state::MAX_CHATS`. §7.10 has no code for "too many" and `1/20`
+        // is the least informative true thing to say — the same choice 600
+        // makes, and the refusal is **visible**, which is the property that
+        // matters: a silently dropped 200 leaves a client waiting for a 216
+        // that never comes.
+        sess.state.say(format!(
+            "{} asked for a private chat past the {} rooms this server holds; answering 1/20",
+            log_safe(&sess.login, 32),
+            crate::state::MAX_CHATS,
+        ));
+        return r.denied();
+    };
+
+    // 216 **is a 203 Chat Window Info record with a zero timestamp** (§6.9,
+    // and `kdx_net::messages::parse_private_chat`, which is `parse_chat_window_info`
+    // by another name). §6.9's own description — "an 8-byte token at `+0x08`,
+    // the name at `+0x28`" — is that record's one-member case written down as
+    // if it were a fixed layout; the name is at `0x24 + 4*members`, and the
+    // creator is alone in the room only until somebody accepts an invitation.
+    // `State::create_private_chat` has already joined the owner, so the member
+    // list is exactly this session.
+    r.reply(
+        records::op::PRIVATE_CHAT,
+        &messages::build_chat_window_info(chat.id, &chat.name, &[sess.user_id], 0),
+    )?;
+    sess.state.say(format!(
+        "{} created private chat {} ({})",
+        log_safe(&sess.display_name(), 32),
+        chat.id,
+        log_safe(&chat.name, 40)
+    ));
+    Ok(())
+}
+
+/// 201 Delete Chat (§7.11) → `0/0`, and a 221 to the room's members.
+fn on_201_delete_chat(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    if !sess.may(privileges::bit::CREATE_MODIFY_CHATS) {
+        return r.denied();
+    }
+    // A payload under four bytes is `1/2`, measured — **not** this server's
+    // usual `1/10`, which is what `Responder::malformed` sends and what the
+    // file area was inferred to use. A stock server answered `1/2` to an empty
+    // 201, an empty 218 and a short 220 in the same run
+    // (`captures/rust16/g2-scope.txt` §4).
+    let Some(chat_id) = messages::parse_chat_id(body) else {
+        return r.bad_record();
+    };
+
+    // Taken **before** the delete: after it there is nobody in the room, and a
+    // 221 that reaches nobody leaves every open chat window pointing at a room
+    // that no longer exists.
+    let told = match sess.state.delete_chat(chat_id) {
+        Ok(members) => members,
+        // §7.10/§7.11, `CONFIRMED` live: the stock Public Chat is refused, and
+        // with `1/20` rather than a "not permanent" code of its own.
+        Err(ChatError::NotDeletable) => return r.denied(),
+        Err(_) => return r.no_such_chat(),
+    };
+
+    r.ack()?;
+
+    // 221 goes to the members of the deleted room and to **nobody else** — not
+    // to the rest of the server, and not to the session that sent the 201 if it
+    // was not in the room (`captures/rust15/c3-layout.txt` §6). A deleter that
+    // *was* in the room is in `told` and gets both its `0/0` and the push,
+    // which is the same arrangement 209 has: §6.10's captures never separated
+    // "every member" from "every member except the actor", and 209's 210 is
+    // `CONFIRMED` to include the sender.
+    let targets = sess.state.recipients_of(&told);
+    sess.state
+        .push_to(&targets, records::op::CHAT_DELETED, &messages::build_chat_deleted(chat_id));
+
+    if let Err(e) = sess.state.autosave() {
+        sess.state
+            .say(format!("autosave failed after a chat was deleted: {e}"));
+    }
+    sess.state.say(format!(
+        "{} deleted chat {} ({} member(s) told)",
+        log_safe(&sess.display_name(), 32),
+        chat_id,
+        told.len()
+    ));
+    Ok(())
+}
+
+/// 209 Set Chat Topic (§7.6) → **nothing**, and a 210 to every member of the
+/// room, the sender included.
+///
+/// # A 209 is never replied to, and its refusals disagree about how to say no
+///
+/// `CONFIRMED`, and the disagreement is measured rather than tidied: a stock
+/// server answers a 209 with a pushed 210 and no reply at all, and for the
+/// things it will not do it sends **either** a `1/20` **or** total silence
+/// depending on which thing it is.
+///
+/// | what | answer |
+/// | payload too short to parse | silence |
+/// | the caller lacks *Can Set Chat Topic* | `1/20` |
+/// | no such chat | silence |
+/// | the caller is not in the room | silence |
+/// | the room's `topic_mask` excludes the class | `1/20` |
+///
+/// The two silences are `captures/rust15/c3-layout.txt` §7 and
+/// `captures/rust16/g2-scope.txt` §2; the two `1/20`s are `g1-bits.txt` and
+/// `g2-scope.txt` §1. Nothing measured says what a server does when two of
+/// these hold at once, so the order below is this server's and is written
+/// cheapest-first.
+///
+/// Silence is a deliberate answer here and it is spelled as one:
+/// `Responder::answered_by_silence` exists precisely so that the dispatcher's
+/// "every request that produced no frame gets a `0/0`" rule can be opted out
+/// of by a handler that has a capture saying so, rather than by accident.
+fn on_209_set_chat_topic(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    // Metered: a 209 takes the chat table's lock, writes to it, marks the store
+    // dirty, and then fans a 210 out to the whole room. A stock server rations
+    // it not at all.
+    //
+    // **The `4/119` this can send is the one frame in this handler a vendor
+    // server would never send**, since the vendor answers a 209 with nothing
+    // whatever. That is deliberate and it is the rule this server has already
+    // been bitten by twice: a refusal nobody can see is indistinguishable from
+    // a server that lost the request, and `kdx-server` was found dropping
+    // relayed chat behind exactly such a silence (`crate::chatflow`). A topic
+    // that did not change and said why is a bug report; one that did not
+    // change and said nothing is a mystery.
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    // The topic length is a `u8` at `+0x0a` and the topic runs from `+0x0c`.
+    // This server used to read a `u16be` at `+0x0a`, which sees `0x0900` for
+    // the byte layout a stock server accepts and refuses every real 209 —
+    // the reading is settled by the 210 the request produces, which carries
+    // **two `u8` lengths** at `+0x18`/`+0x19` in exactly that relationship to
+    // its bodies at `+0x1c`.
+    let Some((chat_id, topic)) = messages::parse_set_chat_topic(body) else {
+        r.answered_by_silence();
+        return Ok(());
+    };
+
+    if !sess.may(privileges::bit::SET_CHAT_TOPIC) {
+        return r.denied();
+    }
+
+    // Membership and class in one lock acquisition, for the reason 207 gives:
+    // two reads can disagree, and the pair "is this user in that room, and what
+    // is their class" is what both remaining gates are made of.
+    let Some((class_id, member)) = sess
+        .state
+        .with_user(sess.user_id, |u| (u.class_id, u.chats.contains(&chat_id)))
+    else {
+        r.answered_by_silence();
+        return Ok(());
+    };
+    let Some(chat) = sess.state.chat(chat_id) else {
+        r.answered_by_silence();
+        return Ok(());
+    };
+    if !member {
+        r.answered_by_silence();
+        return Ok(());
+    }
+    // `+0x1c`, and this is the mask that spent two rounds as a guess. It is
+    // `CONFIRMED` now — see `state::Chat::topic_mask` for how, and for why an
+    // ordinary account could never be used to measure it.
+    if !class_allowed(chat.topic_mask, class_id) {
+        return r.denied();
+    }
+
+    if sess.state.set_topic(chat_id, topic.clone()).is_err() {
+        r.answered_by_silence();
+        return Ok(());
+    }
+
+    // 210's layout was `GUESS` in §6.10 and is measured now: a `u64be`
+    // timestamp, the chat id, the **setter's user id**, two `u8` lengths at
+    // `+0x18` and `+0x19`, and the topic then the setter's **nickname** from
+    // `+0x1c`. The nickname is the Set Identity name, not the login — a client
+    // shows "Alice changed the topic", and the login is not what anybody in
+    // the room has been calling this person.
+    let push = messages::build_chat_topic_changed(&messages::ChatTopic {
+        timestamp: messages::kdx_now(),
+        chat_id,
+        user_id: sess.user_id,
+        topic: topic.clone(),
+        nickname: sess.display_name(),
+    });
+    sess.state
+        .push(Audience::Chat(chat_id), records::op::CHAT_TOPIC_CHANGED, &push);
+    r.answered_by_silence();
+
+    sess.state.say(format!(
+        "{} set the topic of chat {} to {}",
+        log_safe(&sess.display_name(), 32),
+        chat_id,
+        log_safe(&topic, 60)
+    ));
+    Ok(())
+}
+
+/// 211 Chat Invite (§7.6) → **nothing to the inviter**, and a 212 to each
+/// invitee.
+///
+/// # The two things about 211 that are easy to get wrong, and both are silent
+///
+/// 1. **The count is a `u16be` at `+0x08`.** Writing it as a `u32be` there —
+///    the natural guess, and the one this project made once — puts zero in the
+///    half-word the server reads, so nobody is invited and *nothing at all*
+///    comes back. There is no error to notice.
+/// 2. **A 211 that succeeds is answered by silence on the inviter's link.** A
+///    handler that acked it would be sending a frame no capture shows.
+///
+/// Measured at `captures/rust15/c2-invite.txt` and `c3-layout.txt` §4.
+fn on_211_chat_invite(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    // **The conversation budget, not the general one.** A 211 is an
+    // attacker-shaped fan-out: one frame in, one 212 out per name in a list the
+    // sender chooses, and the list is bounded only by `MAX_CONTROL_PAYLOAD` —
+    // about sixteen thousand ids. That is the same shape as a 207 into a large
+    // room, and it is charged from the same bucket for the same reason, priced
+    // in bytes actually fanned out.
+    if !sess.fanout_gate(r)? {
+        return Ok(());
+    }
+
+    // Under 0x10 bytes is `1/2`; a well-formed 211 naming a user id that does
+    // not exist is **silence**, which falls out of the filter below rather than
+    // being a case of its own. No privilege bit gates 211 on a stock server —
+    // see the table above the 200 handler.
+    let Some((chat_id, invitees)) = messages::parse_chat_invite(body) else {
+        return r.bad_record();
+    };
+
+    // Membership, and its refusal is `1/20` — **not** the silence 209 gives a
+    // non-member. The two opcodes were measured on the same account in the same
+    // run and they genuinely disagree (`captures/rust16/g2-scope.txt` §2), so
+    // neither is normalised to the other here.
+    let member = sess
+        .state
+        .with_user(sess.user_id, |u| u.chats.contains(&chat_id))
+        .unwrap_or(false);
+    if !member {
+        return r.denied();
+    }
+    let Some(chat) = sess.state.chat(chat_id) else {
+        return r.denied();
+    };
+
+    // Who actually gets one: not the inviter, even when it names itself, and
+    // not anybody already in the room — a stock server sends neither, and an
+    // invitee that had joined received no 212. Unknown ids drop out here too.
+    let already = sess.state.chat_members(chat_id);
+    let mut to: Vec<UserId> = Vec::new();
+    for id in invitees {
+        if id == sess.user_id || already.contains(&id) || to.contains(&id) {
+            continue;
+        }
+        if sess.state.with_user(id, |_| ()).is_some() {
+            to.push(id);
+        }
+    }
+
+    let payload = messages::build_chat_invitation(&messages::ChatInvitation {
+        chat_id,
+        token: 0,
+        inviter_id: sess.user_id,
+        // `+0x0c` read 1 on a 211 naming one user and 2 on the next, which
+        // names two, so it is either "how many this request invites" or "how
+        // many this inviter has sent". Both readings fit every observation;
+        // the first is the one that can be computed from this request alone.
+        serial: u32::try_from(to.len()).unwrap_or(u32::MAX),
+        name: chat.name.clone(),
+    });
+
+    let targets = sess.state.recipients_of(&to);
+    if !sess.spend_fanout(r, payload.len(), targets.len())? {
+        return Ok(());
+    }
+    sess.state
+        .push_to(&targets, records::op::CHAT_INVITATION, &payload);
+    // Nothing comes back to the inviter — not a `0/0`, not a 212 of its own.
+    r.answered_by_silence();
+
+    sess.state.say(format!(
+        "{} invited {} user(s) to chat {} ({})",
+        log_safe(&sess.display_name(), 32),
+        targets.len(),
+        chat_id,
+        log_safe(&chat.name, 40)
+    ));
+    Ok(())
+}
+
+/// 217 Create Chat (§7.6) → a type-1 `0/0`, **and nothing else**.
+///
+/// # §7.6's response column is wrong about this one
+///
+/// It says a 217 is answered with a "215 refresh". It is not: the creator gets
+/// an 8-byte type-1 `0/0` with its own frame reference and counter 1, every
+/// other session gets nothing at all, and the room appears only in the next
+/// list somebody asks for (`captures/rust15/c1-ops.txt` §1). A client that
+/// waits for a pushed 215 after creating a room waits forever — and a *server*
+/// that pushed one would be volunteering a frame the vendor never sends, which
+/// is the mistake 601 and 604 were carrying until a side-by-side capture found
+/// it.
+///
+/// The reply also does not carry the new id. There is nowhere in a type-1 to
+/// put one, so a client that wants to open the room it just made sends a 214
+/// and finds it by name.
+fn on_217_create_chat(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    if !sess.may(privileges::bit::CREATE_MODIFY_CHATS) {
+        return r.denied();
+    }
+    // `None` below 0x30 bytes, or if a declared string length runs past the
+    // payload — both `1/2`, measured, including the lying-length case
+    // specifically. Trailing junk after the two strings is **accepted**,
+    // because a stock server accepts it and creates the room anyway; so is a
+    // name that duplicates an existing room's, which is why nothing here looks
+    // for one.
+    let Some(info) = messages::parse_chat_info(body) else {
+        return r.bad_record();
+    };
+
+    // **The id in the record is ignored**, and honouring it would be worse
+    // than pointless: `create_chat` inserts *by* id, so a 217 naming an
+    // existing room would replace it — everybody in it stranded, no 221 sent,
+    // nothing in the log. §7.6 says a create carries 0 there and a stock server
+    // assigns a large unsequenced id of its own.
+    let mut chat = Chat::new(0, &info.name, &info.description);
+    chat.apply(&info);
+    // 217 makes a **permanent** room whatever its flags word says. The private
+    // bit belongs to 200, and a room that is private and listed by id in
+    // nobody's 215 would be a room only its creator could ever find again.
+    chat.private = false;
+    let Some(id) = sess.state.create_chat(chat) else {
+        sess.state.say(format!(
+            "{} asked for a chat past the {} this server holds; answering 1/20",
+            log_safe(&sess.login, 32),
+            crate::state::MAX_CHATS,
+        ));
+        return r.denied();
+    };
+
+    r.ack()?;
+    if let Err(e) = sess.state.autosave() {
+        sess.state
+            .say(format!("autosave failed after a chat was created: {e}"));
+    }
+    sess.state.say(format!(
+        "{} created chat {} ({})",
+        log_safe(&sess.display_name(), 32),
+        id,
+        log_safe(&info.name, 40)
+    ));
+    Ok(())
+}
+
+/// 218 Get Chat (§7.11) → 219, the record 220 sends back edited.
+fn on_218_get_chat(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.may(privileges::bit::CREATE_MODIFY_CHATS) {
+        return r.denied();
+    }
+    let Some(chat_id) = messages::parse_chat_id(body) else {
+        return r.bad_record();
+    };
+    // **The room's own masks are not consulted**, and that is measured rather
+    // than convenient: an account of class 2 holding the create/modify bit read
+    // a room whose `read_mask` excludes class 2, and listed it in its own 215
+    // too (`captures/rust16/g2-scope.txt` §3). An operator who could create a
+    // room and then not read it back could not edit it either, since §7.11's
+    // idiom is fetch-modify-send.
+    match sess.state.chat_info_payload(chat_id) {
+        Some(payload) => r.reply(records::op::CHAT_INFO_RECORD, &payload),
+        None => r.no_such_chat(),
+    }
+}
+
+/// 220 Set Chat (§7.11) → a type-1 `0/0`, **and nothing else**.
+///
+/// The fetch-modify-send idiom: this is the record 218 returned, edited. It
+/// moves the two strings, all three masks and the flags word alike — a 220
+/// that set the flags to 2 turned a plain room into one that lists as a voice
+/// chat (`captures/rust15/c7-tail.txt`).
+///
+/// Like 217, it pushes nothing: no 215 refresh, and nothing to the members of
+/// the room whose masks just changed. A client's rooms window learns by asking.
+fn on_220_set_chat(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    if !sess.may(privileges::bit::CREATE_MODIFY_CHATS) {
+        return r.denied();
+    }
+    let Some(info) = messages::parse_chat_info(body) else {
+        return r.bad_record();
+    };
+    // The room is named by the record's **own** id, and an id that does not
+    // exist is `1/12` — which is what a hand-built record with a zero id gets,
+    // since 0 is never a chat id here.
+    let updated = match sess.state.set_chat(info.chat_id, &info) {
+        Ok(c) => c,
+        Err(_) => return r.no_such_chat(),
+    };
+
+    // **Nobody is ejected from a room whose `read_mask` just narrowed.**
+    // `State::join_chat` enforces the mask at the door and this leaves the
+    // people already inside where they are, which is what a stock server does
+    // — it has no message for "you have been removed from a chat" short of
+    // 221, and sending that for an edit would tell a client the room was gone.
+    // The narrowing takes effect on the next join and in the next 215.
+    r.ack()?;
+    if let Err(e) = sess.state.autosave() {
+        sess.state
+            .say(format!("autosave failed after a chat was edited: {e}"));
+    }
+    sess.state.say(format!(
+        "{} edited chat {} ({})",
+        log_safe(&sess.display_name(), 32),
+        updated.id,
+        log_safe(&updated.name, 40)
+    ));
+    Ok(())
 }
 
 /// 300 Send Private Message (§7.7) → `0/0`, and a 301 to the target only.
@@ -5710,7 +6302,7 @@ mod tests {
         let mut sess = session(&state, &ha, uid_a);
 
         // B's own private room: open to every class, and A is not in it.
-        let room = state.create_private_chat(uid_b);
+        let room = state.create_private_chat(uid_b).expect("room to spare");
         assert_eq!(
             state.with_user(uid_a, |u| u.chats.contains(&room.id)),
             Some(false),
@@ -5749,6 +6341,672 @@ mod tests {
         assert_eq!(push.msgtype, op::RECV_CHAT_TEXT);
         assert_eq!(push.counter, 0);
         assert_eq!(&text[12..], b"after", "the refused line was never delivered");
+    }
+
+    // =======================================================================
+    // the seven chat opcodes (§7.6, §7.11)
+    // =======================================================================
+    //
+    // Every gate asserted here is a bit that was **measured** against a stock
+    // 1.620 rather than read off a label — `captures/rust16/` — and the tests
+    // are written so that a future change of gate fails them rather than
+    // quietly widening the server. Each handler gets four: the success path,
+    // the refusal for an account without the bit, a malformed payload, and —
+    // for anything that pushes — who receives it and who does not, with an
+    // idle observer session watching.
+
+    /// A bitmap with one extra bit set, for the gate tests.
+    fn plus(base: [u8; privileges::PERM_LEN], at: privileges::bit::Bit) -> [u8; privileges::PERM_LEN] {
+        let mut p = base;
+        p[at.0] |= at.1;
+        p
+    }
+
+    /// A bitmap with one bit **cleared**.
+    ///
+    /// Needed more often than it looks, and the first draft of these tests did
+    /// without it and passed for the wrong reason twice. The stock User class
+    /// holds byte 4 = `0xf0`, which is *Can Send Messages*, *Can Create
+    /// Private Chat* and *Can Set Chat Topic* already — so
+    /// `two(privileges::STOCK_USER)` is not an account "without the bit" for
+    /// 200 or for 209, and asserting a refusal against it asserts nothing. A
+    /// gate test has to start from a bitmap that provably lacks the bit.
+    fn minus(base: [u8; privileges::PERM_LEN], at: privileges::bit::Bit) -> [u8; privileges::PERM_LEN] {
+        let mut p = base;
+        p[at.0] &= !at.1;
+        p
+    }
+
+    /// The stock User class with every bit of byte 4 cleared, so that a test
+    /// adding one back is genuinely testing that one.
+    fn no_chat_bits() -> [u8; privileges::PERM_LEN] {
+        let mut p = privileges::STOCK_USER;
+        p[4] = 0;
+        p
+    }
+
+    /// Two logged-in sessions and the state they share: an actor and an idle
+    /// observer, both in Public Chat, so a push that should reach nobody has
+    /// somebody to fail to reach.
+    struct Two {
+        state: Arc<State>,
+        ha: Arc<Handle>,
+        hb: Arc<Handle>,
+        rd_a: Conn,
+        rd_b: Conn,
+        uid_a: UserId,
+        uid_b: UserId,
+    }
+
+    fn two(perms_a: [u8; privileges::PERM_LEN]) -> Two {
+        let (client_a, server_a) = pair();
+        let (client_b, server_b) = pair();
+        let ha = handle(server_a, 1, 0);
+        let hb = handle(server_b, 2, 0);
+        let rd_a = reader(client_a);
+        let rd_b = reader(client_b);
+        let state = Arc::new(State::in_memory(ServerConfig::default()));
+        let (uid_a, _) = state.admit(entry(&ha, "actor", perms_a)).expect("admit a");
+        let (uid_b, _) = state
+            .admit(entry(&hb, "observer", privileges::STOCK_USER))
+            .expect("admit b");
+        Two { state, ha, hb, rd_a, rd_b, uid_a, uid_b }
+    }
+
+    /// Put one request through `dispatch` on the actor's session.
+    fn ask(ha: &Arc<Handle>, sess: &mut Session, op: u32, body: &[u8]) {
+        let hdr = header(op, REF);
+        let mut r = Responder::new(ha, &hdr);
+        dispatch(sess, &hdr, body, &mut r).expect("dispatch");
+    }
+
+    /// The type-1 code on the next frame, or a panic naming what came instead.
+    fn code(rd: &mut Conn, why: &str) -> (u16, u16) {
+        let (h, payload) = rd.read_frame().unwrap_or_else(|e| panic!("{why}: {e}"));
+        assert_eq!(h.msgtype, op::ERROR, "{why}: expected a type 1");
+        assert_eq!(h.field0, REF, "{why}: a reply echoes its request's reference");
+        assert_eq!(h.counter, 1, "{why}: a reply sets counter 1");
+        (
+            messages::be16(&payload, 0).expect("major"),
+            messages::be16(&payload, 2).expect("minor"),
+        )
+    }
+
+    /// The rooms one class can see, by name.
+    fn listed(state: &State, class_id: ClassId, unrestricted: bool) -> Vec<String> {
+        messages::parse_chat_list(&state.chat_list_payload(class_id, unrestricted))
+            .chats
+            .into_iter()
+            .map(|c| c.name)
+            .collect()
+    }
+
+    /// The 0x30-byte record a 217 or a 220 carries.
+    fn record(info: &messages::ChatInfo) -> Vec<u8> {
+        messages::build_chat_info(info)
+    }
+
+    // -- 217 Create Chat ----------------------------------------------------
+
+    /// **The gate is byte 4 bit `0x04` and it is not a named neighbour.**
+    ///
+    /// An account holding every stock User privilege is refused; the same
+    /// account plus that one bit creates the room. If somebody later "tidies"
+    /// the gate onto `SEND_MESSAGES`, `CREATE_PRIVATE_CHAT` or
+    /// `SET_CHAT_TOPIC` — the three labelled bits sharing byte 4, and the three
+    /// a reader would reach for — the first half of this test starts passing
+    /// for the wrong reason and the second half fails.
+    #[test]
+    fn creating_a_chat_needs_the_measured_bit_and_not_a_plausible_neighbour() {
+        let Two { state, ha, rd_a, uid_a, .. } = two(no_chat_bits());
+        let mut sess = session(&state, &ha, uid_a);
+        let mut rd_a = rd_a;
+
+        let body = record(&messages::ChatInfo {
+            name: "Backstage".into(),
+            description: "for the crew".into(),
+            ..Default::default()
+        });
+        ask(&ha, &mut sess, records::op::CREATE_CHAT, &body);
+        assert_eq!(code(&mut rd_a, "217 without the bit"), (1, 20));
+        assert_eq!(state.public_chats().len(), 3, "and no room was made");
+
+        // The three labelled bits of the same byte, one at a time: none of them
+        // is the gate.
+        for near in [
+            privileges::bit::SEND_MESSAGES,
+            privileges::bit::CREATE_PRIVATE_CHAT,
+            privileges::bit::SET_CHAT_TOPIC,
+            privileges::bit::JOIN_CHAT_ON_CONNECT,
+        ] {
+            state.update_user(uid_a, |u| u.perms = plus(no_chat_bits(), near));
+            ask(&ha, &mut sess, records::op::CREATE_CHAT, &body);
+            assert_eq!(
+                code(&mut rd_a, "217 with a neighbouring bit"),
+                (1, 20),
+                "byte 4 bit {:#04x} is not the create/modify gate",
+                near.1
+            );
+        }
+
+        state.update_user(uid_a, |u| {
+            u.perms = plus(no_chat_bits(), privileges::bit::CREATE_MODIFY_CHATS)
+        });
+        ask(&ha, &mut sess, records::op::CREATE_CHAT, &body);
+        assert_eq!(code(&mut rd_a, "217 with the bit"), (0, 0), "a 0/0 ack, not a 215");
+        assert!(listed(&state, 1, false).contains(&"Backstage".to_string()));
+    }
+
+    /// §7.6's response column says a 217 is answered with a "215 refresh". It
+    /// is not — the creator gets a type-1 `0/0` and **every other session gets
+    /// nothing at all** (`captures/rust15/c1-ops.txt` §1). The idle observer
+    /// is what makes that assertable.
+    #[test]
+    fn a_217_pushes_nothing_to_anybody() {
+        let Two { state, ha, rd_a, rd_b, uid_a, .. } = two(plus(privileges::STOCK_USER, privileges::bit::CREATE_MODIFY_CHATS));
+        let mut sess = session(&state, &ha, uid_a);
+        let mut rd_a = rd_a;
+        let mut rd_b = rd_b;
+
+        ask(
+            &ha,
+            &mut sess,
+            records::op::CREATE_CHAT,
+            &record(&messages::ChatInfo {
+                name: "Quiet".into(),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(code(&mut rd_a, "the creator's ack"), (0, 0));
+        quiet(&mut rd_a, "a 217 puts one frame on the creator's link and no more");
+        quiet(&mut rd_b, "and nothing at all on anybody else's");
+    }
+
+    /// `1/2`, not this server's usual `1/10`: a stock server answers `1/2` to a
+    /// short 217 and to one whose declared name length runs past the payload
+    /// (`captures/rust16/g2-scope.txt` §4).
+    #[test]
+    fn a_malformed_217_is_1_2_and_not_1_10() {
+        let Two { state, ha, rd_a, uid_a, .. } = two(plus(privileges::STOCK_USER, privileges::bit::CREATE_MODIFY_CHATS));
+        let mut sess = session(&state, &ha, uid_a);
+        let mut rd_a = rd_a;
+
+        ask(&ha, &mut sess, records::op::CREATE_CHAT, &[0u8; 8]);
+        assert_eq!(code(&mut rd_a, "a short 217"), (1, 2));
+
+        let mut lying = vec![0u8; 0x30];
+        lying[0x2a] = 200;
+        lying.extend_from_slice(b"x");
+        ask(&ha, &mut sess, records::op::CREATE_CHAT, &lying);
+        assert_eq!(code(&mut rd_a, "a 217 whose name runs off the end"), (1, 2));
+        assert_eq!(state.public_chats().len(), 3, "and nothing was created");
+    }
+
+    // -- 218 Get Chat and 220 Set Chat --------------------------------------
+
+    /// §7.11's fetch-modify-send idiom, end to end: what 218 returns is what
+    /// 220 takes back, and it moves the masks, both strings and the flags word.
+    #[test]
+    fn a_220_takes_back_what_a_218_returned_masks_flags_and_all() {
+        let Two { state, ha, rd_a, rd_b, uid_a, .. } = two(plus(privileges::STOCK_USER, privileges::bit::CREATE_MODIFY_CHATS));
+        let mut sess = session(&state, &ha, uid_a);
+        let mut rd_a = rd_a;
+        let mut rd_b = rd_b;
+
+        ask(&ha, &mut sess, records::op::GET_CHAT, &PUBLIC_CHAT.to_be_bytes());
+        let (h, payload) = rd_a.read_frame().expect("read the 219");
+        assert_eq!(h.msgtype, records::op::CHAT_INFO_RECORD);
+        assert_eq!(h.counter, 1, "219 is a reply");
+        let mut info = messages::parse_chat_info(&payload).expect("the 0x30-byte record");
+        assert_eq!(info.chat_id, PUBLIC_CHAT);
+        assert_eq!(info.name, "Public Chat");
+        assert_eq!(info.join_mask, messages::CHAT_ALL_CLASSES);
+
+        info.description = "edited".into();
+        info.topic_mask = messages::CHAT_ADMIN_ONLY;
+        info.flags = messages::CHAT_FLAG_VOICE as u16;
+        ask(&ha, &mut sess, records::op::SET_CHAT, &record(&info));
+        assert_eq!(code(&mut rd_a, "220"), (0, 0));
+        quiet(&mut rd_b, "a 220 pushes nothing, not even to the room it edited");
+
+        ask(&ha, &mut sess, records::op::GET_CHAT, &PUBLIC_CHAT.to_be_bytes());
+        let (_, payload) = rd_a.read_frame().expect("read the second 219");
+        let back = messages::parse_chat_info(&payload).expect("the record");
+        assert_eq!(back.description, "edited");
+        assert_eq!(back.topic_mask, messages::CHAT_ADMIN_ONLY);
+        assert_eq!(back.flags, messages::CHAT_FLAG_VOICE as u16, "220 moves the flags word");
+        assert_eq!(back.name, "Public Chat", "and left the name it was given");
+    }
+
+    /// The three refusals, all measured on one run of a stock server:
+    /// `1/20` without the bit, `1/12` for an id that does not exist, `1/2` for
+    /// a payload too short to hold one.
+    #[test]
+    fn the_218_and_220_refusals_are_1_20_then_1_12_then_1_2() {
+        let Two { state, ha, rd_a, uid_a, .. } = two(privileges::STOCK_USER);
+        let mut sess = session(&state, &ha, uid_a);
+        let mut rd_a = rd_a;
+
+        ask(&ha, &mut sess, records::op::GET_CHAT, &PUBLIC_CHAT.to_be_bytes());
+        assert_eq!(code(&mut rd_a, "218 without the bit"), (1, 20));
+        ask(&ha, &mut sess, records::op::SET_CHAT, &record(&messages::ChatInfo::default()));
+        assert_eq!(code(&mut rd_a, "220 without the bit"), (1, 20));
+
+        state.update_user(uid_a, |u| {
+            u.perms = plus(privileges::STOCK_USER, privileges::bit::CREATE_MODIFY_CHATS)
+        });
+
+        ask(&ha, &mut sess, records::op::GET_CHAT, &0xDEAD_BEEFu32.to_be_bytes());
+        assert_eq!(code(&mut rd_a, "218 for a room that is not there"), (1, 12));
+        ask(&ha, &mut sess, records::op::GET_CHAT, &[]);
+        assert_eq!(code(&mut rd_a, "218 with no payload"), (1, 2));
+
+        // A hand-built record with a zero chat id names no room, and 0 is never
+        // a chat id here — so it is `1/12` and not a silent edit of something.
+        ask(&ha, &mut sess, records::op::SET_CHAT, &record(&messages::ChatInfo::default()));
+        assert_eq!(code(&mut rd_a, "220 naming chat 0"), (1, 12));
+        ask(&ha, &mut sess, records::op::SET_CHAT, &[0u8; 8]);
+        assert_eq!(code(&mut rd_a, "a short 220"), (1, 2));
+    }
+
+    // -- 201 Delete Chat ----------------------------------------------------
+
+    /// 221 goes to the members of the deleted room and to **nobody else**.
+    ///
+    /// The observer is put in the room and taken out again between the two
+    /// halves, so the same session proves both directions and no difference
+    /// between two sessions can explain the result.
+    #[test]
+    fn a_201_pushes_221_to_the_rooms_members_and_to_nobody_else() {
+        let Two { state, ha, rd_a, rd_b, uid_a, uid_b, .. } = two(plus(privileges::STOCK_USER, privileges::bit::CREATE_MODIFY_CHATS));
+        let mut sess = session(&state, &ha, uid_a);
+        let mut rd_a = rd_a;
+        let mut rd_b = rd_b;
+
+        let doomed = state
+            .create_chat(Chat::new(0, "Doomed", ""))
+            .expect("room to spare");
+        let spared = state
+            .create_chat(Chat::new(0, "Spared", ""))
+            .expect("room to spare");
+        state.join_chat(uid_b, doomed).expect("the observer joins");
+
+        ask(&ha, &mut sess, records::op::DELETE_CHAT, &doomed.to_be_bytes());
+        assert_eq!(code(&mut rd_a, "201"), (0, 0));
+        quiet(&mut rd_a, "the deleter was not in the room, so it gets no 221");
+
+        let (push, payload) = rd_b.read_frame().expect("the member's 221");
+        assert_eq!(push.msgtype, records::op::CHAT_DELETED);
+        assert_eq!(push.counter, 0, "221 is a push and carries the server's own reference");
+        assert_eq!(messages::parse_chat_deleted(&payload), Some(doomed));
+        assert_eq!(payload.len(), 8);
+
+        // The other half: a room the observer is *not* in.
+        ask(&ha, &mut sess, records::op::DELETE_CHAT, &spared.to_be_bytes());
+        assert_eq!(code(&mut rd_a, "the second 201"), (0, 0));
+        quiet(&mut rd_b, "a 221 for a room you were never in is not sent");
+        assert_eq!(
+            state.with_user(uid_b, |u| u.chats.contains(&doomed)),
+            Some(false),
+            "and the membership went with the room"
+        );
+    }
+
+    /// §7.10/§7.11, `CONFIRMED` live: the stock Public Chat is refused, and
+    /// with `1/20` rather than a code of its own.
+    #[test]
+    fn the_stock_public_chat_cannot_be_deleted() {
+        let Two { state, ha, rd_a, rd_b, uid_a, .. } = two(plus(privileges::STOCK_USER, privileges::bit::CREATE_MODIFY_CHATS));
+        let mut sess = session(&state, &ha, uid_a);
+        let mut rd_a = rd_a;
+        let mut rd_b = rd_b;
+
+        ask(&ha, &mut sess, records::op::DELETE_CHAT, &PUBLIC_CHAT.to_be_bytes());
+        assert_eq!(code(&mut rd_a, "201 on Public Chat"), (1, 20));
+        quiet(&mut rd_b, "a refused delete pushes no 221");
+        assert!(state.chat(PUBLIC_CHAT).is_some());
+
+        ask(&ha, &mut sess, records::op::DELETE_CHAT, &0xDEAD_BEEFu32.to_be_bytes());
+        assert_eq!(code(&mut rd_a, "201 for a room that is not there"), (1, 12));
+        ask(&ha, &mut sess, records::op::DELETE_CHAT, &[]);
+        assert_eq!(code(&mut rd_a, "201 with no payload"), (1, 2));
+
+        // The stock User class does lack byte 4 bit 0x04 — asserted from the
+        // other direction in `state.rs`'s `the_behavioural_findings_stay_put`.
+        state.update_user(uid_a, |u| u.perms = privileges::STOCK_USER);
+        let doomed = state
+            .create_chat(Chat::new(0, "Doomed", ""))
+            .expect("room to spare");
+        ask(&ha, &mut sess, records::op::DELETE_CHAT, &doomed.to_be_bytes());
+        assert_eq!(code(&mut rd_a, "201 without the bit"), (1, 20));
+        assert!(state.chat(doomed).is_some(), "and the room survived");
+    }
+
+    // -- 209 Set Chat Topic -------------------------------------------------
+
+    /// A 209 produces a pushed 210 to **every member including the sender**,
+    /// and no reply at all.
+    ///
+    /// The sender's own copy is the part worth asserting: `Audience::Chat`
+    /// includes them, and a handler that used `ChatExcept` — the obvious
+    /// choice, and what 205/206 use one function up — would leave the client
+    /// that set the topic as the only one not showing it.
+    #[test]
+    fn a_209_pushes_210_to_every_member_including_the_setter_and_replies_to_nobody() {
+        let Two { state, ha, rd_a, rd_b, uid_a, .. } = two(plus(privileges::STOCK_USER, privileges::bit::SET_CHAT_TOPIC));
+        let mut sess = session(&state, &ha, uid_a);
+        state.update_user(uid_a, |u| u.name = "Alice".into());
+        let mut rd_a = rd_a;
+        let mut rd_b = rd_b;
+
+        ask(
+            &ha,
+            &mut sess,
+            records::op::SET_CHAT_TOPIC,
+            &messages::build_set_chat_topic(PUBLIC_CHAT, "the topic"),
+        );
+
+        for (rd, who) in [(&mut rd_a, "the setter"), (&mut rd_b, "the other member")] {
+            let (push, payload) = rd.read_frame().unwrap_or_else(|e| panic!("{who}: {e}"));
+            assert_eq!(push.msgtype, records::op::CHAT_TOPIC_CHANGED, "{who}");
+            assert_eq!(push.counter, 0, "{who}: 210 is a push, never a reply");
+            let got = messages::parse_chat_topic(&payload).expect("the 0x1c-byte record");
+            assert_eq!(got.chat_id, PUBLIC_CHAT);
+            assert_eq!(got.user_id, uid_a);
+            assert_eq!(got.topic, "the topic");
+            // The Set Identity name, not the login: "tester" is what this
+            // session's `login` says and it is not what the room calls her.
+            assert_eq!(got.nickname, "Alice");
+        }
+        quiet(&mut rd_a, "a 209 is answered by the push and by no type-1");
+        assert_eq!(state.chat(PUBLIC_CHAT).expect("the room").topic, "the topic");
+    }
+
+    /// The refusals, and they are **not all the same shape**: `1/20` for the
+    /// two privilege failures and total silence for the three "there is
+    /// nothing to do here" ones. Measured that way, and kept that way.
+    #[test]
+    fn a_209_refuses_with_1_20_or_with_silence_depending_which_thing_is_wrong() {
+        // **Not `STOCK_USER`**: that class already carries *Can Set Chat
+        // Topic*, so a "without the bit" assertion against it would pass by
+        // never refusing anything.
+        let Two { state, ha, rd_a, rd_b, uid_a, .. } =
+            two(minus(privileges::STOCK_USER, privileges::bit::SET_CHAT_TOPIC));
+        let mut sess = session(&state, &ha, uid_a);
+        let mut rd_a = rd_a;
+        let mut rd_b = rd_b;
+
+        // No *Can Set Chat Topic*: 1/20.
+        ask(
+            &ha,
+            &mut sess,
+            records::op::SET_CHAT_TOPIC,
+            &messages::build_set_chat_topic(PUBLIC_CHAT, "nope"),
+        );
+        assert_eq!(code(&mut rd_a, "209 without the bit"), (1, 20));
+        quiet(&mut rd_b, "and no 210 went out");
+
+        state.update_user(uid_a, |u| {
+            u.perms = plus(privileges::STOCK_USER, privileges::bit::SET_CHAT_TOPIC)
+        });
+
+        // A payload too short to parse: silence, not a type-1. This is the
+        // case the dispatcher's "everything unanswered gets a 0/0" rule would
+        // otherwise turn into an ack.
+        ask(&ha, &mut sess, records::op::SET_CHAT_TOPIC, &[0u8; 4]);
+        quiet(&mut rd_a, "a 209 too short to parse is answered by nothing at all");
+
+        // A room that does not exist: silence.
+        ask(
+            &ha,
+            &mut sess,
+            records::op::SET_CHAT_TOPIC,
+            &messages::build_set_chat_topic(0xDEAD_BEEF, "nowhere"),
+        );
+        quiet(&mut rd_a, "a 209 for a room that is not there is answered by nothing");
+
+        // A room that exists and that this session never joined: silence, and
+        // **not** the 1/20 a 211 gives for the same condition.
+        let elsewhere = state
+            .create_chat(Chat::new(0, "Elsewhere", ""))
+            .expect("room to spare");
+        ask(
+            &ha,
+            &mut sess,
+            records::op::SET_CHAT_TOPIC,
+            &messages::build_set_chat_topic(elsewhere, "from outside"),
+        );
+        quiet(&mut rd_a, "a 209 from a non-member is answered by nothing");
+        assert_eq!(state.chat(elsewhere).expect("the room").topic, "");
+    }
+
+    /// **The third mask, and the reason this round could measure it at all.**
+    ///
+    /// `topic_mask` at `+0x1c` spent two rounds as `LIKELY, by elimination
+    /// only`, because the only non-administrator account a stock server ships
+    /// is refused 209 by the *account* privilege before any room's mask is
+    /// consulted. An account that carries the privilege and nothing else is
+    /// what isolates it — and that is exactly the session this test builds.
+    ///
+    /// The room admits this class through `read_mask` and `send_mask` and
+    /// excludes it at `+0x1c` alone, so a server that crossed the three masks
+    /// would pass the two halves in the wrong order.
+    #[test]
+    fn the_topic_mask_refuses_a_class_the_other_two_masks_admit() {
+        let Two { state, ha, rd_a, uid_a, .. } = two(plus(privileges::STOCK_USER, privileges::bit::SET_CHAT_TOPIC));
+        let mut sess = session(&state, &ha, uid_a);
+        let mut rd_a = rd_a;
+
+        // The session's class is 1; bit 31 is class 0, so this admits class 0
+        // only at +0x1c and everybody at the other two.
+        let closed = state
+            .create_chat(Chat {
+                topic_mask: messages::CHAT_ADMIN_ONLY,
+                ..Chat::new(0, "Closed topic", "")
+            })
+            .expect("room to spare");
+        state.join_chat(uid_a, closed).expect("read_mask admits this class");
+        ask(
+            &ha,
+            &mut sess,
+            records::op::SET_CHAT_TOPIC,
+            &messages::build_set_chat_topic(closed, "not yours to set"),
+        );
+        assert_eq!(code(&mut rd_a, "209 against the topic mask"), (1, 20));
+        assert_eq!(state.chat(closed).expect("the room").topic, "");
+
+        // The control: the same session, the same privilege, a room that names
+        // its class at +0x1c.
+        let open = state
+            .create_chat(Chat::new(0, "Open topic", ""))
+            .expect("room to spare");
+        state.join_chat(uid_a, open).expect("open to everybody");
+        ask(
+            &ha,
+            &mut sess,
+            records::op::SET_CHAT_TOPIC,
+            &messages::build_set_chat_topic(open, "mine to set"),
+        );
+        let (push, _) = rd_a.read_frame().expect("the 210");
+        assert_eq!(push.msgtype, records::op::CHAT_TOPIC_CHANGED);
+        assert_eq!(state.chat(open).expect("the room").topic, "mine to set");
+    }
+
+    // -- 211 Chat Invite ----------------------------------------------------
+
+    /// A 212 on each invitee's link, and **nothing whatever on the
+    /// inviter's** — not a `0/0`, not a copy of the invitation.
+    #[test]
+    fn a_211_puts_a_212_on_the_invitees_link_and_nothing_on_the_inviters() {
+        let Two { state, ha, rd_a, rd_b, uid_a, uid_b, .. } = two(privileges::STOCK_USER);
+        let mut sess = session(&state, &ha, uid_a);
+        let mut rd_a = rd_a;
+        let mut rd_b = rd_b;
+
+        let room = state
+            .create_chat(Chat::new(0, "Backstage", ""))
+            .expect("room to spare");
+        state.join_chat(uid_a, room).expect("the inviter joins");
+
+        // The inviter names itself as well as the observer. A stock server
+        // invites neither the inviter nor anybody already in the room.
+        ask(
+            &ha,
+            &mut sess,
+            records::op::CHAT_INVITE,
+            &messages::build_chat_invite(room, &[uid_a, uid_b]),
+        );
+        quiet(&mut rd_a, "a 211 puts nothing at all on the inviter's link");
+
+        let (push, payload) = rd_b.read_frame().expect("the invitee's 212");
+        assert_eq!(push.msgtype, records::op::CHAT_INVITATION);
+        assert_eq!(push.counter, 0, "212 is a push");
+        let inv = messages::parse_chat_invitation(&payload).expect("the 0x1c-byte record");
+        assert_eq!(inv.chat_id, room);
+        assert_eq!(inv.inviter_id, uid_a);
+        assert_eq!(inv.name, "Backstage");
+        assert_eq!(inv.serial, 1, "one invitation actually sent, not the two named");
+        quiet(&mut rd_b, "and exactly one");
+
+        // Somebody already in the room is not invited again.
+        state.join_chat(uid_b, room).expect("the observer joins");
+        ask(
+            &ha,
+            &mut sess,
+            records::op::CHAT_INVITE,
+            &messages::build_chat_invite(room, &[uid_b]),
+        );
+        quiet(&mut rd_b, "a member is not invited to the room it is in");
+        quiet(&mut rd_a, "and the inviter still hears nothing");
+    }
+
+    /// 211 needs **membership** and no privilege bit at all, and it refuses a
+    /// non-member with `1/20` — where a 209 in the same position is silent.
+    /// The two were measured on the same account in the same run and they
+    /// really do disagree, so neither is normalised to the other.
+    #[test]
+    fn a_211_from_a_non_member_is_1_20_where_a_209_is_silent() {
+        let Two { state, ha, rd_a, rd_b, uid_a, uid_b, .. } = two(privileges::STOCK_USER);
+        let mut sess = session(&state, &ha, uid_a);
+        let mut rd_a = rd_a;
+        let mut rd_b = rd_b;
+
+        let elsewhere = state
+            .create_chat(Chat::new(0, "Elsewhere", ""))
+            .expect("room to spare");
+        ask(
+            &ha,
+            &mut sess,
+            records::op::CHAT_INVITE,
+            &messages::build_chat_invite(elsewhere, &[uid_b]),
+        );
+        assert_eq!(code(&mut rd_a, "211 from a non-member"), (1, 20));
+        quiet(&mut rd_b, "and nobody was invited");
+
+        // Under 0x10 bytes is `1/2`.
+        ask(&ha, &mut sess, records::op::CHAT_INVITE, &[0u8; 8]);
+        assert_eq!(code(&mut rd_a, "a short 211"), (1, 2));
+
+        // A well-formed 211 naming a user id that does not exist is silence,
+        // not an error: the id simply drops out of the list.
+        state.join_chat(uid_a, elsewhere).expect("now a member");
+        ask(
+            &ha,
+            &mut sess,
+            records::op::CHAT_INVITE,
+            &messages::build_chat_invite(elsewhere, &[0x7FFF_0001]),
+        );
+        quiet(&mut rd_a, "a 211 naming nobody is answered by nothing");
+        quiet(&mut rd_b, "and reaches nobody");
+    }
+
+    // -- 200 Create Private Chat --------------------------------------------
+
+    /// 216 **is a 203 Chat Window Info record with a zero timestamp**, and the
+    /// creator is already in the room.
+    #[test]
+    fn a_200_answers_a_203_shaped_216_with_its_creator_already_inside() {
+        let Two { state, ha, rd_a, rd_b, uid_a, .. } = two(plus(privileges::STOCK_USER, privileges::bit::CREATE_PRIVATE_CHAT));
+        let mut sess = session(&state, &ha, uid_a);
+        let mut rd_a = rd_a;
+        let mut rd_b = rd_b;
+
+        ask(&ha, &mut sess, records::op::CREATE_PRIVATE_CHAT, &[]);
+        let (h, payload) = rd_a.read_frame().expect("the 216");
+        assert_eq!(h.msgtype, records::op::PRIVATE_CHAT);
+        assert_eq!(h.counter, 1, "216 is a reply to the 200");
+        let win = messages::parse_private_chat(&payload).expect("a 203-shaped record");
+        assert_eq!(win.timestamp, 0, "§6.9: the timestamp is zero on a 216");
+        assert_eq!(win.members, vec![uid_a], "the creator is already in it");
+        assert_eq!(win.name, "Private 1");
+        quiet(&mut rd_b, "a 200 tells nobody else anything");
+
+        assert_eq!(
+            state.with_user(uid_a, |u| u.chats.contains(&win.chat_id)),
+            Some(true)
+        );
+        // This server's divergence, argued at `state::Chat::private`: a stock
+        // server lists the room in everybody's 215 and this one lists it in
+        // nobody's.
+        assert!(!listed(&state, 1, true).contains(&"Private 1".to_string()));
+
+        // *Can Create Private Chat* is in the stock User class, so it has to
+        // be taken away explicitly rather than by resetting to that class.
+        state.update_user(uid_a, |u| {
+            u.perms = minus(privileges::STOCK_USER, privileges::bit::CREATE_PRIVATE_CHAT)
+        });
+        ask(&ha, &mut sess, records::op::CREATE_PRIVATE_CHAT, &[]);
+        assert_eq!(code(&mut rd_a, "200 without the bit"), (1, 20));
+    }
+
+    // -- 214 Get Chat List, now that 217 can narrow a room ------------------
+
+    /// A room whose `read_mask` excludes a class is **absent from that class's
+    /// own 215**, and present in the list of somebody holding the create/modify
+    /// bit — which is what stops an operator losing the room it just made.
+    #[test]
+    fn the_215_hides_a_room_this_class_may_not_join_and_shows_it_to_its_operator() {
+        let Two { state, ha, rd_a, uid_a, .. } = two(plus(privileges::STOCK_USER, privileges::bit::CREATE_MODIFY_CHATS));
+        let mut sess = session(&state, &ha, uid_a);
+        let mut rd_a = rd_a;
+
+        ask(
+            &ha,
+            &mut sess,
+            records::op::CREATE_CHAT,
+            &record(&messages::ChatInfo {
+                name: "Admins only".into(),
+                join_mask: messages::CHAT_ADMIN_ONLY,
+                send_mask: messages::CHAT_ADMIN_ONLY,
+                topic_mask: messages::CHAT_ADMIN_ONLY,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(code(&mut rd_a, "217"), (0, 0));
+
+        // Class 1 is not class 0, so the mask excludes it.
+        assert!(!listed(&state, 1, false).contains(&"Admins only".to_string()));
+        assert!(listed(&state, 0, false).contains(&"Admins only".to_string()));
+        assert!(
+            listed(&state, 1, true).contains(&"Admins only".to_string()),
+            "the create/modify bit is exempt from the filter, as a stock server is"
+        );
+
+        // And the list the actor actually receives is the exempt one, because
+        // this session holds the bit. The Admin Lounge comes with it.
+        ask(&ha, &mut sess, GET_CHAT_LIST, &[]);
+        let (h, payload) = rd_a.read_frame().expect("the 215");
+        assert_eq!(h.msgtype, records::op::CHAT_LIST);
+        assert_eq!(h.counter, 1, "215 is a reply and never a push");
+        let list = messages::parse_chat_list(&payload);
+        assert!(list.desync.is_none(), "records are 4-byte aligned: {:?}", list.desync);
+        assert_eq!(list.count as usize, list.chats.len());
+        assert!(list.chats.iter().any(|c| c.name == "Admins only"));
+        // The member count §6.8 had inside its "14 bytes ??".
+        let public = list.chats.iter().find(|c| c.chat_id == PUBLIC_CHAT).expect("stock room");
+        assert_eq!(public.members, 2, "both sessions are in Public Chat");
+        let voice = list.chats.iter().find(|c| c.name == "Voice Chat").expect("stock room");
+        assert!(voice.is_voice(), "the stock Voice Chat carries the flag it is named for");
     }
 
     /// 400 fans out to nobody, so it was outside the budget — but a 20-byte
