@@ -314,14 +314,23 @@ fn path_text(path: &[String]) -> String {
 }
 
 /// The folder above this one.
-fn parent(path: &[String]) -> Vec<String> {
+///
+/// Public because the browser's context menu is opened by the shell and acted
+/// on by the shell: `Up One Level` has to fold the same path this window would
+/// have folded, and two copies of "drop the last component" is one copy too
+/// many.
+pub fn parent(path: &[String]) -> Vec<String> {
     let mut p = path.to_vec();
     p.pop();
     p
 }
 
 /// The folder `name` inside `path`.
-fn child(path: &[String], name: &str) -> Vec<String> {
+///
+/// Public for [`parent`]'s reason: `Open` off the context menu descends from
+/// the path the menu was opened over, not from wherever the browser has since
+/// moved to.
+pub fn child(path: &[String], name: &str) -> Vec<String> {
     let mut p = path.to_vec();
     p.push(name.to_string());
     p
@@ -1012,8 +1021,56 @@ pub enum Action {
     Download { item: usize },
     /// Open the upload dialog for the folder now being shown.
     OpenUpload,
+    /// A second-click on the listing asked for commands.
+    ///
+    /// The shell opens `menu::files_context_menu` at `at` — it owns the window
+    /// set and therefore the popup — and remembers `path` and `hit` for the
+    /// commands that need them. **Both are resolved here and now**: `path` is
+    /// the folder the browser was standing in at the moment of the click, so
+    /// `Up One Level` cannot climb out of a folder you have since left, and
+    /// `hit` is a name rather than a row. See [`Hit`].
+    Context {
+        at: Point,
+        path: Vec<String>,
+        hit: Option<Hit>,
+    },
     /// Put this on the status line.
     Status(String),
+}
+
+/// What a second-click in the listing landed on, **by identity**.
+///
+/// Never a row number and never an index into [`ServerState::listing`]. A
+/// listing changes under an open menu — a 401 answering the `Refresh` you
+/// pressed a moment ago replaces the whole vector — and `serverwin`'s user list
+/// learned this first: *"rows move as people come and go, and Send Message… is
+/// picked a moment after the menu opened"*. A folder of files does the same
+/// thing for the same reason, and acting on the wrong row here downloads or
+/// (once the writes land) deletes the wrong file.
+///
+/// So the row is resolved to a NAME when the menu opens, and [`index_of`] finds
+/// it again when the item is picked — or answers `None`, which is the honest
+/// outcome and the one the shell reports.
+///
+/// The name is the WIRE name, unclipped, for [`crate::shell`]'s own reason at
+/// the other end of the same path: *"the path that goes out has to name the
+/// file the server has"*. Everything that DRAWS it clips it first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hit {
+    /// The §7.3 name, exactly as the 401 gave it.
+    pub name: String,
+    /// Which of `files_context`'s two first commands this row gets.
+    pub is_folder: bool,
+}
+
+/// Where [`Hit`] is in this listing now, or `None` because it has gone.
+///
+/// By name, which is what a §7.3 path names and therefore the only identity a
+/// listing has: the record carries no id. Two items in one folder cannot share
+/// a name — the server would have nothing to route a 400 or a 412 by — so the
+/// first match is the match.
+pub fn index_of(st: &ServerState, hit: &Hit) -> Option<usize> {
+    st.listing.iter().position(|it| it.name == hit.name)
 }
 
 /// One event that belongs to the browser.
@@ -1048,6 +1105,24 @@ pub fn on_event(ui: &mut Ui, st: &ServerState, e: &Event) -> Action {
             None => Action::Status("select a file to download".to_string()),
         },
         EventKind::Clicked if e.id == ids::files_btn(s, B_UPLOAD) => Action::OpenUpload,
+        // A second-click. `ListView` has already selected the row it landed on
+        // (a menu that acted on a different row than the one you clicked would
+        // be a trap), so the selection and the menu agree by construction.
+        //
+        // `item_of` answers `None` for the synthetic `[ up ]` row as well as
+        // for a click past the end, which is `selected_item`'s own rule — that
+        // row is not a file, and the commands about a file have nothing to act
+        // on.
+        EventKind::ContextRequested { row, at } if e.id == ids::files_list(s) => Action::Context {
+            at: *at,
+            path: st.path.clone(),
+            hit: row
+                .and_then(|r| item_of(st, r))
+                .map(|i| Hit {
+                    name: st.listing[i].name.clone(),
+                    is_folder: st.listing[i].is_folder(),
+                }),
+        },
         _ => Action::None,
     }
 }

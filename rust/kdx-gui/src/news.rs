@@ -1102,6 +1102,27 @@ pub enum Action {
         group: u32,
         message: u32,
     },
+    /// A second-click on the tree asked for commands.
+    ///
+    /// `node` is a [`TreeRow`] and therefore an identity — which server, which
+    /// group — and not a row number, for the reason [`TreeRow`] exists at all:
+    /// *"rows move as groups arrive"*. A 606 answering somebody else's Refresh
+    /// can land between the second-click and the pick and push every group down
+    /// a line.
+    TreeContext {
+        at: Point,
+        node: Option<TreeRow>,
+    },
+    /// A second-click on the post list asked for commands.
+    ///
+    /// `post` is a [`PostKey`], for the same reason: a 607 replaces the whole
+    /// vector and renumbers it. `row` travels beside it only so the menu can
+    /// grey `Reply…` rather than drop it.
+    PostsContext {
+        at: Point,
+        row: Option<usize>,
+        post: Option<PostKey>,
+    },
     Close,
 }
 
@@ -1163,6 +1184,36 @@ pub fn on_event(ui: &mut Ui, servers: &[&ServerState], e: &Event) -> Action {
         (EventKind::Activated(i), POSTS) => {
             select_post(ui, servers, *i);
             reply_action(ui)
+        }
+
+        // --- the two context menus -----------------------------------------
+        //
+        // Resolved to an identity here and now, never carried as a row: see
+        // `Action::TreeContext`. `ListView` has already selected the row the
+        // second-click landed on, so the reading pane and the menu agree — but
+        // that selection is a side effect, and what the menu acts on is what is
+        // read out of `UI` on this line.
+        (EventKind::ContextRequested { row, at }, TREE) => Action::TreeContext {
+            at: *at,
+            node: row.and_then(|i| UI.with(|u| u.borrow().tree.get(i).copied())),
+        },
+        (EventKind::ContextRequested { row, at }, POSTS) => {
+            // One `and_then`, so `row` and `post` cannot disagree: a row past
+            // the last post is no row at all, and the menu greys `Reply…`.
+            let hit = row.and_then(|i| {
+                UI.with(|u| u.borrow().posts.get(i).copied()).map(|key| (i, key))
+            });
+            // The second-click already moved the selection, so fold the post
+            // into the reading pane: a `Reply…` picked off this menu and the
+            // Reply button beside it must quote the same post.
+            if let Some((i, _)) = hit {
+                select_post(ui, servers, i);
+            }
+            Action::PostsContext {
+                at: *at,
+                row: hit.map(|(i, _)| i),
+                post: hit.map(|(_, key)| key),
+            }
         }
 
         // --- the buttons ---------------------------------------------------

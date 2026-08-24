@@ -57,7 +57,7 @@ use kdx_ui::{Event, EventKind, Point, Rect, Widget, WidgetId};
 
 use crate::ids;
 use crate::text::{self, CLIP_CELL};
-use crate::transfer::{human_size, Dir, Phase, Transfer};
+use crate::transfer::{human_size, Dir, Phase, Transfer, TransferId};
 
 // =============================================================================
 // Ids
@@ -135,6 +135,21 @@ pub enum Action {
     Retry(usize),
     Clear,
     Close,
+    /// A second-click on the list asked for commands.
+    ///
+    /// `id` is the [`TransferId`] under the pointer, resolved HERE rather than
+    /// carried as a row: the list is rebuilt whenever a transfer finishes or a
+    /// `Clear` lands, so the row a menu was opened on can be somebody else's
+    /// file by the time an item is picked. `serverwin`'s user list states the
+    /// rule; a transfer list moves for the same reason.
+    ///
+    /// `row` travels too, because `menu::transfers_context_menu` greys
+    /// `Resume` and `Cancel` rather than dropping them when there is no row.
+    Context {
+        at: Point,
+        row: Option<usize>,
+        id: Option<TransferId>,
+    },
     /// Say this on the window's own note line. The shell echoes it; nothing
     /// here writes a widget outside [`refresh`], [`set_rows`] and
     /// [`set_status`].
@@ -444,23 +459,25 @@ pub fn on_event(ui: &mut Ui, ts: &[Transfer], e: &Event) -> Action {
             Some(i) => Action::Status(note_for(&ts[i])),
             None => Action::None,
         },
+        // `row` is filtered through the same bound [`selected`] applies: with
+        // an empty list there is a placeholder row on screen and nothing behind
+        // it, and an index into nothing is how a Cancel cancels somebody else's
+        // transfer.
+        (EventKind::ContextRequested { row, at }, LIST) => {
+            let row = row.filter(|i| *i < ts.len());
+            Action::Context {
+                at: *at,
+                row,
+                id: row.map(|i| ts[i].id),
+            }
+        }
         (EventKind::Clicked, id) => match btn_of(id) {
             Some(0) => match selected(ui, ts) {
-                // `transfer_resume`'s guard, kept: retrying a transfer that is
-                // still moving would open a second link for the same file and
-                // let two threads write one `.part`.
-                Some(i) if ts[i].running() => {
-                    Action::Status(format!("{} is still running", text::clip(&ts[i].name, CLIP_CELL)))
-                }
-                Some(i) => Action::Retry(i),
+                Some(i) => resume_action(ts, i),
                 None => Action::Status("select a stopped transfer to retry".to_string()),
             },
             Some(1) => match selected(ui, ts) {
-                Some(i) if ts[i].running() => Action::Cancel(i),
-                Some(i) => Action::Status(format!(
-                    "{} is already finished",
-                    text::clip(&ts[i].name, CLIP_CELL)
-                )),
+                Some(i) => cancel_action(ts, i),
                 None => Action::Status("select a transfer to cancel".to_string()),
             },
             Some(2) => Action::Clear,
@@ -468,6 +485,41 @@ pub fn on_event(ui: &mut Ui, ts: &[Transfer], e: &Event) -> Action {
             _ => Action::None,
         },
         _ => Action::None,
+    }
+}
+
+/// What `Retry` — the vendor's `Resume` — amounts to for `ts[i]`.
+///
+/// `transfer_resume`'s guard, kept: restarting a transfer that is still moving
+/// would open a second link for the same file and let two threads write one
+/// `.part`.
+///
+/// Public and a function of the slice rather than of the widget, because there
+/// are now TWO doors into it — the Retry button and the context menu's
+/// `Resume` — and a guard written twice is a guard that comes apart. The name
+/// is peer text off a 401 or a local path, so it goes through [`text::clip`]
+/// before it reaches a status line that measures it.
+pub fn resume_action(ts: &[Transfer], i: usize) -> Action {
+    match ts.get(i) {
+        None => Action::Status("that transfer is no longer in the list".to_string()),
+        Some(t) if t.running() => Action::Status(format!(
+            "{} is still running",
+            text::clip(&t.name, CLIP_CELL)
+        )),
+        Some(_) => Action::Retry(i),
+    }
+}
+
+/// What `Cancel` amounts to for `ts[i]`. See [`resume_action`] for why this is
+/// a function and not two copies of an arm.
+pub fn cancel_action(ts: &[Transfer], i: usize) -> Action {
+    match ts.get(i) {
+        None => Action::Status("that transfer is no longer in the list".to_string()),
+        Some(t) if t.running() => Action::Cancel(i),
+        Some(t) => Action::Status(format!(
+            "{} is already finished",
+            text::clip(&t.name, CLIP_CELL)
+        )),
     }
 }
 

@@ -152,7 +152,7 @@ pub struct Deferred {
 ///
 /// `static`, not `const`: [`decode`] hands out `&'static Deferred`, and a
 /// `const` has no address to borrow.
-pub static DEFERRED: [&Deferred; 19] = [
+pub static DEFERRED: [&Deferred; 31] = [
     &HISTORY,
     &APPEARANCE,
     &VOICE,
@@ -172,6 +172,23 @@ pub static DEFERRED: [&Deferred; 19] = [
     &COPY_DESCRIPTION,
     &KICK_BAN,
     &REFRESH_USERS,
+    // Slice 8: the twelve commands the five new context menus name and this
+    // client cannot do. Every one of them is a WRITE against a server — which
+    // is exactly why they are here rather than half-built: the read-only rule
+    // makes them untestable against anything but `kdxd`, and a menu item that
+    // looks live and does nothing is worse than no menu at all.
+    &COPY_NAME,
+    &RENAME,
+    &MOVE_ITEM,
+    &MAKE_ALIAS,
+    &DELETE_ITEM,
+    &NEW_FOLDER,
+    &SEARCH_FILES,
+    &PAUSE_TRANSFER,
+    &NEW_NEWSGROUP,
+    &EDIT_NEWSGROUP,
+    &DELETE_NEWSGROUP,
+    &DELETE_MESSAGE,
 ];
 
 static HISTORY: Deferred = Deferred {
@@ -319,9 +336,144 @@ static REFRESH_USERS: Deferred = Deferred {
            exists",
 };
 
+static COPY_NAME: Deferred = Deferred {
+    action: LATER_BASE + 19,
+    label: "Copy Name",
+    name: "Copy Name",
+    seam: "the clipboard seam, as Copy All — and note that `shell::copy_line`'s \
+           stand-in does not reach here: the browser has no entry box to put a \
+           name into, so this one waits for a real clipboard in kdx-ui",
+};
+
+static RENAME: Deferred = Deferred {
+    action: LATER_BASE + 20,
+    label: "Rename\u{2026}",
+    name: "Rename",
+    seam: "411 Set File/Folder Info over NetCmd::Raw. \u{a7}7.3 is worth reading \
+           first: there IS no Rename opcode, and the vendor client renames by \
+           editing the name in an item's Get Info window",
+};
+
+static MOVE_ITEM: Deferred = Deferred {
+    action: LATER_BASE + 21,
+    label: "Move\u{2026}",
+    name: "Move",
+    seam: "407 Move File/Folder over NetCmd::Raw; \u{a7}7.3 gives the body and \
+           warns that the order matters — destination folder path FIRST, then \
+           the source parent path and the name list",
+};
+
+static MAKE_ALIAS: Deferred = Deferred {
+    action: LATER_BASE + 22,
+    label: "Make Alias\u{2026}",
+    name: "Make Alias",
+    seam: "403 Create Alias, which shares 407's body exactly (\u{a7}7.3) — one \
+           builder answers both, and the destination picker is the same window",
+};
+
+static DELETE_ITEM: Deferred = Deferred {
+    action: LATER_BASE + 23,
+    label: "Delete\u{2026}",
+    name: "Delete",
+    seam: "405 Move To Trash over NetCmd::Raw, a parent path and a name list so \
+           several go at once; 404/406/408 are in the catalog and the 1.620 \
+           server does NOT dispatch them (\u{a7}7.3)",
+};
+
+static NEW_FOLDER: Deferred = Deferred {
+    action: LATER_BASE + 24,
+    label: "New Folder\u{2026}",
+    name: "New Folder",
+    seam: "402 Create Folder \u{2014} \u{a7}7.3 has the body CONFIRMED, captured \
+           from the real client: a 0x18-byte header with the path-block length \
+           at +0x14, the new-name length at +0x16 and an owner-login length at \
+           +0x17, then the name, the parent path and an optional owner. This \
+           needs only the window. (It said \"the body is a GUESS, so this needs \
+           a capture\" \u{2014} true of a stale duplicate entry further down \
+           \u{a7}7.3, not of the confirmed one above it.)",
+};
+
+static SEARCH_FILES: Deferred = Deferred {
+    action: LATER_BASE + 25,
+    label: "Search Files\u{2026}",
+    name: "Search Files",
+    seam: "452 File Search -> 453 (\u{a7}7.9): a 0x58 header with the term \
+           length at +0x54 and the term at +0x58. The results are a listing, so \
+           `files::rows` draws them unchanged",
+};
+
+static PAUSE_TRANSFER: Deferred = Deferred {
+    action: LATER_BASE + 26,
+    label: "Pause",
+    name: "Pause",
+    seam: "transfer.rs's run loop already tests a cancel flag once a block; a \
+           pause is a second AtomicBool beside it and a Phase the loop parks \
+           in, plus a word for `xferwin::status_of` to draw",
+};
+
+static NEW_NEWSGROUP: Deferred = Deferred {
+    action: LATER_BASE + 27,
+    label: "New Newsgroup\u{2026}",
+    name: "New Newsgroup",
+    seam: "600 Create Newsgroup with a group id of 0 \
+           (kdx_net::news::op::CREATE_NEWSGROUP); the window is the vendor \
+           manual's four fields — Name, Description, Archive Size and \u{a7}7.8's \
+           access list of account classes",
+};
+
+static EDIT_NEWSGROUP: Deferred = Deferred {
+    action: LATER_BASE + 28,
+    label: "Edit Newsgroup\u{2026}",
+    name: "Edit Newsgroup",
+    seam: "602 -> 603 to read the record and 604 Set Newsgroup to write it \
+           back; the same window as New Newsgroup with the group id filled in",
+};
+
+static DELETE_NEWSGROUP: Deferred = Deferred {
+    action: LATER_BASE + 29,
+    label: "Delete Newsgroup",
+    name: "Delete Newsgroup",
+    seam: "601 Delete Newsgroup, a bare u32be group id. The tree needs nothing \
+           else: a 605 already re-reads it",
+};
+
+static DELETE_MESSAGE: Deferred = Deferred {
+    action: LATER_BASE + 30,
+    label: "Delete Message",
+    name: "Delete Message",
+    seam: "612 Delete News Message. The 614 push that follows is ALREADY \
+           parsed (kdx_net::news::parse_news_notice) and `news::drop_post` \
+           already applies it, so this is the request and nothing more",
+};
+
 /// A deferred command, greyed, under its own label.
 fn later(d: &Deferred, icon: MenuIcon) -> MenuItem {
     MenuItem::new(d.label, d.action).icon(icon).disabled()
+}
+
+/// A deferred command with no icon.
+///
+/// `transfers_context` and `addrbook_context` are the two handlers in
+/// `kdx_gui.py` whose tuples are `(label, action)` and never `(label, action,
+/// icon)`, so both of those menus are iconless top to bottom. An icon on the
+/// one greyed row of an otherwise plain menu would be the only picture in it.
+fn later_plain(d: &Deferred) -> MenuItem {
+    MenuItem::new(d.label, d.action).disabled()
+}
+
+/// A live command, or that same item greyed because there is nothing to act on.
+///
+/// The rule the whole file already follows — `chat_context_menu` greys `Copy
+/// Line` past the last row rather than dropping it — written once, because five
+/// more menus is five more chances to get it each slightly differently. Grey and
+/// not absent: *a menu whose shape changes with the row under the pointer makes
+/// a missing command harder to find than a disabled one does.*
+fn live_if(on: bool, item: MenuItem) -> MenuItem {
+    if on {
+        item
+    } else {
+        item.disabled()
+    }
 }
 
 /// The same command under a different label.
@@ -390,6 +542,52 @@ pub enum Command {
     Identity,
     /// Write to whoever the user list's context menu was opened on.
     SendMessage,
+
+    // -------------------------------------------------------------------------
+    // Slice 8: the commands that live on the object
+    // -------------------------------------------------------------------------
+    //
+    // **Not one of these names its subject**, and that is the whole discipline
+    // this slice copies from `SendMessage`: `EventKind::MenuPicked` carries the
+    // popup's id, so which file, which transfer, which book entry, which
+    // newsgroup and which post were all resolved WHEN THE MENU OPENED and are
+    // remembered in `shell::Context`. A file listing changes under an open menu
+    // exactly as a user list does — a 401 from a `Refresh` can land between the
+    // second-click and the pick — so an index stored here and looked up later
+    // would act on whatever moved into that row.
+
+    /// Descend into the folder the browser's menu was opened on.
+    FileOpen,
+    /// Fetch the file it was opened on.
+    FileDownload,
+    /// Ask for the folder the browser was standing in when it opened.
+    FileRefresh,
+    /// Ask for that folder's parent.
+    FileUp,
+    /// Open the upload dialog on that folder.
+    FileUpload,
+    /// Restart the stopped transfer the menu was opened on. The vendor's
+    /// `Resume`; our button says `Retry` and `transfer_resume` is one function
+    /// either way.
+    TransferResume,
+    /// Stop the running transfer it was opened on.
+    TransferCancel,
+    /// Drop the rows that have stopped, keeping the ones still moving.
+    TransferClear,
+    /// Dial the book entry the menu was opened on.
+    BookConnect,
+    /// Open the editor on it.
+    BookEdit,
+    /// Take it out of the file.
+    BookRemove,
+    /// Open the editor on a new entry.
+    BookAdd,
+    /// Open a draft on the newsgroup the menu was opened on.
+    NewsPost,
+    /// 605 to every live server — the tree's own Refresh.
+    NewsRefresh,
+    /// Open a draft quoting the post the menu was opened on.
+    NewsReply,
     /// A command that is in the menu to say it is not built. Unreachable by
     /// clicking — [`kdx_ui::widgets::Menu`] does not emit a pick for a disabled
     /// item — and decodable anyway, so a sidebar button can share the table and
@@ -423,6 +621,21 @@ pub fn decode(action: u32) -> Option<Command> {
         act::NEWS => Some(Command::News),
         act::IDENTITY => Some(Command::Identity),
         act::SEND_MESSAGE => Some(Command::SendMessage),
+        act::FILE_OPEN => Some(Command::FileOpen),
+        act::FILE_DOWNLOAD => Some(Command::FileDownload),
+        act::FILE_REFRESH => Some(Command::FileRefresh),
+        act::FILE_UP => Some(Command::FileUp),
+        act::FILE_UPLOAD => Some(Command::FileUpload),
+        act::XFER_RESUME => Some(Command::TransferResume),
+        act::XFER_CANCEL => Some(Command::TransferCancel),
+        act::XFER_CLEAR => Some(Command::TransferClear),
+        act::BOOK_CONNECT => Some(Command::BookConnect),
+        act::BOOK_EDIT => Some(Command::BookEdit),
+        act::BOOK_REMOVE => Some(Command::BookRemove),
+        act::BOOK_ADD => Some(Command::BookAdd),
+        act::NEWS_POST => Some(Command::NewsPost),
+        act::NEWS_REFRESH => Some(Command::NewsRefresh),
+        act::NEWS_REPLY => Some(Command::NewsReply),
         NOTICE => Some(Command::Notice),
         a if (act::SCALE..SCALE_END).contains(&a) => {
             Some(Command::Scale(act::SCALES[(a - act::SCALE) as usize]))
@@ -852,6 +1065,178 @@ pub fn user_context_menu(row: Option<usize>) -> Vec<MenuItem> {
     items
 }
 
+/// What a second-click in the file browser landed on.
+///
+/// The two cases are a different FIRST COMMAND and nothing else, which is
+/// `files_context`'s own shape: *"Open" for a folder, "Download" for a file*.
+/// A `bool` would say the same thing and read as `Some(true)` at the call site.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FileTarget {
+    Folder,
+    File,
+}
+
+/// A second-click on the file listing.
+///
+/// `kdx_gui.py::files_context` (line 3506), ported in order and in wording. Its
+/// shape is three groups: what to do with the thing under the pointer, then how
+/// to move around, then what to do to the folder as a whole — and the middle
+/// pair is present whether or not a row was hit, because `Refresh` and `Up One
+/// Level` are about the FOLDER and a click on empty space is still a click in a
+/// folder.
+///
+/// `on` is `None` for a click past the last row **and for the synthetic
+/// `[ up ]` row**, which is `selected_item`'s rule (it subtracts the up row and
+/// answers `None` for it): that row is not a file, so the commands about a file
+/// have nothing to act on.
+///
+/// Everything in the middle group is a WRITE we have not measured against a
+/// vendor server, so all of it is deferred; each entry in [`DEFERRED`] carries
+/// the opcode §7.3 settled. `Get Info` is deferred too and is the one that
+/// would pay for itself twice — 410 is also what fills in the browser's Kind
+/// column properly.
+pub fn files_context_menu(on: Option<FileTarget>) -> Vec<MenuItem> {
+    let mut items = Vec::new();
+    match on {
+        Some(FileTarget::Folder) => {
+            items.push(MenuItem::new("Open", act::FILE_OPEN).icon(MenuIcon::File));
+        }
+        Some(FileTarget::File) => {
+            items.push(MenuItem::new("Download", act::FILE_DOWNLOAD).icon(MenuIcon::Down));
+        }
+        None => {}
+    }
+    items.push(MenuItem::new("Refresh", act::FILE_REFRESH).icon(MenuIcon::Gear));
+    items.push(MenuItem::new("Up One Level", act::FILE_UP).icon(MenuIcon::Up));
+    if on.is_some() {
+        items.extend([
+            MenuItem::separator(),
+            later(&GET_INFO, MenuIcon::Info),
+            later(&COPY_NAME, MenuIcon::File),
+            later(&RENAME, MenuIcon::File),
+            later(&MOVE_ITEM, MenuIcon::File),
+            later(&MAKE_ALIAS, MenuIcon::File),
+            later(&DELETE_ITEM, MenuIcon::Delete),
+        ]);
+    }
+    items.extend([
+        MenuItem::separator(),
+        MenuItem::new("Upload\u{2026}", act::FILE_UPLOAD).icon(MenuIcon::Up),
+        later(&NEW_FOLDER, MenuIcon::File),
+        later(&SEARCH_FILES, MenuIcon::Info),
+    ]);
+    items
+}
+
+/// A second-click on the transfers list.
+///
+/// `kdx_gui.py::transfers_context` (line 3532), whose four commands are the
+/// same four whatever the click landed on. Two DIVERGENCES, both deliberate:
+///
+/// * **`Pause` is grey.** There is no pause in this client: `transfer.rs`'s run
+///   loop tests one flag a block and that flag is Cancel. See
+///   [`PAUSE_TRANSFER`] for what a pause would attach to.
+/// * **`Resume` and `Cancel` are grey with no row under the pointer**, which
+///   the Python does not do — it offers them and then answers `"select a
+///   transfer to cancel"`. Greying is this file's rule everywhere else and it
+///   is the more honest of the two: the menu already knows the answer.
+///
+/// `Resume` is the vendor's word for what our button calls `Retry`;
+/// `transfer_resume` is one function either way, and it restarts a download
+/// from zero because §7.4 has no range request.
+pub fn transfers_context_menu(row: Option<usize>) -> Vec<MenuItem> {
+    let on = row.is_some();
+    vec![
+        later_plain(&PAUSE_TRANSFER),
+        live_if(on, MenuItem::new("Resume", act::XFER_RESUME)),
+        live_if(on, MenuItem::new("Cancel", act::XFER_CANCEL)),
+        MenuItem::separator(),
+        // Never greyed and never about the row: it is the only command here
+        // that acts on the list rather than on one transfer.
+        MenuItem::new("Clear Finished", act::XFER_CLEAR),
+    ]
+}
+
+/// A second-click on the address book.
+///
+/// `kdx_gui.py::addrbook_context` (line 3543), ported exactly — including the
+/// one place it drops items rather than greying them. With nothing selected the
+/// menu is `Add…` **alone**, because the other three are all about an entry and
+/// a book you have not clicked in has none; the Python builds the list that way
+/// and it reads better than four rows of which three are dead.
+pub fn book_context_menu(selected: bool) -> Vec<MenuItem> {
+    let mut items = Vec::new();
+    if selected {
+        items.extend([
+            MenuItem::new("Connect", act::BOOK_CONNECT),
+            MenuItem::new("Edit\u{2026}", act::BOOK_EDIT),
+            MenuItem::new("Remove", act::BOOK_REMOVE),
+            MenuItem::separator(),
+        ]);
+    }
+    items.push(MenuItem::new("Add\u{2026}", act::BOOK_ADD));
+    items
+}
+
+/// Which kind of row the news tree's menu was opened on.
+///
+/// The tree has exactly two kinds and `news::TreeRow` already says which, with
+/// the server and group ids in it. This carries only the KIND, because that is
+/// all a menu's shape depends on — the identity goes to `shell::Context`, where
+/// the command that needs it can read it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NewsNode {
+    Server,
+    Group,
+}
+
+/// A second-click on the newsgroup tree.
+///
+/// `kdx_gui.py::news_tree_context` (line 4207), ported including its three
+/// shapes. A group offers everything; a server node offers the two things you
+/// can do to a server's news at all; a click on nothing still offers `Refresh`,
+/// because 605 goes to every live connection and needs no row.
+///
+/// The three newsgroup commands are administration and are deferred — 600, 604
+/// and 601 are named in `kdx_net::news::op` and nothing builds one yet.
+pub fn news_tree_context_menu(on: Option<NewsNode>) -> Vec<MenuItem> {
+    let refresh = MenuItem::new("Refresh", act::NEWS_REFRESH).icon(MenuIcon::Gear);
+    match on {
+        Some(NewsNode::Group) => vec![
+            MenuItem::new("Post Message\u{2026}", act::NEWS_POST).icon(MenuIcon::News),
+            refresh,
+            MenuItem::separator(),
+            later(&NEW_NEWSGROUP, MenuIcon::News),
+            later(&EDIT_NEWSGROUP, MenuIcon::Gear),
+            later(&DELETE_NEWSGROUP, MenuIcon::Delete),
+        ],
+        Some(NewsNode::Server) => vec![refresh, later(&NEW_NEWSGROUP, MenuIcon::News)],
+        None => vec![refresh],
+    }
+}
+
+/// A second-click on the post list.
+///
+/// `kdx_gui.py::news_posts_context` (line 4225), whose four items do not vary
+/// with the row. Ours greys `Reply…` when the click landed past the last post,
+/// for `transfers_context_menu`'s reason: there is nothing to quote and the
+/// menu already knows it.
+///
+/// `Post Message…` stays live with no row, because it is about the GROUP being
+/// read and not about a post — the same thing the window's own Post button
+/// does, through the same `news::viewing()`.
+pub fn news_posts_context_menu(row: Option<usize>) -> Vec<MenuItem> {
+    vec![
+        live_if(
+            row.is_some(),
+            MenuItem::new("Reply\u{2026}", act::NEWS_REPLY).icon(MenuIcon::News),
+        ),
+        MenuItem::new("Post Message\u{2026}", act::NEWS_POST).icon(MenuIcon::News),
+        MenuItem::separator(),
+        later(&DELETE_MESSAGE, MenuIcon::Delete),
+    ]
+}
+
 /// The extra commands on a server window's own window menu.
 ///
 /// [`kdx_ui::window::Window::extra_menu`] prepends these to Maximize / Minimize
@@ -1005,6 +1390,22 @@ mod tests {
             user_context_menu(Some(0)),
             user_context_menu(None),
             server_window_menu(),
+            // Slice 8's five, each in every shape it has. The sweeps below are
+            // the reason: a menu not listed here is a menu whose actions were
+            // never checked for decoding, for range, or for being enabled and
+            // deferred at once.
+            files_context_menu(Some(FileTarget::Folder)),
+            files_context_menu(Some(FileTarget::File)),
+            files_context_menu(None),
+            transfers_context_menu(Some(0)),
+            transfers_context_menu(None),
+            book_context_menu(true),
+            book_context_menu(false),
+            news_tree_context_menu(Some(NewsNode::Group)),
+            news_tree_context_menu(Some(NewsNode::Server)),
+            news_tree_context_menu(None),
+            news_posts_context_menu(Some(0)),
+            news_posts_context_menu(None),
         ]
     }
 
@@ -1223,6 +1624,216 @@ mod tests {
         let items = user_context_menu(None);
         assert_eq!(labels(&items), vec!["Refresh User List"]);
         assert!(labels(&user_context_menu(Some(3))).contains(&"Kick / Ban…"));
+    }
+
+    // --- slice 8: the five lists that grew menus ---------------------------
+
+    /// Only the labels that are live, in order — the half of a menu that has to
+    /// be a command rather than a promise.
+    fn live(items: &[MenuItem]) -> Vec<&str> {
+        items
+            .iter()
+            .filter(|i| i.enabled && !i.is_separator())
+            .map(|i| i.label.as_str())
+            .collect()
+    }
+
+    /// `files_context` (kdx_gui.py:3506), label for label and in order.
+    ///
+    /// The ordering is the point and not the contents: the vendor's browser
+    /// leads with the one thing you meant by second-clicking a row, and a menu
+    /// that led with `Refresh` would put a destructive `Delete…` where a
+    /// harmless `Open` belongs on a client somebody already has the muscle
+    /// memory for.
+    #[test]
+    fn the_file_browsers_menu_is_the_pythons_in_order() {
+        assert_eq!(
+            labels(&files_context_menu(Some(FileTarget::Folder))),
+            vec![
+                "Open",
+                "Refresh",
+                "Up One Level",
+                "-",
+                "Get Info",
+                "Copy Name",
+                "Rename…",
+                "Move…",
+                "Make Alias…",
+                "Delete…",
+                "-",
+                "Upload…",
+                "New Folder…",
+                "Search Files…",
+            ]
+        );
+        // A file differs in exactly one row, and it is the first one.
+        let on_file = files_context_menu(Some(FileTarget::File));
+        let on_folder = files_context_menu(Some(FileTarget::Folder));
+        assert_eq!(labels(&on_file)[0], "Download");
+        assert_eq!(labels(&on_file)[1..], labels(&on_folder)[1..]);
+
+        // Empty space: the folder is still a folder, so the two commands about
+        // it and the three about its contents stay. Nothing about an item does.
+        assert_eq!(
+            labels(&files_context_menu(None)),
+            vec![
+                "Refresh",
+                "Up One Level",
+                "-",
+                "Upload…",
+                "New Folder…",
+                "Search Files…",
+            ]
+        );
+        // Four live commands, and every one of them is something this client
+        // does today from a button.
+        assert_eq!(
+            live(&on_file),
+            vec!["Download", "Refresh", "Up One Level", "Upload…"]
+        );
+        assert_eq!(live(&on_folder)[0], "Open");
+    }
+
+    /// `transfers_context` (kdx_gui.py:3532). `Pause` is grey because there is
+    /// no pause; `Resume` and `Cancel` are grey without a row, which is this
+    /// file's rule rather than the Python's.
+    #[test]
+    fn the_transfers_menu_greys_pause_always_and_the_rest_without_a_row() {
+        let on = transfers_context_menu(Some(0));
+        assert_eq!(
+            labels(&on),
+            vec!["Pause", "Resume", "Cancel", "-", "Clear Finished"]
+        );
+        assert_eq!(live(&on), vec!["Resume", "Cancel", "Clear Finished"]);
+        // No row: only the command that is about the LIST survives as live.
+        let off = transfers_context_menu(None);
+        assert_eq!(labels(&off), labels(&on), "the shape must not change");
+        assert_eq!(live(&off), vec!["Clear Finished"]);
+        assert_eq!(
+            decode(find(&on, "Pause").action),
+            Some(Command::Later(&PAUSE_TRANSFER))
+        );
+    }
+
+    /// `addrbook_context` (kdx_gui.py:3543), including the one place the
+    /// Python drops items instead of greying them.
+    #[test]
+    fn the_address_book_offers_add_alone_with_nothing_selected() {
+        assert_eq!(
+            labels(&book_context_menu(true)),
+            vec!["Connect", "Edit…", "Remove", "-", "Add…"]
+        );
+        assert_eq!(labels(&book_context_menu(false)), vec!["Add…"]);
+        // Everything the book can do, it can do — there is no promise in here.
+        assert_eq!(live(&book_context_menu(true)).len(), 4);
+    }
+
+    /// `news_tree_context` (kdx_gui.py:4207) has three shapes, and `Refresh` is
+    /// in all three because 605 goes to every live connection and needs no row.
+    #[test]
+    fn the_news_tree_has_three_shapes() {
+        assert_eq!(
+            labels(&news_tree_context_menu(Some(NewsNode::Group))),
+            vec![
+                "Post Message…",
+                "Refresh",
+                "-",
+                "New Newsgroup…",
+                "Edit Newsgroup…",
+                "Delete Newsgroup",
+            ]
+        );
+        assert_eq!(
+            labels(&news_tree_context_menu(Some(NewsNode::Server))),
+            vec!["Refresh", "New Newsgroup…"]
+        );
+        assert_eq!(labels(&news_tree_context_menu(None)), vec!["Refresh"]);
+        // Administration is deferred everywhere it appears.
+        assert_eq!(
+            live(&news_tree_context_menu(Some(NewsNode::Group))),
+            vec!["Post Message…", "Refresh"]
+        );
+        assert_eq!(live(&news_tree_context_menu(Some(NewsNode::Server))), vec!["Refresh"]);
+    }
+
+    /// `news_posts_context` (kdx_gui.py:4225). `Post Message…` stays live with
+    /// no row because it is about the GROUP; `Reply…` cannot be.
+    #[test]
+    fn the_post_lists_menu_greys_reply_past_the_last_post() {
+        let on = news_posts_context_menu(Some(2));
+        assert_eq!(
+            labels(&on),
+            vec!["Reply…", "Post Message…", "-", "Delete Message"]
+        );
+        assert_eq!(live(&on), vec!["Reply…", "Post Message…"]);
+        assert_eq!(live(&news_posts_context_menu(None)), vec!["Post Message…"]);
+    }
+
+    /// The fifteen commands slice 8 wired decode to themselves, and none of
+    /// them is still in the deferred table under the same name.
+    ///
+    /// The other half of what `the_six_enabled_commands_decode_to_themselves`
+    /// checks for slice 7, and for the same reason: an action number and the
+    /// meaning it is matched on live in two files no compiler compares.
+    #[test]
+    fn the_fifteen_context_commands_decode_to_themselves() {
+        for (a, want) in [
+            (act::FILE_OPEN, Command::FileOpen),
+            (act::FILE_DOWNLOAD, Command::FileDownload),
+            (act::FILE_REFRESH, Command::FileRefresh),
+            (act::FILE_UP, Command::FileUp),
+            (act::FILE_UPLOAD, Command::FileUpload),
+            (act::XFER_RESUME, Command::TransferResume),
+            (act::XFER_CANCEL, Command::TransferCancel),
+            (act::XFER_CLEAR, Command::TransferClear),
+            (act::BOOK_CONNECT, Command::BookConnect),
+            (act::BOOK_EDIT, Command::BookEdit),
+            (act::BOOK_REMOVE, Command::BookRemove),
+            (act::BOOK_ADD, Command::BookAdd),
+            (act::NEWS_POST, Command::NewsPost),
+            (act::NEWS_REFRESH, Command::NewsRefresh),
+            (act::NEWS_REPLY, Command::NewsReply),
+        ] {
+            assert_eq!(decode(a), Some(want), "{a:#x}");
+        }
+    }
+
+    /// Every deferred item says what it will attach to, and slice 8's twelve
+    /// are labelled by the vendor's own rule.
+    ///
+    /// A greyed row whose `seam` were empty would be the thing this table
+    /// exists to prevent: a promise with nothing behind it. The ellipsis is the
+    /// second half — it is the only signal a person has, before they click,
+    /// that a command opens a window rather than acting at once, and getting it
+    /// wrong on a `Delete` is the expensive direction.
+    #[test]
+    fn every_new_deferred_entry_names_a_seam() {
+        for d in DEFERRED {
+            assert!(!d.seam.is_empty(), "{} has no seam", d.name);
+            assert!(!d.label.is_empty(), "{} has no label", d.name);
+        }
+        for (d, opens) in [
+            (&COPY_NAME, false),
+            (&RENAME, true),
+            (&MOVE_ITEM, true),
+            (&MAKE_ALIAS, true),
+            (&DELETE_ITEM, true),
+            (&NEW_FOLDER, true),
+            (&SEARCH_FILES, true),
+            (&PAUSE_TRANSFER, false),
+            (&NEW_NEWSGROUP, true),
+            (&EDIT_NEWSGROUP, true),
+            (&DELETE_NEWSGROUP, false),
+            (&DELETE_MESSAGE, false),
+        ] {
+            assert_eq!(
+                d.label.ends_with('\u{2026}'),
+                opens,
+                "{} is labelled {:?}",
+                d.name,
+                d.label
+            );
+        }
     }
 
     /// Slice 7 turned two of these on. `Invite Users To This Chat` is the one
@@ -1482,6 +2093,29 @@ mod tests {
         assert!(ui.windows().menu_open());
     }
 
+    /// No context menu is taller than the smallest screen this client runs on.
+    ///
+    /// The Commands menu and the server picker have a height budget and trim
+    /// themselves; a context menu has neither, because its length is fixed by
+    /// the vendor's own list. The file browser's fourteen rows are the tallest
+    /// menu this client builds, and this is the assertion that says so before a
+    /// fifteenth quietly loses `Search Files…` off the bottom of a 200 % screen
+    /// with no way to scroll to it.
+    #[test]
+    fn no_context_menu_is_taller_than_the_smallest_screen() {
+        for m in every_menu() {
+            let h = menu_height(&m, ROW_H);
+            assert!(
+                h <= SMALLEST_H,
+                "a {h} px menu on a {SMALLEST_H} px screen: {:?}",
+                labels(&m)
+            );
+        }
+        // And the tallest of them is the one this test is really about.
+        let files = menu_height(&files_context_menu(Some(FileTarget::File)), ROW_H);
+        assert_eq!(files, 4 + 12 * ROW_H + 2 * 5 + 4);
+    }
+
     // --- the artifact -------------------------------------------------------
 
     /// Write every menu out as text, and check the one thing the picture is
@@ -1524,7 +2158,7 @@ mod tests {
              `(grey)` is an item that is present and disabled: the feature is a\n\
              later slice, and the seam it attaches to is printed after it.\n",
         );
-        let sheets: [(&str, Vec<MenuItem>); 8] = [
+        let sheets: [(&str, Vec<MenuItem>); 20] = [
             (
                 "Commands - two servers, the first active, a greeting",
                 commands_menu(&f),
@@ -1550,6 +2184,58 @@ mod tests {
             (
                 "Server window menu (before Maximize/Minimize/Close)",
                 server_window_menu(),
+            ),
+            // Slice 8's five, each in every shape it has. The point of putting
+            // them here is the same as the point of the file: a reader can see
+            // at a glance which of the vendor's commands this client performs
+            // and which it merely names, without building it.
+            (
+                "File browser, second-clicked on a folder",
+                files_context_menu(Some(FileTarget::Folder)),
+            ),
+            (
+                "File browser, second-clicked on a file",
+                files_context_menu(Some(FileTarget::File)),
+            ),
+            (
+                "File browser, second-clicked past the last row",
+                files_context_menu(None),
+            ),
+            (
+                "Transfers, second-clicked on a transfer",
+                transfers_context_menu(Some(0)),
+            ),
+            (
+                "Transfers, second-clicked past the last row",
+                transfers_context_menu(None),
+            ),
+            (
+                "Address book, second-clicked on an entry",
+                book_context_menu(true),
+            ),
+            (
+                "Address book, second-clicked past the last row",
+                book_context_menu(false),
+            ),
+            (
+                "News tree, second-clicked on a newsgroup",
+                news_tree_context_menu(Some(NewsNode::Group)),
+            ),
+            (
+                "News tree, second-clicked on a server node",
+                news_tree_context_menu(Some(NewsNode::Server)),
+            ),
+            (
+                "News tree, second-clicked past the last row",
+                news_tree_context_menu(None),
+            ),
+            (
+                "News posts, second-clicked on a post",
+                news_posts_context_menu(Some(0)),
+            ),
+            (
+                "News posts, second-clicked past the last row",
+                news_posts_context_menu(None),
             ),
         ];
         for (title, items) in &sheets {

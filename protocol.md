@@ -2074,13 +2074,16 @@ suffixes are the upload/drop-box folder types named in the 1.520 manual.
 (`"folder"`). Confirmed for both the root (`"Default"`) and a named folder
 (`"Uploads [UL]"`).
 
-`GUESS` — **402 Create Folder** request format. The handler (`0x0804e0f8`)
-requires ≥0x17 bytes and reads length bytes at +0x13, +0x16, +0x17 plus a `u16`
-at +0x14, with string data from +0x18 — so it is a fixed header followed by the
-parent path and the new name, not a bare path. Combinations tried so far are
-rejected with the type-1 error. Needs a GUI capture of the real client creating a
-folder (its context menu did not open under Xvfb automation) or a closer read of
-the header fields.
+`SUPERSEDED` — **402 Create Folder** was `GUESS` here, asking for "a GUI capture
+of the real client creating a folder (its context menu did not open under Xvfb
+automation)". That capture was taken and the format is `CONFIRMED` in §7.3
+above, verified against the listing and the server's disk. This entry is kept
+only because the reasoning it records — the handler at `0x0804e0f8` requiring
+≥0x17 bytes with a `u16` at +0x14 — is what the capture then confirmed, and
+because an open question that has been answered somewhere else in the same
+document is worse than no entry at all: it sends the next reader hunting for
+something already in hand. That is exactly what it did, six weeks later, to
+whoever wrote the `New Folder…` seam in the client's deferred-command table.
 
 ### 7.4 File transfers (download) — architecture
 

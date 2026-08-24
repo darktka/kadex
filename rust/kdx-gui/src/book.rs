@@ -220,6 +220,19 @@ pub enum Action {
     Connect(Box<Prefill>),
     /// Close the book.
     Close,
+    /// A second-click on the list asked for commands.
+    ///
+    /// `entry` is the WHOLE entry under the pointer, resolved here and now
+    /// rather than as a row number. The book is re-read from disk on every
+    /// look ([`selected`] says why), so the row a menu was opened on can be a
+    /// different entry by the time an item is picked — another window of this
+    /// client, or another program, may have written the file in between. This
+    /// is `serverwin`'s user-list rule applied to a list whose backing store
+    /// is not even in this process.
+    Context {
+        at: Point,
+        entry: Option<Box<Entry>>,
+    },
 }
 
 // =============================================================================
@@ -408,6 +421,14 @@ pub fn on_event(ui: &mut Ui, e: &Event, ev: &mut Vec<Event>) -> Action {
             Action::None
         }
         (EventKind::Clicked, B_CLOSE) => Action::Close,
+        (EventKind::ContextRequested { row, at }, LIST) => Action::Context {
+            at: *at,
+            // Through [`selected`] and not through `row`: `ListView` has
+            // already made the second-clicked row the selected one, and
+            // `selected` is the single place that re-reads the file and bounds
+            // the index against it.
+            entry: row.and_then(|_| selected(ui)).map(|(_, e)| Box::new(e)),
+        },
 
         // --- the editor ----------------------------------------------------
         (EventKind::Clicked, E_SAVE) | (EventKind::Submitted, _) if owns(e.id) => {
@@ -420,6 +441,49 @@ pub fn on_event(ui: &mut Ui, e: &Event, ev: &mut Vec<Event>) -> Action {
         }
         _ => Action::None,
     }
+}
+
+/// Which line of the file `entry` is, or `None` because it has gone.
+///
+/// By VALUE, which is the only identity a line of a tab-separated file has:
+/// there is no id column, and adding one would change a format `kdx-cli` also
+/// reads. Two lines identical in all seven fields are the same entry in every
+/// respect anybody could act on, so the first match is the match.
+fn index_of(entries: &[Entry], entry: &Entry) -> Option<usize> {
+    entries.iter().position(|e| e == entry)
+}
+
+/// Open the editor from the context menu — on `entry`, or on a new line.
+///
+/// `entry` is re-found in the file rather than trusted: it was read when the
+/// menu opened, and [`open_editor`] wants the index the file has NOW.
+/// Deliberately still opens the editor when it has gone, as an Add: losing the
+/// row you clicked is a reason to say so, not a reason to do nothing.
+pub fn open_edit(ui: &mut Ui, entry: Option<&Entry>, ev: &mut Vec<Event>) {
+    let found = entry.and_then(|e| {
+        let entries = load();
+        index_of(&entries, e).map(|i| (i, e.clone()))
+    });
+    if entry.is_some() && found.is_none() {
+        set_status(ui, "that entry is no longer in the book");
+    }
+    open_editor(ui, found, ev);
+}
+
+/// Take `entry` out of the book — `_addrbook_remove`, from the menu.
+///
+/// Returns false and says so when the entry has gone, which is the case this
+/// exists for: removing "the row that is there now" after the file changed
+/// under the menu would delete somebody else's line.
+pub fn remove_entry(ui: &mut Ui, entry: &Entry) -> bool {
+    let mut entries = load();
+    let Some(i) = index_of(&entries, entry) else {
+        set_status(ui, "that entry is no longer in the book");
+        return false;
+    };
+    entries.remove(i);
+    commit(ui, &entries);
+    true
 }
 
 /// Write the book and tell the person if it did not land.

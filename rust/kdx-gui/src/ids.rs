@@ -494,6 +494,58 @@ pub mod act {
     /// the shell has to have remembered who — see `shell::Context`.
     pub const SEND_MESSAGE: u32 = APP_BASE + 0x25;
 
+    // -------------------------------------------------------------------------
+    // Slice 8: the commands that live on the object
+    // -------------------------------------------------------------------------
+    //
+    // Five lists grew context menus, and every item in them that this client
+    // can already perform needed a number. They are at `APP_BASE + 0x30`, in
+    // the gap slice 7 left between its own block and `PICK_SERVER`.
+    //
+    // **None of these carries its subject.** `EventKind::MenuPicked` hands back
+    // the popup's id and nothing else, so which file, which transfer, which
+    // book entry, which newsgroup and which post are all resolved WHEN THE MENU
+    // OPENS and remembered in `shell::Context` — the discipline
+    // `act::SEND_MESSAGE` established, for the same reason: a listing changes
+    // under an open menu exactly as a user list does.
+
+    /// Descend into the folder the browser's menu was opened on.
+    pub const FILE_OPEN: u32 = APP_BASE + 0x30;
+    /// Fetch the file the browser's menu was opened on.
+    pub const FILE_DOWNLOAD: u32 = APP_BASE + 0x31;
+    /// Ask for the folder the browser was standing in when the menu opened.
+    pub const FILE_REFRESH: u32 = APP_BASE + 0x32;
+    /// Ask for that folder's parent.
+    pub const FILE_UP: u32 = APP_BASE + 0x33;
+    /// Open the upload dialog on that folder.
+    pub const FILE_UPLOAD: u32 = APP_BASE + 0x34;
+
+    /// Restart the stopped transfer the menu was opened on. The vendor calls
+    /// it `Resume` and our button calls it `Retry`; `transfer_resume` is one
+    /// function either way, and a download starts over because §7.4 has no
+    /// range request.
+    pub const XFER_RESUME: u32 = APP_BASE + 0x35;
+    /// Stop the running transfer the menu was opened on.
+    pub const XFER_CANCEL: u32 = APP_BASE + 0x36;
+    /// Drop the rows that have stopped, keeping the ones still moving.
+    pub const XFER_CLEAR: u32 = APP_BASE + 0x37;
+
+    /// Dial the book entry the menu was opened on.
+    pub const BOOK_CONNECT: u32 = APP_BASE + 0x38;
+    /// Open the editor on it.
+    pub const BOOK_EDIT: u32 = APP_BASE + 0x39;
+    /// Take it out of the file.
+    pub const BOOK_REMOVE: u32 = APP_BASE + 0x3A;
+    /// Open the editor on a new entry.
+    pub const BOOK_ADD: u32 = APP_BASE + 0x3B;
+
+    /// Open a draft on the newsgroup the menu was opened on.
+    pub const NEWS_POST: u32 = APP_BASE + 0x3C;
+    /// 605 to every live server — the tree's own Refresh.
+    pub const NEWS_REFRESH: u32 = APP_BASE + 0x3D;
+    /// Open a draft quoting the post the menu was opened on.
+    pub const NEWS_REPLY: u32 = APP_BASE + 0x3E;
+
     /// `PICK_SERVER + n` makes `servers[n]` the active one — an INDEX into the
     /// slice the menu was built from, not a [`crate::session::ServerId`].
     pub const PICK_SERVER: u32 = APP_BASE + 0x100;
@@ -531,6 +583,9 @@ const _: () = assert!(PM_SLOT_BASE + (MAX_PM_WINDOWS as u32) * PM_SLOT_STRIDE <=
 // And the new actions must be inside the gap the two existing blocks leave.
 const _: () = assert!(act::MESSAGES > act::SCALE + SCALES_LEN);
 const _: () = assert!(act::SEND_MESSAGE < act::PICK_SERVER);
+// And slice 8's, which sit above slice 7's block and below the picker's.
+const _: () = assert!(act::FILE_OPEN > act::SEND_MESSAGE);
+const _: () = assert!(act::NEWS_REPLY < act::PICK_SERVER);
 const _: () = assert!(act::CONNECT >= menu_action::APP_BASE);
 const _: () = assert!(act::SCALE + SCALES_LEN <= act::PICK_SERVER);
 const SCALES_LEN: u32 = act::SCALES.len() as u32;
@@ -824,6 +879,60 @@ mod tests {
         for a in new {
             assert!(a > act::SCALE + act::SCALES.len() as u32);
             assert!(a < act::PICK_SERVER);
+        }
+    }
+
+    /// The fifteen context-menu commands slice 8 wired are distinct from each
+    /// other, from everything above them, and inside the gap the scale and
+    /// picker blocks leave.
+    ///
+    /// A separate test from [`the_new_actions_are_distinct_and_in_range`]
+    /// rather than an edit to it: that one is slice 7's statement about slice
+    /// 7's numbers, and it still holds unchanged.
+    #[test]
+    fn the_context_menu_actions_are_distinct_and_in_range() {
+        let ctx = [
+            act::FILE_OPEN,
+            act::FILE_DOWNLOAD,
+            act::FILE_REFRESH,
+            act::FILE_UP,
+            act::FILE_UPLOAD,
+            act::XFER_RESUME,
+            act::XFER_CANCEL,
+            act::XFER_CLEAR,
+            act::BOOK_CONNECT,
+            act::BOOK_EDIT,
+            act::BOOK_REMOVE,
+            act::BOOK_ADD,
+            act::NEWS_POST,
+            act::NEWS_REFRESH,
+            act::NEWS_REPLY,
+        ];
+        let older = [
+            act::CONNECT,
+            act::ADDRESS_BOOK,
+            act::DISCONNECT,
+            act::QUIT,
+            act::SHOW_GREETING,
+            act::COPY_LINE,
+            act::CLEAR_CHAT,
+            act::SCALE,
+            act::MESSAGES,
+            act::FILE_BROWSER,
+            act::TRANSFERS,
+            act::NEWS,
+            act::IDENTITY,
+            act::SEND_MESSAGE,
+            act::PICK_SERVER,
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for a in ctx.iter().chain(older.iter()) {
+            assert!(*a >= menu_action::APP_BASE, "{a:#x} is the WindowSet's");
+            assert!(seen.insert(*a), "{a:#x} means two things");
+        }
+        for a in ctx {
+            assert!(a > act::SEND_MESSAGE, "{a:#x} is inside slice 7's block");
+            assert!(a < act::PICK_SERVER, "{a:#x} is inside the picker's block");
         }
     }
 

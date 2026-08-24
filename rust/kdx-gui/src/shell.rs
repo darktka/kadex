@@ -446,13 +446,53 @@ enum Context {
     },
     /// A second-click on the user list. `user` is `None` past the last row.
     User { server: ServerId, user: Option<u32> },
+
+    // -------------------------------------------------------------------------
+    // Slice 8: the five lists that grew menus
+    // -------------------------------------------------------------------------
+    //
+    // Every one of them stores an IDENTITY and never a row number, which is the
+    // discipline `User` above established and the reason it is stated again
+    // here: each of these five lists is rebuilt from under an open menu by
+    // something that is not the person clicking. A 401 answering a `Refresh`
+    // replaces a whole listing; a finished download rewrites the transfer rows;
+    // the address book is re-read from a file another process can write; a 606
+    // pushes every newsgroup down a line; a 607 renumbers a board.
+
+    /// A second-click on a file listing.
+    ///
+    /// `path` is the folder the browser was standing in **when the menu
+    /// opened**, so `Refresh`, `Up One Level` and `Upload…` act on that folder
+    /// and not on wherever a 401 has since taken the window. `item` is `None`
+    /// for the synthetic `[ up ]` row and for a click past the end.
+    File {
+        server: ServerId,
+        path: Vec<String>,
+        item: Option<files::Hit>,
+    },
+    /// A second-click on the transfers list, by [`TransferId`].
+    Transfer { id: Option<TransferId> },
+    /// A second-click on the address book, by the whole entry — a line of a
+    /// tab-separated file has no other identity.
+    Book { entry: Option<Box<book::Entry>> },
+    /// A second-click on the newsgroup tree, by [`news::TreeRow`].
+    NewsTree { node: Option<news::TreeRow> },
+    /// A second-click on the post list, by [`news::PostKey`].
+    NewsPost { post: Option<news::PostKey> },
 }
 
 impl Context {
-    /// Which connection the menu was opened over, whichever kind it is.
-    fn server(&self) -> ServerId {
+    /// Which connection the menu was opened over, if it was a CHAT WINDOW's.
+    ///
+    /// `Option`, and deliberately `None` for the five lists slice 8 added.
+    /// `Client::clear_chat` is the only caller and it falls back to the active
+    /// server: answering it with the server whose file browser you last
+    /// second-clicked would empty a transcript because of a menu that had
+    /// nothing to do with chat.
+    fn server(&self) -> Option<ServerId> {
         match *self {
-            Context::Chat { server, .. } | Context::User { server, .. } => server,
+            Context::Chat { server, .. } | Context::User { server, .. } => Some(server),
+            _ => None,
         }
     }
 }
@@ -1363,6 +1403,28 @@ impl Client {
             Command::News => self.open_news(ui),
             Command::Identity => self.open_identity(ui),
             Command::SendMessage => self.send_message_from_context(ui),
+
+            // --- slice 8: the commands that live on the object --------------
+            //
+            // Every one of these reads its subject out of `self.context` and
+            // none of them out of the event: `EventKind::MenuPicked` carries
+            // the popup's id and nothing else. See `Context`.
+            Command::FileOpen => self.file_open_from_context(ui),
+            Command::FileDownload => self.file_download_from_context(ui),
+            Command::FileRefresh => self.file_browse_from_context(ui, false),
+            Command::FileUp => self.file_browse_from_context(ui, true),
+            Command::FileUpload => self.file_upload_from_context(ui),
+            Command::TransferResume => self.transfer_from_context(ui, true),
+            Command::TransferCancel => self.transfer_from_context(ui, false),
+            Command::TransferClear => self.on_xfer_action(ui, xferwin::Action::Clear),
+            Command::BookConnect => self.book_connect_from_context(ui),
+            Command::BookEdit => self.book_edit_from_context(ui, true),
+            Command::BookAdd => self.book_edit_from_context(ui, false),
+            Command::BookRemove => self.book_remove_from_context(ui),
+            Command::NewsRefresh => self.on_news_action(ui, news::Action::RefreshAll),
+            Command::NewsPost => self.news_post_from_context(ui),
+            Command::NewsReply => self.news_reply_from_context(ui),
+
             Command::Later(d) => self.status(ui, &format!("{}: a later slice", d.name)),
             Command::Notice => {}
         }
@@ -1412,6 +1474,12 @@ impl Client {
                 let mut ev = Vec::new();
                 ui.windows_mut().close_window(book::WIN, &mut ev);
                 self.scratch.append(&mut ev);
+            }
+            book::Action::Context { at, entry } => {
+                let selected = entry.is_some();
+                self.context = Some(Context::Book { entry });
+                ui.windows_mut()
+                    .open_menu(book::WIN, at, menu::book_context_menu(selected));
             }
             book::Action::Connect(pre) => {
                 let ident = self.identity();
@@ -1518,7 +1586,7 @@ impl Client {
         // `WindowSet::on_context` raises the window under the pointer before it
         // opens its menu, so the window whose menu you are looking at is the
         // active one.
-        let Some(s) = self.context.as_ref().map(Context::server).or(self.active) else {
+        let Some(s) = self.context.as_ref().and_then(Context::server).or(self.active) else {
             return;
         };
         if let Some(i) = self.servers.iter().position(|x| x.id == s) {
@@ -2040,6 +2108,25 @@ impl Client {
                 self.close_window(ui, news::WIN);
                 return;
             }
+            // Opening a menu asks the network for nothing and changes no state
+            // the window draws from, so both of these return before the
+            // `refresh_news` at the foot of this function.
+            news::Action::TreeContext { at, node } => {
+                let on = node.map(|n| match n {
+                    news::TreeRow::Server(_) => menu::NewsNode::Server,
+                    news::TreeRow::Group(..) => menu::NewsNode::Group,
+                });
+                self.context = Some(Context::NewsTree { node });
+                ui.windows_mut()
+                    .open_menu(news::WIN, at, menu::news_tree_context_menu(on));
+                return;
+            }
+            news::Action::PostsContext { at, row, post } => {
+                self.context = Some(Context::NewsPost { post });
+                ui.windows_mut()
+                    .open_menu(news::WIN, at, menu::news_posts_context_menu(row));
+                return;
+            }
             // 605 to every live server at once. This is the tree's own refresh
             // and it is also what opening the window does.
             news::Action::RefreshAll => {
@@ -2356,6 +2443,27 @@ impl Client {
                 });
             }
             files::Action::Status(t) => files::set_status(ui, ids::files_win(s), &t),
+            // The window found what the click landed on; the shell owns the
+            // window set and therefore the popup. Both halves of the subject —
+            // the folder and the item — are remembered NOW, because by the
+            // time an item is picked `EventKind::MenuPicked` carries only the
+            // popup's id and this listing may have been replaced.
+            files::Action::Context { at, path, hit } => {
+                let on = hit.as_ref().map(|h| {
+                    if h.is_folder {
+                        menu::FileTarget::Folder
+                    } else {
+                        menu::FileTarget::File
+                    }
+                });
+                self.context = Some(Context::File {
+                    server: s,
+                    path,
+                    item: hit,
+                });
+                ui.windows_mut()
+                    .open_menu(ids::files_win(s), at, menu::files_context_menu(on));
+            }
         }
     }
 
@@ -2551,6 +2659,14 @@ impl Client {
             }
             xferwin::Action::Status(t) => {
                 xferwin::set_status(ui, win, &t);
+                return;
+            }
+            // Opening a menu changes no transfer, so it takes neither the
+            // refresh nor the note line at the foot of this function.
+            xferwin::Action::Context { at, row, id } => {
+                self.context = Some(Context::Transfer { id });
+                ui.windows_mut()
+                    .open_menu(win, at, menu::transfers_context_menu(row));
                 return;
             }
             // Both halves of the stop, and the phase, are `Transfer::cancel`'s.
@@ -2766,6 +2882,184 @@ impl Client {
             return;
         }
         self.open_pm(ui, server, uid);
+    }
+
+    // -------------------------------------------------------------------------
+    // The five context menus, acted on
+    // -------------------------------------------------------------------------
+    //
+    // Each of these begins by taking its subject out of `self.context`, and
+    // that is the whole reason `Context` exists: a menu pick arrives with the
+    // POPUP's id in it. The `let ... else { return }` shape is deliberate —
+    // there is exactly one way to reach these arms, and it is a menu this file
+    // opened after storing the matching context. A stored context of the wrong
+    // KIND means the popup was built somewhere it should not have been, which
+    // is a bug to see in the code rather than a sentence to invent at runtime.
+
+    /// `Open` from the browser's menu: descend into the folder it was opened
+    /// on.
+    ///
+    /// The path comes out of the context, not out of `ServerState`: a 401 may
+    /// have moved the browser between the second-click and the pick, and
+    /// descending from wherever it stands NOW would ask for a folder nobody
+    /// clicked.
+    fn file_open_from_context(&mut self, ui: &mut Ui) {
+        let Some(Context::File {
+            server,
+            path,
+            item: Some(hit),
+        }) = self.context.clone()
+        else {
+            return;
+        };
+        self.browse(ui, server, files::child(&path, &hit.name));
+    }
+
+    /// `Download` from the browser's menu.
+    ///
+    /// The item is found again by NAME, because [`Client::download`] needs an
+    /// index into the listing as it is now and the one under the menu is not
+    /// that. `None` is the honest answer to "the listing changed under you",
+    /// and it is said rather than swallowed.
+    fn file_download_from_context(&mut self, ui: &mut Ui) {
+        let Some(Context::File {
+            server,
+            item: Some(hit),
+            ..
+        }) = self.context.clone()
+        else {
+            return;
+        };
+        let found = self.server(server).and_then(|st| files::index_of(st, &hit));
+        match found {
+            Some(i) => self.download(ui, server, i),
+            None => files::set_status(
+                ui,
+                ids::files_win(server),
+                // Peer text on a line that measures glyphs: clipped first,
+                // like every other name this client draws (app contract §4).
+                &format!(
+                    "{} is no longer in the listing",
+                    text::clip(&hit.name, text::CLIP_CELL)
+                ),
+            ),
+        }
+    }
+
+    /// `Refresh` and `Up One Level`, which differ only in which folder they
+    /// ask for — and both ask about the folder the MENU was opened over.
+    fn file_browse_from_context(&mut self, ui: &mut Ui, up: bool) {
+        let Some(Context::File { server, path, .. }) = self.context.clone() else {
+            return;
+        };
+        if !up {
+            self.browse(ui, server, path);
+            return;
+        }
+        // `files::up`'s refusal, said the same way it is said from the button.
+        if path.is_empty() {
+            files::set_status(ui, ids::files_win(server), "this is the top of the server");
+            return;
+        }
+        self.browse(ui, server, files::parent(&path));
+    }
+
+    /// `Upload…` from the browser's menu — the same dialog the button opens.
+    fn file_upload_from_context(&mut self, ui: &mut Ui) {
+        let Some(Context::File { server, .. }) = self.context.clone() else {
+            return;
+        };
+        self.on_files_action(ui, server, files::Action::OpenUpload);
+    }
+
+    /// `Resume` or `Cancel` from the transfers menu.
+    ///
+    /// The row is found again by [`TransferId`]: a transfer that finished
+    /// between the second-click and the pick has moved, and one that was
+    /// cleared has gone. The guard on each is [`xferwin::resume_action`] /
+    /// [`xferwin::cancel_action`] — the same function the buttons go through,
+    /// so a menu and a button cannot disagree about whether a running transfer
+    /// may be restarted.
+    fn transfer_from_context(&mut self, ui: &mut Ui, resume: bool) {
+        let id = match self.context {
+            Some(Context::Transfer { id }) => id,
+            _ => return,
+        };
+        let found = id.and_then(|id| self.transfers.iter().position(|t| t.id == id));
+        let act = match found {
+            Some(i) if resume => xferwin::resume_action(&self.transfers, i),
+            Some(i) => xferwin::cancel_action(&self.transfers, i),
+            None => xferwin::Action::Status("that transfer is no longer in the list".to_string()),
+        };
+        self.on_xfer_action(ui, act);
+    }
+
+    /// `Connect` from the address book's menu.
+    fn book_connect_from_context(&mut self, ui: &mut Ui) {
+        let Some(Context::Book { entry: Some(e) }) = self.context.clone() else {
+            return;
+        };
+        self.on_book_action(ui, book::Action::Connect(Box::new(e.prefill())));
+    }
+
+    /// `Edit…` (`on_entry`) and `Add…` (not), which open the same editor.
+    ///
+    /// `book::open_edit` re-finds the entry in the file, because the book is
+    /// re-read on every look and the line under the menu may have moved.
+    fn book_edit_from_context(&mut self, ui: &mut Ui, on_entry: bool) {
+        let entry = match (&self.context, on_entry) {
+            (Some(Context::Book { entry }), true) => entry.clone(),
+            _ => None,
+        };
+        let mut ev = Vec::new();
+        book::open_edit(ui, entry.as_deref(), &mut ev);
+        self.scratch.append(&mut ev);
+    }
+
+    /// `Remove` from the address book's menu.
+    fn book_remove_from_context(&mut self, ui: &mut Ui) {
+        let Some(Context::Book { entry: Some(e) }) = self.context.clone() else {
+            return;
+        };
+        book::remove_entry(ui, &e);
+    }
+
+    /// `Post Message…`, from either news menu.
+    ///
+    /// The tree's menu names its own group, which is what makes the command
+    /// mean "post in THIS group" when it is opened on a group that is not the
+    /// one being read. The post list's menu names none, so it falls back to
+    /// `news::viewing()` — the same group the window's own Post button uses.
+    fn news_post_from_context(&mut self, ui: &mut Ui) {
+        let from_tree = match self.context {
+            Some(Context::NewsTree {
+                node: Some(news::TreeRow::Group(s, g)),
+            }) => Some((s, g)),
+            _ => None,
+        };
+        match from_tree.or_else(news::viewing) {
+            Some((server, group)) => self.on_news_action(ui, news::Action::Compose { server, group }),
+            None => news::set_status(ui, news::WIN, "select a newsgroup to post in"),
+        }
+    }
+
+    /// `Reply…` from the post list's menu.
+    fn news_reply_from_context(&mut self, ui: &mut Ui) {
+        let post = match self.context {
+            Some(Context::NewsPost { post }) => post,
+            _ => None,
+        };
+        match post {
+            Some((server, group, message)) => self.on_news_action(
+                ui,
+                news::Action::Reply {
+                    server,
+                    group,
+                    message,
+                },
+            ),
+            None => news::set_status(ui, news::WIN, "select a post to reply to"),
+        }
     }
 
     // -------------------------------------------------------------------------
