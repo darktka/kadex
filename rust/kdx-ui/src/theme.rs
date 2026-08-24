@@ -284,9 +284,18 @@ pub struct Theme {
     pub chrome: Color,
     /// KDX red.
     pub accent: Color,
-    /// Active title bar.
+    /// Active title bar — and, since the platform started drawing those, a
+    /// general "this is the live one" highlight: a selected column header, the
+    /// ring round a focused button, an error line in the connect box.
     pub accent_hi: Color,
     /// Title bar of a window asking for attention.
+    ///
+    /// PARSED AND KEPT, DRAWN BY NOBODY. Nothing paints a title bar any more,
+    /// so nothing reads this; it stays because a `.hap` file names it and
+    /// dropping a key would make our parse of a vendor theme a lie. Attention
+    /// is asked of the platform now — `WindowSet::request_attention`, which
+    /// bounces a Dock icon or flashes a taskbar button in whatever colour the
+    /// desktop uses for that.
     pub flash: Color,
     /// Selected row.
     pub select: Color,

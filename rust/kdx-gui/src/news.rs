@@ -129,10 +129,11 @@ pub fn owns(id: WidgetId) -> bool {
 // The layout
 // =============================================================================
 
-/// Outer size at scale 1.0. The Python's News window is 700x470 with two panes;
-/// ours carries a third and is 90 px taller for it.
-const WIN_W: i32 = 700;
-const WIN_H: i32 = 560;
+/// CLIENT size at scale 1.0 — the OS supplies the frame. The Python's News
+/// window is 700x470 with two panes; ours carries a third and is 90 px taller
+/// for it. Folded from the old 700x560 outer by (-2, -title_h-2).
+const WIN_W: i32 = 698;
+const WIN_H: i32 = 540;
 
 /// The margin, and the gap between panes. `THEME.pad`.
 const GAP: i32 = 6;
@@ -141,8 +142,8 @@ const GAP: i32 = 6;
 /// is 180x90, which for this layout leaves every pane negative; the clamps in
 /// [`geom`] cope, but a window you can drag into nonsense is a window somebody
 /// will drag into nonsense.
-const MIN_W: i32 = 420;
-const MIN_H: i32 = 320;
+const MIN_W: i32 = 418;
+const MIN_H: i32 = 300;
 
 /// What is reserved BELOW the reading pane: the status line and the button row.
 ///
@@ -661,12 +662,11 @@ pub fn open(ui: &mut Ui, servers: &[&ServerState], ev: &mut Vec<Event>) -> Widge
         WIN,
         Rect::new(180, 40, WIN_W, WIN_H),
         "KDX News",
-        &th,
     );
     win.min_w = MIN_W;
     win.min_h = MIN_H;
 
-    let (tree_r, posts_r, read_r, status_y, btn_y) = geom(WIN_W - 2, WIN_H - th.title_h - 2);
+    let (tree_r, posts_r, read_r, status_y, btn_y) = geom(WIN_W, WIN_H);
 
     let tree = ListView::new(
         TREE,
@@ -711,9 +711,9 @@ pub fn open(ui: &mut Ui, servers: &[&ServerState], ev: &mut Vec<Event>) -> Widge
             Label::new(STATUS, Point::new(GAP + 2, status_y), "")
                 .color(th.text_dim)
                 .font(th.font_small)
-                .max_w(WIN_W - 16),
+                .max_w(WIN_W - 14),
         ));
-        // Spelled exactly `Close`, because `Desktop::on_key` finds a button
+        // Spelled exactly `Close`, because `WindowSet::on_key` finds a button
         // named `Cancel` or `Close` for Escape. Renaming it takes Escape away
         // from this window silently.
         let names = [
@@ -722,30 +722,30 @@ pub fn open(ui: &mut Ui, servers: &[&ServerState], ev: &mut Vec<Event>) -> Widge
             (B_REPLY, "Reply..."),
             (B_CLOSE, "Close"),
         ];
-        for ((id, x, bw), (_, text)) in buttons(WIN_W - 2).into_iter().zip(names) {
+        for ((id, x, bw), (_, text)) in buttons(WIN_W).into_iter().zip(names) {
             c.add(Box::new(Button::new(id, Point::new(x, btn_y), bw, text, &th)));
         }
     }
 
-    let id = ui.desktop_mut().add_window(win);
+    let id = ui.windows_mut().add_window(win);
     // A window with a selection restored into a tree it has never drawn would
     // be selecting a row number from a previous life.
     forget();
     refresh(ui, id, servers);
-    // The desktop may have produced events (a raise, a deactivation) and they
+    // The window set may have produced events (a raise, a deactivation) and they
     // belong to the caller's list — `open` never runs its own dispatch.
     let _ = ev;
     id
 }
 
-/// Is it on screen? The desktop is the authority, never a remembered flag.
+/// Is it on screen? The window set is the authority, never a remembered flag.
 pub fn is_open(ui: &Ui) -> bool {
-    ui.desktop().window(WIN).is_some()
+    ui.windows().window(WIN).is_some()
 }
 
 /// Say something on the window's own status line.
 pub fn set_status(ui: &mut Ui, win: WidgetId, text: &str) {
-    let Some(w) = ui.desktop_mut().window_mut(win) else {
+    let Some(w) = ui.windows_mut().window_mut(win) else {
         return;
     };
     if let Some(l) = widget_mut::<Label>(w.content_mut(), STATUS) {
@@ -756,7 +756,7 @@ pub fn set_status(ui: &mut Ui, win: WidgetId, text: &str) {
 /// How wide a post is folded, in pixels: the reading pane's COLUMN, less what
 /// `ListView::paint` takes off it. [`DEFAULT_READ_W`] when the window is shut.
 pub fn read_width(ui: &Ui) -> i32 {
-    ui.desktop()
+    ui.windows()
         .window(WIN)
         .and_then(|w| find(&w.content, READER))
         .and_then(|w| w.as_any().downcast_ref::<ListView>())
@@ -802,7 +802,7 @@ pub fn refresh(ui: &mut Ui, win: WidgetId, servers: &[&ServerState]) {
     let width = read_width(ui);
     let reader = reader_rows(ui, servers, width, &th);
 
-    let Some(w) = ui.desktop_mut().window_mut(win) else {
+    let Some(w) = ui.windows_mut().window_mut(win) else {
         return;
     };
     let c = w.content_mut();
@@ -967,7 +967,7 @@ enum Reader {
 /// a real cost.
 fn fold(ui: &Ui, r: &Reading, width: i32, th: &Theme) -> Vec<(String, RowStyle)> {
     UI.with(|u| u.borrow_mut().folds += 1);
-    let mut m = Measurer::new(ui.scale());
+    let mut m = Measurer::new(ui.user_scale());
     read_rows(&mut m, th, r, width)
 }
 
@@ -979,7 +979,7 @@ fn fold(ui: &Ui, r: &Reading, width: i32, th: &Theme) -> Vec<(String, RowStyle)>
 /// go, and re-fold the post being read **only if the reading pane's width
 /// actually changed**.
 ///
-/// `Window::reflow` has already run — the desktop calls it from `resize` before
+/// `Window::reflow` has already run — the toolkit calls it from `resize` before
 /// the event — and it has done what follows from "the biggest list is the main
 /// area", which here is the reading pane. What does not follow from that is
 /// that the tree and the post list should keep their share of the height and
@@ -990,7 +990,7 @@ fn fold(ui: &Ui, r: &Reading, width: i32, th: &Theme) -> Vec<(String, RowStyle)>
 /// nothing the second time.
 pub fn relayout(ui: &mut Ui, win: WidgetId) {
     let th = ui.theme().clone();
-    let Some(w) = ui.desktop_mut().window_mut(win) else {
+    let Some(w) = ui.windows_mut().window_mut(win) else {
         return;
     };
     let (cw, ch) = {
@@ -1056,7 +1056,7 @@ pub fn relayout(ui: &mut Ui, win: WidgetId) {
         return;
     }
     let rows = fold(ui, &had, width, &th);
-    let Some(w) = ui.desktop_mut().window_mut(win) else {
+    let Some(w) = ui.windows_mut().window_mut(win) else {
         return;
     };
     if let Some(lv) = widget_mut::<ListView>(w.content_mut(), READER) {
@@ -1132,7 +1132,7 @@ pub fn on_event(ui: &mut Ui, servers: &[&ServerState], e: &Event) -> Action {
         }
         // The window is gone: forget the row numbers, or a second opening
         // restores a selection into a tree that has changed under it. Guarded
-        // on the desktop rather than taken on faith, for the reason
+        // on the window set rather than taken on faith, for the reason
         // `newspost::on_event` gives: a close and a rebuild in one tick would
         // otherwise clear what the rebuild had just set.
         (EventKind::WindowClosed, WIN) => {

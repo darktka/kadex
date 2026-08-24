@@ -4,7 +4,7 @@
 //! # Why this is one file and not four
 //!
 //! `kdx-ui` gives an application two halves of a menu and no middle:
-//! [`Desktop::open_menu`](kdx_ui::window::Desktop::open_menu) takes a
+//! [`WindowSet::open_menu`](kdx_ui::window::WindowSet::open_menu) takes a
 //! `Vec<MenuItem>` whose `action` is an opaque `u32`, and hands that same `u32`
 //! back as `EventKind::MenuPicked`. The toolkit never looks at it. So the
 //! *contents* of every menu, *when each item is enabled*, and *what an action
@@ -54,7 +54,7 @@
 //!
 //! # What this file does NOT do
 //!
-//! It never touches the desktop except through [`open_under`], it holds no
+//! It never touches the window set except through [`open_under`], it holds no
 //! state, and it knows nothing about `ServerState`, sessions or sockets: every
 //! builder takes [`Facts`], which is a borrowed view the shell fills in. That
 //! is what lets the whole file be tested without a screen, a socket or a
@@ -63,7 +63,7 @@
 use kdx_ui::app::Ui;
 use kdx_ui::widgets::{locate_mut, MenuIcon, MenuItem};
 use kdx_ui::window::menu_action;
-use kdx_ui::{Point, Widget, WidgetId};
+use kdx_ui::{Point, WidgetId};
 
 use crate::ids::act;
 
@@ -97,11 +97,11 @@ const NOTICE: u32 = LATER_BASE - 1;
 /// `act::PICK_SERVER + n` has to stay inside its own block, and "there will
 /// never be that many servers" is precisely the kind of unvaried condition this
 /// project has been bitten by seven times. The cap is a real one: the picker
-/// lists at most this many even if the desktop had room, and the height budget
+/// lists at most this many even if the screen had room, and the height budget
 /// in [`server_menu`] normally bites first at around nine.
 pub const MAX_PICKABLE: usize = 0x100;
 
-// A menu action below `APP_BASE` is one the Desktop acts on itself and takes
+// A menu action below `APP_BASE` is one the WindowSet acts on itself and takes
 // out of the event stream, so it would never reach the shell at all.
 const _: () = assert!(LATER_BASE > menu_action::APP_BASE);
 // The two application blocks must not meet.
@@ -474,10 +474,17 @@ pub struct Facts<'a> {
     pub scale: f32,
     /// Whether the active server sent a 107 worth showing.
     pub has_greeting: bool,
-    /// The desktop's height in LOGICAL pixels — `ui.desktop().size().1`, which
-    /// is the pixel height divided by the scale and is therefore *smaller* at
-    /// 200%, not larger — together with [`kdx_ui::Theme::row_h`]. Both are here
-    /// because a popup does not scroll: see [`server_menu`].
+    /// The screen's height in LOGICAL pixels — `ui.windows().screen().1`,
+    /// together with [`kdx_ui::Theme::row_h`]. Both are here because a popup
+    /// does not scroll: see [`server_menu`].
+    ///
+    /// It is the MONITOR's height now, learnt from the platform, where it used
+    /// to be the fiction "the drawing buffer divided by the scale". The
+    /// sentence that used to be here — *therefore smaller at 200%, not larger*
+    /// — was true of that fiction and is not true of a monitor: a logical pixel
+    /// is the same pixel at every text size, so this number does not move when
+    /// somebody picks `Largest`. The menu still fits, because the menu's own
+    /// rows are measured in the same logical pixels.
     pub avail_h: i32,
     pub row_h: i32,
 }
@@ -562,7 +569,7 @@ fn scale_items(f: &Facts) -> Vec<MenuItem> {
 /// the deferred windows have been added around it under the rule in the module
 /// doc, while the server-only commands moved to [`server_menu`]. The reason is
 /// height, and it is arithmetic rather than taste — see [`menu_height`] and the
-/// test `commands_menu_fits_the_smallest_desktop_we_can_produce`.
+/// test `commands_menu_fits_the_smallest_screen_we_can_produce`.
 pub fn commands_menu(f: &Facts) -> Vec<MenuItem> {
     let mut items = vec![
         MenuItem::new("Connect…", act::CONNECT).icon(MenuIcon::Connect),
@@ -654,10 +661,10 @@ fn disconnect_item(f: &Facts) -> MenuItem {
 /// account", and would otherwise be two identical lines.
 ///
 /// **The height budget.** `kdx_ui::widgets::Menu` does not scroll and
-/// `Desktop::open_menu` clamps a popup to the screen, so a menu taller than the
-/// desktop loses its bottom items with no way to reach them. That is not
+/// `WindowSet::open_menu` clamps a popup to the screen, so a menu taller than the
+/// screen loses its bottom items with no way to reach them. That is not
 /// hypothetical: at `Ui::set_scale(2.0)` a 1024x768 window is a 512x384
-/// desktop, which holds about nine connection rows above this menu's fixed
+/// screen, which holds about nine connection rows above this menu's fixed
 /// tail. So the list is capped at what fits, and the overflow is announced on
 /// the `All Servers…` row, which is where the full list will live anyway.
 pub fn server_menu(f: &Facts) -> Vec<MenuItem> {
@@ -861,7 +868,7 @@ pub fn server_window_menu() -> Vec<MenuItem> {
         // The same two commands as the sidebar's, under the vendor's
         // window-menu wording: one feature, one action number, two labels.
         // Both act on the ACTIVE server, and that is correct rather than
-        // merely convenient — `Desktop` raises a window before it opens its
+        // merely convenient — `WindowSet` raises a window before it opens its
         // window menu, so the window whose menu this is is the active one.
         MenuItem::new("Show Files", act::FILE_BROWSER).icon(MenuIcon::File),
         MenuItem::new("Show News", act::NEWS).icon(MenuIcon::News),
@@ -902,20 +909,24 @@ pub fn open_under(ui: &mut Ui, win: WidgetId, widget: WidgetId, items: Vec<MenuI
     let Some(at) = foot_of(ui, win, widget) else {
         return false;
     };
-    ui.desktop_mut().open_menu(at, items);
+    ui.windows_mut().open_menu(win, at, items);
     true
 }
 
-/// The absolute point at the bottom-left corner of `widget`.
+/// The point at the bottom-left corner of `widget`, in its WINDOW's CLIENT
+/// coordinates.
 ///
-/// A window's own rect *is* its absolute position — the desktop draws every
-/// window at (0, 0) and has no scroll — so the walk starts there and
-/// [`locate_mut`] adds each parent's offset on the way down. `locate_mut`
-/// returns the widget's PARENT's origin, which is why the widget's own `rect`
-/// is added here.
+/// This used to be a desktop-absolute point, because there was a virtual
+/// desktop. Every KDX window is a real OS window now: `open_menu` takes the
+/// point in the owner's client space and the Runner is the only thing that
+/// knows where that window sits on a screen. So the walk starts at the origin,
+/// not at the window's rect — and because the content panel is now
+/// `(0, 0, w, h)`, a widget's parent-relative coordinates ARE its client
+/// coordinates. `locate_mut` returns the widget's PARENT's origin, which is why
+/// the widget's own `rect` is added here.
 pub fn foot_of(ui: &mut Ui, win: WidgetId, widget: WidgetId) -> Option<Point> {
-    let w = ui.desktop_mut().window_mut(win)?;
-    let origin = Point::new(w.base().rect.x, w.base().rect.y);
+    let w = ui.windows_mut().window_mut(win)?;
+    let origin = Point::default();
     let (node, parent) = locate_mut(&mut w.content, widget, origin)?;
     let r = node.base().rect;
     Some(Point::new(parent.x + r.x, parent.y + r.y + r.h))
@@ -927,16 +938,22 @@ pub fn foot_of(ui: &mut Ui, win: WidgetId, widget: WidgetId) -> Option<Point> {
 //
 // Everything here is a pure function of `Facts`, so the whole file is testable
 // with no screen, no socket and no server. What is NOT testable here is that
-// the popup appears where the click was — `foot_of` needs a desktop with a real
+// the popup appears where the click was — `foot_of` needs a window set with a real
 // window in it, which is `tests/headless_client.rs`'s job.
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A desktop at 200% on the 1024x768 window `main.rs` opens: 512x384
-    /// logical pixels, and the smallest desktop this client can produce without
-    /// the person resizing the window smaller.
+    /// The smallest screen this menu has to fit on, in LOGICAL pixels.
+    ///
+    /// It used to be derived as "1024x768 at `set_scale(2.0)`", because the
+    /// screen was a drawing buffer divided by the scale. It is a real monitor
+    /// now and the scale no longer shrinks it — so the number is kept as a
+    /// FLOOR rather than as a derivation: 384 logical pixels of height is a
+    /// 768-pixel panel at 200%, which is the least any machine this client runs
+    /// on is going to offer. A menu taller than this loses its bottom items
+    /// with no way to scroll to them.
     const SMALLEST_H: i32 = 384;
     const ROW_H: i32 = 18;
 
@@ -995,7 +1012,7 @@ mod tests {
 
     #[test]
     fn no_item_uses_an_action_the_toolkit_would_eat() {
-        // Everything below APP_BASE is the Desktop's own: it acts on it and
+        // Everything below APP_BASE is the WindowSet's own: it acts on it and
         // takes the event out of the stream, so the shell would never see it.
         for m in every_menu() {
             for it in m.iter().filter(|i| !i.is_separator()) {
@@ -1295,11 +1312,13 @@ mod tests {
     }
 
     #[test]
-    fn commands_menu_fits_the_smallest_desktop_we_can_produce() {
-        // 512x384 is 1024x768 at Ui::set_scale(2.0). A menu taller than this
-        // has its bottom items clamped off the screen with no way to scroll to
-        // them, which is why the contract's Commands list was split rather than
-        // extended in place.
+    fn commands_menu_fits_the_smallest_screen_we_can_produce() {
+        // A menu taller than [`SMALLEST_H`] has its bottom items clamped off
+        // the screen with no way to scroll to them, which is why the
+        // contract's Commands list was split rather than extended in place.
+        // The clamp itself is the toolkit's: the popup is its own undecorated
+        // top-level window now and is pulled back onto the monitor's work
+        // area, which cannot make it any shorter.
         let servers = rows(&[("a:1", 0, true)]);
         let h = menu_height(&commands_menu(&facts(&servers, Some(0))), ROW_H);
         assert!(h <= SMALLEST_H, "the Commands menu is {h} tall");
@@ -1331,9 +1350,9 @@ mod tests {
     }
 
     #[test]
-    fn a_taller_desktop_shows_more_of_them() {
+    fn a_taller_screen_shows_more_of_them() {
         // The cap is a function of the room there is, not a constant somebody
-        // picked: the same forty servers on a 768-pixel desktop must show more
+        // picked: the same forty servers on a 768-pixel screen must show more
         // rows than on a 384-pixel one. Without this, a hard-coded limit would
         // pass every other test in this file.
         let many: Vec<(&str, usize, bool)> = (0..40).map(|_| ("box:10700", 1, true)).collect();
@@ -1354,8 +1373,8 @@ mod tests {
     }
 
     #[test]
-    fn the_picker_shows_one_connection_even_on_a_desktop_with_no_room() {
-        // A pathological desktop: the clamp to at least one row is what stops
+    fn the_picker_shows_one_connection_even_on_a_screen_with_no_room() {
+        // A pathological screen: the clamp to at least one row is what stops
         // the picker from becoming a menu with no servers in it.
         let servers = rows(&[("a:1", 0, true), ("b:2", 0, true)]);
         let mut f = facts(&servers, Some(0));
@@ -1375,7 +1394,7 @@ mod tests {
             assert_eq!(decode(it.action), Some(Command::PickServer(i)));
         }
     }
-    // --- placement, which needs a desktop but still no platform -------------
+    // --- placement, which needs a window set but still no platform -------------
 
     /// The sidebar's own shape: a window, a panel inside its content, and a
     /// button inside that. The intermediate panel is the point — a `foot_of`
@@ -1393,10 +1412,10 @@ mod tests {
     fn sidebar_like(ui: &mut Ui) {
         use kdx_ui::widgets::{Button, Panel};
         use kdx_ui::window::Window;
-        use kdx_ui::Rect;
+        use kdx_ui::{Rect, Widget};
 
         let th = ui.theme().clone();
-        let mut w = Window::new(WIN, Rect::new(10, 10, 166, 328), "KDX", &th);
+        let mut w = Window::new(WIN, Rect::new(10, 10, 164, 308), "KDX");
         let mut p = Panel::new(0x0001_00FF, Rect::new(0, 0, 164, 308));
         p.base_mut().add(Box::new(Button::new(
             BTN,
@@ -1415,7 +1434,7 @@ mod tests {
         )));
         p.base_mut().add(Box::new(inner));
         w.content.base_mut().add(Box::new(p));
-        ui.desktop_mut().add_window(w);
+        ui.windows_mut().add_window(w);
     }
 
     #[test]
@@ -1423,12 +1442,14 @@ mod tests {
         let mut ui = Ui::new(1024, 768);
         sidebar_like(&mut ui);
         let th = ui.theme().clone();
-        // window x + the content panel's own border 1 + the outer panel's 0 +
-        // the button's 3.
-        let want_x = 10 + 1 + 3;
-        // window y + the title bar + the border + the button's y + its height:
-        // the FOOT, so the button stays readable above what it opened.
-        let want_y = 10 + th.title_h + 1 + 55 + th.button_h;
+        // CLIENT coordinates now: the content panel is at (0, 0), the outer
+        // panel adds 0 and the button's own x is 3. It used to read
+        // `10 + 1 + 3` — the window's x, the frame border, the button — and
+        // the window's position is the OS's business now, not ours.
+        let want_x = 3;
+        // The button's y plus its height: the FOOT, so the button stays
+        // readable above what it opened. No title bar to add any more.
+        let want_y = 55 + th.button_h;
         assert_eq!(
             foot_of(&mut ui, WIN, BTN),
             Some(Point::new(want_x, want_y)),
@@ -1438,8 +1459,8 @@ mod tests {
         assert_eq!(
             foot_of(&mut ui, WIN, DEEP),
             Some(Point::new(
-                10 + 1 + DEEP_PANEL.x + 2,
-                10 + th.title_h + 1 + DEEP_PANEL.y + 3 + th.button_h
+                DEEP_PANEL.x + 2,
+                DEEP_PANEL.y + 3 + th.button_h
             ))
         );
     }
@@ -1450,15 +1471,15 @@ mod tests {
         sidebar_like(&mut ui);
         let f = facts(&[], None);
         assert!(!open_under(&mut ui, WIN, 0xDEAD, commands_menu(&f)));
-        assert!(!ui.desktop().menu_open());
-        // Nor in a window that has gone: the registry is a hint and the desktop
+        assert!(!ui.windows().menu_open());
+        // Nor in a window that has gone: the registry is a hint and the window set
         // is the authority, which is the contract's §4 rule seen from here.
         assert!(!open_under(&mut ui, 0xBEEF, BTN, commands_menu(&f)));
-        assert!(!ui.desktop().menu_open());
+        assert!(!ui.windows().menu_open());
         // With the real ids it does open: the negatives above have to be the
         // missing widget and not a broken call.
         assert!(open_under(&mut ui, WIN, BTN, commands_menu(&f)));
-        assert!(ui.desktop().menu_open());
+        assert!(ui.windows().menu_open());
     }
 
     // --- the artifact -------------------------------------------------------

@@ -12,17 +12,37 @@
 //! they are separated here, because **the golden-image tests need the second
 //! without the first**:
 //!
-//! * [`Ui`] is the client minus the platform — the desktop, the theme, the font
+//! * [`Ui`] is the client minus the platform — the windows, the theme, the font
 //!   bank, the scale and the clock. It draws into a [`Buffer`] and has no
 //!   window, no event loop and no `winit` type anywhere in its signature. Every
 //!   test in the crate that wants a picture uses this.
-//! * [`App`] is [`Ui`] plus a window, an event loop and a presenting surface.
+//! * [`App`] is [`Ui`] plus an event loop and one presenting surface **per
+//!   window**.
 //!
 //! The split is not cosmetic. On macOS an `EventLoop` may only be built on the
 //! main thread and panics elsewhere, and on a headless build machine it cannot
-//! be built at all — so a `render_once` that went through the platform would
-//! make every golden test a test of the display server. [`App::render_once`]
-//! therefore forwards to [`Ui`] and never touches the loop.
+//! be built at all — so a render path that went through the platform would make
+//! every golden test a test of the display server.
+//!
+//! # One OS window per KDX window
+//!
+//! This crate used to put the whole client inside a single window and draw its
+//! own title bars into it. It does not any more, and
+//! [`crate::window`]'s module comment says why. What that costs *this* file is
+//! the interesting part:
+//!
+//! * A [`Runner`] holds a `HashMap` of [`Host`]s — a `winit::Window`, a
+//!   `softbuffer::Surface` and a [`Buffer`] each — keyed by the KDX
+//!   [`WidgetId`], plus the reverse map from `winit::window::WindowId`. **Those
+//!   are the only two places winit's own ids exist.**
+//! * Windows are created by a *reconcile* pass, not by
+//!   [`crate::window::WindowSet::add_window`]. `winit` will only build a window
+//!   from an `&ActiveEventLoop`, and `add_window` is called from deep inside
+//!   application code that has never heard of winit — which is precisely the
+//!   property that keeps the test suite alive. So `add_window` records intent
+//!   and [`Runner::reconcile`] makes the platform agree.
+//! * A `Window` with no `Host` behind it is not a degraded window. It is the
+//!   normal state of every window in every test, and it draws.
 //!
 //! # The redraw model, and the bug that must not come back
 //!
@@ -37,9 +57,10 @@
 //! > desktop.
 //!
 //! So the decision to draw is made **before** drawing and never inside it:
-//! [`Desktop::needs_redraw`] is asked on the 33 ms tick, and only it asks the
-//! clock-driven widgets. Nothing in this file may test "is anything animating"
-//! after a draw.
+//! [`crate::window::WindowSet::needs_redraw`] is asked on the 33 ms tick, and
+//! only it asks the clock-driven widgets. Nothing in this file may test "is
+//! anything animating" after a draw. The only thing this round changed is its
+//! granularity — one desktop became one window.
 //!
 //! # Font scaling scales the WHOLE client
 //!
@@ -52,13 +73,37 @@
 //! > space is scaled at the one place every drawing call goes through: layouts
 //! > stay exactly as written, and the client is simply drawn larger.
 //!
-//! There is exactly one scale factor, `user_scale x window.scale_factor()`, it
-//! lives in [`crate::raster::RasterSurface`], and this file is where it is
-//! computed and where the two boundaries that must agree with it are crossed:
-//! mouse positions are divided by it on the way in, and the desktop is told how
-//! much room is left in **logical** pixels — floored, never rounded, because
-//! claiming more room than exists puts a title bar off the edge.
+//! # The scale invariant, stated once
+//!
+//! > **The logical client size is authoritative. The physical size is derived:
+//! > `physical = logical x user_scale x os_scale(window)`.** A change in either
+//! > scale changes the *physical* size and never the logical one. A user drag
+//! > changes the *physical* size, and the logical one is recomputed by division
+//! > and floor.
+//!
+//! Both directions:
+//!
+//! * The OS resizes a window → `logical = floor(physical / k)` → `Window::resize`
+//!   → `reflow` → `WindowResized`. **FLOOR, never round**, for the reason it was
+//!   always floored: claiming more room than exists puts a widget off the edge.
+//! * `user_scale` changes → every window is asked to become
+//!   `logical x new_k` physical pixels. Logical size unchanged, no reflow, no
+//!   event. Every window simply gets bigger on screen, which is what a text-size
+//!   setting means.
+//! * One window crosses displays → only that window's `os_scale` moves. Its
+//!   layout does not twitch and no other window notices.
+//!
+//! **There is one font bank for the whole client, shared by every window at
+//! every scale.** `text.rs:301-312` keys the glyph cache on the *physical* em,
+//! so *"12 px at scale 1.0 and 6 px at scale 2.0 share entries correctly and
+//! nothing has to be cleared per frame."* A bank per window would duplicate
+//! megabytes of glyph bitmaps, and clearing the cache on every
+//! `ScaleFactorChanged` would re-rasterise every visible glyph thirty times a
+//! second whenever two windows on two displays alternate frames. Neither is
+//! done: the cache is trimmed only when the *user* changes the text size, and
+//! never on a display factor change.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::path::Path;
@@ -68,11 +113,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::raster::{Buffer, RasterSurface};
-use crate::surface::Point;
+use crate::surface::{Point, Rect, Surface};
 use crate::text::FontBank;
 use crate::theme::Theme;
-use crate::widgets::{Ctx, Event, Key, Mods, MouseButton};
-use crate::window::Desktop;
+use crate::widgets::{Ctx, Event, Key, Mods, MouseButton, WidgetId};
+use crate::window::WindowSet;
 
 /// One frame at roughly thirty a second — `app.py`'s `self.root.after(33, ...)`.
 pub const TICK: Duration = Duration::from_millis(33);
@@ -86,60 +131,56 @@ pub const MAX_SCALE: f32 = 3.0;
 // Ui — the client, minus the platform
 // =============================================================================
 
-/// The whole client except the window it is presented in.
+/// The whole client except the windows it is presented in.
 ///
-/// Owns the desktop, the theme, the font bank and the scale, and can draw a
-/// frame into a [`Buffer`] with no platform involved at all. See the module
-/// comment for why this is a separate type from [`App`].
+/// Owns the [`WindowSet`], the theme, the font bank and the text-size setting,
+/// and can draw any window into a [`Buffer`] with no platform involved at all.
+/// See the module comment for why this is a separate type from [`App`].
 pub struct Ui {
-    desktop: Desktop,
+    wins: WindowSet,
     theme: Theme,
-    /// Held across frames: it caches rasterised glyphs, and rebuilding it every
-    /// redraw would re-rasterise every visible character thirty times a second.
+    /// ONE bank, shared by every window at every scale. Held across frames: it
+    /// caches rasterised glyphs, and rebuilding it every redraw would
+    /// re-rasterise every visible character thirty times a second.
     fonts: FontBank,
     /// What the user asked for — the "text size" setting.
     user_scale: f32,
-    /// What the display asked for. 1.0 until a real window says otherwise; a
-    /// Retina panel makes it 2.0 and the client is drawn twice as big for free.
-    window_scale: f32,
-    /// The drawable, in PHYSICAL pixels.
-    pixel_w: u32,
-    pixel_h: u32,
     start: Instant,
     /// A pinned clock, for tests.
     ///
     /// `Ctx::now` is an `f64` precisely so that a golden image can name the
-    /// phase of a blinking lamp or a flashing title bar; a test that could only
-    /// read the wall clock would have to sleep, and a test that sleeps to see an
-    /// animation is a test that is sometimes wrong.
+    /// phase of a blinking lamp; a test that could only read the wall clock
+    /// would have to sleep, and a test that sleeps to see an animation is a test
+    /// that is sometimes wrong.
     clock: Option<f64>,
 }
 
 impl Ui {
-    /// A desktop of `w` x `h` physical pixels at scale 1.0.
+    /// `w` and `h` are the LOGICAL SCREEN the windows are placed on — not a
+    /// drawable.
+    ///
+    /// That is the change this round made to this constructor and it is worth
+    /// being blunt about: there is no single buffer any more, so there is no
+    /// single pixel size to give. Headless, this is what
+    /// [`Ui::render_sheet`] composites onto and what the off-screen clamp
+    /// measures against.
     pub fn new(w: u32, h: u32) -> Ui {
-        let theme = Theme::default();
-        let mut desktop = Desktop::new(w as i32, h as i32);
-        desktop.mark_dirty();
         Ui {
-            desktop,
-            theme,
+            wins: WindowSet::new(w as i32, h as i32),
+            theme: Theme::default(),
             fonts: FontBank::new(),
             user_scale: 1.0,
-            window_scale: 1.0,
-            pixel_w: w,
-            pixel_h: h,
             start: Instant::now(),
             clock: None,
         }
     }
 
-    pub fn desktop(&self) -> &Desktop {
-        &self.desktop
+    pub fn windows(&self) -> &WindowSet {
+        &self.wins
     }
 
-    pub fn desktop_mut(&mut self) -> &mut Desktop {
-        &mut self.desktop
+    pub fn windows_mut(&mut self) -> &mut WindowSet {
+        &mut self.wins
     }
 
     pub fn theme(&self) -> &Theme {
@@ -149,29 +190,34 @@ impl Ui {
     /// Mutable access to the theme.
     ///
     /// A caller that swaps the palette wholesale should also run
-    /// [`crate::theme::retheme`] over each window: a `Label` built with a colour
-    /// keeps the colour it was born with. That is why the KDX wordmark stayed
-    /// red through every theme.
+    /// [`crate::theme::retheme`] over each window's `content`: a `Label` built
+    /// with a colour keeps the colour it was born with. That is why the KDX
+    /// wordmark stayed red through every theme.
     pub fn theme_mut(&mut self) -> &mut Theme {
-        self.desktop.mark_dirty();
+        self.wins.mark_dirty();
         &mut self.theme
     }
 
-    /// The one scale factor: what the user asked for, times what the display
-    /// asked for.
-    pub fn scale(&self) -> f32 {
-        self.user_scale * self.window_scale
-    }
-
+    /// The text-size setting. This, and never [`Ui::scale_of`], is what
+    /// *layout* is measured in: logical pixels are by definition independent of
+    /// which monitor a window happens to be on, so a [`crate::text::Measurer`]
+    /// must be too.
     pub fn user_scale(&self) -> f32 {
         self.user_scale
     }
 
+    /// The one drawing and input factor for ONE window: the text-size setting
+    /// times that window's display factor.
+    pub fn scale_of(&self, win: WidgetId) -> f32 {
+        self.user_scale * self.wins.window(win).map(|w| w.os_scale()).unwrap_or(1.0)
+    }
+
     /// Draw everything this much bigger. 1.0 is the original size.
     ///
-    /// The layouts are never touched: the surface scales, the desktop is told
-    /// how much room that leaves in logical pixels, and input is divided by the
-    /// same factor on the way in. Returns the clamped value actually set.
+    /// The layouts are never touched and neither are the logical window sizes:
+    /// each window is asked to become more device pixels, the surfaces scale,
+    /// and input is divided by the same factor on the way in. Returns the
+    /// clamped value actually set.
     pub fn set_scale(&mut self, scale: f32) -> f32 {
         // A non-finite request changes nothing. `f32::clamp` passes NaN
         // STRAIGHT THROUGH, and a NaN scale makes every physical coordinate NaN
@@ -183,48 +229,18 @@ impl Ui {
         if !scale.is_finite() {
             return self.user_scale;
         }
-        self.user_scale = scale.clamp(MIN_SCALE, MAX_SCALE);
-        self.rescale();
+        let k = scale.clamp(MIN_SCALE, MAX_SCALE);
+        if (k - self.user_scale).abs() > f32::EPSILON {
+            self.user_scale = k;
+            // A MEMORY TRIM, and only on this path. `text.rs:312` keys the
+            // glyph cache on the PHYSICAL em, so entries at the old size are
+            // correct, merely unwanted; the display-factor path must not do
+            // this, or two windows on two displays would re-rasterise every
+            // visible glyph on alternate frames for ever.
+            self.fonts.clear_cache();
+            self.wins.mark_dirty();
+        }
         self.user_scale
-    }
-
-    /// The display's own factor changed, or a window was created on a display
-    /// that has one.
-    pub fn set_window_scale(&mut self, scale: f32) {
-        if (scale - self.window_scale).abs() > f32::EPSILON {
-            self.window_scale = scale.max(0.1);
-            self.rescale();
-        }
-    }
-
-    /// The drawable changed size, in PHYSICAL pixels.
-    pub fn set_pixel_size(&mut self, w: u32, h: u32) {
-        if (w, h) != (self.pixel_w, self.pixel_h) {
-            self.pixel_w = w;
-            self.pixel_h = h;
-            self.rescale();
-        }
-    }
-
-    pub fn pixel_size(&self) -> (u32, u32) {
-        (self.pixel_w, self.pixel_h)
-    }
-
-    /// Retell the desktop how much room it has, and throw away the glyph cache.
-    ///
-    /// `App.set_scale` does both — `self.surface._fonts.clear()` because a cache
-    /// keyed on the old physical size is a cache of the wrong bitmaps, and
-    /// `desktop.set_size(...)` because at 150% there is less room measured in
-    /// the units the windows are laid out in.
-    fn rescale(&mut self) {
-        self.fonts.clear_cache();
-        let k = self.scale();
-        // FLOOR, never round: never claim more room than exists.
-        let lw = (self.pixel_w as f32 / k).floor() as i32;
-        let lh = (self.pixel_h as f32 / k).floor() as i32;
-        let th = self.theme.clone();
-        self.desktop.set_size(lw, lh, &th);
-        self.desktop.mark_dirty();
     }
 
     /// Seconds since the client started, monotonic — the frame's `now`.
@@ -241,93 +257,223 @@ impl Ui {
         self.clock = now;
     }
 
-    /// Turn a physical position into a logical one — the seam the whole scaling
-    /// model rests on. `app.py::App._at`, whose body is `event.x / k`.
-    pub fn logical(&self, x: f64, y: f64) -> Point {
-        let k = self.scale() as f64;
+    /// Turn a physical position inside one window into a logical one — the seam
+    /// the whole scaling model rests on. `app.py::App._at`, whose body is
+    /// `event.x / k`, now per window.
+    pub fn logical(&self, win: WidgetId, x: f64, y: f64) -> Point {
+        let k = self.scale_of(win) as f64;
         Point::new((x / k).round() as i32, (y / k).round() as i32)
     }
 
-    /// Ask, before drawing, whether the screen is out of date.
-    pub fn needs_redraw(&self) -> bool {
-        self.desktop.needs_redraw(self.now())
+    /// Ask, before drawing, whether this window's picture is out of date.
+    pub fn needs_redraw(&self, win: WidgetId) -> bool {
+        self.wins.needs_redraw(win, self.now())
     }
 
-    /// Draw one frame into `buf`, which must already be the physical size.
-    pub fn render_into(&mut self, buf: &mut Buffer) {
-        let k = self.scale();
+    /// A physical size, in logical pixels, for one window.
+    ///
+    /// **FLOOR, never round**, and it is a named function so that the rule can
+    /// be tested rather than trusted: 801 device pixels at 2.0 is 400.5 logical
+    /// ones, and claiming the 401st puts a widget off the edge of a window that
+    /// does not have it.
+    pub fn logical_size(&self, win: WidgetId, pw: u32, ph: u32) -> (i32, i32) {
+        let k = self.scale_of(win);
+        (
+            (pw as f32 / k).floor() as i32,
+            (ph as f32 / k).floor() as i32,
+        )
+    }
+
+    /// The physical size one window's buffer must be.
+    pub fn physical_size(&self, win: WidgetId) -> (u32, u32) {
+        let k = self.scale_of(win);
+        match self.wins.window(win) {
+            Some(w) => (
+                ((w.rect().w as f32 * k).round().max(1.0)) as u32,
+                ((w.rect().h as f32 * k).round().max(1.0)) as u32,
+            ),
+            None => (1, 1),
+        }
+    }
+
+    /// Draw ONE window's client area into `buf`, which must already be its
+    /// physical size.
+    pub fn render_window_into(&mut self, win: WidgetId, buf: &mut Buffer) {
+        let k = self.scale_of(win);
         let now = self.now();
-        // Split the borrow by field: the desktop is drawn while the theme is
+        // Split the borrow by field: the windows are drawn while the theme is
         // read and the font bank is written, and all three live in `self`.
         let Ui {
-            desktop,
-            theme,
-            fonts,
-            ..
+            wins, theme, fonts, ..
         } = self;
         let cx = Ctx { theme, now };
         let mut s = RasterSurface::new(buf, fonts, k);
-        desktop.draw(&mut s, &cx);
+        wins.draw_window(win, &mut s, &cx);
     }
 
-    /// Draw one frame into a fresh buffer, and optionally write it as a PNG.
-    ///
-    /// The headless path, and the one the round's artifacts come out of.
-    pub fn render_once(&mut self, path: Option<&Path>) -> Buffer {
-        let mut buf = Buffer::new(self.pixel_w.max(1), self.pixel_h.max(1));
-        self.render_into(&mut buf);
-        if let Some(p) = path {
-            if let Some(dir) = p.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if let Err(e) = buf.write_png(p) {
-                eprintln!("kdx-ui: could not write {}: {e}", p.display());
-            }
-        }
+    /// The same into a fresh buffer, optionally written as a PNG. This is what
+    /// a per-window golden uses, and it is pixel-identical to the content region
+    /// of the old whole-desktop picture, because no child coordinate moved.
+    pub fn render_window(&mut self, win: WidgetId, path: Option<&Path>) -> Buffer {
+        let (pw, ph) = self.physical_size(win);
+        let mut buf = Buffer::new(pw, ph);
+        self.render_window_into(win, &mut buf);
+        write_png(&buf, path);
         buf
     }
 
-    // --- input, in logical pixels -----------------------------------------
+    /// A CONTACT SHEET: every visible window drawn at its own rect onto one
+    /// image the size of [`crate::window::WindowSet::screen`], with the popup
+    /// menu on top.
+    ///
+    /// **THE RUNNING CLIENT NEVER DRAWS THIS.** There is no compositor in this
+    /// program; each window is presented to the platform on its own. This exists
+    /// so that a test and a screenshot can see the whole client at once, which
+    /// is what the old `render_once` was actually for — and it is said here in
+    /// as many words because in two years somebody will find this function and
+    /// think it is the renderer.
+    ///
+    /// It composites at [`Ui::user_scale`] and ignores per-window display
+    /// factors, which is right for a sheet: a picture of two windows on two
+    /// monitors at two densities is not a picture of anything.
+    pub fn render_sheet(&mut self, path: Option<&Path>) -> Buffer {
+        let k = self.user_scale;
+        let (sw, sh) = self.wins.screen();
+        let pw = ((sw as f32 * k).round().max(1.0)) as u32;
+        let ph = ((sh as f32 * k).round().max(1.0)) as u32;
+        let mut buf = Buffer::new(pw, ph);
+        let now = self.now();
+        {
+            let Ui {
+                wins, theme, fonts, ..
+            } = self;
+            let cx = Ctx { theme, now };
+            let mut s = RasterSurface::new(&mut buf, fonts, k);
+            s.clear(theme.black);
+            let order: Vec<(WidgetId, Rect)> = wins
+                .iter()
+                .filter(|w| w.visible())
+                .map(|w| (w.id(), w.rect()))
+                .collect();
+            for (id, r) in order {
+                s.push_clip(r);
+                wins.draw_window_at(id, Point::new(r.x, r.y), &mut s, &cx);
+                s.pop_clip();
+            }
+            if let Some(at) = wins.popup_origin() {
+                wins.measure_popup(&mut s, &cx);
+                // Measuring can change the size, and therefore the clamp.
+                let at = wins.popup_origin().unwrap_or(at);
+                wins.draw_popup(&mut s, at, &cx);
+            }
+        }
+        write_png(&buf, path);
+        buf
+    }
+
+    /// Measure the open popup against the real font bank, with no window in
+    /// existence.
+    ///
+    /// A one-pixel buffer, because [`crate::widgets::Menu::measure`] only asks
+    /// for text metrics and never paints. `NullSurface` would do as well, but it
+    /// builds a `FontBank` of its own — three faces parsed — and this one has
+    /// the warm cache the client is already drawing with.
+    pub fn measure_popup(&mut self) {
+        let Some(owner) = self.wins.popup_owner() else {
+            return;
+        };
+        let k = self.scale_of(owner);
+        let now = self.now();
+        let mut buf = Buffer::new(1, 1);
+        let Ui {
+            wins, theme, fonts, ..
+        } = self;
+        let cx = Ctx { theme, now };
+        let mut s = RasterSurface::new(&mut buf, fonts, k);
+        wins.measure_popup(&mut s, &cx);
+    }
+
+    // --- input, per window, in that window's CLIENT logical pixels ---------
     //
     // Thin wrappers, but they exist so that a test can drive the client without
     // a window and get the same routing a real click gets, and so that `now`
     // comes from one place.
+    //
+    // The frame's context cannot be a `fn ctx(&self) -> Ctx<'_>` helper: that
+    // borrows the whole of `self` immutably, and every caller below then needs
+    // `wins` mutably. Splitting the struct at each call site is the price of
+    // having the theme and the windows live in the same owner, and it is a
+    // smaller price than an `Rc<Theme>`.
 
-    /// The frame's context, taken apart by hand.
-    ///
-    /// It cannot be a `fn ctx(&self) -> Ctx<'_>` helper: that borrows the whole
-    /// of `self` immutably, and every caller below then needs `desktop`
-    /// mutably. Splitting the struct at each call site is the price of having
-    /// the theme and the desktop live in the same owner, and it is a smaller
-    /// price than an `Rc<Theme>`.
-    pub fn mouse_down(&mut self, p: Point, b: MouseButton, ev: &mut Vec<Event>) {
+    pub fn mouse_down(&mut self, win: WidgetId, p: Point, b: MouseButton, ev: &mut Vec<Event>) {
         let now = self.now();
-        let Ui { desktop, theme, .. } = self;
-        desktop.on_mouse_down(p, b, &Ctx { theme, now }, ev);
+        let Ui { wins, theme, .. } = self;
+        wins.on_mouse_down(win, p, b, &Ctx { theme, now }, ev);
     }
 
-    pub fn mouse_up(&mut self, p: Point, b: MouseButton, ev: &mut Vec<Event>) {
+    pub fn mouse_up(&mut self, win: WidgetId, p: Point, b: MouseButton, ev: &mut Vec<Event>) {
         let now = self.now();
-        let Ui { desktop, theme, .. } = self;
-        desktop.on_mouse_up(p, b, &Ctx { theme, now }, ev);
+        let Ui { wins, theme, .. } = self;
+        wins.on_mouse_up(win, p, b, &Ctx { theme, now }, ev);
     }
 
-    pub fn mouse_move(&mut self, p: Point, ev: &mut Vec<Event>) {
+    pub fn mouse_move(&mut self, win: WidgetId, p: Point, ev: &mut Vec<Event>) {
         let now = self.now();
-        let Ui { desktop, theme, .. } = self;
-        desktop.on_mouse_move(p, &Ctx { theme, now }, ev);
+        let Ui { wins, theme, .. } = self;
+        wins.on_mouse_move(win, p, &Ctx { theme, now }, ev);
     }
 
-    pub fn wheel(&mut self, p: Point, rows: i32, ev: &mut Vec<Event>) {
+    pub fn wheel(&mut self, win: WidgetId, p: Point, rows: i32, ev: &mut Vec<Event>) {
         let now = self.now();
-        let Ui { desktop, theme, .. } = self;
-        desktop.on_wheel(p, rows, &Ctx { theme, now }, ev);
+        let Ui { wins, theme, .. } = self;
+        wins.on_wheel(win, p, rows, &Ctx { theme, now }, ev);
     }
 
-    pub fn key(&mut self, k: Key, ch: Option<char>, m: Mods, ev: &mut Vec<Event>) {
+    pub fn key(&mut self, win: WidgetId, k: Key, ch: Option<char>, m: Mods, ev: &mut Vec<Event>) {
         let now = self.now();
-        let Ui { desktop, theme, .. } = self;
-        desktop.on_key(k, ch, m, &Ctx { theme, now }, ev);
+        let Ui { wins, theme, .. } = self;
+        wins.on_key(win, k, ch, m, &Ctx { theme, now }, ev);
+    }
+
+    /// Draw the open popup into `buf`, which must be its own physical size.
+    pub fn render_popup_into(&mut self, buf: &mut Buffer) {
+        let Some(owner) = self.wins.popup_owner() else {
+            return;
+        };
+        let k = self.scale_of(owner);
+        let now = self.now();
+        let Ui {
+            wins, theme, fonts, ..
+        } = self;
+        let cx = Ctx { theme, now };
+        let mut s = RasterSurface::new(buf, fonts, k);
+        wins.draw_popup(&mut s, Point::default(), &cx);
+    }
+
+    /// A press inside the popup menu, in the popup's own logical pixels.
+    pub fn popup_down(&mut self, p: Point, b: MouseButton, ev: &mut Vec<Event>) {
+        let now = self.now();
+        let Ui { wins, theme, .. } = self;
+        wins.popup_mouse_down(p, b, &Ctx { theme, now }, ev);
+    }
+
+    /// Motion inside the popup menu, in the popup's own logical pixels.
+    pub fn popup_move(&mut self, p: Point, ev: &mut Vec<Event>) {
+        let now = self.now();
+        let Ui { wins, theme, .. } = self;
+        wins.popup_mouse_move(p, &Ctx { theme, now }, ev);
+    }
+}
+
+fn write_png(buf: &Buffer, path: Option<&Path>) {
+    let Some(p) = path else {
+        return;
+    };
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = buf.write_png(p) {
+        eprintln!("kdx-ui: could not write {}: {e}", p.display());
     }
 }
 
@@ -340,10 +486,11 @@ impl Ui {
 /// `app.py` had `App.call_soon`, a `queue.Queue` drained on the UI tick, because
 /// *"anything that blocks — connecting a socket, a handshake — has to happen off
 /// the UI thread, but the widgets it then updates are not thread-safe"*. This is
-/// the half of that which belongs to slice 1: the thread says *something
+/// the half of that which belongs to the toolkit: the thread says *something
 /// changed*, and the loop wakes up and redraws. The call queue itself and the
-/// session pump are the application's, because a queue of `FnOnce(&mut Desktop)`
-/// is a queue of application logic and the toolkit has no business owning it.
+/// session pump are the application's, because a queue of
+/// `FnOnce(&mut WindowSet)` is a queue of application logic and the toolkit has
+/// no business owning it.
 ///
 /// `Send + Clone`, and it works whether or not an event loop is running: the
 /// flag alone bounds the delay at one tick, and the proxy — installed by
@@ -441,30 +588,32 @@ impl fmt::Display for AppError {
 impl Error for AppError {}
 
 // =============================================================================
-// App — Ui plus a window
+// App — Ui plus an event loop
 // =============================================================================
 
-/// The client in a window.
+/// The client, on a platform.
 ///
-/// Build it, put windows on [`App::desktop_mut`], then [`App::run`]. Everything
-/// that does not need a window is on [`Ui`] and reachable through
+/// Build it, put windows on [`App::windows_mut`], then [`App::run`]. Everything
+/// that does not need a platform is on [`Ui`] and reachable through
 /// [`App::ui_mut`], which is what a test uses.
 pub struct App {
     ui: Ui,
-    title: String,
     waker: Waker,
 }
 
 impl App {
-    /// `w` and `h` are the window's size in physical pixels.
+    /// `w` and `h` are the LOGICAL SCREEN, not a window size.
+    ///
+    /// **The `title` argument is gone**: there is no longer one window to title,
+    /// and every KDX window carries its own. The primary monitor replaces these
+    /// numbers as soon as there is an event loop to ask.
     ///
     /// Nothing platform-specific happens here: no event loop is built and no
     /// window is opened until [`App::run`]. That is what makes `App::new` usable
     /// on a build machine with no display, and off the main thread.
-    pub fn new(title: &str, w: u32, h: u32) -> App {
+    pub fn new(w: u32, h: u32) -> App {
         App {
             ui: Ui::new(w, h),
-            title: title.to_string(),
             waker: Waker::new(),
         }
     }
@@ -477,8 +626,8 @@ impl App {
         &mut self.ui
     }
 
-    pub fn desktop_mut(&mut self) -> &mut Desktop {
-        self.ui.desktop_mut()
+    pub fn windows_mut(&mut self) -> &mut WindowSet {
+        self.ui.windows_mut()
     }
 
     pub fn theme_mut(&mut self) -> &mut Theme {
@@ -499,19 +648,23 @@ impl App {
         self.waker.clone()
     }
 
-    /// Draw one frame offscreen, and optionally write it as a PNG. No window, no
-    /// event loop, no platform — see the module comment.
-    pub fn render_once(&mut self, path: Option<&Path>) -> Buffer {
-        self.ui.render_once(path)
+    /// Draw the whole client offscreen as one contact sheet, and optionally
+    /// write it as a PNG. No window, no event loop, no platform — and the
+    /// running client never does it. See [`Ui::render_sheet`].
+    pub fn render_sheet(&mut self, path: Option<&Path>) -> Buffer {
+        self.ui.render_sheet(path)
     }
 
-    /// Open a window and run until it is closed.
+    /// Open the windows and run until the last one is closed.
     ///
     /// `on_event` is handed every [`Event`] the widgets produced, with the
-    /// desktop, in order. This is what replaces the Python's per-widget
+    /// window set, in order. This is what replaces the Python's per-widget
     /// callbacks: a closure that captured the desktop and then mutated it is, in
     /// Rust, a borrow of the thing that owns the widget from inside the widget.
-    pub fn run(self, on_event: impl FnMut(&mut Desktop, &Event) + 'static) -> Result<(), AppError> {
+    pub fn run(
+        self,
+        on_event: impl FnMut(&mut WindowSet, &Event) + 'static,
+    ) -> Result<(), AppError> {
         self.start(Some(Box::new(on_event)), None)
     }
 
@@ -521,7 +674,7 @@ impl App {
     ///
     /// [`App::run`]'s callback fires only when a widget produced an event, so
     /// an application whose work arrives from a worker thread has nowhere to do
-    /// it: a [`Waker`] marks the desktop dirty and the frame is redrawn from
+    /// it: a [`Waker`] marks the windows dirty and the frame is redrawn from
     /// state that nothing updated. This is the other half of the [`Waker`]
     /// seam, and it is `impl/kdxui/app.py::App._tick`, which drains
     /// `self._calls` and pumps each session before it asks whether to draw.
@@ -529,7 +682,9 @@ impl App {
     /// Called from `about_to_wait`, **before** the redraw decision, so a tick
     /// that changes something is drawn on that same tick and the rule that the
     /// decision to draw is made before drawing — never inside it — is
-    /// untouched.
+    /// untouched. It is also called before [`Runner::reconcile`], because a tick
+    /// is what opens a window and a window opened this tick must exist on the
+    /// platform before we ask whether to draw it.
     ///
     /// # What is and is not tested here
     ///
@@ -564,12 +719,13 @@ impl App {
             app: self,
             on_event,
             on_frame,
-            window: None,
-            gfx: None,
+            by_os: HashMap::new(),
+            hosts: HashMap::new(),
+            popup: None,
+            popup_was_focused: false,
             events: Vec::new(),
             mods: Mods::default(),
-            cursor: Point::default(),
-            buf: Buffer::new(1, 1),
+            had_windows: false,
             error: None,
         };
         event_loop
@@ -589,12 +745,12 @@ impl App {
 type PlatformWindow = Rc<winit::window::Window>;
 /// What the application does with the events the widgets produced. One callback
 /// for the whole client, and not one per widget — see [`App::run`].
-type EventSink = Box<dyn FnMut(&mut Desktop, &Event)>;
+type EventSink = Box<dyn FnMut(&mut WindowSet, &Event)>;
 
 /// What an application does once a tick.
 ///
 /// `Continue` keeps the loop; `Exit` ends it — the only way an application can
-/// close the window from outside this file, and what a client's own Exit button
+/// close the client from outside this file, and what a client's own Exit button
 /// needs (`impl/kdxui/app.py::App.quit`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Next {
@@ -607,13 +763,44 @@ pub enum Next {
 type FrameSink = Box<dyn FnMut(&mut Ui, &[Event]) -> Next>;
 type SbSurface = softbuffer::Surface<PlatformWindow, PlatformWindow>;
 
-/// The window and the thing that presents to it.
+/// What was last pushed to the platform for one window.
 ///
-/// Created in `resumed`, never before: winit's own advice, and softbuffer holds
-/// the window handle, which is why the window lives in an `Rc`.
-struct Gfx {
-    _context: softbuffer::Context<PlatformWindow>,
+/// The alternative — pushing every property on every pass — makes a window
+/// manager fight a redundant `set_outer_position` thirty times a second while
+/// the user is dragging the window. Comparing is cheap and quiet.
+#[derive(Clone, PartialEq)]
+struct Applied {
+    title: String,
+    visible: bool,
+    resizable: bool,
+    buttons: winit::window::WindowButtons,
+    /// Logical, outer position and client size.
+    rect: Rect,
+    attention: bool,
+    scale: f32,
+}
+
+/// One OS window and the thing that presents to it.
+struct Host {
+    win: PlatformWindow,
+    /// One softbuffer `Context` per window. Slightly wasteful; the alternative
+    /// binds the whole client's `Context` to whichever window happened to open
+    /// first, which then cannot be closed for the life of the process. Measure
+    /// before optimising, and if it does cost something, build the `Context`
+    /// from the `ActiveEventLoop`'s display handle instead.
+    _ctx: softbuffer::Context<PlatformWindow>,
     surface: SbSurface,
+    /// Reused across frames, so a redraw does not allocate. Copied to
+    /// softbuffer's buffer in one `copy_from_slice` — both are `[u32]` of
+    /// `0x00RRGGBB`, which is the whole reason [`crate::theme::Color`] is that
+    /// and not a struct of three bytes.
+    buf: Buffer,
+    /// The last cursor position in THIS window, in logical pixels. winit
+    /// reports presses without a position, unlike Tk, so the last move is what
+    /// a click is at.
+    cursor: Point,
+    occluded: bool,
+    applied: Applied,
 }
 
 struct Runner {
@@ -624,23 +811,84 @@ struct Runner {
     on_event: Option<EventSink>,
     /// [`App::run_with`]'s sink. Exactly one of the two is `Some`.
     on_frame: Option<FrameSink>,
-    window: Option<PlatformWindow>,
-    gfx: Option<Gfx>,
-    /// Reused across frames, so a redraw does not allocate.
+    /// The only place winit's ids are known — this and `popup`.
+    by_os: HashMap<winit::window::WindowId, WidgetId>,
+    hosts: HashMap<WidgetId, Host>,
+    /// The popup menu's own OS window, when one is open.
+    popup: Option<(winit::window::WindowId, Host)>,
+    /// Whether the popup window has ever actually held focus.
+    ///
+    /// macOS will not make an undecorated, always-on-top window key, so the
+    /// popup is told `Focused(false)` almost the instant it is created and,
+    /// before this flag, dismissed itself: the Commands menu reported
+    /// `menu_open = true` and then `false` about 40 ms later, and polling every
+    /// 8 ms for 8 s never caught a popup window on screen. That made every
+    /// command behind that menu — Messages, File Browser, File Transfers, News,
+    /// Settings — unreachable on this platform.
+    ///
+    /// Losing focus is still a dismissal where a backend grants it in the first
+    /// place; it just cannot be one for a window that never had it.
+    popup_was_focused: bool,
     events: Vec<Event>,
-    /// The buffer we draw into. Copied to softbuffer's in one `copy_from_slice`
-    /// — both are `[u32]` of `0x00RRGGBB`, which is the whole reason
-    /// [`crate::theme::Color`] is that and not a struct of three bytes.
-    buf: Buffer,
     mods: Mods,
-    /// The last cursor position, in LOGICAL pixels. winit reports presses
-    /// without a position, unlike Tk, so the last move is what a click is at.
-    cursor: Point,
+    /// Whether any window has ever existed on the platform.
+    ///
+    /// Without it, "no windows left, so exit" fires on the very first tick,
+    /// before the application has had a chance to open its first one.
+    had_windows: bool,
     error: Option<AppError>,
 }
 
+/// Which title-bar buttons a window declares.
+///
+/// **This carries a finding forward, and that is why it is a named function.**
+/// `window.py::Window.maximize_hit` read `return self.minimizable and
+/// self._in_bar(...)`, so a window that was maximizable but *not* minimizable
+/// could never be maximized: the button was drawn and the hit test refused it.
+/// We used to fix that by making placement and hit testing read one function.
+/// There is no hit test any more — the platform draws the buttons — so the
+/// finding lives here instead: the two flags are independent, and each one maps
+/// to its own button with no `and` between them.
+fn buttons_for(w: &crate::window::Window) -> winit::window::WindowButtons {
+    use winit::window::WindowButtons as B;
+    let mut b = B::empty();
+    if w.closable {
+        b |= B::CLOSE;
+    }
+    if w.minimizable {
+        b |= B::MINIMIZE;
+    }
+    if w.maximizable {
+        b |= B::MAXIMIZE;
+    }
+    b
+}
+
+/// Open one OS window and the surface that presents to it.
+fn open_host(
+    el: &winit::event_loop::ActiveEventLoop,
+    attrs: winit::window::WindowAttributes,
+    applied: Applied,
+) -> Result<Host, AppError> {
+    let win = Rc::new(
+        el.create_window(attrs)
+            .map_err(|e| AppError::Window(e.to_string()))?,
+    );
+    let ctx = softbuffer::Context::new(win.clone()).map_err(|e| AppError::Present(e.to_string()))?;
+    let surface = softbuffer::Surface::new(&ctx, win.clone())
+        .map_err(|e| AppError::Present(e.to_string()))?;
+    Ok(Host {
+        win,
+        _ctx: ctx,
+        surface,
+        buf: Buffer::new(1, 1),
+        cursor: Point::default(),
+        occluded: false,
+        applied,
+    })
+}
+
 impl Runner {
-    /// Hand every event the widgets produced to the application, in order.
     /// Hand every event the widgets produced to the application, in order.
     ///
     /// Returns immediately when there is no event sink, which is what makes
@@ -655,7 +903,7 @@ impl Runner {
         if !self.events.is_empty() {
             let events = std::mem::take(&mut self.events);
             for e in events.iter() {
-                sink(self.app.ui.desktop_mut(), e);
+                sink(self.app.ui.windows_mut(), e);
             }
             // Reuse the allocation.
             self.events = events;
@@ -664,109 +912,498 @@ impl Runner {
         self.on_event = Some(sink);
     }
 
-    fn redraw(&mut self) {
-        let (Some(window), Some(gfx)) = (self.window.as_ref(), self.gfx.as_mut()) else {
+    /// Make the platform agree with the [`WindowSet`]. Idempotent.
+    ///
+    /// Called from `resumed`, from the tail of `window_event`, and from
+    /// `about_to_wait` **after** the application's tick and **before** the
+    /// redraw decision — because the tick is what opens windows, and a window
+    /// opened this tick must exist before we ask whether to draw it.
+    fn reconcile(&mut self, el: &winit::event_loop::ActiveEventLoop) {
+        use winit::dpi::{PhysicalPosition, PhysicalSize};
+        use winit::window::Window as WinitWindow;
+
+        let live: Vec<WidgetId> = self.app.ui.windows().iter().map(|w| w.id()).collect();
+
+        // 1. Hosts whose Window is gone. Dropping the Host closes the OS
+        //    window, which is the whole mechanism — there is no `close()` call.
+        self.hosts.retain(|id, _| live.contains(id));
+        self.by_os.retain(|_, id| live.contains(id));
+
+        // 2. Windows with no host.
+        let guess = el
+            .primary_monitor()
+            .map(|m| m.scale_factor() as f32)
+            .unwrap_or(1.0);
+        for id in live.iter().copied() {
+            if self.hosts.contains_key(&id) {
+                continue;
+            }
+            let Some(w) = self.app.ui.windows().window(id) else {
+                continue;
+            };
+            let want = Applied {
+                title: w.title.clone(),
+                visible: w.visible(),
+                resizable: w.resizable,
+                buttons: buttons_for(w),
+                rect: w.rect(),
+                attention: false,
+                scale: self.app.ui.user_scale() * guess,
+            };
+            let (min_w, min_h) = (w.min_w, w.min_h);
+            let k = want.scale;
+            let attrs = WinitWindow::default_attributes()
+                .with_title(want.title.clone())
+                .with_inner_size(PhysicalSize::new(
+                    (want.rect.w as f32 * k).max(1.0),
+                    (want.rect.h as f32 * k).max(1.0),
+                ))
+                .with_position(PhysicalPosition::new(
+                    want.rect.x as f32 * k,
+                    want.rect.y as f32 * k,
+                ))
+                .with_resizable(want.resizable)
+                .with_enabled_buttons(want.buttons)
+                .with_visible(want.visible);
+            let mut host = match open_host(el, attrs, want) {
+                Ok(h) => h,
+                Err(e) => {
+                    self.error = Some(e);
+                    el.exit();
+                    return;
+                }
+            };
+            // A WINDOW IS CREATED BEFORE ITS SCALE IS KNOWN. The size above was
+            // computed from a guess — the primary monitor's factor — and the
+            // window may well have opened on another display. Read the real
+            // factor and the real size back rather than assuming the size we
+            // asked for is the size we got.
+            let sf = host.win.scale_factor() as f32;
+            self.app.ui.windows_mut().set_os_scale(id, sf);
+            let k = self.app.ui.scale_of(id);
+            host.applied.scale = k;
+            host.win.set_min_inner_size(Some(PhysicalSize::new(
+                (min_w as f32 * k).max(1.0),
+                (min_h as f32 * k).max(1.0),
+            )));
+            let inner = host.win.inner_size();
+            let (lw, lh) = self.app.ui.logical_size(id, inner.width, inner.height);
+            self.app
+                .ui
+                .windows_mut()
+                .os_resized(id, lw, lh, &mut self.events);
+            if let Some(w) = self.app.ui.windows().window(id) {
+                host.applied.rect = w.rect();
+            }
+            self.by_os.insert(host.win.id(), id);
+            self.hosts.insert(id, host);
+            self.app.ui.windows_mut().mark_dirty_window(id);
+        }
+
+        // 3. Every pair: tell the platform only what changed.
+        for id in live.iter().copied() {
+            let (want, min) = {
+                let Some(w) = self.app.ui.windows().window(id) else {
+                    continue;
+                };
+                (
+                    Applied {
+                        title: w.title.clone(),
+                        visible: w.visible(),
+                        resizable: w.resizable,
+                        buttons: buttons_for(w),
+                        rect: w.rect(),
+                        attention: w.attention,
+                        scale: self.app.ui.scale_of(id),
+                    },
+                    (w.min_w, w.min_h),
+                )
+            };
+            let Some(host) = self.hosts.get_mut(&id) else {
+                continue;
+            };
+            if want == host.applied {
+                continue;
+            }
+            let had = host.applied.clone();
+            if want.title != had.title {
+                host.win.set_title(&want.title);
+            }
+            if want.visible != had.visible {
+                host.win.set_visible(want.visible);
+            }
+            if want.resizable != had.resizable {
+                host.win.set_resizable(want.resizable);
+            }
+            if want.buttons != had.buttons {
+                host.win.set_enabled_buttons(want.buttons);
+            }
+            let k = want.scale;
+            if (want.scale - had.scale).abs() > f32::EPSILON {
+                // The MINIMUM is logical too, and it has to be re-sent whenever
+                // the factor moves, or a window on a Retina panel gets a
+                // minimum half the size it should be.
+                host.win.set_min_inner_size(Some(PhysicalSize::new(
+                    (min.0 as f32 * k).max(1.0),
+                    (min.1 as f32 * k).max(1.0),
+                )));
+            }
+            if (want.rect.w, want.rect.h) != (had.rect.w, had.rect.h)
+                || (want.scale - had.scale).abs() > f32::EPSILON
+            {
+                let _ = host.win.request_inner_size(PhysicalSize::new(
+                    (want.rect.w as f32 * k).max(1.0),
+                    (want.rect.h as f32 * k).max(1.0),
+                ));
+            }
+            if (want.rect.x, want.rect.y) != (had.rect.x, had.rect.y) {
+                // Unsupported on Wayland by design — the compositor owns
+                // placement. There is nothing to detect and nothing to report:
+                // this returns unit, and a warning once a frame during a drag
+                // would be worse than the missing feature.
+                host.win.set_outer_position(PhysicalPosition::new(
+                    want.rect.x as f32 * k,
+                    want.rect.y as f32 * k,
+                ));
+            }
+            if want.attention != had.attention {
+                use winit::window::UserAttentionType;
+                host.win.request_user_attention(if want.attention {
+                    Some(UserAttentionType::Informational)
+                } else {
+                    None
+                });
+            }
+            host.applied = want;
+        }
+
+        // Raises are a queue and not a property, because two raises in one tick
+        // are two raises and a property could only remember the last.
+        for id in self.app.ui.windows_mut().take_raises() {
+            if let Some(h) = self.hosts.get(&id) {
+                h.win.focus_window();
+            }
+        }
+
+        // 4. The popup.
+        self.reconcile_popup(el);
+    }
+
+    /// The popup menu's own window: created on open, dropped on close.
+    ///
+    /// It cannot live inside its owner. The client's Commands menu is nineteen
+    /// rows at an 18-pixel row height — over 340 logical pixels — and the
+    /// sidebar it is opened from is barely 300 tall, so a menu clamped inside
+    /// its owner would have commands nobody could click, and `menu.rs` has no
+    /// scrolling by design.
+    fn reconcile_popup(&mut self, el: &winit::event_loop::ActiveEventLoop) {
+        use winit::dpi::{PhysicalPosition, PhysicalSize};
+        use winit::window::{Window as WinitWindow, WindowLevel};
+
+        if !self.app.ui.windows().menu_open() {
+            self.popup = None; // dropping it closes it
+            self.popup_was_focused = false;
+            return;
+        }
+        if self.popup.is_some() {
+            return;
+        }
+        // Sized before the window exists: `Menu::measure` takes any surface.
+        self.app.ui.measure_popup();
+        let (Some((pw, ph)), Some(owner), Some(at)) = (
+            self.app.ui.windows().popup_size(),
+            self.app.ui.windows().popup_owner(),
+            self.app.ui.windows().popup_at(),
+        ) else {
             return;
         };
-        let size = window.inner_size();
+        let k = self.app.ui.scale_of(owner);
+        // Owner-client to screen, in PHYSICAL pixels. `inner_position` is the
+        // client area's own corner, which is what `at` is relative to; the
+        // window's outer position would be short by the frame.
+        let base = self
+            .hosts
+            .get(&owner)
+            .and_then(|h| h.win.inner_position().ok())
+            .map(|p| (p.x, p.y))
+            .unwrap_or((0, 0));
+        let (sw, sh) = (
+            (pw as f32 * k).round().max(1.0) as i32,
+            (ph as f32 * k).round().max(1.0) as i32,
+        );
+        let (px, py) = clamp_to_monitor(
+            el,
+            base.0 + (at.x as f32 * k).round() as i32,
+            base.1 + (at.y as f32 * k).round() as i32,
+            sw,
+            sh,
+        );
+        #[allow(unused_mut)]
+        let mut attrs = WinitWindow::default_attributes()
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_window_level(WindowLevel::AlwaysOnTop)
+            .with_inner_size(PhysicalSize::new(sw as u32, sh as u32))
+            .with_position(PhysicalPosition::new(px, py));
+        // Tell X11 what this window is FOR, so the window manager neither
+        // decorates it nor tries to manage it as an application window. No
+        // unsafe, no new crate: winit exposes the hint. Gated narrowly on the
+        // platforms where winit itself builds its x11 backend.
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            use winit::platform::x11::{WindowAttributesExtX11, WindowType};
+            attrs = attrs.with_x11_window_type(vec![WindowType::PopupMenu]);
+        }
+        let applied = Applied {
+            title: String::new(),
+            visible: true,
+            resizable: false,
+            buttons: winit::window::WindowButtons::empty(),
+            rect: Rect::new(px, py, pw, ph),
+            attention: false,
+            scale: k,
+        };
+        match open_host(el, attrs, applied) {
+            Ok(h) => {
+                // Per popup, not per process: a menu that was dismissed by
+                // losing focus must not leave the next one thinking it has
+                // already been focused.
+                self.popup_was_focused = false;
+                self.popup = Some((h.win.id(), h));
+            }
+            Err(e) => {
+                // A menu that will not open must not take the client with it.
+                eprintln!("kdx-ui: could not open a menu window: {e}");
+                self.app.ui.windows_mut().close_menu();
+            }
+        }
+    }
+
+    fn redraw(&mut self, id: WidgetId) {
+        let Some(host) = self.hosts.get_mut(&id) else {
+            return;
+        };
+        let size = host.win.inner_size();
         let (Some(w), Some(h)) = (
             std::num::NonZeroU32::new(size.width),
             std::num::NonZeroU32::new(size.height),
         ) else {
             return; // a minimized window has no pixels
         };
-        if let Err(e) = gfx.surface.resize(w, h) {
+        if let Err(e) = host.surface.resize(w, h) {
             self.error = Some(AppError::Present(e.to_string()));
             return;
         }
-        self.app.ui.set_pixel_size(size.width, size.height);
-        if self.buf.w != size.width || self.buf.h != size.height {
-            self.buf = Buffer::new(size.width, size.height);
+        if host.buf.w != size.width || host.buf.h != size.height {
+            host.buf = Buffer::new(size.width, size.height);
         }
-        self.app.ui.render_into(&mut self.buf);
-        match gfx.surface.buffer_mut() {
-            Ok(mut dst) => {
-                // The seam between our raster backend and the screen: a memcpy.
-                dst.copy_from_slice(&self.buf.px);
-                if let Err(e) = dst.present() {
-                    self.error = Some(AppError::Present(e.to_string()));
-                }
+        self.app.ui.render_window_into(id, &mut host.buf);
+        present(host, &mut self.error);
+    }
+
+    fn redraw_popup(&mut self) {
+        let Some((_, host)) = self.popup.as_mut() else {
+            return;
+        };
+        let size = host.win.inner_size();
+        let (Some(w), Some(h)) = (
+            std::num::NonZeroU32::new(size.width),
+            std::num::NonZeroU32::new(size.height),
+        ) else {
+            return;
+        };
+        if let Err(e) = host.surface.resize(w, h) {
+            self.error = Some(AppError::Present(e.to_string()));
+            return;
+        }
+        if host.buf.w != size.width || host.buf.h != size.height {
+            host.buf = Buffer::new(size.width, size.height);
+        }
+        self.app.ui.render_popup_into(&mut host.buf);
+        present(host, &mut self.error);
+    }
+}
+
+/// The seam between our raster backend and the screen: a memcpy.
+fn present(host: &mut Host, error: &mut Option<AppError>) {
+    match host.surface.buffer_mut() {
+        Ok(mut dst) => {
+            dst.copy_from_slice(&host.buf.px);
+            if let Err(e) = dst.present() {
+                *error = Some(AppError::Present(e.to_string()));
             }
-            Err(e) => self.error = Some(AppError::Present(e.to_string())),
+        }
+        Err(e) => *error = Some(AppError::Present(e.to_string())),
+    }
+}
+
+/// Keep a physical rectangle inside whichever monitor it starts on.
+///
+/// `winit` 0.30 exposes no work-area API, so the full monitor rectangle is used
+/// and a taskbar may overlap a menu by a few pixels. That is said here rather
+/// than discovered.
+fn clamp_to_monitor(
+    el: &winit::event_loop::ActiveEventLoop,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> (i32, i32) {
+    let mut best: Option<(i32, i32, i32, i32)> = None;
+    for m in el.available_monitors() {
+        let p = m.position();
+        let s = m.size();
+        let r = (p.x, p.y, s.width as i32, s.height as i32);
+        let inside = x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3;
+        if inside || best.is_none() {
+            best = Some(r);
+            if inside {
+                break;
+            }
         }
     }
+    let Some((mx, my, mw, mh)) = best else {
+        return (x, y);
+    };
+    (
+        x.min(mx + mw - w).max(mx),
+        y.min(my + mh - h).max(my),
+    )
 }
 
 impl winit::application::ApplicationHandler<UserEvent> for Runner {
     fn resumed(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
-        use winit::dpi::PhysicalSize;
-        use winit::window::Window as WinitWindow;
-
-        if self.window.is_some() {
-            return; // resumed can arrive more than once; do not build twice
+        // The screen the windows are placed on, learnt from the platform. It is
+        // what the off-screen clamp and a popup's own clamp measure against, and
+        // until now it was a fiction the size of a buffer.
+        if let Some(m) = event_loop.primary_monitor() {
+            let k = m.scale_factor() as f32;
+            let s = m.size();
+            self.app.ui.windows_mut().set_screen(
+                (s.width as f32 / k).floor() as i32,
+                (s.height as f32 / k).floor() as i32,
+            );
         }
-        let (w, h) = self.app.ui.pixel_size();
-        let attrs = WinitWindow::default_attributes()
-            .with_title(self.app.title.clone())
-            .with_inner_size(PhysicalSize::new(w, h));
-        let window = match event_loop.create_window(attrs) {
-            Ok(win) => Rc::new(win),
-            Err(e) => {
-                self.error = Some(AppError::Window(e.to_string()));
-                event_loop.exit();
-                return;
-            }
-        };
-        self.app.ui.set_window_scale(window.scale_factor() as f32);
-        let size = window.inner_size();
-        self.app.ui.set_pixel_size(size.width, size.height);
-
-        match softbuffer::Context::new(window.clone())
-            .and_then(|ctx| softbuffer::Surface::new(&ctx, window.clone()).map(|s| (ctx, s)))
-        {
-            Ok((ctx, surface)) => {
-                self.gfx = Some(Gfx {
-                    _context: ctx,
-                    surface,
-                })
-            }
-            Err(e) => {
-                self.error = Some(AppError::Present(e.to_string()));
-                event_loop.exit();
-                return;
-            }
-        }
-        self.window = Some(window);
-        self.app.ui.desktop_mut().mark_dirty();
+        // `resumed` can arrive more than once. `reconcile` is idempotent, which
+        // is exactly why it is the only way windows are created.
+        self.reconcile(event_loop);
     }
 
     fn user_event(&mut self, _event_loop: &winit::event_loop::ActiveEventLoop, _e: UserEvent) {
-        // A worker thread asked for a frame. Marking the desktop dirty is all
-        // this does; `about_to_wait` decides whether to draw, because that is
-        // the one place the decision is allowed to be made.
-        self.app.ui.desktop_mut().mark_dirty();
+        // A worker thread asked for a frame. Marking dirty is all this does;
+        // `about_to_wait` decides whether to draw, because that is the one place
+        // the decision is allowed to be made.
+        self.app.ui.windows_mut().mark_dirty();
     }
 
     fn window_event(
         &mut self,
         event_loop: &winit::event_loop::ActiveEventLoop,
-        _id: winit::window::WindowId,
+        os_id: winit::window::WindowId,
         event: winit::event::WindowEvent,
     ) {
         use winit::event::{ElementState, WindowEvent};
 
+        // The popup's window is not in `by_os`; it is its own thing, and it
+        // never routes into a KDX window.
+        if self.popup.as_ref().map(|(i, _)| *i) == Some(os_id) {
+            self.popup_event(event);
+            self.pump();
+            self.reconcile(event_loop);
+            return;
+        }
+        let Some(id) = self.by_os.get(&os_id).copied() else {
+            return;
+        };
+
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
-
-            WindowEvent::RedrawRequested => self.redraw(),
-
-            WindowEvent::Resized(size) => {
-                self.app.ui.set_pixel_size(size.width, size.height);
-                self.app.ui.desktop_mut().mark_dirty();
+            WindowEvent::CloseRequested => {
+                // The close button is disabled on a window that says it is not
+                // closable, but a window manager can still send this.
+                if self.app.ui.windows().window(id).map(|w| w.closable) == Some(true) {
+                    self.app
+                        .ui
+                        .windows_mut()
+                        .close_window(id, &mut self.events);
+                }
             }
 
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                self.app.ui.set_window_scale(scale_factor as f32);
+            WindowEvent::RedrawRequested => self.redraw(id),
+
+            WindowEvent::Resized(size) => {
+                // FLOOR, never round: claiming more room than exists puts a
+                // widget off the edge.
+                let (lw, lh) = self.app.ui.logical_size(id, size.width, size.height);
+                self.app
+                    .ui
+                    .windows_mut()
+                    .os_resized(id, lw, lh, &mut self.events);
+                if let (Some(host), Some(w)) = (
+                    self.hosts.get_mut(&id),
+                    self.app.ui.windows().window(id),
+                ) {
+                    // The mirror agrees with the platform, so the next reconcile
+                    // does not push this size straight back at it.
+                    host.applied.rect.w = w.rect().w;
+                    host.applied.rect.h = w.rect().h;
+                }
+            }
+
+            WindowEvent::Moved(pos) => {
+                let k = self.app.ui.scale_of(id);
+                let (x, y) = ((pos.x as f32 / k).round() as i32, (pos.y as f32 / k).round() as i32);
+                self.app.ui.windows_mut().os_moved(id, x, y);
+                if let Some(host) = self.hosts.get_mut(&id) {
+                    host.applied.rect.x = x;
+                    host.applied.rect.y = y;
+                }
+            }
+
+            WindowEvent::ScaleFactorChanged {
+                scale_factor,
+                mut inner_size_writer,
+            } => {
+                self.app
+                    .ui
+                    .windows_mut()
+                    .set_os_scale(id, scale_factor as f32);
+                let k = self.app.ui.scale_of(id);
+                if let Some(w) = self.app.ui.windows().window(id) {
+                    let r = w.rect();
+                    let _ = inner_size_writer.request_inner_size(winit::dpi::PhysicalSize::new(
+                        (r.w as f32 * k).round().max(1.0) as u32,
+                        (r.h as f32 * k).round().max(1.0) as u32,
+                    ));
+                }
+                // NO reflow: the logical size did not change. The glyphs are a
+                // different physical size, so the picture is out of date.
+                if let Some(host) = self.hosts.get_mut(&id) {
+                    host.applied.scale = k;
+                }
+                self.app.ui.windows_mut().mark_dirty_window(id);
+            }
+
+            WindowEvent::Focused(true) => {
+                self.app
+                    .ui
+                    .windows_mut()
+                    .set_active(Some(id), &mut self.events);
+            }
+
+            // Deliberately nothing. Clearing `active` here would mean the menu
+            // window taking focus deactivated the window it was opened from.
+            WindowEvent::Focused(false) => {}
+
+            WindowEvent::Occluded(hidden) => {
+                if let Some(host) = self.hosts.get_mut(&id) {
+                    host.occluded = hidden;
+                }
             }
 
             WindowEvent::ModifiersChanged(m) => {
@@ -780,30 +1417,29 @@ impl winit::application::ApplicationHandler<UserEvent> for Runner {
             }
 
             WindowEvent::CursorMoved { position, .. } => {
-                self.cursor = self.app.ui.logical(position.x, position.y);
-                let p = self.cursor;
-                self.app.ui.mouse_move(p, &mut self.events);
-                self.pump();
+                let p = self.app.ui.logical(id, position.x, position.y);
+                if let Some(host) = self.hosts.get_mut(&id) {
+                    host.cursor = p;
+                }
+                self.app.ui.mouse_move(id, p, &mut self.events);
             }
 
             WindowEvent::MouseInput { state, button, .. } => {
                 let Some(b) = translate_button(button, self.mods) else {
                     return;
                 };
-                let p = self.cursor;
+                let p = self.hosts.get(&id).map(|h| h.cursor).unwrap_or_default();
                 match state {
-                    ElementState::Pressed => self.app.ui.mouse_down(p, b, &mut self.events),
-                    ElementState::Released => self.app.ui.mouse_up(p, b, &mut self.events),
+                    ElementState::Pressed => self.app.ui.mouse_down(id, p, b, &mut self.events),
+                    ElementState::Released => self.app.ui.mouse_up(id, p, b, &mut self.events),
                 }
-                self.pump();
             }
 
             WindowEvent::MouseWheel { delta, .. } => {
                 let rows = wheel_rows(delta);
                 if rows != 0 {
-                    let p = self.cursor;
-                    self.app.ui.wheel(p, rows, &mut self.events);
-                    self.pump();
+                    let p = self.hosts.get(&id).map(|h| h.cursor).unwrap_or_default();
+                    self.app.ui.wheel(id, p, rows, &mut self.events);
                 }
             }
 
@@ -813,13 +1449,15 @@ impl winit::application::ApplicationHandler<UserEvent> for Runner {
                 }
                 if let Some((k, ch)) = translate_key(&event.logical_key) {
                     let m = self.mods;
-                    self.app.ui.key(k, ch, m, &mut self.events);
-                    self.pump();
+                    self.app.ui.key(id, k, ch, m, &mut self.events);
                 }
             }
 
             _ => {}
         }
+
+        self.pump();
+        self.reconcile(event_loop);
     }
 
     fn about_to_wait(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
@@ -833,7 +1471,7 @@ impl winit::application::ApplicationHandler<UserEvent> for Runner {
         // proxy usually gets there first; the flag is what makes a wake sent
         // before `run` — or while the proxy was being installed — still arrive.
         if self.app.waker.take() {
-            self.app.ui.desktop_mut().mark_dirty();
+            self.app.ui.windows_mut().mark_dirty();
         }
         // THE APPLICATION'S TICK, and it is here rather than in `pump` because
         // `pump` only runs when a human touched something. See
@@ -853,15 +1491,103 @@ impl winit::application::ApplicationHandler<UserEvent> for Runner {
                 return;
             }
         }
+        // AFTER the tick, because the tick is what opens windows, and a window
+        // opened this tick has to exist before we ask whether to draw it.
+        self.reconcile(event_loop);
+
+        // The last window went away. `App::run_with` normally ends by answering
+        // `Next::Exit`, but `App::run` has no such answer, and a client whose
+        // windows have all been closed has nothing left to show.
+        self.had_windows |= !self.hosts.is_empty();
+        if self.had_windows && self.app.ui.windows().is_empty() {
+            event_loop.exit();
+            return;
+        }
+
         // THE DECISION TO DRAW IS MADE HERE, BEFORE DRAWING, AND NOWHERE ELSE.
         // See the module comment: a check made at the end of a draw could never
-        // fire the next one.
-        if self.app.ui.needs_redraw() {
-            if let Some(w) = self.window.as_ref() {
-                w.request_redraw();
+        // fire the next one. The only thing that changed is that it is asked
+        // once per window instead of once for a desktop.
+        let ids: Vec<WidgetId> = self.hosts.keys().copied().collect();
+        for id in ids {
+            let occluded = self.hosts.get(&id).map(|h| h.occluded).unwrap_or(false);
+            if !occluded && self.app.ui.needs_redraw(id) {
+                if let Some(h) = self.hosts.get(&id) {
+                    h.win.request_redraw();
+                }
+            }
+        }
+        if self.app.ui.windows().popup_dirty() {
+            if let Some((_, h)) = self.popup.as_ref() {
+                h.win.request_redraw();
             }
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + TICK));
+    }
+}
+
+impl Runner {
+    /// The popup window's own events.
+    ///
+    /// Four dismissal paths, and **all four are implemented on purpose**: a
+    /// pick, Escape, a press in any other window (which
+    /// [`WindowSet::on_mouse_down`] handles), and this window losing focus.
+    /// Every backend fails one of them.
+    fn popup_event(&mut self, event: winit::event::WindowEvent) {
+        use winit::event::{ElementState, WindowEvent};
+
+        match event {
+            WindowEvent::RedrawRequested => self.redraw_popup(),
+
+            WindowEvent::CloseRequested => {
+                self.app.ui.windows_mut().close_menu();
+            }
+
+            WindowEvent::Focused(true) => self.popup_was_focused = true,
+
+            // Only once the popup has actually held focus — see
+            // `popup_was_focused`. The other three dismissals (a pick, Escape,
+            // and a press in any other window via `WindowSet::on_mouse_down`)
+            // are unaffected and are what dismisses it on macOS.
+            WindowEvent::Focused(false) if self.popup_was_focused => {
+                self.app.ui.windows_mut().close_menu();
+            }
+
+            WindowEvent::CursorMoved { position, .. } => {
+                let owner = self.app.ui.windows().popup_owner().unwrap_or(0);
+                let k = self.app.ui.scale_of(owner) as f64;
+                let p = Point::new(
+                    (position.x / k).round() as i32,
+                    (position.y / k).round() as i32,
+                );
+                if let Some((_, h)) = self.popup.as_mut() {
+                    h.cursor = p;
+                }
+                self.app.ui.popup_move(p, &mut self.events);
+            }
+
+            WindowEvent::MouseInput { state, button, .. } => {
+                if state != ElementState::Pressed {
+                    return;
+                }
+                let Some(b) = translate_button(button, self.mods) else {
+                    return;
+                };
+                let p = self.popup.as_ref().map(|(_, h)| h.cursor).unwrap_or_default();
+                self.app.ui.popup_down(p, b, &mut self.events);
+            }
+
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state != ElementState::Pressed {
+                    return;
+                }
+                if let Some((Key::Escape, _)) = translate_key(&event.logical_key) {
+                    self.app.ui.windows_mut().close_menu();
+                }
+            }
+
+            _ => {}
+        }
     }
 }
 
@@ -973,27 +1699,27 @@ mod tests {
             .join(name)
     }
     use crate::raster::assert_golden;
-    use crate::surface::Rect;
-    use crate::widgets::{Button, EventKind, Label, Widget, WidgetId};
+    use crate::widgets::{Button, EventKind, Label, Widget};
     use crate::window::Window;
 
     // --- CR-1: the tick sink -----------------------------------------------
 
     /// A `Runner` with no platform behind it.
     ///
-    /// Everything `pump` touches is here; `window` and `gfx` are `None`, which
+    /// Everything `pump` touches is here; `hosts` and `by_os` are empty, which
     /// is exactly their state before `resumed` arrives, and nothing below draws.
     fn headless_runner(on_event: Option<EventSink>, on_frame: Option<FrameSink>) -> Runner {
         Runner {
-            app: App::new("t", 64, 48),
+            app: App::new(64, 48),
             on_event,
             on_frame,
-            window: None,
-            gfx: None,
+            by_os: HashMap::new(),
+            hosts: HashMap::new(),
+            popup: None,
+            popup_was_focused: false,
             events: Vec::new(),
             mods: Mods::default(),
-            cursor: Point::default(),
-            buf: Buffer::new(1, 1),
+            had_windows: false,
             error: None,
         }
     }
@@ -1024,7 +1750,7 @@ mod tests {
         let seen = Rc::new(RefCell::new(Vec::new()));
         let sink = {
             let seen = Rc::clone(&seen);
-            Box::new(move |_d: &mut Desktop, e: &Event| seen.borrow_mut().push(e.id))
+            Box::new(move |_d: &mut WindowSet, e: &Event| seen.borrow_mut().push(e.id))
         };
         let mut r = headless_runner(Some(sink), None);
         r.events.push(Event::new(7, EventKind::Clicked));
@@ -1037,30 +1763,64 @@ mod tests {
         assert_eq!(*seen.borrow(), vec![7, 8]);
     }
 
+    /// The four declared flags become the platform's title-bar buttons, and
+    /// each one answers only for itself. See [`buttons_for`] for the ported
+    /// defect this replaces.
+    #[test]
+    fn the_declared_flags_become_the_platforms_buttons() {
+        use winit::window::WindowButtons as B;
+        let w = Window::new(1, Rect::new(0, 0, 200, 120), "w");
+        assert_eq!(buttons_for(&w), B::CLOSE | B::MINIMIZE | B::MAXIMIZE);
+        // `window.py::maximize_hit` gated maximize on `minimizable`, so a window
+        // like this one could never be maximized. There is no `and` here.
+        let w = Window::new(1, Rect::new(0, 0, 200, 120), "w").minimizable(false);
+        assert_eq!(buttons_for(&w), B::CLOSE | B::MAXIMIZE);
+        let w = Window::new(1, Rect::new(0, 0, 200, 120), "w")
+            .closable(false)
+            .maximizable(false);
+        assert_eq!(buttons_for(&w), B::MINIMIZE);
+    }
+
     fn one_window(ui: &mut Ui, id: WidgetId) {
         let th = ui.theme().clone();
-        let mut w = Window::new(id, Rect::new(6, 6, 180, 90), "Login", &th);
+        let mut w = Window::new(id, Rect::new(6, 6, 180, 90), "Login");
         w.content_mut()
             .base_mut()
             .add(Box::new(Label::new(10, Point::new(8, 16), "Nickname:")));
         w.content_mut().base_mut().add(Box::new(
             Button::new(11, Point::new(8, 40), 80, "Connect", &th).default(true),
         ));
-        ui.desktop_mut().add_window(w);
+        ui.windows_mut().add_window(w);
     }
 
     // --- the scaling seam --------------------------------------------------
 
+    /// **This assertion is the inverse of the one it replaces**, and the flip is
+    /// the point of the round.
+    ///
+    /// `set_scale_clamps_and_the_desktop_shrinks_in_logical_pixels` used to
+    /// assert that at 2.0 the logical size HALVED while the pixel size held:
+    /// there was one fixed buffer, so the only thing that could give was the
+    /// room measured in it. There is a window to grow now, so the logical size
+    /// holds and the physical size doubles — which is what "make the text
+    /// bigger" has always meant, and what the client could not previously do.
     #[test]
-    fn set_scale_clamps_and_the_desktop_shrinks_in_logical_pixels() {
+    fn set_scale_grows_the_pixels_and_leaves_the_logical_size_alone() {
         let mut ui = Ui::new(800, 600);
-        assert_eq!(ui.desktop().size(), (800, 600));
+        one_window(&mut ui, 1);
+        assert_eq!(ui.windows().window(1).unwrap().rect().w, 180);
+        assert_eq!(ui.physical_size(1), (180, 90));
 
         assert_eq!(ui.set_scale(2.0), 2.0);
-        assert_eq!(ui.desktop().size(), (400, 300));
-        // The buffer is exactly as many screen pixels as before: the CLIENT is
-        // drawn larger, the window is not.
-        assert_eq!(ui.pixel_size(), (800, 600));
+        assert_eq!(
+            ui.windows().window(1).unwrap().rect().w,
+            180,
+            "the LAYOUT does not move when the text size changes"
+        );
+        assert_eq!(ui.physical_size(1), (360, 180), "the window does");
+        // And the screen the windows are placed on is untouched: it is a
+        // property of the display, not of the text size.
+        assert_eq!(ui.windows().screen(), (800, 600));
 
         // The clamp, from both directions.
         assert_eq!(ui.set_scale(0.1), MIN_SCALE);
@@ -1069,45 +1829,59 @@ mod tests {
         assert_eq!(ui.set_scale(2.0), 2.0);
         assert_eq!(ui.set_scale(f32::NAN), 2.0);
         assert_eq!(ui.set_scale(f32::INFINITY), 2.0);
-        assert_eq!(ui.scale(), 2.0);
+        assert_eq!(ui.user_scale(), 2.0);
     }
 
     /// FLOOR, never round — "never claim more room than exists". 801 at 2.0 is
     /// 400.5 logical pixels, and 401 of them do not exist.
     #[test]
     fn the_logical_size_is_floored_not_rounded() {
-        let mut ui = Ui::new(801, 601);
+        let mut ui = Ui::new(1024, 768);
+        one_window(&mut ui, 1);
         ui.set_scale(2.0);
-        assert_eq!(ui.desktop().size(), (400, 300));
+        assert_eq!(ui.logical_size(1, 801, 601), (400, 300));
     }
 
     /// A display scale factor and a user scale multiply into ONE number, which
-    /// is the whole reason HiDPI needs no second code path.
+    /// is the whole reason HiDPI needs no second code path — and it is now PER
+    /// WINDOW, so a window dragged onto a second monitor changes nothing about
+    /// any other window.
     #[test]
     fn the_display_factor_and_the_user_setting_are_one_scale() {
         let mut ui = Ui::new(1000, 800);
-        ui.set_window_scale(2.0);
-        assert_eq!(ui.scale(), 2.0);
-        assert_eq!(ui.desktop().size(), (500, 400));
+        one_window(&mut ui, 1);
+        one_window(&mut ui, 2);
+        ui.windows_mut().set_os_scale(1, 2.0);
+        assert_eq!(ui.scale_of(1), 2.0);
+        assert_eq!(ui.scale_of(2), 1.0, "the other window did not notice");
         ui.set_scale(1.5);
-        assert_eq!(ui.scale(), 3.0);
-        assert_eq!(ui.desktop().size(), (333, 266));
+        assert_eq!(ui.scale_of(1), 3.0);
+        assert_eq!(ui.scale_of(2), 1.5);
+        // Layout is measured in the USER's scale and never in this one: logical
+        // pixels are by definition independent of which monitor a window is on.
+        assert_eq!(ui.user_scale(), 1.5);
+        assert_eq!(ui.windows().window(1).unwrap().rect().w, 180);
     }
 
     /// Input is divided by the same factor on the way in — `app.py::App._at`.
     #[test]
     fn mouse_positions_come_in_through_the_same_factor() {
         let mut ui = Ui::new(400, 300);
-        assert_eq!(ui.logical(100.0, 50.0), Point::new(100, 50));
+        one_window(&mut ui, 1);
+        assert_eq!(ui.logical(1, 100.0, 50.0), Point::new(100, 50));
         ui.set_scale(2.0);
-        assert_eq!(ui.logical(100.0, 50.0), Point::new(50, 25));
+        assert_eq!(ui.logical(1, 100.0, 50.0), Point::new(50, 25));
         ui.set_scale(0.75);
-        assert_eq!(ui.logical(100.0, 50.0), Point::new(133, 67));
+        assert_eq!(ui.logical(1, 100.0, 50.0), Point::new(133, 67));
     }
 
     /// A click at the physical position of a button reaches that button at
     /// EVERY scale. This is the seam the whole model rests on: if it moved, the
     /// text-size setting would make the client unusable rather than bigger.
+    ///
+    /// It is per window now, and the arithmetic got simpler rather than harder:
+    /// a press arrives with the window it happened in, so the only conversion
+    /// left is device pixels to logical ones.
     #[test]
     fn a_click_finds_the_same_widget_at_every_scale() {
         for &k in &[1.0f32, 1.5, 2.0, 3.0] {
@@ -1115,16 +1889,15 @@ mod tests {
             ui.set_clock(Some(0.0));
             ui.set_scale(k);
             one_window(&mut ui, 1);
-            // The button, in LOGICAL pixels: window at 6,6 + content at 1,19 +
-            // button at 8,40, and 20 tall.
-            let lx = 6 + 1 + 8 + 40;
-            let ly = 6 + 19 + 40 + 10;
-            // ...and where that lands on the screen at this scale.
+            // The button, in the window's own CLIENT pixels: at (8, 40), 80
+            // wide and 20 tall.
+            let (lx, ly) = (8 + 40, 40 + 10);
+            // ...and where that lands inside the window at this scale.
             let (px, py) = ((lx as f32 * k) as f64, (ly as f32 * k) as f64);
-            let p = ui.logical(px, py);
+            let p = ui.logical(1, px, py);
             let mut ev = Vec::new();
-            ui.mouse_down(p, MouseButton::Primary, &mut ev);
-            ui.mouse_up(p, MouseButton::Primary, &mut ev);
+            ui.mouse_down(1, p, MouseButton::Primary, &mut ev);
+            ui.mouse_up(1, p, MouseButton::Primary, &mut ev);
             assert!(
                 ev.iter()
                     .any(|e| e.id == 11 && e.kind == crate::widgets::EventKind::Clicked),
@@ -1137,38 +1910,56 @@ mod tests {
     /// the same window, the same layout, at 1.0 and at 2.0.
     #[test]
     fn golden_scaled_client() {
-        let mut ui = Ui::new(200, 110);
+        let mut ui = Ui::new(400, 300);
         ui.set_clock(Some(0.0));
         one_window(&mut ui, 1);
-        let one = ui.render_once(Some(&artifact_path("scale-1x.png")));
-        assert_golden("scale-1x", &one, 0xbdaf2d0043e011af);
+        assert_eq!(ui.physical_size(1), (180, 90));
+        let one = ui.render_window(1, Some(&artifact_path("scale-1x.png")));
+        assert_golden("scale-1x", &one, 0x4c8a_9701_fbda_8149);
 
-        // Twice the buffer AND twice the scale: the same logical desktop, drawn
-        // larger. Nothing in the window's layout is touched.
-        let mut ui = Ui::new(400, 220);
+        // Twice the scale: the same logical window, drawn larger. Nothing in
+        // its layout is touched, and the buffer is twice the size because the
+        // WINDOW is now twice the size on screen.
+        let mut ui = Ui::new(400, 300);
         ui.set_clock(Some(0.0));
         ui.set_scale(2.0);
         one_window(&mut ui, 1);
-        assert_eq!(ui.desktop().size(), (200, 110));
-        let two = ui.render_once(Some(&artifact_path("scale-2x.png")));
-        assert_golden("scale-2x", &two, 0x3a848c1a35a84f67);
+        assert_eq!(ui.windows().window(1).unwrap().rect().w, 180);
+        assert_eq!(ui.physical_size(1), (360, 180));
+        let two = ui.render_window(1, Some(&artifact_path("scale-2x.png")));
+        assert_golden("scale-2x", &two, 0x64ac_ffbe_caf9_6731);
     }
 
     // --- the headless path -------------------------------------------------
 
     #[test]
-    fn render_once_writes_a_real_png_and_needs_no_platform() {
-        let mut ui = Ui::new(64, 48);
+    fn render_writes_a_real_png_and_needs_no_platform() {
+        let mut ui = Ui::new(200, 150);
         ui.set_clock(Some(0.0));
         one_window(&mut ui, 1);
         let dir = std::env::temp_dir().join("kdx-ui-tests");
-        let path = dir.join("render_once.png");
-        let _ = std::fs::remove_file(&path);
-        let buf = ui.render_once(Some(&path));
-        assert_eq!((buf.w, buf.h), (64, 48));
-        let bytes = std::fs::read(&path).expect("a file appeared");
-        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
-        let _ = std::fs::remove_file(&path);
+        for (name, buf) in [
+            ("window.png", {
+                let p = dir.join("window.png");
+                let _ = std::fs::remove_file(&p);
+                (ui.render_window(1, Some(&p)), p)
+            }),
+            ("sheet.png", {
+                let p = dir.join("sheet.png");
+                let _ = std::fs::remove_file(&p);
+                (ui.render_sheet(Some(&p)), p)
+            }),
+        ] {
+            let (b, path) = buf;
+            let bytes = std::fs::read(&path).unwrap_or_else(|_| panic!("{name} appeared"));
+            assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+            assert!(b.px.iter().any(|&p| p != 0), "{name} drew nothing");
+            let _ = std::fs::remove_file(&path);
+        }
+        // The window's own picture is the window's own size; the sheet is the
+        // screen's.
+        assert_eq!((ui.render_window(1, None).w), 180);
+        assert_eq!((ui.render_sheet(None).w), 200);
     }
 
     /// The clock is pinnable, and that is the only reason a golden of an
@@ -1187,7 +1978,7 @@ mod tests {
 
     #[test]
     fn a_worker_thread_can_ask_for_a_frame_before_the_loop_exists() {
-        let app = App::new("t", 32, 32);
+        let app = App::new(32, 32);
         let w = app.waker();
         let w2 = w.clone();
         std::thread::spawn(move || w2.wake()).join().unwrap();

@@ -170,8 +170,10 @@ pub const QUOTE_MAX: usize = 0x2000;
 // The window
 // =============================================================================
 
-const WIN_W: i32 = 460;
-const WIN_H: i32 = 340;
+// Client size, not outer: the OS draws the frame now, so these are the
+// drawable area. Folded from the old 460x340 outer by (-2, -title_h-2).
+const WIN_W: i32 = 458;
+const WIN_H: i32 = 320;
 
 /// The smallest this window may be dragged to.
 ///
@@ -183,8 +185,8 @@ const WIN_H: i32 = 340;
 /// looking at `captures/rust10/gui-news-reply-small.png`, which is what that
 /// picture is for; it is `news.rs`'s vanished Close button, in the window where
 /// it costs more.
-const MIN_W: i32 = 300;
-const MIN_H: i32 = 230;
+const MIN_W: i32 = 298;
+const MIN_H: i32 = 210;
 
 /// No body box shorter than this, whatever the frame does.
 const MIN_BODY_H: i32 = 40;
@@ -255,7 +257,7 @@ pub fn open(
     reply_to: Option<&NewsMessage>,
     ev: &mut Vec<Event>,
 ) -> WidgetId {
-    ui.desktop_mut().close_window(WIN, ev);
+    ui.windows_mut().close_window(WIN, ev);
     let th = ui.theme().clone();
     let (title, body) = match reply_to {
         Some(m) => reply_prefill(m),
@@ -279,11 +281,10 @@ pub fn open(
         } else {
             "KDX Post News Message"
         },
-        &th,
     );
     win.min_w = MIN_W;
     win.min_h = MIN_H;
-    let g = geom(WIN_W - 2, WIN_H - th.title_h - 2);
+    let g = geom(WIN_W, WIN_H);
     let where_to = if name.is_empty() {
         format!("Posting to newsgroup {group}")
     } else {
@@ -353,7 +354,7 @@ pub fn open(
             // this row ran under (`captures/rust10/gui-news-reply.png`).
             Button::new(B_POST, Point::new(g.post_x, g.btn_y), 90, "Post", &th).default(true),
         ));
-        // Spelled exactly `Cancel`: `Desktop::on_key` finds a button named
+        // Spelled exactly `Cancel`: `WindowSet::on_key` finds a button named
         // `Cancel` or `Close` for Escape, and this window is one Escape ought
         // to leave.
         c.add(Box::new(Button::new(
@@ -365,11 +366,11 @@ pub fn open(
         )));
     }
 
-    let id = ui.desktop_mut().add_window(win);
+    let id = ui.windows_mut().add_window(win);
     // A window you have to click before you can type in is a window that feels
     // broken. A reply already has its title, so the body is where the caret
     // belongs; a new post starts at the title.
-    ui.desktop_mut().set_focus(Some(if reply_to.is_some() {
+    ui.windows_mut().set_focus(Some(if reply_to.is_some() {
         T_BODY
     } else {
         F_TITLE
@@ -377,9 +378,9 @@ pub fn open(
     id
 }
 
-/// Is it on screen? The desktop is the authority.
+/// Is it on screen? The window set is the authority.
 pub fn is_open(ui: &Ui) -> bool {
-    ui.desktop().window(WIN).is_some()
+    ui.windows().window(WIN).is_some()
 }
 
 /// Turn the Post button off when the link it would post over is down.
@@ -388,7 +389,7 @@ pub fn is_open(ui: &Ui) -> bool {
 /// body stays typeable on a dead link and the refusal happens at the button —
 /// which is also what `serverwin::handle` does about the same gap.
 pub fn refresh(ui: &mut Ui, win: WidgetId, live: bool) {
-    let Some(w) = ui.desktop_mut().window_mut(win) else {
+    let Some(w) = ui.windows_mut().window_mut(win) else {
         return;
     };
     if let Some(b) = widget_mut::<Button>(w.content_mut(), B_POST) {
@@ -398,7 +399,7 @@ pub fn refresh(ui: &mut Ui, win: WidgetId, live: bool) {
 
 /// Say why it did not go.
 pub fn set_status(ui: &mut Ui, win: WidgetId, text: &str) {
-    let Some(w) = ui.desktop_mut().window_mut(win) else {
+    let Some(w) = ui.windows_mut().window_mut(win) else {
         return;
     };
     if let Some(l) = widget_mut::<Label>(w.content_mut(), MSG) {
@@ -414,7 +415,7 @@ pub fn forget() {
 /// Answer a `WindowResized`: put every widget back where [`geom`] says it goes.
 ///
 /// **This is not decoration, and the picture says why.** `Window::reflow` has
-/// already run — the desktop calls it from `resize` before the event — and it
+/// already run — the toolkit calls it from `resize` before the event — and it
 /// works from one heuristic: the biggest child is the main area, and a child
 /// whose right or bottom edge is within 8 px of that area's grows with it.
 /// That is a good guess for the body box and a bad one for the row underneath
@@ -428,7 +429,7 @@ pub fn forget() {
 /// nothing the second time — [`geom`]'s own property, and the one that keeps a
 /// drag from walking the button row up the window.
 pub fn relayout(ui: &mut Ui, win: WidgetId) {
-    let Some(w) = ui.desktop_mut().window_mut(win) else {
+    let Some(w) = ui.windows_mut().window_mut(win) else {
         return;
     };
     let (cw, ch) = {
@@ -531,7 +532,7 @@ fn submit(ui: &mut Ui) -> Action {
     let Some(t) = TARGET.with(|t| t.borrow().clone()) else {
         return Action::None;
     };
-    let Some(w) = ui.desktop_mut().window_mut(WIN) else {
+    let Some(w) = ui.windows_mut().window_mut(WIN) else {
         return Action::None;
     };
     let title = widget_mut::<TextField>(w.content_mut(), F_TITLE)
@@ -691,14 +692,14 @@ mod tests {
     fn the_layout_is_idempotent_and_keeps_the_post_button() {
         // The design size first: `open` builds from `geom`, so if these numbers
         // drifted the four committed screenshots would have changed with them.
-        let d = geom(WIN_W - 2, WIN_H - 18 - 2);
+        let d = geom(WIN_W, WIN_H);
         assert_eq!((d.post_x, d.cancel_x, d.btn_y), (348, 248, 296));
         assert_eq!(d.body, Rect::new(12, 60, 432, 168));
         assert_eq!(d.field_w, 372);
 
         for (w, h) in [
-            (WIN_W - 2, WIN_H - 20),
-            (MIN_W - 2, MIN_H - 20),
+            (WIN_W, WIN_H),
+            (MIN_W, MIN_H),
             (120, 60),
             (1600, 1200),
         ] {
@@ -712,11 +713,11 @@ mod tests {
             assert!(a.cancel_x >= 12, "Cancel at {} in {w}", a.cancel_x);
             assert!(a.post_x >= a.cancel_x + 90, "the buttons overlap at {w}");
             assert!(
-                a.post_x + 90 <= w.max(MIN_W - 2),
+                a.post_x + 90 <= w.max(MIN_W),
                 "Post ends at {} in a panel {w} wide",
                 a.post_x + 90
             );
-            assert!(a.btn_y + 24 <= h.max(MIN_H - 20) + 4);
+            assert!(a.btn_y + 24 <= h.max(MIN_H) + 4);
         }
     }
 

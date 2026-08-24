@@ -242,7 +242,7 @@ fn two_sessions_against_our_own_kdxd() {
     let (tx, rx) = mpsc::channel();
     // `App::new` opens no window and builds no event loop, so a `Waker` costs
     // nothing on a machine with no display — which is where this runs.
-    let waker = kdx_ui::app::App::new("kdx-gui live test", 1, 1).waker();
+    let waker = kdx_ui::app::App::new(1, 1).waker();
 
     println!("dialling {} twice", server.addr);
     let one = session::dial(

@@ -73,18 +73,22 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// same reason as `kdx-cli`'s.
 const DEFAULT_PORT: u16 = 10700;
 
-/// The window, in physical pixels, and its title.
+/// The SCREEN the client lays its windows out on, in logical pixels.
 ///
 /// `impl/kdxui/app.py::App.__init__` is `width=1024, height=768, title="KDX"`
-/// and `impl/kdx_gui.py`'s `__main__` takes all three defaults. The desktop is
-/// laid out in logical pixels at fixed coordinates — the sidebar is at
-/// `(10, 10)` and the first server window at `(300, 96)` — so this is not a
-/// preference: it is the size those coordinates were chosen for.
+/// and `impl/kdx_gui.py`'s `__main__` takes both defaults. It used to be one
+/// operating-system window that everything was drawn inside. It is not any
+/// more: every KDX window is a real top-level window now, and this is the
+/// fallback screen the placement rules measure against before the platform has
+/// told us about a monitor. The client's coordinates were chosen for it — the
+/// sidebar at `(10, 10)`, the first server window at `(300, 96)` — so the
+/// number still has to be this number.
+///
+/// The title is gone with the single window: `App::new` has nothing to title,
+/// and every window carries its own (`shell.rs`, `serverwin::title_for`, ...).
 const WINDOW_W: u32 = 1024;
 /// See [`WINDOW_W`].
 const WINDOW_H: u32 = 768;
-/// See [`WINDOW_W`].
-const TITLE: &str = "KDX";
 
 /// It worked, or the person closed the window.
 const EXIT_OK: u8 = 0;
@@ -164,7 +168,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// Open the window and run until it closes.
+/// Open the client's windows and run until the last one closes.
 ///
 /// The whole application is the three lines in the middle. `Client::new` is
 /// handed the [`Ui`](kdx_ui::app::Ui) once, before the platform exists, so that
@@ -178,7 +182,7 @@ fn run(args: Args) -> u8 {
         note(&format!("tracing this session to {}", path.display()));
     }
 
-    let mut app = App::new(TITLE, WINDOW_W, WINDOW_H);
+    let mut app = App::new(WINDOW_W, WINDOW_H);
 
     // The waker is taken FIRST, and the two-line shape is load-bearing. The
     // contract's own `Client::new(app.ui_mut(), args, app.waker())` does not

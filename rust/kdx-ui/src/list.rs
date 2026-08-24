@@ -158,7 +158,7 @@ impl Column {
 ///   that scrolled, which is the only id the application ever knew about;
 /// * `find`/`locate_mut` check self before children, so a lookup by that id
 ///   always resolves to the `ListView` and never to its bar;
-/// * because a lookup resolves to the list, the Desktop routes the whole drag
+/// * because a lookup resolves to the list, the window set routes the whole drag
 ///   here, and this widget forwards it to the bar itself (see `on_mouse_down`).
 pub struct ListView {
     base: Base,
@@ -768,7 +768,7 @@ impl Widget for ListView {
     ) {
         let at = origin.offset(self.base.rect.x, self.base.rect.y);
 
-        // The bar shares our id, so the Desktop routes its clicks here. Forward
+        // The bar shares our id, so the window set routes its clicks here. Forward
         // them before anything else looks at the point.
         if let Some(r) = self.bar_rect(at) {
             if r.contains(p) {
@@ -791,7 +791,7 @@ impl Widget for ListView {
                     ev.push(Event::new(self.base.id, EventKind::Selected(i)));
                 }
             }
-            // The application decides the items and calls `Desktop::open_menu`.
+            // The application decides the items and calls `WindowSet::open_menu`.
             ev.push(Event::new(
                 self.base.id,
                 EventKind::ContextRequested { row, at: p },
@@ -878,7 +878,7 @@ impl Widget for ListView {
                     true
                 }
                 // Nothing selected, so nothing to activate — and saying so is
-                // what lets the Desktop fall through to the window's default
+                // what lets the window set fall through to the window's default
                 // button (port contract §8.2).
                 None => false,
             },
@@ -1653,7 +1653,7 @@ mod tests {
         assert_eq!(lv.filter(), "Ä");
         assert!(lv.on_key(Key::Escape, None, Mods::default(), &cx, &mut ev));
         assert_eq!(lv.filter(), "");
-        // With no filter both keys are declined, so the Desktop's Escape chain
+        // With no filter both keys are declined, so the Escape chain in window.rs
         // and the window's Cancel button still get their turn.
         assert!(!lv.on_key(Key::Escape, None, Mods::default(), &cx, &mut ev));
         assert!(!lv.on_key(Key::Backspace, None, Mods::default(), &cx, &mut ev));
@@ -1711,7 +1711,7 @@ mod tests {
 
     #[test]
     fn enter_activates_only_when_something_is_selected() {
-        // The `false` is load-bearing: it is what lets the Desktop fall through
+        // The `false` is load-bearing: it is what lets the window set fall through
         // to the window's default button.
         let th = theme();
         let cx = ctx(&th, 0.0);
@@ -2055,7 +2055,7 @@ mod tests {
             let bar = lv.bar().expect("a list has a scrollbar by default");
             assert_eq!((bar.total(), bar.page(), bar.top()), (40, vis, 0));
         }
-        // The bar is dragged behind the list's back, as the Desktop's routing
+        // The bar is dragged behind the list's back, as the window set's routing
         // would do if it ever addressed the bar directly.
         lv.bar_mut().unwrap().set_range(40, vis, 7);
         lv.sync_bar();

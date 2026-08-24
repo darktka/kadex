@@ -102,8 +102,10 @@ pub fn owns(id: WidgetId) -> bool {
 // Layout
 // =============================================================================
 
-const WIN_W: i32 = 560;
-const WIN_H: i32 = 250;
+// Client size, not outer: the OS draws the frame. Folded from the old
+// 560x250 outer by (-2, -title_h-2).
+const WIN_W: i32 = 558;
+const WIN_H: i32 = 230;
 const ORIGIN: Point = Point::new(300, 400);
 const LIST_RECT: Rect = Rect::new(6, 6, 546, 150);
 const NOTE_AT: Point = Point::new(6, 162);
@@ -112,10 +114,12 @@ const BTN_W: i32 = 74;
 const BTN_GAP: i32 = 80;
 
 /// Small enough to be got out of the way, big enough that the button row and
-/// two rows of list survive it. Below this the window would be a title bar with
-/// four buttons under it, which is not a smaller version of this window.
-const MIN_W: i32 = 400;
-const MIN_H: i32 = 170;
+/// two rows of list survive it. Below this the window would be four buttons
+/// and nothing else, which is not a smaller version of this window.
+///
+/// Client pixels, folded from the old 400x170 outer by (-2, -title_h-2).
+const MIN_W: i32 = 398;
+const MIN_H: i32 = 150;
 
 // =============================================================================
 // What a click means
@@ -141,13 +145,13 @@ pub enum Action {
 // The four steps: build, register (the shell's), update, close (the shell's)
 // =============================================================================
 
-/// Build the window and put it on the desktop.
+/// Build the window and put it on the window set.
 ///
 /// **Never registers itself** (app contract §3.2): `Client::show` is the only
 /// place raise-or-build is written.
 pub fn open(ui: &mut Ui, ts: &[Transfer], ev: &mut Vec<Event>) -> WidgetId {
-    if ui.desktop().window(WIN).is_some() {
-        ui.desktop_mut().raise_window(WIN, ev);
+    if ui.windows().window(WIN).is_some() {
+        ui.windows_mut().raise_window(WIN, ev);
         refresh(ui, WIN, ts);
         return WIN;
     }
@@ -156,7 +160,6 @@ pub fn open(ui: &mut Ui, ts: &[Transfer], ev: &mut Vec<Event>) -> WidgetId {
         WIN,
         Rect::new(ORIGIN.x, ORIGIN.y, WIN_W, WIN_H),
         "KDX File Transfers",
-        &th,
     );
     win.min_w = MIN_W;
     win.min_h = MIN_H;
@@ -183,7 +186,7 @@ pub fn open(ui: &mut Ui, ts: &[Transfer], ev: &mut Vec<Event>) -> WidgetId {
     let note = Label::new(NOTE, NOTE_AT, "")
         .color(th.text_dim)
         .font(th.font_small)
-        .max_w(WIN_W - 12);
+        .max_w(WIN_W - 10);
 
     let c = win.content_mut().base_mut();
     c.add(Box::new(list));
@@ -198,14 +201,14 @@ pub fn open(ui: &mut Ui, ts: &[Transfer], ev: &mut Vec<Event>) -> WidgetId {
         )));
     }
 
-    ui.desktop_mut().add_window(win);
+    ui.windows_mut().add_window(win);
     refresh(ui, WIN, ts);
     WIN
 }
 
-/// Is it on screen? The desktop is the authority, never a remembered flag.
+/// Is it on screen? The window set is the authority, never a remembered flag.
 pub fn is_open(ui: &Ui) -> bool {
-    ui.desktop().window(WIN).is_some()
+    ui.windows().window(WIN).is_some()
 }
 
 /// Copy the whole list onto the window.
@@ -222,7 +225,7 @@ pub fn refresh(ui: &mut Ui, win: WidgetId, ts: &[Transfer]) {
 /// Split from [`refresh`] so the per-frame path never builds the rows twice:
 /// `poll_transfers` builds them to compare, and hands the same value here.
 pub fn set_rows(ui: &mut Ui, win: WidgetId, rows: Vec<(Vec<Cell>, RowStyle)>) {
-    let Some(w) = ui.desktop_mut().window_mut(win) else {
+    let Some(w) = ui.windows_mut().window_mut(win) else {
         return;
     };
     let Some(lv) = widget_mut::<ListView>(w.content_mut(), LIST) else {
@@ -244,13 +247,13 @@ pub fn set_rows(ui: &mut Ui, win: WidgetId, rows: Vec<(Vec<Cell>, RowStyle)>) {
 /// Leaving it stale is visible and was found by looking at a screen
 /// (`captures/rust10/gui-transfers-narrow.png`, before this existed): dragged
 /// to [`MIN_W`] the note kept a 548-pixel budget inside a 388-pixel panel, so
-/// instead of ending in an ellipsis it ran under the window frame and was cut
-/// mid-word by the content clip. A sentence that says *where the partial file
+/// instead of ending in an ellipsis it ran off the edge and was cut mid-word
+/// by the content clip. A sentence that says *where the partial file
 /// is* losing its last third without saying so is the failure this function
 /// exists to stop.
 pub fn relayout(ui: &mut Ui, win: WidgetId) {
     let th = ui.theme().clone();
-    let Some(w) = ui.desktop_mut().window_mut(win) else {
+    let Some(w) = ui.windows_mut().window_mut(win) else {
         return;
     };
     let inner = (w.content_mut().base().rect.w - 2 * NOTE_AT.x).max(0);
@@ -281,7 +284,7 @@ pub fn relayout(ui: &mut Ui, win: WidgetId) {
 
 /// Say something on the window's own note line.
 pub fn set_status(ui: &mut Ui, win: WidgetId, text: &str) {
-    let Some(w) = ui.desktop_mut().window_mut(win) else {
+    let Some(w) = ui.windows_mut().window_mut(win) else {
         return;
     };
     if let Some(l) = widget_mut::<Label>(w.content_mut(), NOTE) {
@@ -415,7 +418,7 @@ pub fn note_for(t: &Transfer) -> String {
 /// empty list there is a row on screen and nothing behind it, and an index into
 /// nothing is how a Cancel button cancels somebody else's transfer.
 fn selected(ui: &mut Ui, ts: &[Transfer]) -> Option<usize> {
-    let w = ui.desktop_mut().window_mut(WIN)?;
+    let w = ui.windows_mut().window_mut(WIN)?;
     let lv = widget_mut::<ListView>(w.content_mut(), LIST)?;
     let i = lv.selected()?;
     (i < ts.len()).then_some(i)

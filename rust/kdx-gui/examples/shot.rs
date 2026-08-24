@@ -1,4 +1,4 @@
-//! The server window's artifacts: four pictures, written to `captures/rust9/`.
+//! The server window's artifacts: four pictures, written to `captures/rust12/`.
 //!
 //! Headless on purpose — no window, no event loop, no display server, and no
 //! network. It builds a `ServerState` by hand, opens the real
@@ -43,11 +43,11 @@ use kdx_net::messages::{UserRecord, PUBLIC_CHAT};
 use kdx_ui::app::Ui;
 use kdx_ui::list::TextArea;
 use kdx_ui::widgets::{widget_mut, MouseButton};
-use kdx_ui::{Theme, Widget};
+use kdx_ui::Theme;
 
 fn out(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../captures/rust9")
+        .join("../../captures/rust12")
         .join(format!("{name}.png"))
 }
 
@@ -60,20 +60,19 @@ fn main() {
     // which is exactly the case a line arriving for a closed window hits.
     let st = sample(&th, serverwin::log_width(&ui, 1));
     let win = serverwin::open(&mut ui, &st, 0);
-    ui.render_once(Some(&out("gui-server")));
+    ui.render_sheet(Some(&out("gui-server")));
 
     // --- the same window, dragged to the smallest size it allows -----------
     //
-    // Through `Window::resize`, which is what the desktop's own drag calls, so
+    // Through `Window::resize`, which is what the window manager's own drag calls, so
     // `reflow` runs exactly as it would under the mouse; then `relayout`, which
     // is what the shell calls on the `WindowResized` that follows.
     {
-        let theme = ui.theme().clone();
-        if let Some(w) = ui.desktop_mut().window_mut(win) {
-            w.resize(320, 200, &theme);
+        if let Some(w) = ui.windows_mut().window_mut(win) {
+            w.resize(320, 200);
         }
         serverwin::relayout(&mut ui, win);
-        ui.render_once(Some(&out("gui-server-narrow")));
+        ui.render_sheet(Some(&out("gui-server-narrow")));
     }
 
     // --- a four-line entry -------------------------------------------------
@@ -81,7 +80,7 @@ fn main() {
     let win = serverwin::open(&mut ui, &st, 0);
     {
         let text = "four lines of it, typed with alt-Return between each\nsecond line\nthird line\nand the fourth, which is where a chat box stops growing";
-        if let Some(w) = ui.desktop_mut().window_mut(win) {
+        if let Some(w) = ui.windows_mut().window_mut(win) {
             if let Some(t) = widget_mut::<TextArea>(w.content_mut(), ids::chat_entry(st.id)) {
                 t.set_text(text);
             }
@@ -90,18 +89,18 @@ fn main() {
         // here the count is known, so the handler is called directly. It is the
         // same function the event runs through.
         serverwin::on_grew(&mut ui, st.id, 4);
-        ui.render_once(Some(&out("gui-server-typing")));
+        ui.render_sheet(Some(&out("gui-server-typing")));
     }
 
     // --- the whole client drawn twice as big -------------------------------
     //
-    // The buffer is doubled and the scale is 2.0, so the desktop still has
+    // The buffer is doubled and the scale is 2.0, so the screen still has
     // 1024x768 LOGICAL pixels and every layout number in `serverwin.rs` is
     // untouched. A picture that is merely bigger is the point: if a layout
     // changed, the scaling seam is wrong.
     let mut ui = ui_at(2.0);
     serverwin::open(&mut ui, &st, 0);
-    ui.render_once(Some(&out("gui-scale2x")));
+    ui.render_sheet(Some(&out("gui-scale2x")));
 
     // --- the two pictures of the whole CLIENT ------------------------------
     //
@@ -120,19 +119,19 @@ fn main() {
 
     let mut ui = ui_at(1.0);
     let mut client = Client::new_headless(&mut ui, Args::default());
-    ui.render_once(Some(&out("gui-connect")));
+    ui.render_sheet(Some(&out("gui-connect")));
 
     // Furnish it the way the network does, then open Commands with a click.
     let sample = sample(&th, serverwin::log_width(&ui, 1));
     furnish(&mut client, &mut ui, &sample);
     let btn = sidebar_button(&ui, 0);
     let mut ev = Vec::new();
-    ui.mouse_move(btn, &mut ev);
-    ui.mouse_down(btn, MouseButton::Primary, &mut ev);
-    ui.mouse_up(btn, MouseButton::Primary, &mut ev);
+    ui.mouse_move(ids::SIDEBAR_WIN, btn, &mut ev);
+    ui.mouse_down(ids::SIDEBAR_WIN, btn, MouseButton::Primary, &mut ev);
+    ui.mouse_up(ids::SIDEBAR_WIN, btn, MouseButton::Primary, &mut ev);
     client.on_frame(&mut ui, &ev);
-    assert!(ui.desktop().menu_open(), "the Commands menu did not open");
-    ui.render_once(Some(&out("gui-menu")));
+    assert!(ui.windows().menu_open(), "the Commands menu did not open");
+    ui.render_sheet(Some(&out("gui-menu")));
 
     println!("wrote {}", out("gui-connect").display());
     println!("wrote {}", out("gui-menu").display());
@@ -150,17 +149,16 @@ fn scratch() -> PathBuf {
     d
 }
 
-/// The middle of the `i`-th sidebar button, in desktop coordinates — so the
+/// The middle of the `i`-th sidebar button, in the sidebar's client coordinates — so the
 /// click below lands on the button rather than on a number somebody wrote down.
 fn sidebar_button(ui: &Ui, i: usize) -> kdx_ui::Point {
-    let w = ui.desktop().window(ids::SIDEBAR_WIN).expect("the sidebar");
-    let wr = w.rect();
-    let cr = w.content.base().rect;
+    let w = ui.windows().window(ids::SIDEBAR_WIN).expect("the sidebar");
     let r = kdx_ui::widgets::find(&w.content, ids::sb_item(i))
         .expect("the button")
         .base()
         .rect;
-    kdx_ui::Point::new(wr.x + cr.x + r.x + r.w / 2, wr.y + cr.y + r.y + r.h / 2)
+    // The sidebar's CLIENT coordinates: input arrives per window now.
+    kdx_ui::Point::new(r.x + r.w / 2, r.y + r.h / 2)
 }
 
 /// Push the sample server at a client through the same channel a worker uses.
@@ -187,13 +185,16 @@ fn furnish(c: &mut Client, ui: &mut Ui, st: &ServerState) {
     c.on_frame(ui, &[]);
 }
 
-/// A desktop of 1024x768 logical pixels at `scale`.
+/// A screen of 1024x768 logical pixels at `scale`.
 ///
 /// The clock is pinned before anything is drawn, always: the flashing title bar
 /// is a function of `now`, and a picture of an animation taken at whatever time
 /// it happened to be is not reproducible.
 fn ui_at(scale: f32) -> Ui {
-    let mut ui = Ui::new((1024.0 * scale) as u32, (768.0 * scale) as u32);
+    // The LOGICAL screen, whatever the scale. `Ui::new` used to take a pixel
+    // size, which is why this was multiplied; it takes the screen the windows
+    // are placed on now, and a logical pixel is the same pixel at every scale.
+    let mut ui = Ui::new(1024, 768);
     ui.set_scale(scale);
     ui.set_clock(Some(0.0));
     ui

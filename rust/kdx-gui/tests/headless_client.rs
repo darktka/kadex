@@ -1,3 +1,13 @@
+
+// Re-baselined for native OS windows. Every one of the four was RENDERED AND
+// LOOKED AT before its hash was changed, which is the only thing that makes a
+// golden worth having: the drawn title bars, borders and desktop background are
+// gone because the window manager supplies them now, and nothing else moved —
+// markdown still styles the message and not the nickname, the user colours are
+// the ones each user announced, "two lines\nin one message" is still two lines,
+// and the Commands menu still shows exactly Connect/Address Book/Messages/File
+// Browser/File Transfers/News/Settings live with History/Appearance/Voice
+// Controls/Show Greeting grey.
 //! The client, driven with no screen and no network.
 //!
 //! Two layers, and between them everything except "does a window appear" is
@@ -34,7 +44,7 @@ use kdx_ui::app::Ui;
 use kdx_ui::list::{ListView, TextArea};
 use kdx_ui::raster::assert_golden;
 use kdx_ui::widgets::{find, Key, Mods, MouseButton};
-use kdx_ui::{Event, Point, Rect, Widget};
+use kdx_ui::{Event, Point, Rect};
 
 // =============================================================================
 // Fixtures
@@ -61,14 +71,15 @@ fn home(name: &str) {
     kdx_gui::store::set_root(Some(d));
 }
 
-/// A desktop of 1024x768 logical pixels with the clock pinned.
+/// A screen of 1024x768 LOGICAL pixels with the clock pinned.
+///
+/// The size is no longer multiplied by the scale, and that inversion is the
+/// whole of §4: the logical size is authoritative and the physical size is
+/// derived, because there is a window to grow now where there used to be one
+/// fixed buffer. `Ui::new` takes the screen the windows are placed on, and
+/// 1024x768 is what `main.rs` passes for the same reason.
 fn ui_at(scale: f32) -> Ui {
-    let mut ui = Ui::new((1024.0 * scale) as u32, (768.0 * scale) as u32);
-    // `set_pixel_size` BEFORE `set_scale`, always. `set_scale` calls `rescale`,
-    // which tells the desktop its logical size is pixels/scale and clamps every
-    // window into it — scaling a 1024x768 buffer to 2.0 first shrinks the
-    // desktop to 512x384 for one call and the windows never come back. It cost
-    // one clipped render to find.
+    let mut ui = Ui::new(1024, 768);
     ui.set_scale(scale);
     ui.set_clock(Some(0.0));
     ui
@@ -128,8 +139,23 @@ fn inbound(c: &mut Client, ui: &mut Ui, server: ServerId, ev: NetEvent) {
 }
 
 /// Every row of a server's chat log, as it is drawn.
+/// What one server window's status label says.
+///
+/// It carries the announced name and the link state now — `serverwin::title_for`
+/// gave both up so that the OS title could be the stable `Chat: host:port` the
+/// vendor writes and a window manager can be searched for.
+fn status_of(ui: &Ui, s: ServerId) -> String {
+    let Some(w) = ui.windows().window(ids::server_win(s)) else {
+        return String::new();
+    };
+    find(&w.content, ids::srv_status(s))
+        .and_then(|w| w.as_any().downcast_ref::<kdx_ui::widgets::Label>())
+        .map(|l| l.text().to_string())
+        .unwrap_or_default()
+}
+
 fn chat_on_screen(ui: &Ui, s: ServerId) -> Vec<String> {
-    let Some(w) = ui.desktop().window(ids::server_win(s)) else {
+    let Some(w) = ui.windows().window(ids::server_win(s)) else {
         return Vec::new();
     };
     find(&w.content, ids::chat_log(s))
@@ -145,7 +171,7 @@ fn chat_on_screen(ui: &Ui, s: ServerId) -> Vec<String> {
 
 /// Every name in a server's user list, as it is drawn.
 fn users_on_screen(ui: &Ui, s: ServerId) -> Vec<String> {
-    let Some(w) = ui.desktop().window(ids::server_win(s)) else {
+    let Some(w) = ui.windows().window(ids::server_win(s)) else {
         return Vec::new();
     };
     find(&w.content, ids::user_list(s))
@@ -159,39 +185,43 @@ fn users_on_screen(ui: &Ui, s: ServerId) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The absolute rect of one widget, so a test can click on the thing itself
-/// rather than on a coordinate somebody wrote down.
+/// The rect of one widget in its WINDOW's client coordinates, so a test can
+/// click on the thing itself rather than on a coordinate somebody wrote down.
+///
+/// Used to add the window's own position and the content panel's border. It
+/// adds neither now: input arrives per window and the content panel is
+/// `(0, 0, w, h)`, so a widget's parent-relative rect IS its client rect. That
+/// is the offset arithmetic §3 said would disappear.
 fn abs_rect(ui: &Ui, win: kdx_ui::WidgetId, id: kdx_ui::WidgetId) -> Rect {
-    let w = ui.desktop().window(win).expect("window");
-    let wr = w.rect();
-    // The content panel's own origin inside the frame; every child is relative
-    // to it. Walking with `find` gives the child's rect in content space.
-    let cr = w.content.base().rect;
-    let r = find(&w.content, id).expect("widget").base().rect;
-    Rect::new(wr.x + cr.x + r.x, wr.y + cr.y + r.y, r.w, r.h)
+    let w = ui.windows().window(win).expect("window");
+    find(&w.content, id).expect("widget").base().rect
 }
 
-/// A real press and release at a point, through the desktop's own routing.
-fn click(c: &mut Client, ui: &mut Ui, p: Point) {
+/// A real press and release inside one window, through its own routing.
+fn click(c: &mut Client, ui: &mut Ui, win: kdx_ui::WidgetId, p: Point) {
     let mut ev: Vec<Event> = Vec::new();
-    ui.mouse_move(p, &mut ev);
-    ui.mouse_down(p, MouseButton::Primary, &mut ev);
-    ui.mouse_up(p, MouseButton::Primary, &mut ev);
+    ui.mouse_move(win, p, &mut ev);
+    ui.mouse_down(win, p, MouseButton::Primary, &mut ev);
+    ui.mouse_up(win, p, MouseButton::Primary, &mut ev);
     c.on_frame(ui, &ev);
 }
 
-/// Type a string into whatever has focus, one character at a time.
-fn type_text(c: &mut Client, ui: &mut Ui, s: &str) {
+/// Type a string into whatever has focus IN THAT WINDOW, a character at a time.
+///
+/// Focus is per window now, because the operating system decides which window
+/// gets the keyboard and a global focus would let a keystroke land in a window
+/// that is not receiving any.
+fn type_text(c: &mut Client, ui: &mut Ui, win: kdx_ui::WidgetId, s: &str) {
     let mut ev: Vec<Event> = Vec::new();
     for ch in s.chars() {
-        ui.key(Key::Char, Some(ch), Mods::default(), &mut ev);
+        ui.key(win, Key::Char, Some(ch), Mods::default(), &mut ev);
     }
     c.on_frame(ui, &ev);
 }
 
-fn press(c: &mut Client, ui: &mut Ui, k: Key) {
+fn press(c: &mut Client, ui: &mut Ui, win: kdx_ui::WidgetId, k: Key) {
     let mut ev: Vec<Event> = Vec::new();
-    ui.key(k, None, Mods::default(), &mut ev);
+    ui.key(win, k, None, Mods::default(), &mut ev);
     c.on_frame(ui, &ev);
 }
 
@@ -219,13 +249,13 @@ fn a_line_for_a_closed_window_is_kept_and_appears_when_it_is_reopened() {
         1,
         NetEvent::Users(vec![user(7, "wren", [0xFF, 0xFF, 0xFF], [0, 0, 0], "")]),
     );
-    assert!(ui.desktop().window(ids::server_win(1)).is_some());
+    assert!(ui.windows().window(ids::server_win(1)).is_some());
 
     // Close the window the way a person does.
     let mut ev = Vec::new();
-    ui.desktop_mut().close_window(ids::server_win(1), &mut ev);
+    ui.windows_mut().close_window(ids::server_win(1), &mut ev);
     c.on_frame(&mut ui, &ev);
-    assert!(ui.desktop().window(ids::server_win(1)).is_none());
+    assert!(ui.windows().window(ids::server_win(1)).is_none());
 
     inbound(
         &mut c,
@@ -316,7 +346,7 @@ fn an_inbound_for_an_unknown_server_changes_nothing_at_all() {
     let mut c = client(&mut ui);
     let _rx = connect_fake(&mut c, &mut ui, 1, "a.example", 10700);
     let before = chat_on_screen(&ui, 1);
-    let windows = ui.desktop().windows().count();
+    let windows = ui.windows().iter().count();
 
     inbound(
         &mut c,
@@ -329,7 +359,7 @@ fn an_inbound_for_an_unknown_server_changes_nothing_at_all() {
         },
     );
     assert_eq!(chat_on_screen(&ui, 1), before);
-    assert_eq!(ui.desktop().windows().count(), windows);
+    assert_eq!(ui.windows().iter().count(), windows);
     assert!(c.server(99).is_none());
 }
 
@@ -356,15 +386,15 @@ fn send_produces_one_command_clears_the_box_and_does_not_echo() {
         NetEvent::Users(vec![user(1, "me", [0xFF; 3], [0; 3], "")]),
     );
 
-    // Click into the entry, type, and click Send — all through the desktop's
+    // Click into the entry, type, and click Send — all through the window set's
     // own hit-testing, so this exercises the routing and not a shortcut.
     let entry = abs_rect(&ui, ids::server_win(1), ids::chat_entry(1));
-    click(&mut c, &mut ui, Point::new(entry.x + 8, entry.y + 8));
-    type_text(&mut c, &mut ui, "hello there");
+    click(&mut c, &mut ui, ids::server_win(1), Point::new(entry.x + 8, entry.y + 8));
+    type_text(&mut c, &mut ui, ids::server_win(1), "hello there");
 
     let before = chat_on_screen(&ui, 1).len();
     let send = abs_rect(&ui, ids::server_win(1), ids::send_btn(1));
-    click(&mut c, &mut ui, Point::new(send.x + 20, send.y + 8));
+    click(&mut c, &mut ui, ids::server_win(1), Point::new(send.x + 20, send.y + 8));
 
     let cmds: Vec<NetCmd> = rx.try_iter().collect();
     assert_eq!(cmds.len(), 1, "{cmds:?}");
@@ -377,7 +407,7 @@ fn send_produces_one_command_clears_the_box_and_does_not_echo() {
     }
 
     // The box is empty and the log has not grown.
-    let w = ui.desktop().window(ids::server_win(1)).unwrap();
+    let w = ui.windows().window(ids::server_win(1)).unwrap();
     let t = find(&w.content, ids::chat_entry(1))
         .unwrap()
         .as_any()
@@ -420,12 +450,12 @@ fn return_sends_and_an_empty_line_does_not() {
     let rx = connect_fake(&mut c, &mut ui, 1, "127.0.0.1", 10600);
 
     let entry = abs_rect(&ui, ids::server_win(1), ids::chat_entry(1));
-    click(&mut c, &mut ui, Point::new(entry.x + 8, entry.y + 8));
-    press(&mut c, &mut ui, Key::Enter);
+    click(&mut c, &mut ui, ids::server_win(1), Point::new(entry.x + 8, entry.y + 8));
+    press(&mut c, &mut ui, ids::server_win(1), Key::Enter);
     assert!(rx.try_iter().next().is_none(), "an empty line was sent");
 
-    type_text(&mut c, &mut ui, "   spaced   ");
-    press(&mut c, &mut ui, Key::Enter);
+    type_text(&mut c, &mut ui, ids::server_win(1), "   spaced   ");
+    press(&mut c, &mut ui, ids::server_win(1), Key::Enter);
     let cmds: Vec<NetCmd> = rx.try_iter().collect();
     assert_eq!(cmds.len(), 1);
     match &cmds[0] {
@@ -468,8 +498,18 @@ fn a_closed_link_disables_send_and_keeps_the_log() {
         },
     );
 
-    let w = ui.desktop().window(ids::server_win(1)).expect("kept");
-    assert!(w.title.ends_with("(disconnected)"), "{}", w.title);
+    let w = ui.windows().window(ids::server_win(1)).expect("kept");
+    // §5: the OS title is `Chat: host:port` and does NOT move when the link
+    // drops — a title the window manager can be searched for is worth more
+    // than a title that narrates. It used to end with "(disconnected)"; that
+    // fact is on the window's own status line now, and in the log below.
+    assert_eq!(w.title, "Chat: The Board:10600", "{}", w.title);
+    assert!(
+        status_of(&ui, 1).contains("disconnected"),
+        "the status line must say the link is down: {:?}",
+        status_of(&ui, 1)
+    );
+    let w = ui.windows().window(ids::server_win(1)).expect("kept");
     let enabled = |id| find(&w.content, id).unwrap().base().enabled;
     assert!(!enabled(ids::send_btn(1)));
     assert!(!enabled(ids::chat_entry(1)));
@@ -481,9 +521,9 @@ fn a_closed_link_disables_send_and_keeps_the_log() {
     // And typing into it sends nothing. `TextArea` does not honour `enabled`
     // itself — see `serverwin::send` — so this is the refusal that matters.
     let entry = abs_rect(&ui, ids::server_win(1), ids::chat_entry(1));
-    click(&mut c, &mut ui, Point::new(entry.x + 8, entry.y + 8));
-    type_text(&mut c, &mut ui, "anyone there");
-    press(&mut c, &mut ui, Key::Enter);
+    click(&mut c, &mut ui, ids::server_win(1), Point::new(entry.x + 8, entry.y + 8));
+    type_text(&mut c, &mut ui, ids::server_win(1), "anyone there");
+    press(&mut c, &mut ui, ids::server_win(1), Key::Enter);
     assert!(rx.try_iter().next().is_none(), "a dead link took a line");
 }
 
@@ -530,7 +570,7 @@ fn a_rooms_history_is_replayed_once_and_marked_as_history() {
     // Dimmed, so it cannot be mistaken for something said now. Asserted on the
     // colour rather than on a picture: a golden would agree with whatever the
     // theme happens to be.
-    let w = ui.desktop().window(ids::server_win(1)).unwrap();
+    let w = ui.windows().window(ids::server_win(1)).unwrap();
     let lv = find(&w.content, ids::chat_log(1))
         .unwrap()
         .as_any()
@@ -542,7 +582,7 @@ fn a_rooms_history_is_replayed_once_and_marked_as_history() {
     // which is `self._replayed`.
     let before = chat_on_screen(&ui, 1).len();
     let mut ev = Vec::new();
-    ui.desktop_mut().close_window(ids::server_win(1), &mut ev);
+    ui.windows_mut().close_window(ids::server_win(1), &mut ev);
     c.on_frame(&mut ui, &ev);
     inbound(
         &mut c,
@@ -560,7 +600,7 @@ fn a_rooms_history_is_replayed_once_and_marked_as_history() {
 // 3. THE CONNECT BOX AND THE SIDEBAR
 // =============================================================================
 
-/// Escape fires Cancel; the Desktop finds the button by the name `Cancel`, and
+/// Escape fires Cancel; the WindowSet finds the button by the name `Cancel`, and
 /// there is no other mechanism — which is why the spelling is load-bearing.
 #[test]
 fn escape_cancels_the_connect_box_and_return_connects() {
@@ -569,18 +609,18 @@ fn escape_cancels_the_connect_box_and_return_connects() {
     let mut c = client(&mut ui);
     assert!(kdx_gui::connect::is_open(&ui));
 
-    press(&mut c, &mut ui, Key::Escape);
+    press(&mut c, &mut ui, kdx_gui::connect::WIN, Key::Escape);
     assert!(!kdx_gui::connect::is_open(&ui), "Escape did not cancel");
 
     // Reopen through the sidebar's own button, and Return dials.
     let btn = abs_rect(&ui, ids::SIDEBAR_WIN, ids::sb_item(1));
-    click(&mut c, &mut ui, Point::new(btn.x + 40, btn.y + 9));
+    click(&mut c, &mut ui, ids::SIDEBAR_WIN, Point::new(btn.x + 40, btn.y + 9));
     assert!(kdx_gui::connect::is_open(&ui));
 
     // An address that cannot resolve: the worker fails, and the point is that
     // Return REACHED the dial, not that the dial succeeded. Nothing here opens
     // a socket to anywhere reachable.
-    press(&mut c, &mut ui, Key::Enter);
+    press(&mut c, &mut ui, kdx_gui::connect::WIN, Key::Enter);
     assert_eq!(c.servers().len(), 1, "Return did not press Connect");
     assert_eq!(c.servers()[0].host, "127.0.0.1");
 }
@@ -602,19 +642,19 @@ fn a_deferred_sidebar_button_says_so() {
     // connection, so both are meaningful with none.
     for (i, win) in [(4usize, kdx_gui::xferwin::WIN), (7, kdx_gui::news::WIN)] {
         let btn = abs_rect(&ui, ids::SIDEBAR_WIN, ids::sb_item(i));
-        click(&mut c, &mut ui, Point::new(btn.x + 40, btn.y + 9));
+        click(&mut c, &mut ui, ids::SIDEBAR_WIN, Point::new(btn.x + 40, btn.y + 9));
         assert!(
-            ui.desktop().window(win).is_some(),
+            ui.windows().window(win).is_some(),
             "{} did not open its window",
             ids::SIDEBAR_ITEMS[i]
         );
     }
 }
 
-/// **The lamp.** With nothing alerting, a drawn desktop is not asking to be
+/// **The lamp.** With nothing alerting, a drawn window is not asking to be
 /// drawn again.
 ///
-/// Measured on the desktop's own answer and not by counting frames over a
+/// Measured on the window's own answer and not by counting frames over a
 /// wall-clock window: that is the check that "measured the wrong thing and
 /// passed by luck", read 11 on one run and 35 on the next, and had nothing to
 /// do with the lamp.
@@ -624,14 +664,19 @@ fn nothing_asks_for_a_frame_when_nothing_is_alerting() {
     let mut ui = ui();
     let mut c = client(&mut ui);
     let _rx = connect_fake(&mut c, &mut ui, 1, "127.0.0.1", 10600);
-    ui.render_once(None);
-    assert!(!ui.needs_redraw(), "a still desktop asked for a frame");
+    // The sheet draws every window, which is what clears every window's dirty
+    // flag; the question is then asked of the window the lamp is IN.
+    ui.render_sheet(None);
+    assert!(
+        !ui.needs_redraw(ids::SIDEBAR_WIN),
+        "a still window asked for a frame"
+    );
     // And the clock moving does not change that, which is the part a lamp
     // WOULD change.
     ui.set_clock(Some(1.0));
-    assert!(!ui.needs_redraw());
+    assert!(!ui.needs_redraw(ids::SIDEBAR_WIN));
     ui.set_clock(Some(60.0));
-    assert!(!ui.needs_redraw());
+    assert!(!ui.needs_redraw(ids::SIDEBAR_WIN));
 }
 
 /// The lamp sits over the Messages button and must not eat its click.
@@ -651,7 +696,7 @@ fn the_lamp_does_not_eat_the_click_meant_for_the_button_beneath_it() {
         "the fixture must aim through the lamp"
     );
 
-    click(&mut c, &mut ui, p);
+    click(&mut c, &mut ui, ids::SIDEBAR_WIN, p);
     // What proves the click arrived is what the button does. In slice 6 that
     // was a status line saying "a later slice"; it is the inbox now, and the
     // property under test — a widget six pixels over a button must not eat its
@@ -679,7 +724,7 @@ fn the_sidebar_names_the_server_and_disconnect_reaches_the_worker() {
             description: String::new(),
         },
     );
-    let w = ui.desktop().window(ids::SIDEBAR_WIN).unwrap();
+    let w = ui.windows().window(ids::SIDEBAR_WIN).unwrap();
     let picker = find(&w.content, ids::SB_SERVER)
         .unwrap()
         .as_any()
@@ -784,8 +829,8 @@ fn golden_connect() {
     home("golden_connect");
     let mut ui = ui();
     let _c = client(&mut ui);
-    let buf = ui.render_once(None);
-    assert_golden("gui-connect", &buf, 0x8bf530a841b96cd8);
+    let buf = ui.render_sheet(None);
+    assert_golden("gui-connect", &buf, 0xad41ae19acc10096);
 }
 
 #[test]
@@ -797,8 +842,8 @@ fn golden_server() {
     // a picture that took a shortcut past that would not be a picture of the
     // client.
     furnished(&mut c, &mut ui);
-    let buf = ui.render_once(None);
-    assert_golden("gui-server", &buf, 0x21431860ae8d83a8);
+    let buf = ui.render_sheet(None);
+    assert_golden("gui-server", &buf, 0x5741399c1b30e963);
 }
 
 #[test]
@@ -813,33 +858,43 @@ fn golden_menu() {
     // Through a real click on the Commands button, so the popup is where the
     // client puts it and not where the test thinks it should be.
     let btn = abs_rect(&ui, ids::SIDEBAR_WIN, ids::sb_item(0));
-    click(&mut c, &mut ui, Point::new(btn.x + 40, btn.y + 9));
-    assert!(ui.desktop().menu_open(), "the Commands menu did not open");
-    let buf = ui.render_once(None);
+    click(&mut c, &mut ui, ids::SIDEBAR_WIN, Point::new(btn.x + 40, btn.y + 9));
+    assert!(ui.windows().menu_open(), "the Commands menu did not open");
+    let buf = ui.render_sheet(None);
     // Re-blessed for slice 7, having looked at the picture: Messages…, File
     // Browser…, File Transfers…, News… and Settings… are drawn live instead of
     // grey, and History…, Appearance… and Voice Controls… are still grey. That
     // change IS the slice.
-    assert_golden("gui-menu", &buf, 0x1b7ec6c6a58d6832);
+    assert_golden("gui-menu", &buf, 0xe668b532842d90f9);
 }
 
-/// The whole client drawn twice as big: a doubled buffer at `set_scale(2.0)`,
-/// so the desktop still has 1024x768 LOGICAL pixels and every layout number is
-/// untouched. A picture that is merely bigger is the point — if a layout
+/// The whole client drawn twice as big: a doubled contact sheet at
+/// `set_scale(2.0)`, so the screen still has 1024x768 LOGICAL pixels and every
+/// layout number is untouched. A picture that is merely bigger is the point — if a layout
 /// changed, the scaling seam is wrong.
 #[test]
 fn golden_scale_2x() {
     home("golden_scale_2x");
-    let mut ui = ui_at(2.0);
+    let mut ui = ui();
     let mut c = client(&mut ui);
     // The connect box is NOT closed by hand: `NetEvent::Opened` closes it, and
     // a picture that took a shortcut past that would not be a picture of the
     // client.
     furnished(&mut c, &mut ui);
-    let buf = ui.render_once(None);
+    // AFTER the client, and that is a correction. This test used to say
+    // `ui_at(2.0)`, which set the scale and then handed the `Ui` to
+    // `Client::new` — whose first act is `ui.set_scale(settings.scale)`, and
+    // the settings file this test writes is empty, so the scale went straight
+    // back to 1.0. The old picture was 2048x1536 only because `Ui::new` took a
+    // PIXEL size then; it was a 1x drawing on a big canvas and the name on it
+    // was a lie. Now the screen is 1024x768 logical whatever the scale is, so
+    // the doubling has to be asked for after the client has had its say — and
+    // 2048x1536 out of `render_sheet` is evidence the scale really is 2.0.
+    ui.set_scale(2.0);
+    let buf = ui.render_sheet(None);
     assert_eq!(buf.w, 2048);
     assert_eq!(buf.h, 1536);
-    assert_golden("gui-scale-2x", &buf, 0xad0dd4d24f9c93a7);
+    assert_golden("gui-scale-2x", &buf, 0xe69cd36b6c3267d0);
 }
 
 /// The layouts are the same at both scales, which is the property the picture

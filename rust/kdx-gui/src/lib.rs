@@ -36,12 +36,12 @@
 //!   serverwin  the server window   connect  the connect box   book  the book
 //!   files news newspost pm transfer xferwin icon identity   slice 7's windows
 //!    ^
-//!   shell      Client: the desktop, the sidebar, the registry, on_frame
+//!   shell      Client: the windows, the sidebar, the registry, on_frame
 //! ```
 //!
 //! The dependency direction is one-way and must stay so: `session` and `state`
 //! never `use kdx_ui`; `markdown`, `text` and `serverwin` never
-//! `use kdx_net::conn`; `shell` is the only file that owns the `Desktop`.
+//! `use kdx_net::conn`; `shell` is the only file that owns the `WindowSet`.
 
 use std::path::PathBuf;
 

@@ -2,8 +2,14 @@
 //!
 //! Rectangles, lines and text drawn into a raw pixel buffer, and a small tree
 //! of widgets on top of them: buttons, fields, lists, and the client's own
-//! windows with their own title bars. It is what the vendor's client did on raw
-//! X11 and GDI, and it is why the whole look is ours to reproduce.
+//! windows. It is what the vendor's client did on raw X11 and GDI, and it is
+//! why the whole look is ours to reproduce.
+//!
+//! **The chrome is the platform's.** Each KDX window is a real top-level
+//! operating-system window with the system's own title bar, close box and
+//! resize edges; this crate draws only what is inside one. It used to draw the
+//! title bars too, on a single canvas, and [`window`]'s module comment records
+//! why that was wrong and how it was found out.
 //!
 //! **Nothing here knows what KDX is.** That is the line `kdxui/__init__.py`
 //! already drew and it is the test for whether something belongs: a `ListView`
@@ -35,7 +41,7 @@
 //!      ^                    ^                    ^
 //!   raster (Buffer, RasterSurface, NullSurface)  list (ListView, TextArea)
 //!      ^                                          ^
-//!   app (winit + softbuffer)  <--  window (Window, Desktop)
+//!   app (winit + softbuffer)  <--  window (Window, WindowSet)
 //! ```
 //!
 //! Three structural divergences from the Python, all deliberate and all
@@ -50,8 +56,13 @@
 //! * **Real clipping.** `TkSurface::push_clip` could only cull whole shapes,
 //!   which caused two documented bugs; the raster backend clips for real.
 //!
-//! Everything except "does a window appear" is testable without a screen:
-//! [`raster::NullSurface`] measures and draws nothing, and
+//! Everything except "does a window appear" is testable without a screen, and
+//! the rule that keeps it that way is structural: **[`app::Ui`],
+//! [`window::WindowSet`] and [`window::Window`] contain no `winit` type and no
+//! `softbuffer` type. Every OS handle lives in `app`'s private `Runner`.**
+//! [`raster::NullSurface`] measures and draws nothing,
+//! [`app::Ui::render_window`] draws one window into a buffer,
+//! [`app::Ui::render_sheet`] draws all of them onto one image, and
 //! [`raster::assert_golden`] hashes a buffer and writes a PNG on a mismatch.
 
 pub mod app;

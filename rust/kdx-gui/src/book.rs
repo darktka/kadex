@@ -226,8 +226,8 @@ pub enum Action {
 // The book window
 // =============================================================================
 
-const GEOM: Rect = Rect::new(240, 120, 460, 260);
-const EDIT_GEOM: Rect = Rect::new(320, 180, 420, 280);
+const GEOM: Rect = Rect::new(240, 120, 458, 240);
+const EDIT_GEOM: Rect = Rect::new(320, 180, 418, 260);
 
 /// The six rows of the editor, in `_addrbook_edit`'s order.
 const EDIT_ROWS: [(&str, bool); 6] = [
@@ -245,13 +245,13 @@ const EDIT_ROWS: [(&str, bool); 6] = [
 /// is small, it is the authority, and a book that shows what is actually saved
 /// cannot disagree with it after a failed write.
 pub fn open(ui: &mut Ui, ev: &mut Vec<Event>) -> WidgetId {
-    if ui.desktop().window(WIN).is_some() {
-        ui.desktop_mut().raise_window(WIN, ev);
+    if ui.windows().window(WIN).is_some() {
+        ui.windows_mut().raise_window(WIN, ev);
         refresh(ui);
         return WIN;
     }
     let th = ui.theme().clone();
-    let mut win = Window::new(WIN, GEOM, "KDX Address Book", &th);
+    let mut win = Window::new(WIN, GEOM, "KDX Address Book");
 
     let list = ListView::new(
         LIST,
@@ -270,7 +270,7 @@ pub fn open(ui: &mut Ui, ev: &mut Vec<Event>) -> WidgetId {
         (B_ADD, 90, "Add...", false),
         (B_EDIT, 174, "Edit...", false),
         (B_REMOVE, 258, "Remove", false),
-        // Spelled exactly `Close`, because `Desktop::on_key` finds a button
+        // Spelled exactly `Close`, because `WindowSet::on_key` finds a button
         // named `Cancel` or `Close` for Escape. Renaming it to "Done" would
         // silently take Escape away from this window.
         (B_CLOSE, 342, "Close", false),
@@ -293,21 +293,21 @@ pub fn open(ui: &mut Ui, ev: &mut Vec<Event>) -> WidgetId {
             .max_w(446),
     ));
 
-    ui.desktop_mut().add_window(win);
+    ui.windows_mut().add_window(win);
     refresh(ui);
     WIN
 }
 
-/// Is it on screen? The desktop is the authority, never a remembered flag.
+/// Is it on screen? The window set is the authority, never a remembered flag.
 pub fn is_open(ui: &Ui) -> bool {
-    ui.desktop().window(WIN).is_some()
+    ui.windows().window(WIN).is_some()
 }
 
 /// Re-read the file and redraw the list. A no-op when the window is shut, so
 /// the shell may call it after any change without asking first.
 pub fn refresh(ui: &mut Ui) {
     let entries = load();
-    let Some(w) = ui.desktop_mut().window_mut(WIN) else {
+    let Some(w) = ui.windows_mut().window_mut(WIN) else {
         return;
     };
     let Some(lv) = widget_mut::<ListView>(w.content_mut(), LIST) else {
@@ -344,7 +344,7 @@ pub fn refresh(ui: &mut Ui) {
 
 /// Say something on the book's own status line.
 pub fn set_status(ui: &mut Ui, text: &str) {
-    let Some(w) = ui.desktop_mut().window_mut(WIN) else {
+    let Some(w) = ui.windows_mut().window_mut(WIN) else {
         return;
     };
     if let Some(l) = widget_mut::<Label>(w.content_mut(), STATUS) {
@@ -358,7 +358,7 @@ pub fn set_status(ui: &mut Ui, text: &str) {
 /// index means an index into the file's entries, and the file is what a Connect
 /// or a Remove acts on.
 fn selected(ui: &Ui) -> Option<(usize, Entry)> {
-    let w = ui.desktop().window(WIN)?;
+    let w = ui.windows().window(WIN)?;
     let lv = kdx_ui::widgets::find(&w.content, LIST)?
         .as_any()
         .downcast_ref::<ListView>()?;
@@ -415,7 +415,7 @@ pub fn on_event(ui: &mut Ui, e: &Event, ev: &mut Vec<Event>) -> Action {
             Action::None
         }
         (EventKind::Clicked, E_CANCEL) => {
-            ui.desktop_mut().close_window(EDIT_WIN, ev);
+            ui.windows_mut().close_window(EDIT_WIN, ev);
             Action::None
         }
         _ => Action::None,
@@ -445,7 +445,7 @@ fn commit(ui: &mut Ui, entries: &[Entry]) {
 /// and replaces or appends accordingly — so an entry edited into an address
 /// that already exists updates that one rather than making a duplicate.
 fn open_editor(ui: &mut Ui, entry: Option<(usize, Entry)>, ev: &mut Vec<Event>) {
-    ui.desktop_mut().close_window(EDIT_WIN, ev);
+    ui.windows_mut().close_window(EDIT_WIN, ev);
     let th = ui.theme().clone();
     let e = entry.map(|(_, e)| e).unwrap_or_default();
     let adding = e.address.is_empty();
@@ -454,7 +454,7 @@ fn open_editor(ui: &mut Ui, entry: Option<(usize, Entry)>, ev: &mut Vec<Event>) 
     } else {
         "KDX Edit Entry"
     };
-    let mut win = Window::new(EDIT_WIN, EDIT_GEOM, title, &th);
+    let mut win = Window::new(EDIT_WIN, EDIT_GEOM, title);
     let values = [
         e.name.as_str(),
         e.address.as_str(),
@@ -501,13 +501,13 @@ fn open_editor(ui: &mut Ui, entry: Option<(usize, Entry)>, ev: &mut Vec<Event>) 
             &th,
         )));
     }
-    ui.desktop_mut().add_window(win);
-    ui.desktop_mut().set_focus(Some(E_FIELD));
+    ui.windows_mut().add_window(win);
+    ui.windows_mut().set_focus(Some(E_FIELD));
 }
 
 /// Read the editor's fields, write them into the book, and close it.
 fn save_editor(ui: &mut Ui, ev: &mut Vec<Event>) {
-    let Some(w) = ui.desktop_mut().window_mut(EDIT_WIN) else {
+    let Some(w) = ui.windows_mut().window_mut(EDIT_WIN) else {
         return;
     };
     let mut got: Vec<String> = Vec::with_capacity(EDIT_ROWS.len());
@@ -536,7 +536,7 @@ fn save_editor(ui: &mut Ui, ev: &mut Vec<Event>) {
         comments: got[5].trim().to_string(),
         tracker,
     };
-    ui.desktop_mut().close_window(EDIT_WIN, ev);
+    ui.windows_mut().close_window(EDIT_WIN, ev);
 
     // An entry with no address is not an entry — `_addrbook_edit`'s
     // `if not new_entry["address"]: close and return`.
@@ -679,7 +679,7 @@ mod tests {
         assert!(is_open(&ui));
         // With no `~/.kdx` in a test environment this is the empty case, which
         // is the one that must not look like a drawing bug.
-        let w = ui.desktop().window(WIN).unwrap();
+        let w = ui.windows().window(WIN).unwrap();
         let lv = kdx_ui::widgets::find(&w.content, LIST)
             .unwrap()
             .as_any()
@@ -689,18 +689,18 @@ mod tests {
 
         // Opening it twice raises rather than stacking a second one.
         open(&mut ui, &mut ev);
-        assert_eq!(ui.desktop().windows().filter(|w| w.id() == WIN).count(), 1);
+        assert_eq!(ui.windows().iter().filter(|w| w.id() == WIN).count(), 1);
     }
 
     /// Escape closes the book, because the button is spelled `Close` — the
-    /// Desktop finds it by name and there is no other mechanism.
+    /// WindowSet finds it by name and there is no other mechanism.
     #[test]
     fn the_close_button_is_named_what_escape_looks_for() {
         home("the_close_button_is_named_what_escape_looks_for");
         let mut ui = Ui::new(1024, 768);
         let mut ev = Vec::new();
         open(&mut ui, &mut ev);
-        let w = ui.desktop().window(WIN).unwrap();
+        let w = ui.windows().window(WIN).unwrap();
         let b = kdx_ui::widgets::find(&w.content, B_CLOSE)
             .unwrap()
             .as_any()
@@ -719,7 +719,7 @@ mod tests {
         let mut ev = Vec::new();
         open(&mut ui, &mut ev);
         open_editor(&mut ui, Some((0, entry())), &mut ev);
-        let w = ui.desktop().window(EDIT_WIN).unwrap();
+        let w = ui.windows().window(EDIT_WIN).unwrap();
         let field = |i: u32| {
             kdx_ui::widgets::find(&w.content, E_FIELD + i)
                 .unwrap()
@@ -736,7 +736,7 @@ mod tests {
 
         let act = on_event(&mut ui, &Event::new(E_CANCEL, EventKind::Clicked), &mut ev);
         assert_eq!(act, Action::None);
-        assert!(ui.desktop().window(EDIT_WIN).is_none());
+        assert!(ui.windows().window(EDIT_WIN).is_none());
     }
 
     /// Every id either window builds is inside the block `owns` claims, so the

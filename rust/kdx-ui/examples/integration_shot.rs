@@ -3,11 +3,17 @@
 //! Slice 5 was built by seven agents against one contract, each with their own
 //! golden. A golden per file proves each file draws what its author meant; it
 //! does not prove the seven fit together. This example is the picture that
-//! does: a `Desktop` from `window.rs` holding `Window`s whose chrome it draws,
+//! does: a `WindowSet` from `window.rs` holding `Window`s, each of them
 //! containing `Button`s, `Label`s, `TextField`s and a `CheckBox` from
 //! `widgets.rs`, a `ListView` and a `TextArea` from `list.rs`, all measured by
 //! `text.rs`, drawn through `surface.rs` into `raster.rs`'s buffer, coloured by
 //! `theme.rs`, and written out as a PNG by hand.
+//!
+//! **It is a CONTACT SHEET and not a screenshot of the client.** Each of these
+//! windows is a real top-level operating-system window with the platform's own
+//! frame around it; `Ui::render_sheet` draws them onto one image so that one
+//! picture can be looked at instead of four. That is why there are no title
+//! bars in it — they are not ours to draw any more.
 //!
 //! Headless on purpose: no window, no event loop, no display server. Run with
 //!
@@ -25,24 +31,21 @@ use kdx_ui::{Anchor, Color, Point, Rect, Theme, Widget};
 
 fn main() {
     let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../captures/rust8/ours-11-toolkit-desktop.png");
+        .join("../../captures/rust11/ours-01-toolkit-windows.png");
     let th = Theme::default();
 
     let mut ui = kdx_ui::app::Ui::new(720, 480);
     *ui.theme_mut() = th.clone();
-    // A fixed clock, so the picture is the same every time it is made: the
-    // flashing title bar below is a function of `now`.
+    // A fixed clock, so the picture is the same every time it is made.
     ui.set_clock(Some(0.0));
 
-    let desk = ui.desktop_mut();
+    let desk = ui.windows_mut();
 
     // --- a users window: a list with rows, and buttons under it -------------
-    let mut users = Window::new(
-        1,
-        Rect::new(14, 12, 330, 250),
-        "Users - kdx.example.org",
-        &th,
-    );
+    // The declared size is a CLIENT size now, not a frame size: the old
+    // 330x250 frame carried a 328x230 content area, so the numbers fold by
+    // (-2, -title_h-2) and not one child coordinate moves.
+    let mut users = Window::new(1, Rect::new(14, 12, 328, 230), "KDX User List");
     {
         // A 16x16 flat user icon, the shape KDX ships: a head and shoulders.
         let icon = Rc::new(IndexedImage::new(
@@ -126,7 +129,7 @@ fn main() {
     let users_id = desk.add_window(users);
 
     // --- a chat window: wrapped text and a headerless log -------------------
-    let mut chat = Window::new(2, Rect::new(360, 40, 340, 300), "Chat", &th);
+    let mut chat = Window::new(2, Rect::new(360, 40, 338, 280), "Chat: kdx.example.org:10999");
     {
         let mut log = ListView::new(
             20,
@@ -175,7 +178,7 @@ fn main() {
     let chat_id = desk.add_window(chat);
 
     // --- a small login window, flashing for attention -----------------------
-    let mut login = Window::new(3, Rect::new(120, 292, 250, 130), "Connect", &th)
+    let mut login = Window::new(3, Rect::new(120, 292, 248, 110), "KDX Connect")
         .minimizable(false)
         .maximizable(false);
     {
@@ -198,26 +201,23 @@ fn main() {
         ));
     }
     let login_id = desk.add_window(login);
-    // Asking for attention: the title bar flashes.
-    //
-    // 17, not a round 30, and the number matters. `Desktop::draw` decrements
-    // every flash counter BEFORE it paints, and `Window::paint` shows the flash
-    // colour only while `(flash / 8) % 2 == 0` — so a counter of 30 paints at
-    // 29, which is the DARK half of the cycle and looks exactly like a window
-    // that is not flashing at all. My first version used 30 and the picture
-    // quietly showed nothing; 17 paints at 16 and is on. The same trap as the
-    // indicator lamp's two "different" phases 0.2 s apart.
-    if let Some(w) = desk.window_mut(login_id) {
-        w.flash = 17;
-    }
 
-    // Chat is on top and active; the others are not.
+    // Chat is the active window.
     let mut ev = Vec::new();
     desk.raise_window(chat_id, &mut ev);
+    // Asking for attention. This used to be a title bar we flashed on a
+    // counter of frames, and getting the counter onto the right half of its
+    // cycle for a picture was a trap all of its own. The platform does it now —
+    // a bounced Dock icon, a flashed taskbar button — and all that is left here
+    // is the flag, which no picture can show. It is set anyway, because the
+    // window that has it is the one this scene is about.
+    desk.request_attention(login_id);
 
-    // A popup menu, because it is the one thing drawn above every window.
+    // A popup menu, in the CHAT window's own client coordinates, because a menu
+    // now belongs to the window it was opened over.
     desk.open_menu(
-        Point::new(430, 120),
+        chat_id,
+        Point::new(70, 80),
         vec![
             MenuItem::new("Send Message", 0x1001).icon(MenuIcon::Chat),
             MenuItem::new("Get Info", 0x1002).icon(MenuIcon::Info),
@@ -229,7 +229,7 @@ fn main() {
 
     let _ = users_id;
 
-    let buf = ui.render_once(Some(&out));
+    let buf = ui.render_sheet(Some(&out));
     println!(
         "wrote {} ({}x{}, hash 0x{:016x})",
         out.display(),
@@ -238,27 +238,19 @@ fn main() {
         buf.hash()
     );
 
-    // The same desktop at 2x, which is the picture that catches a logical /
+    // The same windows at 2x, which is the picture that catches a logical /
     // physical mix-up: the layouts are never touched, the surface scales, and
-    // the desktop is told how much room that leaves in LOGICAL pixels. Every
-    // window must sit where it did, twice the size, with nothing reflowed.
-    let out2 = out.with_file_name("ours-12-toolkit-desktop-2x.png");
-    // A 1440x960 buffer at scale 2 leaves exactly the same 720x480 LOGICAL
-    // desktop, which is the HiDPI case: a Retina display gets a bigger buffer
-    // and the client is simply drawn larger. Scaling inside the SAME buffer
-    // instead would be the text-size setting, and that is a different picture —
-    // it leaves the desktop only 360x240 logical pixels and the windows
-    // genuinely do not fit.
-    ui.set_pixel_size(1440, 960);
+    // every window keeps the LOGICAL size it was declared at. Each one must sit
+    // where it did, twice the size, with nothing reflowed.
+    //
+    // THIS INVERTED THIS ROUND, and the sheet is where it shows. There used to
+    // be one fixed buffer, so raising the scale could only take room away: at
+    // 2.0 the desktop shrank to 360x240 logical pixels and the windows did not
+    // fit. There is a window per window now, so the logical sizes hold and the
+    // pixels double — which is what a text-size setting has always meant.
+    let out2 = out.with_file_name("ours-02-toolkit-windows-2x.png");
     ui.set_scale(2.0);
-    // Put the flash back where the first frame found it. `Desktop::draw`
-    // decrements it, so drawing the scene twice would otherwise show the two
-    // shots on opposite halves of the flash cycle and invite the reader to
-    // think the scaling had changed something it had not.
-    if let Some(w) = ui.desktop_mut().window_mut(login_id) {
-        w.flash = 17;
-    }
-    let buf2 = ui.render_once(Some(&out2));
+    let buf2 = ui.render_sheet(Some(&out2));
     println!(
         "wrote {} ({}x{}, hash 0x{:016x})",
         out2.display(),

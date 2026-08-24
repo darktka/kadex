@@ -1,4 +1,4 @@
-//! The file browser's artifacts: four pictures, written to `captures/rust10/`.
+//! The file browser's artifacts: four pictures, written to `captures/rust12/`.
 //!
 //! Headless — no window, no event loop, no display server and no network. It
 //! builds `ServerState`s by hand, opens the real [`files::open`] on a real `Ui`
@@ -44,12 +44,12 @@ use kdx_net::files::{
 use kdx_ui::app::Ui;
 
 fn out(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../captures/rust10");
+    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../captures/rust12");
     let _ = std::fs::create_dir_all(&d);
     d.join(format!("{name}.png"))
 }
 
-/// A desktop with the clock pinned — the title bar's focus flash and the lamp
+/// A screen with the clock pinned — the title bar's focus flash and the lamp
 /// are functions of `now`, and a picture of an animation is a wish otherwise.
 fn fresh_ui() -> Ui {
     let mut ui = Ui::new(1024, 768);
@@ -122,20 +122,19 @@ fn main() {
     let mut ev = Vec::new();
     let win = files::open(&mut ui, &st, &mut ev);
     files::refresh(&mut ui, win, &st);
-    ui.render_once(Some(&out("gui-files")));
+    ui.render_sheet(Some(&out("gui-files")));
 
     // --- the same window at the smallest size it allows ---------------------
     //
-    // Through `Window::resize`, which is what the desktop's own drag calls, so
+    // Through `Window::resize`, which is what the window manager's own drag calls, so
     // `reflow` runs exactly as it would under the mouse; then `relayout`, which
     // is what the shell calls on the `WindowResized` that follows.
     {
-        let th = ui.theme().clone();
-        if let Some(w) = ui.desktop_mut().window_mut(win) {
-            w.resize(360, 220, &th);
+        if let Some(w) = ui.windows_mut().window_mut(win) {
+            w.resize(360, 220);
         }
         files::relayout(&mut ui, win);
-        ui.render_once(Some(&out("gui-files-narrow")));
+        ui.render_sheet(Some(&out("gui-files-narrow")));
     }
 
     // --- every peer string at its worst -------------------------------------
@@ -170,7 +169,7 @@ fn main() {
     let mut ev = Vec::new();
     let win = files::open(&mut ui, &st, &mut ev);
     files::refresh(&mut ui, win, &st);
-    ui.render_once(Some(&out("gui-files-long")));
+    ui.render_sheet(Some(&out("gui-files-long")));
 
     // --- the upload dialog, refusing ----------------------------------------
     let mut ev = Vec::new();
@@ -186,7 +185,7 @@ fn main() {
          frame), so 64 MiB is the ceiling; the fix is a streaming frame encoder \
          in kdx-net.",
     );
-    ui.render_once(Some(&out("gui-files-upload")));
+    ui.render_sheet(Some(&out("gui-files-upload")));
 
     eprintln!("wrote gui-files, gui-files-narrow, gui-files-long, gui-files-upload");
 }

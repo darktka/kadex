@@ -670,7 +670,7 @@ impl Surface for NullSurface {
 ///
 /// No window, no event loop, no display connection, no platform: this is the
 /// path every test in the crate draws through, and it is also exactly what
-/// `App::render_once` does with the desktop it already owns.
+/// `Ui::render_window` does with the windows it already owns.
 ///
 /// A fresh [`FontBank`] is built per call — three faces parsed, a few
 /// milliseconds — because a test wants a cold cache anyway: a golden that only

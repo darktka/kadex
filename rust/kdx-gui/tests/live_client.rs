@@ -34,7 +34,7 @@ use kdx_gui::{ids, store, Args};
 use kdx_ui::app::Ui;
 use kdx_ui::list::ListView;
 use kdx_ui::widgets::{find, Key, Mods, MouseButton};
-use kdx_ui::{Event, Point, Rect, Widget};
+use kdx_ui::{Event, Point, Rect};
 
 /// How long to wait for any one thing to arrive. Generous: a loaded CI machine
 /// starting a process and doing a handshake is slow, and a flaky test is worse
@@ -151,16 +151,28 @@ fn pump_until(
     false
 }
 
+/// One widget's rect in its WINDOW's client coordinates. No window position and
+/// no frame border to add: input is per window now and the content panel is
+/// `(0, 0, w, h)`.
 fn abs_rect(ui: &Ui, win: kdx_ui::WidgetId, id: kdx_ui::WidgetId) -> Rect {
-    let w = ui.desktop().window(win).expect("window");
-    let wr = w.rect();
-    let cr = w.content.base().rect;
-    let r = find(&w.content, id).expect("widget").base().rect;
-    Rect::new(wr.x + cr.x + r.x, wr.y + cr.y + r.y, r.w, r.h)
+    let w = ui.windows().window(win).expect("window");
+    find(&w.content, id).expect("widget").base().rect
+}
+
+/// What one server window's status label says — where the announced name and
+/// the link state live now that the title is the stable `Chat: host:port`.
+fn status_of(ui: &Ui, s: kdx_gui::session::ServerId) -> String {
+    let Some(w) = ui.windows().window(ids::server_win(s)) else {
+        return String::new();
+    };
+    find(&w.content, ids::srv_status(s))
+        .and_then(|w| w.as_any().downcast_ref::<kdx_ui::widgets::Label>())
+        .map(|l| l.text().to_string())
+        .unwrap_or_default()
 }
 
 fn rows(ui: &Ui, list: kdx_ui::WidgetId, server: kdx_gui::session::ServerId) -> Vec<String> {
-    let Some(w) = ui.desktop().window(ids::server_win(server)) else {
+    let Some(w) = ui.windows().window(ids::server_win(server)) else {
         return Vec::new();
     };
     find(&w.content, list)
@@ -218,13 +230,13 @@ fn the_client_logs_into_our_own_kdxd_and_holds_a_conversation() {
     // --- 1. the handshake --------------------------------------------------
     assert!(
         pump_until(&mut c, &mut ui, "the server window", |_, ui| ui
-            .desktop()
+            .windows()
             .window(ids::server_win(1))
             .is_some()),
         "the client never opened a window for the connection"
     );
     let title = ui
-        .desktop()
+        .windows()
         .window(ids::server_win(1))
         .unwrap()
         .title
@@ -267,17 +279,18 @@ fn the_client_logs_into_our_own_kdxd_and_holds_a_conversation() {
 
     // --- 3. say something, by typing it and clicking Send ------------------
     //
-    // Through `Ui`, so the Desktop does the hit-testing and the focus, and what
+    // Through `Ui`, so the WindowSet does the hit-testing and the focus, and what
     // is exercised is the routing rather than a direct call to a handler.
     let said = "the quick brown fox — **ünïcödé**";
     let entry = abs_rect(&ui, ids::server_win(1), ids::chat_entry(1));
+    let win = ids::server_win(1);
     let mut ev: Vec<Event> = Vec::new();
     let p = Point::new(entry.x + 8, entry.y + 8);
-    ui.mouse_move(p, &mut ev);
-    ui.mouse_down(p, MouseButton::Primary, &mut ev);
-    ui.mouse_up(p, MouseButton::Primary, &mut ev);
+    ui.mouse_move(win, p, &mut ev);
+    ui.mouse_down(win, p, MouseButton::Primary, &mut ev);
+    ui.mouse_up(win, p, MouseButton::Primary, &mut ev);
     for ch in said.chars() {
-        ui.key(Key::Char, Some(ch), Mods::default(), &mut ev);
+        ui.key(win, Key::Char, Some(ch), Mods::default(), &mut ev);
     }
     c.on_frame(&mut ui, &ev);
 
@@ -285,9 +298,9 @@ fn the_client_logs_into_our_own_kdxd_and_holds_a_conversation() {
     let send = abs_rect(&ui, ids::server_win(1), ids::send_btn(1));
     let mut ev: Vec<Event> = Vec::new();
     let p = Point::new(send.x + 20, send.y + 8);
-    ui.mouse_move(p, &mut ev);
-    ui.mouse_down(p, MouseButton::Primary, &mut ev);
-    ui.mouse_up(p, MouseButton::Primary, &mut ev);
+    ui.mouse_move(win, p, &mut ev);
+    ui.mouse_down(win, p, MouseButton::Primary, &mut ev);
+    ui.mouse_up(win, p, MouseButton::Primary, &mut ev);
     c.on_frame(&mut ui, &ev);
 
     // NO LOCAL ECHO. The line must not appear until the server's 208 comes
@@ -355,7 +368,7 @@ fn the_client_logs_into_our_own_kdxd_and_holds_a_conversation() {
     let shot = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../captures/rust9/gui-live-headless.png");
     let _ = std::fs::create_dir_all(shot.parent().unwrap());
-    ui.render_once(Some(&shot));
+    ui.render_sheet(Some(&shot));
     log.push_str(&format!(
         "\nheadless render of this frame: {}\n",
         shot.display()
@@ -371,12 +384,19 @@ fn the_client_logs_into_our_own_kdxd_and_holds_a_conversation() {
             kdx_ui::EventKind::MenuPicked(ids::act::DISCONNECT),
         )],
     );
+    // On the STATUS LINE, not the title. §5: the OS title is
+    // `Chat: host:port` and does not move, because a title that narrates is a
+    // title `xdotool search --name` cannot find. `serverwin::status_line` is
+    // where the announced name and the link state went.
     assert!(
-        pump_until(&mut c, &mut ui, "the disconnect", |_, ui| ui
-            .desktop()
-            .window(ids::server_win(1))
-            .is_some_and(|w| w.title.ends_with("(disconnected)"))),
+        pump_until(&mut c, &mut ui, "the disconnect", |_, ui| status_of(ui, 1)
+            .contains("disconnected")),
         "the window never said it was disconnected"
+    );
+    assert_eq!(
+        ui.windows().window(ids::server_win(1)).map(|w| w.title.clone()),
+        Some(format!("Chat: 127.0.0.1:{port}")),
+        "the title must be the address, and must not have moved"
     );
     // The window and everything in it STAY. Losing a conversation because the
     // socket went is worse than leaving it there to be read.

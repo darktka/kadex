@@ -1,4 +1,4 @@
-//! The private-message windows' artifacts, written to `captures/rust10/`.
+//! The private-message windows' artifacts, written to `captures/rust12/`.
 //!
 //! Headless: no window, no event loop, no display server, no network. It
 //! furnishes a real [`Client`] through the same `Sender<Inbound>` a worker
@@ -42,7 +42,7 @@ use kdx_ui::{Event, Point, Widget};
 
 fn out(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../captures/rust10")
+        .join("../../captures/rust12")
         .join(format!("{name}.png"))
 }
 
@@ -75,7 +75,7 @@ fn main() {
     // --- the inbox, opened with a real click on the sidebar ----------------
     click(&mut c, &mut ui, ids::SIDEBAR_WIN, ids::sb_item(3));
     assert!(pm::is_inbox_open(&ui), "the Messages button did not open it");
-    ui.render_once(Some(&out("gui-messages")));
+    ui.render_sheet(Some(&out("gui-messages")));
 
     // --- the conversation with the 65,535-byte nickname --------------------
     //
@@ -87,13 +87,13 @@ fn main() {
         .expect("the huge-nickname row");
     double_click_row(&mut c, &mut ui, pm::WIN, pm::WIN + 0x01, row as i32);
     let win = ids::pm_win(2, 0);
-    assert!(ui.desktop().window(win).is_some(), "it did not open");
-    ui.render_once(Some(&out("gui-pm")));
+    assert!(ui.windows().window(win).is_some(), "it did not open");
+    ui.render_sheet(Some(&out("gui-pm")));
 
     // --- the same, dragged to the smallest size, with a four-line box ------
     {
         let text = "four lines of it, typed with alt-Return between each\nsecond line\nthird line\nand the fourth, which is where a message box stops growing";
-        if let Some(w) = ui.desktop_mut().window_mut(win) {
+        if let Some(w) = ui.windows_mut().window_mut(win) {
             if let Some(t) = widget_mut::<TextArea>(w.content_mut(), win + 0x02) {
                 t.set_text(text);
             }
@@ -102,15 +102,14 @@ fn main() {
         // the count is known, so the handler is called directly. It is the same
         // function the event runs through.
         pm::on_grew(&mut ui, 2, 0, 4);
-        let th = ui.theme().clone();
-        // Through `Window::resize`, which is what the desktop's own drag calls,
+        // Through `Window::resize`, which is what the window manager's own drag calls,
         // so `reflow` runs exactly as it would under the mouse; then
         // `relayout`, which is what the shell calls on the `WindowResized`.
-        if let Some(w) = ui.desktop_mut().window_mut(win) {
-            w.resize(280, 170, &th);
+        if let Some(w) = ui.windows_mut().window_mut(win) {
+            w.resize(280, 170);
         }
         pm::relayout(&mut ui, win);
-        ui.render_once(Some(&out("gui-pm-narrow")));
+        ui.render_sheet(Some(&out("gui-pm-narrow")));
     }
 
     // --- the lamp, lit, with nothing else on screen to say so --------------
@@ -132,7 +131,7 @@ fn main() {
     say(&c, 3, 41, "wren", "nobody has this window open");
     c.on_frame(&mut ui, &[]);
     assert_eq!(c.unread_messages(), 1);
-    ui.render_once(Some(&out("gui-messages-lamp")));
+    ui.render_sheet(Some(&out("gui-messages-lamp")));
 
     for n in [
         "gui-messages",
@@ -153,7 +152,10 @@ fn scratch() -> PathBuf {
 }
 
 fn ui_at(scale: f32) -> Ui {
-    let mut ui = Ui::new((1024.0 * scale) as u32, (768.0 * scale) as u32);
+    // The LOGICAL screen, whatever the scale. `Ui::new` used to take a pixel
+    // size, which is why this was multiplied; it takes the screen the windows
+    // are placed on now, and a logical pixel is the same pixel at every scale.
+    let mut ui = Ui::new(1024, 768);
     ui.set_scale(scale);
     // Pinned before anything is drawn, always: the lamp and the flashing title
     // bar are functions of `now`, and a picture of an animation taken at
@@ -212,7 +214,7 @@ fn say(c: &Client, id: ServerId, from: u32, name: &str, text: &str) {
 }
 
 fn rows_of(ui: &Ui) -> Vec<String> {
-    let w = ui.desktop().window(pm::WIN).expect("the inbox");
+    let w = ui.windows().window(pm::WIN).expect("the inbox");
     find(&w.content, pm::WIN + 0x01)
         .and_then(|w| w.as_any().downcast_ref::<ListView>())
         .map(|lv| {
@@ -225,19 +227,17 @@ fn rows_of(ui: &Ui) -> Vec<String> {
 }
 
 fn centre(ui: &Ui, win: kdx_ui::WidgetId, widget: kdx_ui::WidgetId) -> Point {
-    let w = ui.desktop().window(win).expect("the window");
-    let wr = w.rect();
-    let cr = w.content.base().rect;
+    let w = ui.windows().window(win).expect("the window");
     let r = find(&w.content, widget).expect("the widget").base().rect;
-    Point::new(wr.x + cr.x + r.x + r.w / 2, wr.y + cr.y + r.y + r.h / 2)
+    // The WINDOW's client coordinates: input arrives per window now, and the
+    // content panel is `(0, 0, w, h)`, so there is no origin left to add.
+    Point::new(r.x + r.w / 2, r.y + r.h / 2)
 }
 
 /// The middle of one ROW of a list — `ListView::row_at`'s own arithmetic, so a
 /// click lands on the row rather than on a number somebody wrote down.
 fn row_point(ui: &Ui, win: kdx_ui::WidgetId, list: kdx_ui::WidgetId, row: i32) -> Point {
-    let w = ui.desktop().window(win).expect("the window");
-    let wr = w.rect();
-    let cr = w.content.base().rect;
+    let w = ui.windows().window(win).expect("the window");
     let lv = find(&w.content, list)
         .expect("the list")
         .as_any()
@@ -247,22 +247,22 @@ fn row_point(ui: &Ui, win: kdx_ui::WidgetId, list: kdx_ui::WidgetId, row: i32) -
     let headed = lv.columns().iter().any(|c| !c.title.is_empty());
     let rh = ui.theme().row_h;
     Point::new(
-        wr.x + cr.x + r.x + 20,
-        wr.y + cr.y + r.y + if headed { rh } else { 0 } + 1 + row * rh + rh / 2,
+        r.x + 20,
+        r.y + if headed { rh } else { 0 } + 1 + row * rh + rh / 2,
     )
 }
 
-fn click_at(c: &mut Client, ui: &mut Ui, at: Point) {
+fn click_at(c: &mut Client, ui: &mut Ui, win: kdx_ui::WidgetId, at: Point) {
     let mut ev: Vec<Event> = Vec::new();
-    ui.mouse_move(at, &mut ev);
-    ui.mouse_down(at, MouseButton::Primary, &mut ev);
-    ui.mouse_up(at, MouseButton::Primary, &mut ev);
+    ui.mouse_move(win, at, &mut ev);
+    ui.mouse_down(win, at, MouseButton::Primary, &mut ev);
+    ui.mouse_up(win, at, MouseButton::Primary, &mut ev);
     c.on_frame(ui, &ev);
 }
 
 fn click(c: &mut Client, ui: &mut Ui, win: kdx_ui::WidgetId, widget: kdx_ui::WidgetId) {
     let at = centre(ui, win, widget);
-    click_at(c, ui, at);
+    click_at(c, ui, win, at);
 }
 
 fn double_click_row(
@@ -273,6 +273,6 @@ fn double_click_row(
     row: i32,
 ) {
     let at = row_point(ui, win, list, row);
-    click_at(c, ui, at);
-    click_at(c, ui, at);
+    click_at(c, ui, win, at);
+    click_at(c, ui, win, at);
 }

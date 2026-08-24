@@ -125,18 +125,18 @@ pub fn owns(id: WidgetId) -> bool {
 // noted at each one.
 
 /// The inbox, at scale 1.0. `pm_window`'s `Window(560, 260, 420, 280)`.
-const INBOX_GEOM: Rect = Rect::new(560, 260, 420, 280);
-const INBOX_MIN_W: i32 = 320;
-const INBOX_MIN_H: i32 = 190;
+const INBOX_GEOM: Rect = Rect::new(560, 260, 418, 260);
+const INBOX_MIN_W: i32 = 318;
+const INBOX_MIN_H: i32 = 170;
 
 /// One conversation. `pm_conversation_window`'s `400, 250`, opened at
 /// `300 + off, 200 + off`.
-const CONV_W: i32 = 400;
-const CONV_H: i32 = 250;
+const CONV_W: i32 = 398;
+const CONV_H: i32 = 230;
 const CONV_X: i32 = 300;
 const CONV_Y: i32 = 200;
-const CONV_MIN_W: i32 = 280;
-const CONV_MIN_H: i32 = 170;
+const CONV_MIN_W: i32 = 278;
+const CONV_MIN_H: i32 = 150;
 
 /// `off = 18 * (n % 6)` — `pm_conversation_window`'s stagger, which is
 /// `_make_chat_window`'s and therefore `serverwin`'s too.
@@ -187,8 +187,12 @@ const MAX_ENTRY_ROWS: usize = 4;
 /// What `ListView::paint` takes off a column before drawing into it.
 const CELL_MARGIN: i32 = 6;
 
-/// How long a window flashes when a message lands in it. `on_private_message`'s
-/// `win.flash = 48` — frames, not seconds, which is what `Desktop::draw` counts.
+/// The Python's `on_private_message` sets `win.flash = 48` — forty-eight FRAMES
+/// of a title bar we painted ourselves. There is no title bar of ours any more:
+/// `Window::attention` is a flag, and the Runner mirrors it onto
+/// `winit::Window::request_user_attention`, which is the OS's own version of
+/// the same idea and stops when the person looks at the window. The count is
+/// kept only so the Python's number is not lost.
 pub const FLASH_FRAMES: u32 = 48;
 
 /// The transcript's one column at the design width, for a caller that wants to
@@ -506,7 +510,7 @@ pub fn choose_target(
 /// whole of the coupling.
 pub fn new_target(ui: &Ui, st: &ServerState, me: Option<u32>) -> Result<u32, String> {
     let selected = ui
-        .desktop()
+        .windows()
         .window(ids::server_win(st.id))
         .and_then(|w| find(&w.content, ids::user_list(st.id)))
         .and_then(|w| w.as_any().downcast_ref::<ListView>())
@@ -540,7 +544,7 @@ fn uid_of(st: &ServerState, slot: usize) -> Option<u32> {
 /// arrives for a closed conversation is wrapped at the width it will be read
 /// at, which is the whole point of having a design width.
 pub fn log_width(ui: &Ui, server: ServerId, slot: Option<usize>) -> i32 {
-    slot.and_then(|slot| ui.desktop().window(ids::pm_win(server, slot)))
+    slot.and_then(|slot| ui.windows().window(ids::pm_win(server, slot)))
         .and_then(|w| find(&w.content, w.id() + C_LIST))
         .and_then(|w| w.as_any().downcast_ref::<ListView>())
         .and_then(|lv| lv.columns().first().map(|c| c.w - CELL_MARGIN))
@@ -555,9 +559,9 @@ pub fn log_width(ui: &Ui, server: ServerId, slot: Option<usize>) -> i32 {
 /// Grey when nothing is waiting, flashing red when something is.
 ///
 /// `refresh_message_light`, ported, including the test it does before it
-/// writes: the lamp asks the desktop for a frame five times a second while it
+/// writes: the lamp asks for a frame five times a second while it
 /// is alerting ([`Light::stale`]), so *setting* it when it has not changed is a
-/// repaint of the whole desktop for nothing. Returns whether it changed, which
+/// repaint of the whole client for nothing. Returns whether it changed, which
 /// is what the caller marks dirty on.
 ///
 /// This is the first thing that lamp has ever done. Slice 6 built it, put it
@@ -565,7 +569,7 @@ pub fn log_width(ui: &Ui, server: ServerId, slot: Option<usize>) -> i32 {
 /// still answers — for exactly this.
 pub fn set_light(ui: &mut Ui, unread: usize) -> bool {
     let alert = unread > 0;
-    let Some(w) = ui.desktop_mut().window_mut(ids::SIDEBAR_WIN) else {
+    let Some(w) = ui.windows_mut().window_mut(ids::SIDEBAR_WIN) else {
         return false;
     };
     let Some(l) = widget_mut::<Light>(w.content_mut(), ids::SB_LAMP) else {
@@ -591,8 +595,8 @@ pub fn flash(ui: &mut Ui, server: ServerId, slot: Option<usize>) -> bool {
         Some(ids::SIDEBAR_WIN),
     ];
     for id in candidates.into_iter().flatten() {
-        if let Some(w) = ui.desktop_mut().window_mut(id) {
-            w.flash = FLASH_FRAMES;
+        if let Some(w) = ui.windows_mut().window_mut(id) {
+            w.attention = true;
             return true;
         }
     }
@@ -630,21 +634,21 @@ thread_local! {
     static SHOWN: RefCell<Vec<(ServerId, u32)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Build the inbox and put it on the desktop; returns its id.
+/// Build the inbox and put it on the window set; returns its id.
 ///
 /// The app contract's §3.3 step 1: build, do not register — the shell's `show`
 /// helper is the only place raise-or-build is written. The guard below is for
 /// the one case `show` cannot cover, a caller that already has the window and
-/// asks again; adding a second window with the same id would give the desktop
+/// asks again; adding a second window with the same id would give the window set
 /// two windows one `window_of` search could find.
 pub fn open_inbox(ui: &mut Ui, states: &[ServerState], ev: &mut Vec<Event>) -> WidgetId {
-    if ui.desktop().window(WIN).is_some() {
-        ui.desktop_mut().raise_window(WIN, ev);
+    if ui.windows().window(WIN).is_some() {
+        ui.windows_mut().raise_window(WIN, ev);
         refresh_inbox(ui, states);
         return WIN;
     }
     let th = ui.theme().clone();
-    let mut win = Window::new(WIN, INBOX_GEOM, "KDX Messages", &th);
+    let mut win = Window::new(WIN, INBOX_GEOM, "KDX Private Messages");
     win.min_w = INBOX_MIN_W;
     win.min_h = INBOX_MIN_H;
 
@@ -669,7 +673,7 @@ pub fn open_inbox(ui: &mut Ui, states: &[ServerState], ev: &mut Vec<Event>) -> W
     let buttons = [
         (IN_NEW, GAP, 90, "New...", false),
         (IN_OPEN, 102, 150, "Open Conversation", true),
-        // Spelled exactly `Close`: `Desktop::on_key` finds a button named
+        // Spelled exactly `Close`: `WindowSet::on_key` finds a button named
         // `Cancel` or `Close` for Escape, so renaming it would silently take
         // Escape away from this window.
         (IN_CLOSE, 322, 90, "Close", false),
@@ -694,21 +698,21 @@ pub fn open_inbox(ui: &mut Ui, states: &[ServerState], ev: &mut Vec<Event>) -> W
         ));
     }
 
-    let id = ui.desktop_mut().add_window(win);
+    let id = ui.windows_mut().add_window(win);
     // Filled here rather than only through `refresh_inbox`, for
     // `pm_window`'s own reason: *"_open registers the window in the role map
     // only after this returns, so a refresh that looks the role up would find
     // nothing and leave the inbox empty."* Ours looks the window up on the
-    // desktop rather than in a map, so it would in fact work — but a window
+    // window set rather than in a map, so it would in fact work — but a window
     // that is empty for one frame after it opens is still a window that
     // flickers, and this costs one call.
     refresh_inbox(ui, states);
     id
 }
 
-/// Is it on screen? The desktop is the authority, never a remembered flag.
+/// Is it on screen? The window set is the authority, never a remembered flag.
 pub fn is_inbox_open(ui: &Ui) -> bool {
-    ui.desktop().window(WIN).is_some()
+    ui.windows().window(WIN).is_some()
 }
 
 /// Copy every server's conversations onto the inbox. A no-op when it is shut.
@@ -727,7 +731,7 @@ pub fn refresh_inbox(ui: &mut Ui, states: &[ServerState]) {
 
     let held = SHOWN.with(|s| {
         let shown = s.borrow();
-        ui.desktop()
+        ui.windows()
             .window(WIN)
             .and_then(|w| find(&w.content, IN_LIST))
             .and_then(|w| w.as_any().downcast_ref::<ListView>())
@@ -735,7 +739,7 @@ pub fn refresh_inbox(ui: &mut Ui, states: &[ServerState]) {
             .and_then(|i| shown.get(i).copied())
     });
 
-    let Some(w) = ui.desktop_mut().window_mut(WIN) else {
+    let Some(w) = ui.windows_mut().window_mut(WIN) else {
         // The window is shut. The keys are still recorded, because nothing
         // may read a row index against a table that describes a different set
         // of rows — see `SHOWN`.
@@ -796,7 +800,7 @@ fn count_line(rows: usize, unread: usize) -> String {
 /// Say something on the inbox's own status line. Overwritten by the next
 /// [`refresh_inbox`], deliberately: what is worth keeping is in the state.
 pub fn set_inbox_status(ui: &mut Ui, text: &str) {
-    let Some(w) = ui.desktop_mut().window_mut(WIN) else {
+    let Some(w) = ui.windows_mut().window_mut(WIN) else {
         return;
     };
     if let Some(l) = widget_mut::<Label>(w.content_mut(), IN_STATUS) {
@@ -838,7 +842,7 @@ pub fn on_inbox_event(ui: &mut Ui, states: &[ServerState], e: &Event) -> Action 
 }
 
 fn selected_row(ui: &Ui) -> Option<usize> {
-    ui.desktop()
+    ui.windows()
         .window(WIN)
         .and_then(|w| find(&w.content, IN_LIST))
         .and_then(|w| w.as_any().downcast_ref::<ListView>())
@@ -878,8 +882,8 @@ pub fn open(
     ev: &mut Vec<Event>,
 ) -> WidgetId {
     let id = ids::pm_win(st.id, slot);
-    if ui.desktop().window(id).is_some() {
-        ui.desktop_mut().raise_window(id, ev);
+    if ui.windows().window(id).is_some() {
+        ui.windows_mut().raise_window(id, ev);
         refresh(ui, id, st, slot);
         return id;
     }
@@ -890,7 +894,6 @@ pub fn open(
         id,
         Rect::new(CONV_X + off, CONV_Y + off, CONV_W, CONV_H),
         conversation_title(&name_of(st, uid), live),
-        &th,
     );
     win.min_w = CONV_MIN_W;
     win.min_h = CONV_MIN_H;
@@ -943,24 +946,24 @@ pub fn open(
             )
             .color(th.text_dim)
             .font(th.font_small)
-            .max_w(CONV_W - CONV_STATUS_X - 12),
+            .max_w(CONV_W - CONV_STATUS_X - 10),
         ));
     }
 
-    let id = ui.desktop_mut().add_window(win);
+    let id = ui.windows_mut().add_window(win);
     // The entry's y is written by `fit` and not by a constant, so it is in one
     // place for the design size, for a resize and for a box that has grown.
-    if let Some(w) = ui.desktop_mut().window_mut(id) {
+    if let Some(w) = ui.windows_mut().window_mut(id) {
         fit(w, st.id, slot);
     }
-    ui.desktop_mut().set_focus(Some(id + C_ENTRY));
+    ui.windows_mut().set_focus(Some(id + C_ENTRY));
     refresh(ui, id, st, slot);
     id
 }
 
 /// Is this conversation on screen?
 pub fn is_open(ui: &Ui, server: ServerId, slot: usize) -> bool {
-    ui.desktop().window(ids::pm_win(server, slot)).is_some()
+    ui.windows().window(ids::pm_win(server, slot)).is_some()
 }
 
 /// Copy one thread onto its window. A no-op when the window is not there.
@@ -981,7 +984,7 @@ pub fn refresh(ui: &mut Ui, win: WidgetId, st: &ServerState, slot: usize) {
     let title = conversation_title(&name_of(st, uid), live);
     let rows = thread_cells(st, uid);
 
-    let Some(w) = ui.desktop_mut().window_mut(win) else {
+    let Some(w) = ui.windows_mut().window_mut(win) else {
         return;
     };
     w.title = title;
@@ -1053,7 +1056,7 @@ fn thread_cells(st: &ServerState, uid: u32) -> Vec<(String, RowStyle)> {
 
 /// Put one line in this conversation's own status label.
 pub fn set_status(ui: &mut Ui, win: WidgetId, text: &str) {
-    let Some(w) = ui.desktop_mut().window_mut(win) else {
+    let Some(w) = ui.windows_mut().window_mut(win) else {
         return;
     };
     set_status_in(w, win, text);
@@ -1073,7 +1076,7 @@ fn set_status_in(w: &mut Window, win: WidgetId, text: &str) {
 
 /// Answer a `WindowResized` by fixing what [`Window::reflow`] cannot know.
 ///
-/// Reflow has already run — the desktop calls it from `Window::resize`, before
+/// Reflow has already run — the toolkit calls it from `Window::resize`, before
 /// the event is emitted — and it has done everything that follows from "the
 /// transcript is the main area". What does not follow from that is the entry's
 /// height: reflow keeps a child's current height and puts it back at its design
@@ -1086,7 +1089,7 @@ pub fn relayout(ui: &mut Ui, win: WidgetId) {
     let Some(slot) = ids::pm_slot_of(win) else {
         return;
     };
-    let Some(w) = ui.desktop_mut().window_mut(win) else {
+    let Some(w) = ui.windows_mut().window_mut(win) else {
         return;
     };
     fit(w, server, slot);
@@ -1104,7 +1107,7 @@ pub fn relayout(ui: &mut Ui, win: WidgetId) {
 pub fn on_grew(ui: &mut Ui, server: ServerId, slot: usize, rows: usize) {
     let th = ui.theme().clone();
     let win = ids::pm_win(server, slot);
-    let Some(w) = ui.desktop_mut().window_mut(win) else {
+    let Some(w) = ui.windows_mut().window_mut(win) else {
         return;
     };
     let h = th.row_h * rows.clamp(1, MAX_ENTRY_ROWS) as i32 + 6;
@@ -1227,7 +1230,7 @@ fn send(ui: &mut Ui, st: &ServerState, slot: usize) -> Action {
     };
     let body;
     {
-        let Some(w) = ui.desktop_mut().window_mut(win) else {
+        let Some(w) = ui.windows_mut().window_mut(win) else {
             return Action::None;
         };
         // Whether the box refuses is read before it is borrowed mutably, so
@@ -1267,7 +1270,7 @@ fn send(ui: &mut Ui, st: &ServerState, slot: usize) -> Action {
 // Tests
 // =============================================================================
 //
-// What is here is what needs no desktop: the pure functions and the ordering.
+// What is here is what needs no window on a screen: the pure functions and the ordering.
 // Everything that needs a click, a window or an injected 301 is in
 // `tests/pm_and_icons.rs`, which drives the real `Ui` and the real
 // `Client::on_frame` — app contract §7's own rule, and `kdx_gui.py`'s selftest's

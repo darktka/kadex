@@ -35,10 +35,10 @@
 //!
 //! # Peer text
 //!
-//! Every name in a listing is a peer string. It reaches a `Cell`, a `Label` and
-//! a window title, all three of which measure glyphs, so all three go through
-//! [`text::clip`] at [`text::CLIP_CELL`]/[`text::CLIP_TITLE`] first (app
-//! contract §4). Nothing in this file loops over a name a character at a time,
+//! Every name in a listing is a peer string. It reaches a `Cell` and a `Label`,
+//! both of which measure glyphs, so both go through [`text::clip`] at
+//! [`text::CLIP_CELL`] first (app contract §4). The window TITLE no longer
+//! takes one at all — it is `Files @ host:port` now, which is ours. Nothing in this file loops over a name a character at a time,
 //! and the sort key is bounded for the same reason the cells are: slice 6
 //! shipped a cubic wrapper that any peer could freeze the client with, and a
 //! folder of 20 000 entries is a cheaper way to try it than a chat line.
@@ -67,7 +67,7 @@ use kdx_ui::{Color, IndexedImage, Point, Rect, Widget, WidgetId};
 use crate::ids;
 use crate::session::{LinkState, ServerId};
 use crate::state::ServerState;
-use crate::text::{self, CLIP_CELL, CLIP_TITLE};
+use crate::text::{self, CLIP_CELL};
 
 // =============================================================================
 // The ids
@@ -647,7 +647,7 @@ pub fn rows(st: &ServerState) -> (Vec<Vec<Cell>>, Vec<RowStyle>) {
 // =============================================================================
 
 /// App contract §5.1: 570x420 at `(220, 40)`.
-const GEOM: Rect = Rect::new(220, 40, 570, 420);
+const GEOM: Rect = Rect::new(220, 40, DESIGN_CONTENT_W, DESIGN_CONTENT_H);
 const MIN_H: i32 = 220;
 const GAP: i32 = 6;
 
@@ -738,12 +738,12 @@ fn columns(list_w: i32) -> [i32; 4] {
     w
 }
 
-/// Build the browser for `st` and put it on the desktop; returns its id.
+/// Build the browser for `st` and put it on the window set; returns its id.
 ///
 /// `open` never registers itself — the shell's `show` does that, and it is the
 /// only place raise-or-build is written (app contract §3.3).
 ///
-/// `_ev` is §3.2's shape and is deliberately not written to: `Desktop::add_window`
+/// `_ev` is §3.2's shape and is deliberately not written to: `WindowSet::add_window`
 /// is the one place the toolkit does **not** announce what it did — *"the caller
 /// has just built the window and knows it is now in front"* — so there is
 /// nothing for this window to report through it. It stays in the signature
@@ -754,7 +754,7 @@ pub fn open(ui: &mut Ui, st: &ServerState, _ev: &mut Vec<Event>) -> WidgetId {
     // A fresh `ListView` holds no rows. Whatever `refresh` last believed this
     // server's list contained is about to stop being true.
     forget_rows(s);
-    let mut w = Window::new(ids::files_win(s), GEOM, title_for(st), &th);
+    let mut w = Window::new(ids::files_win(s), GEOM, title_for(st));
     w.min_w = MIN_W;
     w.min_h = MIN_H;
 
@@ -821,7 +821,7 @@ pub fn open(ui: &mut Ui, st: &ServerState, _ev: &mut Vec<Event>) -> WidgetId {
         .max_w(LIST_W),
     ));
 
-    let id = ui.desktop_mut().add_window(w);
+    let id = ui.windows_mut().add_window(w);
     // Straight away, so a taller title bar from a `.hap` appearance is answered
     // at build time rather than on the first drag. It is idempotent.
     fit(ui, id, s);
@@ -829,18 +829,18 @@ pub fn open(ui: &mut Ui, st: &ServerState, _ev: &mut Vec<Event>) -> WidgetId {
     id
 }
 
-/// What the title bar says.
+/// What the OPERATING SYSTEM's title bar says: `Files @ host:port`.
 ///
-/// The server's own name for itself when it has sent one, else the address —
-/// `serverwin::title_for`'s reason, and clipped for the same reason every other
-/// peer string is.
+/// The vendor's own window list (`captures/rustsrv-oracle/download-oracle.txt`
+/// line 13) reads `Files @ host.docker.internal:10799`. The address, not the
+/// announced name, for `serverwin::title_for`'s reason: a name a server can
+/// change at any moment is a name nothing can search for.
+///
+/// No clipping is needed any more and none is done. `CLIP_TITLE` used to bound
+/// a peer-supplied name we were about to draw ourselves; an address is ours,
+/// and it is `host:port`, which `ServerState::address` already builds.
 fn title_for(st: &ServerState) -> String {
-    let base = if st.name.is_empty() {
-        st.address()
-    } else {
-        text::clip(&st.name, CLIP_TITLE)
-    };
-    format!("Files - {base}")
+    format!("Files @ {}", st.address())
 }
 
 /// Copy `st` onto the window's widgets. A no-op when the window is not there.
@@ -868,7 +868,7 @@ pub fn refresh(ui: &mut Ui, window: WidgetId, st: &ServerState) {
         (None, true, true) => format!("{} items", st.listing.len()),
     };
 
-    let Some(w) = ui.desktop_mut().window_mut(window) else {
+    let Some(w) = ui.windows_mut().window_mut(window) else {
         return;
     };
     w.title = title_for(st);
@@ -916,7 +916,7 @@ pub fn set_status(ui: &mut Ui, window: WidgetId, text: &str) {
     let Some(s) = ids::server_of(window) else {
         return;
     };
-    let Some(w) = ui.desktop_mut().window_mut(window) else {
+    let Some(w) = ui.windows_mut().window_mut(window) else {
         return;
     };
     if let Some(l) = widget_mut::<Label>(w.content_mut(), ids::files_status(s)) {
@@ -926,7 +926,7 @@ pub fn set_status(ui: &mut Ui, window: WidgetId, text: &str) {
 
 /// Answer a `WindowResized` by fixing what [`Window::reflow`] cannot know.
 ///
-/// Reflow has already run — the desktop calls it from `Window::resize`, before
+/// Reflow has already run — the toolkit calls it from `Window::resize`, before
 /// the event is emitted — and it has done what follows from "the list is the
 /// main area": grown it, moved the buttons and the status line down. Two things
 /// do not follow from that:
@@ -949,7 +949,7 @@ pub fn relayout(ui: &mut Ui, window: WidgetId) {
 /// Everything is measured from the content panel, so running it twice on an
 /// unchanged window changes nothing the second time.
 fn fit(ui: &mut Ui, window: WidgetId, s: ServerId) {
-    let Some(w) = ui.desktop_mut().window_mut(window) else {
+    let Some(w) = ui.windows_mut().window_mut(window) else {
         return;
     };
     let (content_w, content_h) = {
@@ -1054,7 +1054,7 @@ pub fn on_event(ui: &mut Ui, st: &ServerState, e: &Event) -> Action {
 
 /// Which row is selected, if any.
 fn selected(ui: &Ui, s: ServerId) -> Option<usize> {
-    let w = ui.desktop().window(ids::files_win(s))?;
+    let w = ui.windows().window(ids::files_win(s))?;
     find(&w.content, ids::files_list(s))?
         .as_any()
         .downcast_ref::<ListView>()?
@@ -1110,7 +1110,7 @@ fn describe(st: &ServerState, row: usize) -> String {
 // INTO is this window's `path`. The engine, the size ceiling and the socket are
 // all still `transfer.rs`'s: this asks for a local file and hands it over.
 
-const UPLOAD_GEOM: Rect = Rect::new(300, 200, 420, 210);
+const UPLOAD_GEOM: Rect = Rect::new(300, 200, UPLOAD_CONTENT_W, 190);
 const UPLOAD_CONTENT_W: i32 = 420 - 2;
 /// How many rows the message area holds, and therefore how tall it is.
 ///
@@ -1148,7 +1148,6 @@ pub fn open_upload(ui: &mut Ui, st: &ServerState, _ev: &mut Vec<Event>) -> Widge
         ids::upload_win(s),
         UPLOAD_GEOM,
         format!("Upload to {}", path_text(&st.path)),
-        &th,
     );
     w.resizable = false;
     w.maximizable = false;
@@ -1201,7 +1200,7 @@ pub fn open_upload(ui: &mut Ui, st: &ServerState, _ev: &mut Vec<Event>) -> Widge
         Button::new(ids::upload_btn(s), Point::new(240, btn_y), BUTTON_W, "Upload", &th)
             .default(true),
     ));
-    // Spelled exactly `Cancel`, because `Desktop::on_key` finds a button named
+    // Spelled exactly `Cancel`, because `WindowSet::on_key` finds a button named
     // `Cancel` or `Close` for Escape. Renaming it takes Escape away from this
     // window silently.
     c.add(Box::new(Button::new(
@@ -1212,10 +1211,10 @@ pub fn open_upload(ui: &mut Ui, st: &ServerState, _ev: &mut Vec<Event>) -> Widge
         &th,
     )));
 
-    let id = ui.desktop_mut().add_window(w);
+    let id = ui.windows_mut().add_window(w);
     // The keyboard goes to the field: a dialog whose one job is a path, that
     // makes you click before you can type it, feels broken.
-    ui.desktop_mut().set_focus(Some(ids::upload_local(s)));
+    ui.windows_mut().set_focus(Some(ids::upload_local(s)));
     id
 }
 
@@ -1231,9 +1230,9 @@ pub fn open_upload(ui: &mut Ui, st: &ServerState, _ev: &mut Vec<Event>) -> Widge
 /// repository wrote is one refactor away from being wrong, and the funnel costs
 /// one pass (app contract §4.1).
 pub fn set_upload_message(ui: &mut Ui, s: ServerId, text: &str) {
-    let scale = ui.scale();
+    let scale = ui.user_scale();
     let th = ui.theme().clone();
-    let Some(w) = ui.desktop_mut().window_mut(ids::upload_win(s)) else {
+    let Some(w) = ui.windows_mut().window_mut(ids::upload_win(s)) else {
         return;
     };
     let Some(lv) = widget_mut::<ListView>(w.content_mut(), ids::upload_msg(s)) else {
@@ -1266,7 +1265,7 @@ pub fn on_upload_event(ui: &mut Ui, st: &ServerState, e: &Event) -> UploadAction
         || matches!(e.kind, EventKind::Submitted) && e.id == ids::upload_local(s);
     if go {
         let typed = ui
-            .desktop_mut()
+            .windows_mut()
             .window_mut(ids::upload_win(s))
             .and_then(|w| widget_mut::<TextField>(w.content_mut(), ids::upload_local(s)))
             .map(|f| f.value().to_string())

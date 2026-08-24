@@ -1,5 +1,5 @@
 //! The user-icon path's artifacts: one contact sheet and one text log, into
-//! `captures/rust10/`.
+//! `captures/rust12/`.
 //!
 //! ```text
 //! cargo run -p kdx-gui --example shot_icons [EXTRA.png ...]
@@ -28,7 +28,7 @@
 //!
 //! # The photograph
 //!
-//! `captures/rust10/icon_photo.png` is 480x320 of sky, sea and sand with
+//! `captures/rust12/icon_photo.png` is 480x320 of sky, sea and sand with
 //! per-pixel noise — 13,369 distinct colours — written by zlib's own
 //! compressor with the Paeth filter on every row. That last part is the point:
 //! this project's own `Buffer::write_png` writes *stored* deflate with filter 0
@@ -61,11 +61,11 @@ const H: u32 = 800;
 /// Where the artifacts go. `KDX_CAPTURES` overrides it, which is what lets
 /// this example be run out of a scratch copy of the workspace while the other
 /// five owners' modules are still landing — the pictures still arrive in the
-/// repository's own `captures/rust10/` and not in a temporary directory.
+/// repository's own `captures/rust12/` and not in a temporary directory.
 fn captures() -> PathBuf {
     match std::env::var_os("KDX_CAPTURES") {
         Some(d) => PathBuf::from(d),
-        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../../captures/rust10"),
+        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../../captures/rust12"),
     }
 }
 
@@ -243,9 +243,9 @@ fn main() {
 
         // --- the refusals ---------------------------------------------------
         let ry = 52 + cells.len().div_ceil(3) as i32 * 172 + 4;
-        // On `chrome`, not on the desktop's `body`: `accent_hi` is where §5.5
+        // On `chrome`, not on the window set's `body`: `accent_hi` is where §5.5
         // puts this sentence, and the identity window's status label sits on a
-        // window's content colour. Drawn on the darker desktop the first time,
+        // window's content colour. Drawn on the darker ground the first time,
         // the red was barely legible — which is a fact about the pairing, and
         // the identity window is where it matters.
         s.fill(Rect::new(8, ry - 4, W as i32 - 16, H as i32 - ry - 4), th.chrome);

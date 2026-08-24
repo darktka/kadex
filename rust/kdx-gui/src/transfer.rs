@@ -4,13 +4,13 @@
 //! toolkit is [`Waker`]** — which is not a widget but a way to ask the event
 //! loop for a frame. App contract §5.2 makes that the rule; the reason is that
 //! everything here runs on a thread that must never be able to touch a
-//! `Desktop`, and a file that cannot name a widget cannot accidentally do it.
+//! `WindowSet`, and a file that cannot name a widget cannot accidentally do it.
 //!
 //! # Where a transfer runs
 //!
 //! | Thread | Owns | Blocks on |
 //! |---|---|---|
-//! | UI | the `Desktop`, the `Client`, the `Vec<Transfer>` | nothing, ever |
+//! | UI | the `WindowSet`, the `Client`, the `Vec<Transfer>` | nothing, ever |
 //! | `kdx-net-<s>` | that server's control [`Conn`](kdx_net::conn::Conn) | 20 ms poll / 60 s frame |
 //! | **`kdx-xfer-<n>`** | that transfer's `Conn`, its `File` | `TRANSFER_TIMEOUT` = 15 s each way |
 //!

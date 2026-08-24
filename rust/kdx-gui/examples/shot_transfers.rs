@@ -1,4 +1,4 @@
-//! The transfers window's artifacts, written to `captures/rust10/`.
+//! The transfers window's artifacts, written to `captures/rust12/`.
 //!
 //! Headless — no window, no event loop, no display server and **no network**.
 //! It builds a `Vec<Transfer>` by hand, opens the real [`xferwin::open`] on a
@@ -30,13 +30,16 @@ use kdx_gui::xferwin;
 use kdx_ui::app::Ui;
 
 fn out(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../captures/rust10");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../captures/rust12");
     let _ = std::fs::create_dir_all(&dir);
     dir.join(format!("{name}.png"))
 }
 
 fn ui_at(scale: f32) -> Ui {
-    let mut ui = Ui::new((1024.0 * scale) as u32, (768.0 * scale) as u32);
+    // The LOGICAL screen, whatever the scale. `Ui::new` used to take a pixel
+    // size, which is why this was multiplied; it takes the screen the windows
+    // are placed on now, and a logical pixel is the same pixel at every scale.
+    let mut ui = Ui::new(1024, 768);
     ui.set_scale(scale);
     // A fixed clock: a golden whose content depends on when it was taken is not
     // a golden.
@@ -104,11 +107,11 @@ fn main() {
     let win = xferwin::open(&mut ui, &ts, &mut ev);
     // The note line as the shell would set it, from a selected row.
     xferwin::set_status(&mut ui, win, &xferwin::note_for(&ts[3]));
-    ui.render_once(Some(&out("gui-transfers")));
+    ui.render_sheet(Some(&out("gui-transfers")));
 
     // --- dragged to the smallest size the window allows ---------------------
     //
-    // Through `Window::resize`, which is what the desktop's own drag calls, so
+    // Through `Window::resize`, which is what the window manager's own drag calls, so
     // `reflow` runs exactly as it would under the mouse — and then through
     // `xferwin::relayout`, which is what the shell calls on `WindowResized`.
     // Both, in that order, because they do different halves: reflow makes the
@@ -121,19 +124,18 @@ fn main() {
     // panel, so it ran under the window frame and was cut mid-path by the
     // content clip instead of ending in an ellipsis.
     {
-        let th = ui.theme().clone();
-        if let Some(w) = ui.desktop_mut().window_mut(win) {
-            w.resize(400, 170, &th);
+        if let Some(w) = ui.windows_mut().window_mut(win) {
+            w.resize(400, 170);
         }
         xferwin::relayout(&mut ui, win);
-        ui.render_once(Some(&out("gui-transfers-narrow")));
+        ui.render_sheet(Some(&out("gui-transfers-narrow")));
     }
 
     // --- nothing at all -----------------------------------------------------
     let mut ui = ui_at(1.0);
     let mut ev = Vec::new();
     xferwin::open(&mut ui, &[], &mut ev);
-    ui.render_once(Some(&out("gui-transfers-empty")));
+    ui.render_sheet(Some(&out("gui-transfers-empty")));
 
     println!("wrote {}", out("gui-transfers").display());
     println!("wrote {}", out("gui-transfers-narrow").display());

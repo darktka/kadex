@@ -16,7 +16,7 @@ use kdx_ui::widgets::{
     draw_tree, largest_of_role, route_wheel, widget_mut, Button, Ctx, Event, EventKind, Key, Label,
     Mods, MouseButton, Role, Scrollbar,
 };
-use kdx_ui::window::{Desktop, Window};
+use kdx_ui::window::{Window, WindowSet};
 use kdx_ui::{retheme, Color, Point, Rect, Theme, Widget};
 
 const LIST: u32 = 100;
@@ -40,7 +40,7 @@ fn rows(n: usize) -> Vec<Vec<Cell>> {
 /// A window laid out the way a real KDX window is: a list filling most of it,
 /// a button underneath, and a label under that.
 fn window_with_list(th: &Theme) -> Window {
-    let mut w = Window::new(1, Rect::new(0, 0, 300, 240), "Users", th);
+    let mut w = Window::new(1, Rect::new(0, 0, 300, 240), "Users");
     let mut lv = ListView::new(
         LIST,
         Rect::new(8, 8, 280, 150),
@@ -67,7 +67,7 @@ fn reflow_grows_a_real_list_and_moves_its_scrollbar() {
     // ListView going through it.
     let th = Theme::default();
     let mut w = window_with_list(&th);
-    w.resize(400, 340, &th); // +100 wide, +100 tall
+    w.resize(400, 340); // +100 wide, +100 tall
 
     let lv = widget_mut::<ListView>(w.content_mut(), LIST).expect("the list is still there");
     let r = lv.base().rect;
@@ -89,7 +89,7 @@ fn reflow_grows_a_real_list_and_moves_its_scrollbar() {
 fn reflow_moves_what_is_below_the_list_down() {
     let th = Theme::default();
     let mut w = window_with_list(&th);
-    w.resize(400, 340, &th);
+    w.resize(400, 340);
     let c = w.content_mut();
     let btn = kdx_ui::widgets::find(c, OK).unwrap().base().rect;
     let lbl = kdx_ui::widgets::find(c, NAME).unwrap().base().rect;
@@ -104,9 +104,9 @@ fn shrinking_past_the_minimum_does_not_invert_the_list() {
     // are 180/90, so this asks for less than the window will accept.
     let th = Theme::default();
     let mut w = window_with_list(&th);
-    w.resize(40, 20, &th);
+    w.resize(40, 20);
     assert_eq!(
-        (w.base().rect.w, w.base().rect.h),
+        (w.rect().w, w.rect().h),
         (w.min_w, w.min_h),
         "the window refuses to go below its own minimum"
     );
@@ -137,7 +137,7 @@ fn a_text_area_is_a_main_area_too() {
     // `Role::List | Role::TextBox` is the reflow test, and only `list.rs`
     // supplies either. A compose window is the TextBox half.
     let th = Theme::default();
-    let mut w = Window::new(1, Rect::new(0, 0, 300, 240), "Compose", &th);
+    let mut w = Window::new(1, Rect::new(0, 0, 300, 240), "Compose");
     let ta = TextArea::new(AREA, Rect::new(8, 8, 280, 180));
     w.content_mut().base_mut().add(Box::new(ta));
     w.content_mut().base_mut().add(Box::new(Button::new(
@@ -147,7 +147,7 @@ fn a_text_area_is_a_main_area_too() {
         "Send",
         &th,
     )));
-    w.resize(360, 300, &th);
+    w.resize(360, 300);
     let r = kdx_ui::widgets::find(w.content_mut(), AREA)
         .unwrap()
         .base()
@@ -160,7 +160,7 @@ fn the_biggest_real_list_is_the_one_the_desktop_finds() {
     // `largest_of_role` is how arrow keys reach a list without clicking a row
     // first. Two real lists, and the bigger one must win.
     let th = Theme::default();
-    let mut w = Window::new(1, Rect::new(0, 0, 400, 300), "Files", &th);
+    let mut w = Window::new(1, Rect::new(0, 0, 400, 300), "Files");
     let mut small = ListView::new(
         200,
         Rect::new(8, 8, 100, 60),
@@ -187,11 +187,11 @@ fn arrow_keys_with_nothing_focused_reach_the_active_windows_list() {
     // "arrow keys should work on the window you are looking at without having
     // to click a row first."
     let th = Theme::default();
-    let mut d = Desktop::new(640, 480);
+    let mut d = WindowSet::new(640, 480);
     d.add_window(window_with_list(&th));
     let mut ev = Vec::new();
     d.set_focus(None);
-    d.on_key(Key::Down, None, Mods::default(), &ctx(&th), &mut ev);
+    d.on_key(1, Key::Down, None, Mods::default(), &ctx(&th), &mut ev);
     let lv = widget_mut::<ListView>(d.window_mut(1).unwrap().content_mut(), LIST).unwrap();
     assert_eq!(lv.selected(), Some(0));
     assert!(ev.contains(&Event::new(LIST, EventKind::Selected(0))));
@@ -203,12 +203,12 @@ fn enter_falls_through_to_the_default_button_when_the_list_declines_it() {
     // has nothing to activate and says so, and only then does the window's
     // default button fire.
     let th = Theme::default();
-    let mut d = Desktop::new(640, 480);
+    let mut d = WindowSet::new(640, 480);
     d.add_window(window_with_list(&th));
     let mut ev = Vec::new();
     d.set_focus(Some(LIST));
 
-    d.on_key(Key::Enter, None, Mods::default(), &ctx(&th), &mut ev);
+    d.on_key(1, Key::Enter, None, Mods::default(), &ctx(&th), &mut ev);
     assert_eq!(
         ev,
         vec![Event::new(OK, EventKind::Clicked)],
@@ -220,7 +220,7 @@ fn enter_falls_through_to_the_default_button_when_the_list_declines_it() {
     widget_mut::<ListView>(d.window_mut(1).unwrap().content_mut(), LIST)
         .unwrap()
         .set_selected(Some(3));
-    d.on_key(Key::Enter, None, Mods::default(), &ctx(&th), &mut ev);
+    d.on_key(1, Key::Enter, None, Mods::default(), &ctx(&th), &mut ev);
     assert_eq!(ev, vec![Event::new(LIST, EventKind::Activated(3))]);
 }
 
@@ -230,8 +230,8 @@ fn a_text_area_swallows_enter_so_the_default_button_stays_quiet() {
     // Enter/Return key and it did nothing, it is probably because the window is
     // allowing new lines to be typed into text boxes."
     let th = Theme::default();
-    let mut d = Desktop::new(640, 480);
-    let mut w = Window::new(1, Rect::new(0, 0, 300, 240), "Compose", &th);
+    let mut d = WindowSet::new(640, 480);
+    let mut w = Window::new(1, Rect::new(0, 0, 300, 240), "Compose");
     w.content_mut()
         .base_mut()
         .add(Box::new(TextArea::new(AREA, Rect::new(8, 8, 280, 150))));
@@ -241,7 +241,7 @@ fn a_text_area_swallows_enter_so_the_default_button_stays_quiet() {
     d.add_window(w);
     let mut ev = Vec::new();
     d.set_focus(Some(AREA));
-    d.on_key(Key::Enter, None, Mods::default(), &ctx(&th), &mut ev);
+    d.on_key(1, Key::Enter, None, Mods::default(), &ctx(&th), &mut ev);
     assert!(
         !ev.contains(&Event::new(OK, EventKind::Clicked)),
         "the compose box takes the Return: {ev:?}"
@@ -253,11 +253,11 @@ fn a_text_area_swallows_enter_so_the_default_button_stays_quiet() {
 #[test]
 fn the_wheel_bubbles_out_of_the_window_into_the_list_under_the_pointer() {
     let th = Theme::default();
-    let mut d = Desktop::new(640, 480);
+    let mut d = WindowSet::new(640, 480);
     d.add_window(window_with_list(&th));
     let mut ev = Vec::new();
     // A point inside the list, which sits at window (0,0) + content + (8, 8).
-    d.on_wheel(Point::new(60, 80), 3, &ctx(&th), &mut ev);
+    d.on_wheel(1, Point::new(60, 80), 3, &ctx(&th), &mut ev);
     let lv = widget_mut::<ListView>(d.window_mut(1).unwrap().content_mut(), LIST).unwrap();
     assert_eq!(lv.top(), 3);
 }
@@ -267,7 +267,7 @@ fn route_wheel_declines_when_nothing_under_the_pointer_wants_it() {
     // The other half: a label is not scrollable, and the notch must not be
     // silently eaten.
     let th = Theme::default();
-    let mut w = Window::new(1, Rect::new(0, 0, 300, 240), "Plain", &th);
+    let mut w = Window::new(1, Rect::new(0, 0, 300, 240), "Plain");
     w.content_mut()
         .base_mut()
         .add(Box::new(Label::new(NAME, Point::new(8, 8), "nothing here")));
@@ -293,7 +293,7 @@ fn retheme_moves_a_label_inside_a_window_but_never_a_row_style() {
     let mut after = before.clone();
     after.text = Color(0x00_FF00);
 
-    let mut w = Window::new(1, Rect::new(0, 0, 300, 240), "Users", &before);
+    let mut w = Window::new(1, Rect::new(0, 0, 300, 240), "Users");
     w.content_mut().base_mut().add(Box::new(
         Label::new(NAME, Point::new(8, 8), "hello").color(before.text),
     ));
@@ -318,7 +318,7 @@ fn retheme_moves_a_label_inside_a_window_but_never_a_row_style() {
     );
     w.content_mut().base_mut().add(Box::new(lv));
 
-    let moved = retheme(&mut w, &before, &after);
+    let moved = retheme(w.content_mut(), &before, &after);
     assert!(moved > 0, "at least the label's colour moved");
 
     // The row style did not move.
@@ -337,23 +337,29 @@ fn retheme_moves_a_label_inside_a_window_but_never_a_row_style() {
 // --- the whole stack draws -------------------------------------------------
 
 #[test]
-fn a_desktop_of_real_windows_draws_without_panicking_at_every_scale() {
+fn a_client_of_real_windows_draws_without_panicking_at_every_scale() {
     // The integration example makes the picture; this makes sure the path it
-    // takes cannot panic at a scale nobody looked at.
+    // takes cannot panic at a scale nobody looked at. It goes through the
+    // contact sheet, which is the only path that draws every window at once —
+    // the running client draws them one at a time, into one surface each.
     let th = Theme::default();
     for scale in [0.75f32, 1.0, 1.5, 2.0, 3.0] {
-        let mut d = Desktop::new(640, 480);
-        d.add_window(window_with_list(&th));
-        let mut w2 = Window::new(2, Rect::new(200, 100, 300, 200), "Chat", &th);
+        let mut ui = kdx_ui::app::Ui::new(640, 480);
+        *ui.theme_mut() = th.clone();
+        ui.set_clock(Some(0.0));
+        ui.set_scale(scale);
+        ui.windows_mut().add_window(window_with_list(&th));
+        let mut w2 = Window::new(2, Rect::new(200, 100, 300, 200), "Chat");
         let mut ta = TextArea::new(AREA, Rect::new(8, 8, 280, 100));
         ta.set_text("the quick brown fox jumps over the lazy dog and keeps going");
         w2.content_mut().base_mut().add(Box::new(ta));
-        d.add_window(w2);
-        let buf = kdx_ui::raster::render_to_buffer(640, 480, scale, |s| {
-            d.draw(s, &ctx(&th));
-        });
-        assert_eq!(buf.w, (640.0 * scale) as u32, "scale {scale}");
+        ui.windows_mut().add_window(w2);
+        let buf = ui.render_sheet(None);
+        assert_eq!(buf.w, (640.0 * ui.user_scale()).round() as u32, "scale {scale}");
         assert!(buf.px.iter().any(|&p| p != 0), "scale {scale} drew nothing");
+        // And one window on its own, which is what the client actually does.
+        let one = ui.render_window(2, None);
+        assert!(one.px.iter().any(|&p| p != 0), "scale {scale} drew no window");
     }
 }
 
@@ -362,23 +368,24 @@ fn a_click_lands_on_the_same_list_row_at_every_scale() {
     // The scaling seam, checked through a real list: input is divided by the
     // same factor the surface multiplies by, so the row under the cursor must
     // not depend on the scale.
+    //
+    // The point is in the WINDOW's client coordinates now, and the `title_h`
+    // term that used to be in it is gone with the title bar we used to draw.
     let th = Theme::default();
     for scale in [1.0f32, 1.5, 2.0, 3.0] {
-        let (pw, ph) = ((640.0 * scale) as u32, (480.0 * scale) as u32);
-        let mut ui = kdx_ui::app::Ui::new(pw, ph);
+        let mut ui = kdx_ui::app::Ui::new(640, 480);
         *ui.theme_mut() = th.clone();
         ui.set_scale(scale);
-        ui.desktop_mut().add_window(window_with_list(&th));
-        let mut buf = kdx_ui::raster::Buffer::new(pw, ph);
-        ui.render_into(&mut buf); // the list needs one paint before it is clicked
+        ui.windows_mut().add_window(window_with_list(&th));
+        ui.render_window(1, None); // the list needs one paint before it is clicked
         let mut ev = Vec::new();
         // A logical point in the third row of the list, converted to physical
         // and back through the app's own input path.
-        let row_y = th.title_h + 8 + th.row_h + 1 + 2 * th.row_h + 4;
-        let p = ui.logical(40.0 * scale as f64, row_y as f64 * scale as f64);
-        ui.mouse_down(p, MouseButton::Primary, &mut ev);
+        let row_y = 8 + th.row_h + 1 + 2 * th.row_h + 4;
+        let p = ui.logical(1, 40.0 * scale as f64, row_y as f64 * scale as f64);
+        ui.mouse_down(1, p, MouseButton::Primary, &mut ev);
         let lv =
-            widget_mut::<ListView>(ui.desktop_mut().window_mut(1).unwrap().content_mut(), LIST)
+            widget_mut::<ListView>(ui.windows_mut().window_mut(1).unwrap().content_mut(), LIST)
                 .unwrap();
         assert_eq!(
             lv.selected(),

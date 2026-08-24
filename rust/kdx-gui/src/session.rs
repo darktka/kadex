@@ -1125,7 +1125,7 @@ mod tests {
 
     fn dial_to(host: &str, port: u16) -> (Receiver<Inbound>, SessionHandle) {
         let (tx, rx) = mpsc::channel();
-        let waker = kdx_ui::app::App::new("session test", 1, 1).waker();
+        let waker = kdx_ui::app::App::new(1, 1).waker();
         let d = Dial {
             host: host.to_string(),
             port,
@@ -1227,7 +1227,7 @@ mod tests {
     #[test]
     fn a_password_above_latin1_fails_by_name_and_never_dials() {
         let (tx, rx) = mpsc::channel();
-        let waker = kdx_ui::app::App::new("session test", 1, 1).waker();
+        let waker = kdx_ui::app::App::new(1, 1).waker();
         let d = Dial {
             host: "127.0.0.1".to_string(),
             // Port 1 is not listening; if this ever dialled, the test would
@@ -1265,7 +1265,7 @@ mod tests {
         let port = l.local_addr().expect("addr").port();
 
         let (tx, rx) = mpsc::channel();
-        let waker = kdx_ui::app::App::new("session test", 1, 1).waker();
+        let waker = kdx_ui::app::App::new(1, 1).waker();
         let d = Dial {
             host: "127.0.0.1".to_string(),
             port,

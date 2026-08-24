@@ -445,6 +445,212 @@ impl Settings {
     }
 }
 
+
+// =============================================================================
+// Window geometry
+// =============================================================================
+
+/// `~/.kdx/windows.tsv`.
+pub fn windows_path() -> PathBuf {
+    kdx_dir().join("windows.tsv")
+}
+
+/// One window's remembered box: **outer position, client size, logical pixels**.
+///
+/// Logical and not physical, so that somebody who changes the text size does
+/// not find every window in the wrong place — a logical pixel is the same
+/// pixel on every monitor, which is the whole reason the toolkit has two.
+///
+/// The size is the CLIENT size for the same reason the window itself carries
+/// one: the operating system owns the frame now, and a saved outer height would
+/// grow by a title bar every time a person with a different window manager
+/// opened the file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Geom {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// The largest coordinate or size a line may carry.
+///
+/// A `i16` worth of pixels is already four 8K monitors wide. The cap is here so
+/// that a corrupt file cannot ask for a window of two billion pixels, which
+/// some platforms answer by allocating it.
+pub const MAX_COORD: i32 = 32767;
+
+impl Geom {
+    /// Is this a box at all?
+    ///
+    /// A failing line is **dropped, not clamped**: a garbage number clamped to
+    /// the edge of the screen hides the corruption, and the module's own rule
+    /// is that a bad file costs you the memory and not the client.
+    pub fn sane(&self) -> bool {
+        self.w >= 1
+            && self.h >= 1
+            && self.w <= MAX_COORD
+            && self.h <= MAX_COORD
+            && self.x.abs() <= MAX_COORD
+            && self.y.abs() <= MAX_COORD
+    }
+}
+
+/// Where each window was last time, keyed by something that survives a restart.
+///
+/// # Why this is not in `settings.conf`
+///
+/// Three reasons, and they are the header of the file as well:
+///
+/// * `settings.conf` is six keys a person edits by hand and it is rewritten on
+///   every settings change; this is machine data rewritten on every drag.
+/// * [`Settings::unknown`] keeps unrecognised lines verbatim and pushes them to
+///   the end on every save, so geometry lines living there would be shuffled
+///   down the file each time somebody picked a text size.
+/// * One line per window is a table, and `addressbook.tsv` is already how this
+///   directory writes a table.
+///
+/// # The key
+///
+/// `role` plus a `scope`, both escaped with [`field`] so a scope with a tab in
+/// it round-trips. `scope` is empty for the singletons (`sidebar`, `connect`,
+/// `messages`, …) and is [`history_key`] — the ADDRESS — for the per-server
+/// windows, for the reason `history_key` itself gives: a server can rename
+/// itself at any time, so the name is for reading and the address is for
+/// filing.
+///
+/// There is deliberately **one `pm` line and not one per correspondent**. A
+/// nickname is not stable and a user id is per-session, so there is no honest
+/// key; what a person arranges is "where my message windows go", not "where
+/// Bob's window goes". The saved line is where a *new* conversation opens, and
+/// `pm.rs`'s stagger cascades from it.
+#[derive(Default, Clone, Debug)]
+pub struct Geometry {
+    /// `BTreeMap` and not a `HashMap`: the file is rewritten whole on every
+    /// flush and a file whose lines reorder themselves between two runs that
+    /// changed nothing is a file nobody can diff.
+    rows: std::collections::BTreeMap<(String, String), Geom>,
+}
+
+impl Geometry {
+    /// Read `~/.kdx/windows.tsv`. A missing or unreadable file is an empty one.
+    pub fn load() -> Geometry {
+        Geometry::read(&windows_path())
+    }
+
+    /// The same, from a named file. Never raises; see the module note.
+    pub fn read(path: &Path) -> Geometry {
+        let mut g = Geometry::default();
+        let Ok(text) = fs::read_to_string(path) else {
+            return g;
+        };
+        for line in text.lines() {
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let f: Vec<&str> = line.split('\t').collect();
+            // Five fields is a singleton, six is scoped. Anything else is a
+            // line this version does not understand, and dropping it is the
+            // whole failure mode: the window opens where the client puts it.
+            let (role, scope, nums) = match f.len() {
+                5 => (f[0], "", &f[1..]),
+                6 => (f[0], f[1], &f[2..]),
+                _ => continue,
+            };
+            let mut v = [0i32; 4];
+            let mut ok = true;
+            for (i, s) in nums.iter().enumerate() {
+                match s.trim().parse::<i32>() {
+                    Ok(n) => v[i] = n,
+                    Err(_) => ok = false,
+                }
+            }
+            let box_ = Geom {
+                x: v[0],
+                y: v[1],
+                w: v[2],
+                h: v[3],
+            };
+            if !ok || !box_.sane() {
+                continue;
+            }
+            g.rows
+                .insert((unfield(role), unfield(scope)), box_);
+        }
+        g
+    }
+
+    /// Write it back to `~/.kdx/windows.tsv`.
+    pub fn save(&self) -> Result<(), String> {
+        self.write(&windows_path())
+    }
+
+    /// The same, to a named file.
+    pub fn write(&self, path: &Path) -> Result<(), String> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let mut out = String::new();
+        out.push_str("# kdx-gui window geometry. role<TAB>[scope<TAB>]x<TAB>y<TAB>w<TAB>h,\n");
+        out.push_str("# logical pixels: outer position, client size.\n");
+        out.push_str("# Delete this file to put every window back where the client puts it.\n");
+        for ((role, scope), g) in &self.rows {
+            if scope.is_empty() {
+                out.push_str(&format!(
+                    "{}\t{}\t{}\t{}\t{}\n",
+                    field(role),
+                    g.x,
+                    g.y,
+                    g.w,
+                    g.h
+                ));
+            } else {
+                out.push_str(&format!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\n",
+                    field(role),
+                    field(scope),
+                    g.x,
+                    g.y,
+                    g.w,
+                    g.h
+                ));
+            }
+        }
+        fs::write(path, out).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// What was remembered for this window, if anything sane was.
+    pub fn get(&self, role: &str, scope: &str) -> Option<Geom> {
+        self.rows.get(&(role.to_string(), scope.to_string())).copied()
+    }
+
+    /// Remember a box. Answers whether this **changed** what was held, which is
+    /// what the client's once-a-second flush is armed by: `Moved` fires on
+    /// every pixel of a drag, and a write per pixel is a write per pixel.
+    pub fn set(&mut self, role: &str, scope: &str, g: Geom) -> bool {
+        if !g.sane() {
+            return false;
+        }
+        let key = (role.to_string(), scope.to_string());
+        if self.rows.get(&key) == Some(&g) {
+            return false;
+        }
+        self.rows.insert(key, g);
+        true
+    }
+
+    /// How many windows are remembered. For tests.
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Is nothing remembered?
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+}
+
 // =============================================================================
 // Escaping, for the address book's file
 // =============================================================================
@@ -528,6 +734,89 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    // --- window geometry ----------------------------------------------------
+
+    /// A file written and read back is the same table, including a scope with a
+    /// tab in it — which is why the fields go through [`field`]/[`unfield`] and
+    /// not through a bare `join("\t")`.
+    #[test]
+    fn a_geometry_file_round_trips_including_a_tab_in_the_key() {
+        let dir = tmpdir("geometry_round_trip");
+        let path = dir.join("windows.tsv");
+        let mut g = Geometry::default();
+        assert!(g.set("sidebar", "", Geom { x: 10, y: 10, w: 164, h: 308 }));
+        assert!(g.set(
+            "chat",
+            "host.docker.internal_10799",
+            Geom { x: 300, y: 96, w: 658, h: 410 }
+        ));
+        // A tab inside a key would silently become two fields without escaping,
+        // and the line would then be dropped as unparseable — losing the
+        // geometry of the one window whose name was odd.
+        assert!(g.set("chat", "a\tb_10700", Geom { x: 1, y: 2, w: 3, h: 4 }));
+        g.write(&path).expect("write");
+
+        let back = Geometry::read(&path);
+        assert_eq!(back.len(), 3);
+        assert_eq!(back.get("sidebar", ""), Some(Geom { x: 10, y: 10, w: 164, h: 308 }));
+        assert_eq!(
+            back.get("chat", "host.docker.internal_10799"),
+            Some(Geom { x: 300, y: 96, w: 658, h: 410 })
+        );
+        assert_eq!(back.get("chat", "a\tb_10700"), Some(Geom { x: 1, y: 2, w: 3, h: 4 }));
+    }
+
+    /// `set` answers whether anything moved, and that answer is what arms the
+    /// once-a-second flush: `WindowEvent::Moved` fires on every pixel of a drag,
+    /// and a write per pixel is a write per pixel.
+    #[test]
+    fn setting_the_same_box_twice_reports_no_change() {
+        let mut g = Geometry::default();
+        let b = Geom { x: 1, y: 2, w: 300, h: 200 };
+        assert!(g.set("news", "", b), "the first one is a change");
+        assert!(!g.set("news", "", b), "the same box again is not");
+        assert!(g.set("news", "", Geom { x: 2, ..b }), "one pixel is");
+    }
+
+    /// A line that does not parse, or that asks for something no display could
+    /// hold, is **dropped and not clamped** — a garbage number pinned to the
+    /// edge of the screen hides the corruption, and the cost of dropping it is
+    /// that the window opens where the client puts it.
+    #[test]
+    fn a_corrupt_line_is_dropped_rather_than_clamped() {
+        let dir = tmpdir("geometry_corrupt");
+        let path = dir.join("windows.tsv");
+        fs::write(
+            &path,
+            "# a comment\n\
+             \n\
+             sidebar\t10\t10\t164\t308\n\
+             news\tnot-a-number\t0\t400\t300\n\
+             zero\t0\t0\t0\t300\n\
+             huge\t0\t0\t99999\t300\n\
+             far\t99999\t0\t400\t300\n\
+             short\t1\t2\t3\n\
+             chat\tkey_1\t5\t6\t700\t400\n",
+        )
+        .unwrap();
+        let g = Geometry::read(&path);
+        assert_eq!(g.get("sidebar", ""), Some(Geom { x: 10, y: 10, w: 164, h: 308 }));
+        assert_eq!(g.get("chat", "key_1"), Some(Geom { x: 5, y: 6, w: 700, h: 400 }));
+        for bad in ["news", "zero", "huge", "far", "short"] {
+            assert_eq!(g.get(bad, ""), None, "{bad} should have been dropped");
+        }
+        assert_eq!(g.len(), 2);
+    }
+
+    /// No file is an empty table, not a failure. Nothing in this module raises,
+    /// and a window position must not break a chat any more than a log must.
+    #[test]
+    fn a_missing_geometry_file_is_simply_empty() {
+        let dir = tmpdir("geometry_missing");
+        let g = Geometry::read(&dir.join("nothing-here.tsv"));
+        assert!(g.is_empty());
     }
 
     /// The rule the whole scheme rests on: the folder is the ADDRESS, so a

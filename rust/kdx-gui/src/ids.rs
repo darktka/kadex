@@ -8,9 +8,9 @@
 //! in every function of every file for the whole run, and
 //! [`server_of`]/[`slot_of`] read it back.
 //!
-//! # Why ids have to be unique across the whole desktop
+//! # Why ids have to be unique across the whole client
 //!
-//! [`kdx_ui::window::Desktop::window_of`] finds the window that owns a focused
+//! [`kdx_ui::window::WindowSet::window_of`] finds the window that owns a focused
 //! widget by scanning **every** window's tree for the id. Two windows that
 //! reused a number would route each other's keystrokes. So the ranges below do
 //! not overlap, and the per-server block is strided rather than packed.
@@ -437,7 +437,7 @@ pub fn is_server_widget(id: WidgetId) -> bool {
 /// What a [`kdx_ui::widgets::MenuItem`]'s number means.
 ///
 /// Everything here is at or above [`menu_action::APP_BASE`], because the
-/// [`kdx_ui::window::Desktop`] acts on anything below it — Maximize, Minimize,
+/// [`kdx_ui::window::WindowSet`] acts on anything below it — Maximize, Minimize,
 /// Close, the F1 switcher — and takes it **out of the event stream**. An action
 /// numbered below that base would never reach the shell at all.
 ///
@@ -646,7 +646,7 @@ mod tests {
         }
     }
 
-    /// Every action the shell can act on is above the base the Desktop stops
+    /// Every action the shell can act on is above the base the WindowSet stops
     /// at. Below it, the pick never arrives.
     #[test]
     fn every_action_is_in_the_applications_range() {
@@ -663,7 +663,7 @@ mod tests {
         all.push(act::PICK_SERVER);
         let mut seen = std::collections::HashSet::new();
         for a in all {
-            assert!(a >= menu_action::APP_BASE, "{a:#x} is the Desktop's");
+            assert!(a >= menu_action::APP_BASE, "{a:#x} is the WindowSet's");
             assert!(seen.insert(a), "{a:#x} means two things");
         }
     }
@@ -815,7 +815,7 @@ mod tests {
         ];
         let mut seen = std::collections::HashSet::new();
         for a in new.iter().chain(old.iter()) {
-            assert!(*a >= menu_action::APP_BASE, "{a:#x} is the Desktop's");
+            assert!(*a >= menu_action::APP_BASE, "{a:#x} is the WindowSet's");
             assert!(seen.insert(*a), "{a:#x} means two things");
         }
         for a in new {

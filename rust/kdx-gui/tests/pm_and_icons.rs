@@ -99,17 +99,16 @@ fn pm_in(from: u32, text: &str) -> NetEvent {
     NetEvent::Pm { from, text }
 }
 
-/// The middle of a widget, in desktop coordinates — so a click lands on the
-/// thing rather than on a number somebody wrote down.
+/// The middle of a widget, in its WINDOW's client coordinates — so a click
+/// lands on the thing rather than on a number somebody wrote down.
+///
+/// The window's own position is no longer added: every KDX window is a real
+/// operating-system window, input arrives per window, and the content panel is
+/// `(0, 0, w, h)`.
 fn centre(ui: &Ui, win: kdx_ui::WidgetId, widget: kdx_ui::WidgetId) -> Point {
-    let w = ui.desktop().window(win).expect("the window");
-    let wr = w.rect();
-    let cr = w.content.base().rect;
+    let w = ui.windows().window(win).expect("the window");
     let r = find(&w.content, widget).expect("the widget").base().rect;
-    Point::new(
-        wr.x + cr.x + r.x + r.w / 2,
-        wr.y + cr.y + r.y + r.h / 2,
-    )
+    Point::new(r.x + r.w / 2, r.y + r.h / 2)
 }
 
 /// Click the middle of a widget. The window and the widget are passed rather
@@ -118,19 +117,17 @@ fn centre(ui: &Ui, win: kdx_ui::WidgetId, widget: kdx_ui::WidgetId) -> Point {
 /// first.
 fn click(c: &mut Client, ui: &mut Ui, win: kdx_ui::WidgetId, widget: kdx_ui::WidgetId) {
     let at = centre(ui, win, widget);
-    click_at(c, ui, at);
+    click_at(c, ui, win, at);
 }
 
-/// The middle of one ROW of a list, in desktop coordinates.
+/// The middle of one ROW of a list, in its window's client coordinates.
 ///
 /// `centre` gives the middle of the whole widget, which for a 196 px list is
 /// row five — past the end of a one-row inbox, where a click selects nothing.
 /// `ListView::row_at` measures from `origin.y + header_h + 1`, so this does
 /// too rather than from a number somebody wrote down.
 fn row_point(ui: &Ui, win: kdx_ui::WidgetId, list: kdx_ui::WidgetId, row: i32) -> Point {
-    let w = ui.desktop().window(win).expect("the window");
-    let wr = w.rect();
-    let cr = w.content.base().rect;
+    let w = ui.windows().window(win).expect("the window");
     let lv = find(&w.content, list)
         .expect("the list")
         .as_any()
@@ -145,15 +142,12 @@ fn row_point(ui: &Ui, win: kdx_ui::WidgetId, list: kdx_ui::WidgetId, row: i32) -
     let headed = lv.columns().iter().any(|c| !c.title.is_empty());
     let header = if headed { ui.theme().row_h } else { 0 };
     let rh = ui.theme().row_h;
-    Point::new(
-        wr.x + cr.x + r.x + 20,
-        wr.y + cr.y + r.y + header + 1 + row * rh + rh / 2,
-    )
+    Point::new(r.x + 20, r.y + header + 1 + row * rh + rh / 2)
 }
 
 fn click_row(c: &mut Client, ui: &mut Ui, win: kdx_ui::WidgetId, list: kdx_ui::WidgetId, row: i32) {
     let at = row_point(ui, win, list, row);
-    click_at(c, ui, at);
+    click_at(c, ui, win, at);
 }
 
 fn double_click_row(
@@ -164,21 +158,21 @@ fn double_click_row(
     row: i32,
 ) {
     let at = row_point(ui, win, list, row);
-    click_at(c, ui, at);
-    click_at(c, ui, at);
+    click_at(c, ui, win, at);
+    click_at(c, ui, win, at);
 }
 
-fn click_at(c: &mut Client, ui: &mut Ui, at: Point) {
+fn click_at(c: &mut Client, ui: &mut Ui, win: kdx_ui::WidgetId, at: Point) {
     let mut ev: Vec<Event> = Vec::new();
-    ui.mouse_move(at, &mut ev);
-    ui.mouse_down(at, MouseButton::Primary, &mut ev);
-    ui.mouse_up(at, MouseButton::Primary, &mut ev);
+    ui.mouse_move(win, at, &mut ev);
+    ui.mouse_down(win, at, MouseButton::Primary, &mut ev);
+    ui.mouse_up(win, at, MouseButton::Primary, &mut ev);
     c.on_frame(ui, &ev);
 }
 
 fn lamp_is_alerting(ui: &Ui) -> bool {
     find(
-        &ui.desktop().window(ids::SIDEBAR_WIN).expect("sidebar").content,
+        &ui.windows().window(ids::SIDEBAR_WIN).expect("sidebar").content,
         ids::SB_LAMP,
     )
     .expect("the lamp")
@@ -189,7 +183,7 @@ fn lamp_is_alerting(ui: &Ui) -> bool {
 }
 
 fn rows(ui: &Ui, win: kdx_ui::WidgetId, list: kdx_ui::WidgetId) -> Vec<String> {
-    let Some(w) = ui.desktop().window(win) else {
+    let Some(w) = ui.windows().window(win) else {
         return Vec::new();
     };
     find(&w.content, list)
@@ -284,7 +278,7 @@ fn a_message_for_a_server_with_no_window_still_arrives() {
     let _rx = attach_silent(&mut c, 1, "127.0.0.1", 10600);
 
     // Nothing of this server's is on screen, and that is the point.
-    assert!(ui.desktop().window(ids::server_win(1)).is_none());
+    assert!(ui.windows().window(ids::server_win(1)).is_none());
     assert!(!pm::is_inbox_open(&ui));
     assert!(!lamp_is_alerting(&ui));
 
@@ -305,7 +299,7 @@ fn a_message_for_a_server_with_no_window_still_arrives() {
 
     // And still nothing was opened over whatever the person was doing.
     assert!(!pm::is_inbox_open(&ui));
-    assert!(ui.desktop().window(ids::pm_win(1, 0)).is_none());
+    assert!(ui.windows().window(ids::pm_win(1, 0)).is_none());
 }
 
 /// The same, with two servers, one of which is in front. The background one's
@@ -357,7 +351,7 @@ fn the_lamp_goes_out_when_the_conversation_is_opened() {
 
     double_click_row(&mut c, &mut ui, pm::WIN, pm::WIN + 0x01, 0);
     assert!(
-        ui.desktop().window(ids::pm_win(1, 0)).is_some(),
+        ui.windows().window(ids::pm_win(1, 0)).is_some(),
         "the conversation did not open"
     );
     assert_eq!(c.unread_messages(), 0);
@@ -391,12 +385,14 @@ fn a_typed_message_goes_out_as_a_300_and_is_echoed_locally() {
     let win = ids::pm_win(1, 0);
     // The keyboard is already in the box — a message window that makes you
     // click first feels broken — so this types straight into it.
-    assert_eq!(ui.desktop().focus(), Some(win + 0x02));
+    // Focus is per window now: `WindowSet::focus()` answers for the ACTIVE
+    // window, and the conversation is the one that was just built.
+    assert_eq!(ui.windows().focus(), Some(win + 0x02));
     let mut ev: Vec<Event> = Vec::new();
     for ch in "yes, here".chars() {
-        ui.key(Key::Char, Some(ch), Mods::default(), &mut ev);
+        ui.key(win, Key::Char, Some(ch), Mods::default(), &mut ev);
     }
-    ui.key(Key::Enter, None, Mods::default(), &mut ev);
+    ui.key(win, Key::Enter, None, Mods::default(), &mut ev);
     c.on_frame(&mut ui, &ev);
 
     let sent: Vec<NetCmd> = rx.try_iter().collect();
@@ -416,7 +412,7 @@ fn a_typed_message_goes_out_as_a_300_and_is_echoed_locally() {
     // The local echo, and the box is empty again.
     let thread = &c.server(1).unwrap().pm_threads[&41];
     assert!(thread.iter().any(|(t, _)| t.starts_with("me: yes, here")), "{thread:?}");
-    let t = find(&ui.desktop().window(win).unwrap().content, win + 0x02)
+    let t = find(&ui.windows().window(win).unwrap().content, win + 0x02)
         .unwrap()
         .as_any()
         .downcast_ref::<TextArea>()
@@ -447,7 +443,7 @@ fn a_dead_link_refuses_the_send() {
     let _ = rx.try_iter().count();
 
     // The title says so, and the Send button is grey.
-    let w = ui.desktop().window(win).expect("the window stays");
+    let w = ui.windows().window(win).expect("the window stays");
     assert!(w.title.contains("(disconnected)"), "{}", w.title);
     assert!(
         !find(&w.content, win + 0x03).unwrap().base().enabled,
@@ -456,13 +452,13 @@ fn a_dead_link_refuses_the_send() {
 
     // Type into it anyway — which is possible, because `TextArea` does not
     // honour `enabled` — and press the button.
-    if let Some(w) = ui.desktop_mut().window_mut(win) {
+    if let Some(w) = ui.windows_mut().window_mut(win) {
         if let Some(t) = widget_mut::<TextArea>(w.content_mut(), win + 0x02) {
             t.set_text("anyone?");
         }
     }
     let mut ev: Vec<Event> = Vec::new();
-    ui.key(Key::Enter, None, Mods::default(), &mut ev);
+    ui.key(win, Key::Enter, None, Mods::default(), &mut ev);
     c.on_frame(&mut ui, &ev);
 
     assert!(
@@ -492,17 +488,20 @@ fn an_arriving_message_flashes_and_opens_nothing() {
     let _rx = attach(&mut c, &mut ui, 1, "127.0.0.1", 10600);
     push(&c, 1, NetEvent::Users(vec![user(41, "wren")]));
     c.on_frame(&mut ui, &[]);
-    // The sidebar is on screen and nothing of ours is, so it is what flashes.
-    ui.desktop_mut().window_mut(ids::SIDEBAR_WIN).unwrap().flash = 0;
+    // The sidebar is on screen and nothing of ours is, so it is what asks to be
+    // noticed. `flash` was a countdown of frames of a title bar we painted; the
+    // operating system owns that now, and `attention` is the flag the Runner
+    // mirrors onto `Window::request_user_attention`.
+    ui.windows_mut().window_mut(ids::SIDEBAR_WIN).unwrap().attention = false;
 
     push(&c, 1, pm_in(41, "knock knock"));
     c.on_frame(&mut ui, &[]);
 
     assert!(!pm::is_inbox_open(&ui), "an inbox opened by itself");
-    assert!(ui.desktop().window(ids::pm_win(1, 0)).is_none());
+    assert!(ui.windows().window(ids::pm_win(1, 0)).is_none());
     assert!(
-        ui.desktop().window(ids::SIDEBAR_WIN).unwrap().flash > 0,
-        "nothing flashed, so nothing said the message had come"
+        ui.windows().window(ids::SIDEBAR_WIN).unwrap().attention,
+        "nothing asked to be noticed, so nothing said the message had come"
     );
 }
 
@@ -523,7 +522,7 @@ fn closing_a_conversation_keeps_it() {
     let win = ids::pm_win(1, 0);
 
     click(&mut c, &mut ui, win, win + 0x04);
-    assert!(ui.desktop().window(win).is_none(), "Close did not close it");
+    assert!(ui.windows().window(win).is_none(), "Close did not close it");
 
     // It kept accumulating with the window shut, which is the property.
     push(&c, 1, pm_in(41, "second"));
@@ -557,7 +556,7 @@ fn a_click_opens_the_row_that_was_on_screen() {
     // first. Read alpha, which drops it below omega.
     assert_eq!(pm::row_at(0), Some((1, 7)));
     double_click_row(&mut c, &mut ui, pm::WIN, pm::WIN + 0x01, 0);
-    assert!(ui.desktop().window(ids::pm_win(1, 0)).is_some());
+    assert!(ui.windows().window(ids::pm_win(1, 0)).is_some());
     assert_eq!(c.server(1).unwrap().pm_order, vec![7]);
 
     // Now row 0 is omega, because it is the one with something unread in it.
@@ -580,7 +579,7 @@ fn new_with_no_selection_says_what_to_do() {
     click(&mut c, &mut ui, ids::SIDEBAR_WIN, ids::sb_item(3));
 
     click(&mut c, &mut ui, pm::WIN, pm::WIN + 0x02);
-    assert!(ui.desktop().window(ids::pm_win(1, 0)).is_none());
+    assert!(ui.windows().window(ids::pm_win(1, 0)).is_none());
 
     // Select a user in the server window, and now it opens a conversation with
     // them — the Python's fallback, driven the way a person drives it.
@@ -590,7 +589,7 @@ fn new_with_no_selection_says_what_to_do() {
     click(&mut c, &mut ui, ids::SIDEBAR_WIN, ids::sb_item(3));
     click(&mut c, &mut ui, pm::WIN, pm::WIN + 0x02);
     assert!(
-        ui.desktop().window(ids::pm_win(1, 0)).is_some(),
+        ui.windows().window(ids::pm_win(1, 0)).is_some(),
         "New... did not open the selected user's conversation"
     );
 }
@@ -611,7 +610,7 @@ fn a_huge_nickname_does_not_reach_the_widgets() {
     double_click_row(&mut c, &mut ui, pm::WIN, pm::WIN + 0x01, 0);
 
     let win = ids::pm_win(1, 0);
-    let w = ui.desktop().window(win).expect("the conversation");
+    let w = ui.windows().window(win).expect("the conversation");
     assert!(
         w.title.chars().count() < 200,
         "{} characters of title",
@@ -625,7 +624,7 @@ fn a_huge_nickname_does_not_reach_the_widgets() {
     }
     // The window still draws — which is the only way to know the clipping did
     // not merely move the problem.
-    ui.render_once(None);
+    ui.render_sheet(None);
 }
 
 /// A conversation's geometry survives being dragged to the smallest size the
@@ -651,13 +650,12 @@ fn a_conversation_survives_being_dragged_small() {
     pm::on_grew(&mut ui, 1, 0, 4);
 
     for (w, h) in [(280, 170), (400, 250), (700, 600), (280, 170)] {
-        let th = ui.theme().clone();
-        ui.desktop_mut().window_mut(win).unwrap().resize(w, h, &th);
+        ui.windows_mut().window_mut(win).unwrap().resize(w, h);
         pm::relayout(&mut ui, win);
         let first = geometry(&ui, win);
         pm::relayout(&mut ui, win);
         assert_eq!(first, geometry(&ui, win), "relayout moved things at {w}x{h}");
-        let content_h = ui.desktop().window(win).unwrap().content.base().rect.h;
+        let content_h = ui.windows().window(win).unwrap().content.base().rect.h;
         let (list, entry) = first;
         assert!(list.h >= 40, "the transcript vanished at {w}x{h}");
         assert!(
@@ -668,7 +666,7 @@ fn a_conversation_survives_being_dragged_small() {
         // content panel is not enough — the panel's bottom strip belongs to
         // Close and to the status line.
         let close = ui
-            .desktop()
+            .windows()
             .window(win)
             .and_then(|x| find(&x.content, win + 0x04))
             .expect("the Close button")
@@ -680,12 +678,12 @@ fn a_conversation_survives_being_dragged_small() {
             entry,
             close
         );
-        ui.render_once(None);
+        ui.render_sheet(None);
     }
 }
 
 fn geometry(ui: &Ui, win: kdx_ui::WidgetId) -> (kdx_ui::Rect, kdx_ui::Rect) {
-    let w = ui.desktop().window(win).unwrap();
+    let w = ui.windows().window(win).unwrap();
     let g = |id| find(&w.content, id).unwrap().base().rect;
     (g(win + 0x01), g(win + 0x02))
 }
@@ -774,7 +772,7 @@ fn history_is_replayed_once_when_a_conversation_opens() {
     );
 }
 
-/// The window menu's Close, the button's Close and the desktop's own close box
+/// The window menu's Close, the button's Close and the window set's own close box
 /// all clear the registry entry, so the next open builds a window rather than
 /// raising an id that has gone.
 #[test]
@@ -791,18 +789,18 @@ fn the_registry_lets_go_when_a_conversation_is_closed() {
     let win = ids::pm_win(1, 0);
 
     let mut ev = Vec::new();
-    ui.desktop_mut().close_window(win, &mut ev);
+    ui.windows_mut().close_window(win, &mut ev);
     c.on_frame(&mut ui, &ev);
-    assert!(ui.desktop().window(win).is_none());
+    assert!(ui.windows().window(win).is_none());
 
     double_click_row(&mut c, &mut ui, pm::WIN, pm::WIN + 0x01, 0);
     assert!(
-        ui.desktop().window(win).is_some(),
+        ui.windows().window(win).is_some(),
         "the registry kept a stale id and nothing opened"
     );
     // Exactly one window with that id, not two.
     assert_eq!(
-        ui.desktop().windows().filter(|w| w.id() == win).count(),
+        ui.windows().iter().filter(|w| w.id() == win).count(),
         1
     );
 }
@@ -832,7 +830,7 @@ fn the_inbox_says_what_is_in_it() {
 }
 
 fn status_of(ui: &Ui) -> String {
-    find(&ui.desktop().window(pm::WIN).unwrap().content, pm::WIN + 0x05)
+    find(&ui.windows().window(pm::WIN).unwrap().content, pm::WIN + 0x05)
         .unwrap()
         .as_any()
         .downcast_ref::<kdx_ui::widgets::Label>()
@@ -842,7 +840,7 @@ fn status_of(ui: &Ui) -> String {
 }
 
 /// The Send button is a `Button` named `Send` and the close one is named
-/// `Close` — which is not cosmetic: `Desktop::on_key` finds a button called
+/// `Close` — which is not cosmetic: `WindowSet::on_key` finds a button called
 /// `Cancel` or `Close` for Escape, and the default button for Return.
 #[test]
 fn escape_and_return_find_the_buttons_they_need() {
@@ -854,7 +852,7 @@ fn escape_and_return_find_the_buttons_they_need() {
     push(&c, 1, pm_in(41, "hello"));
     c.on_frame(&mut ui, &[]);
     click(&mut c, &mut ui, ids::SIDEBAR_WIN, ids::sb_item(3));
-    let inbox = ui.desktop().window(pm::WIN).unwrap();
+    let inbox = ui.windows().window(pm::WIN).unwrap();
     let names: Vec<String> = [0x02u32, 0x03, 0x04]
         .iter()
         .map(|o| {
@@ -871,7 +869,7 @@ fn escape_and_return_find_the_buttons_they_need() {
 
     double_click_row(&mut c, &mut ui, pm::WIN, pm::WIN + 0x01, 0);
     let win = ids::pm_win(1, 0);
-    let w = ui.desktop().window(win).unwrap();
+    let w = ui.windows().window(win).unwrap();
     let send = find(&w.content, win + 0x03)
         .unwrap()
         .as_any()

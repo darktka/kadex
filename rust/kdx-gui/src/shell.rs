@@ -1,7 +1,7 @@
-//! [`Client`]: the desktop, the sidebar, the sessions, and the one function the
+//! [`Client`]: the windows, the sidebar, the sessions, and the one function the
 //! whole application runs inside.
 //!
-//! This is the only file that owns a [`Desktop`](kdx_ui::window::Desktop).
+//! This is the only file that owns a [`WindowSet`](kdx_ui::window::WindowSet).
 //! `state.rs` and `session.rs` know nothing about widgets; `serverwin.rs`,
 //! `connect.rs` and `book.rs` build and read widgets and are called from here.
 //!
@@ -29,8 +29,8 @@
 //! # What the registry is for, and what it is not
 //!
 //! [`Registry`] maps a [`Role`] to a [`WidgetId`]. It is a **hint**: the
-//! desktop is the authority on whether a window exists, and every read asks it.
-//! The Python writes `w in self.app.desktop.windows` at every single use site;
+//! window set is the authority on whether a window exists, and every read asks
+//! it. The Python writes `w in self.app.desktop.windows` at every use site;
 //! this carries the decision rather than the repetition.
 
 use std::collections::{BTreeMap, HashSet};
@@ -81,6 +81,65 @@ const MAX_SECONDARY_PASSES: usize = 8;
 /// How many lines of history are replayed into a room the first time its window
 /// opens. `kdx_gui.py::HISTORY_REPLAY`.
 const HISTORY_REPLAY: usize = 40;
+
+/// How long a moved or resized window waits before its new box is written.
+///
+/// `WindowEvent::Moved` arrives on every pixel of a drag. `Settings::save`'s
+/// rule still holds — *written on change, not at exit: a client that is killed,
+/// or a machine that loses power, must not lose the text size somebody just
+/// picked* — but a drag across a screen is a thousand of those, and a write per
+/// pixel is a write per pixel. One second is short enough that nothing a person
+/// would notice is lost and long enough that a drag is one write.
+///
+/// A close and an exit flush unconditionally, so the last thing you did to a
+/// window is never the thing that waits.
+const GEOM_FLUSH_S: f64 = 1.0;
+
+/// Where the sidebar goes when nothing else decides. `impl/kdx_gui.py::Sidebar`.
+const SIDEBAR_ORIGIN: Point = Point { x: 10, y: 10 };
+
+/// The grab strip: the top of a window's outer rect, which is where a window
+/// manager puts the title bar you drag it by.
+///
+/// A restored position is refused unless this much of the strip is on a screen.
+/// This — not "is the window on screen" — is the test that matters: a window
+/// whose body is visible but whose title bar is above the top of the display
+/// cannot be moved, and on some window managers cannot be closed either.
+const GRAB_H: i32 = 32;
+/// How much of the grab strip has to be reachable, in logical pixels.
+const GRAB_MIN_W: i32 = 100;
+/// See [`GRAB_MIN_W`].
+const GRAB_MIN_H: i32 = 24;
+
+/// How many conversation windows are on screen. See `Client::geom_key`.
+fn conversations(ui: &Ui) -> usize {
+    ui.windows()
+        .iter()
+        .filter(|w| matches!(ids::block_of(w.id()), Some((_, ids::Block::Pm(_)))))
+        .count()
+}
+
+/// Can a person get hold of a window put here?
+///
+/// The grab strip — the top [`GRAB_H`] logical pixels of the outer rect, full
+/// width — has to overlap the screen by [`GRAB_MIN_W`] x [`GRAB_MIN_H`]. A
+/// window whose body is on screen but whose title bar is above the top of the
+/// display cannot be dragged, and on some window managers cannot be closed.
+///
+/// **The screen is the PRIMARY monitor**, which is what `WindowSet::screen()`
+/// is given (`app.rs::resumed` reads `primary_monitor`) and all the toolkit
+/// offers a client that must contain no platform type. The honest cost: a
+/// window a person parked on a second monitor is refused and reopens on the
+/// first. That is the safe direction — a window in the wrong place can be
+/// dragged, a window that cannot be reached cannot — and it is the same rule
+/// `WindowSet::set_screen` applies with no display at all, which is why the
+/// whole thing is testable headless.
+fn reachable(x: i32, y: i32, w: i32, screen: (i32, i32)) -> bool {
+    let (sw, sh) = screen;
+    let ix = (x + w).min(sw) - x.max(0);
+    let iy = (y + GRAB_H).min(sh) - y.max(0);
+    ix >= GRAB_MIN_W && iy >= GRAB_MIN_H
+}
 
 /// 300 Send Private Message (§7.7).
 ///
@@ -141,7 +200,7 @@ pub enum Role {
     Identity,
 }
 
-/// Role -> window id, checked against the desktop on every read.
+/// Role -> window id, checked against the window set on every read.
 #[derive(Default)]
 struct Registry {
     map: BTreeMap<Role, WidgetId>,
@@ -155,7 +214,7 @@ impl Registry {
     /// The window for `role`, **only if it is still on screen**.
     fn win(&self, ui: &Ui, role: Role) -> Option<WidgetId> {
         let id = *self.map.get(&role)?;
-        ui.desktop().window(id).map(|_| id)
+        ui.windows().window(id).map(|_| id)
     }
 
     /// Forget whatever `id` was. Called from `WindowClosed`, so a role whose
@@ -300,6 +359,22 @@ pub struct Client {
     /// second-click in one server's window could clear another's — or write to
     /// somebody else.
     context: Option<Context>,
+
+    /// Where every window was when the client last looked, and where each of
+    /// them was the run before. `~/.kdx/windows.tsv`; see [`store::Geometry`].
+    geometry: store::Geometry,
+    /// A move or a resize has not reached the disk yet.
+    geom_pending: bool,
+    /// Windows that have already been offered their remembered box this run.
+    ///
+    /// Cleared for a window when it closes, so that shutting a chat window and
+    /// opening it again puts it back where you last had it rather than at the
+    /// module's origin.
+    placed: HashSet<WidgetId>,
+    /// `Ui::now()` at the last flush. `WindowEvent::Moved` fires on every pixel
+    /// of a drag, so the flush is debounced to [`GEOM_FLUSH_S`]; a write per
+    /// pixel is a write per pixel.
+    geom_flushed: f64,
 }
 
 /// What a context menu was opened on. See [`Client::context`].
@@ -329,7 +404,7 @@ impl Context {
 }
 
 impl Client {
-    /// Build the client and put its first windows on the desktop.
+    /// Build the client and put its first windows on the window set.
     ///
     /// Everything that has to happen "at startup" is here, and **the precedence
     /// between the command line and the settings file is written once**: an
@@ -358,7 +433,7 @@ impl Client {
             rx,
             tx,
             waker,
-            measure: text::Measurer::new(ui.scale()),
+            measure: text::Measurer::new(ui.user_scale()),
             settings,
             scratch: Vec::new(),
             quit: false,
@@ -373,12 +448,16 @@ impl Client {
             xfer_rx,
             xfer_shown: Vec::new(),
             context: None,
+            geometry: store::Geometry::load(),
+            geom_pending: false,
+            placed: HashSet::new(),
+            geom_flushed: 0.0,
         };
 
         c.build_sidebar(ui);
 
         // The connect box is open from the first frame, because a client that
-        // starts with an empty desktop looks broken. `kdx_gui.py`'s `__main__`
+        // starts with an empty screen looks broken. `kdx_gui.py`'s `__main__`
         // opens it too.
         let ident = c.identity();
         let pre = args.connect.as_ref().map(|(host, port)| connect::Prefill {
@@ -400,6 +479,12 @@ impl Client {
             let act = connect::submit(ui, &ident);
             c.on_connect_action(ui, act);
         }
+
+        // Before the platform has built a single window: `Runner::reconcile`
+        // creates each one AT ITS RECT, so a window put back here opens where
+        // it was last run instead of opening at the module's origin and moving
+        // a frame later.
+        c.place_new(ui);
         c
     }
 
@@ -450,8 +535,17 @@ impl Client {
         any |= self.poll_transfers(ui);
 
         if any {
-            ui.desktop_mut().mark_dirty();
+            ui.windows_mut().mark_dirty();
         }
+
+        // After every handler and before the diff, so a window a handler just
+        // opened is already where it is going to be and is not recorded at the
+        // module's origin first.
+        self.place_new(ui);
+        // Debounced inside; `self.quit` is `Next::Exit`, which flushes whatever
+        // is still waiting.
+        self.remember_geometry(ui, self.quit);
+
         if self.quit {
             Next::Exit
         } else {
@@ -786,6 +880,12 @@ impl Client {
             (EventKind::WindowClosed, id) => {
                 let known = self.registry.forget(id);
                 self.on_window_closed(ui, e, id);
+                self.placed.remove(&id);
+                // Unconditionally, not on the debounce: the window has gone and
+                // its last box is only in `self.geometry` now. Its own entry was
+                // written by the diff on an earlier tick, which is why this is a
+                // flush and not a read.
+                self.remember_geometry(ui, true);
                 known
             }
             // One window per module, and `serverwin::relayout` for the wrong
@@ -914,7 +1014,8 @@ impl Client {
             }
             Some(serverwin::Action::ChatContext { at, row, line }) => {
                 self.context = Some(Context::Chat { server: s, line });
-                ui.desktop_mut().open_menu(at, menu::chat_context_menu(row));
+                ui.windows_mut()
+                    .open_menu(ids::server_win(s), at, menu::chat_context_menu(row));
                 true
             }
             Some(serverwin::Action::UserContext { at, row, .. }) => {
@@ -925,7 +1026,8 @@ impl Client {
                 // and why the id is resolved here and now rather than later.
                 let user = row.and_then(|r| self.servers[i].users.get(r)).map(|u| u.user_id);
                 self.context = Some(Context::User { server: s, user });
-                ui.desktop_mut().open_menu(at, menu::user_context_menu(row));
+                ui.windows_mut()
+                    .open_menu(ids::server_win(s), at, menu::user_context_menu(row));
                 true
             }
             None => true,
@@ -959,7 +1061,11 @@ impl Client {
     /// buttons, and there is nothing for a fixed-size bar to expand into."*
     fn build_sidebar(&mut self, ui: &mut Ui) {
         let th = ui.theme().clone();
-        let mut win = Window::new(ids::SIDEBAR_WIN, Rect::new(10, 10, 166, 328), "KDX", &th)
+        let mut win = Window::new(
+            ids::SIDEBAR_WIN,
+            Rect::new(SIDEBAR_ORIGIN.x, SIDEBAR_ORIGIN.y, 164, 308),
+            "KDX",
+        )
             .closable(false)
             .maximizable(false)
             .resizable(false);
@@ -1013,7 +1119,7 @@ impl Client {
             ));
         }
         win.content_mut().base_mut().add(Box::new(panel));
-        ui.desktop_mut().add_window(win);
+        ui.windows_mut().add_window(win);
     }
 
     /// One of the ten buttons.
@@ -1057,7 +1163,7 @@ impl Client {
     /// The sidebar's one line of status. Also the client's, since it is the one
     /// thing on screen that belongs to no server.
     fn status(&mut self, ui: &mut Ui, text: &str) {
-        let Some(w) = ui.desktop_mut().window_mut(ids::SIDEBAR_WIN) else {
+        let Some(w) = ui.windows_mut().window_mut(ids::SIDEBAR_WIN) else {
             return;
         };
         if let Some(l) = widget_mut::<Label>(w.content_mut(), ids::SB_STATUS) {
@@ -1071,7 +1177,7 @@ impl Client {
             let view = self.rows_view();
             menu::server_button_text(&self.facts(ui, &view))
         };
-        let Some(w) = ui.desktop_mut().window_mut(ids::SIDEBAR_WIN) else {
+        let Some(w) = ui.windows_mut().window_mut(ids::SIDEBAR_WIN) else {
             return;
         };
         if let Some(b) = widget_mut::<Button>(w.content_mut(), ids::SB_SERVER) {
@@ -1118,7 +1224,7 @@ impl Client {
                 .active_server()
                 .map(|s| !s.greeting.is_empty())
                 .unwrap_or(false),
-            avail_h: ui.desktop().size().1,
+            avail_h: ui.windows().screen().1,
             row_h: ui.theme().row_h,
         }
     }
@@ -1219,7 +1325,7 @@ impl Client {
             book::Action::None => {}
             book::Action::Close => {
                 let mut ev = Vec::new();
-                ui.desktop_mut().close_window(book::WIN, &mut ev);
+                ui.windows_mut().close_window(book::WIN, &mut ev);
                 self.scratch.append(&mut ev);
             }
             book::Action::Connect(pre) => {
@@ -1309,7 +1415,7 @@ impl Client {
             serverwin::set_status(ui, s, "nothing under the pointer to copy");
             return;
         };
-        let Some(w) = ui.desktop_mut().window_mut(ids::server_win(s)) else {
+        let Some(w) = ui.windows_mut().window_mut(ids::server_win(s)) else {
             return;
         };
         if let Some(t) = widget_mut::<kdx_ui::list::TextArea>(w.content_mut(), ids::chat_entry(s)) {
@@ -1324,7 +1430,7 @@ impl Client {
     /// would be a different command with the same name.
     fn clear_chat(&mut self, ui: &mut Ui) {
         // The active server, and that is correct rather than merely convenient:
-        // `Desktop::on_context` raises the window under the pointer before it
+        // `WindowSet::on_context` raises the window under the pointer before it
         // opens its menu, so the window whose menu you are looking at is the
         // active one.
         let Some(s) = self.context.as_ref().map(Context::server).or(self.active) else {
@@ -1341,13 +1447,17 @@ impl Client {
 
     /// Draw everything this much bigger, and remember it.
     ///
-    /// Three things move together and all three are needed: the desktop's
-    /// coordinate space, the measurer (a width measured at one scale is wrong
-    /// at another — point sizes round), and the file, so it is the same size
-    /// next time.
+    /// Three things move together and all three are needed: every window's
+    /// physical size (the OS grows the box; the logical layout does not move),
+    /// the measurer (a width measured at one scale is wrong at another — point
+    /// sizes round), and the file, so it is the same size next time.
+    ///
+    /// The measurer takes `user_scale`, NOT `scale_of(window)`: wrapped rows
+    /// live in `ServerState` and are shared by every window, so a measurement
+    /// must not depend on which monitor a window happens to be on.
     fn set_scale(&mut self, ui: &mut Ui, f: f32) {
         let applied = ui.set_scale(f);
-        self.measure.set_scale(ui.scale());
+        self.measure.set_scale(ui.user_scale());
         self.settings.scale = applied;
         // Written on change, not at exit: a client that is killed must not lose
         // the size somebody just picked.
@@ -1367,7 +1477,7 @@ impl Client {
     fn open_server_window(&mut self, ui: &mut Ui, s: ServerId) {
         if let Some(win) = self.registry.win(ui, Role::Server(s)) {
             let mut ev = Vec::new();
-            ui.desktop_mut().raise_window(win, &mut ev);
+            ui.windows_mut().raise_window(win, &mut ev);
             self.scratch.append(&mut ev);
             return;
         }
@@ -1458,7 +1568,7 @@ impl Client {
     /// *"never registers itself"*: raise-or-build is one decision, it is wrong
     /// in three different ways when it is written seven times, and one of those
     /// ways is adding a second window with the same id — which gives the
-    /// desktop two windows that one `window_of` search can find.
+    /// two windows with one id, which one `window_of` search can find.
     ///
     /// `build` takes `&mut Client` rather than capturing one, because a closure
     /// that borrowed `self` could not be handed to a method of `self`. What it
@@ -1468,12 +1578,12 @@ impl Client {
     where
         F: FnOnce(&mut Client, &mut Ui, &mut Vec<Event>) -> WidgetId,
     {
-        // The registry is a hint and the desktop is the authority — `win` asks
+        // The registry is a hint and the window set is the authority — `win` asks
         // it, so a window the person shut a moment ago is rebuilt rather than
         // raised from an id that has gone.
         if let Some(win) = self.registry.win(ui, role) {
             let mut ev = Vec::new();
-            ui.desktop_mut().raise_window(win, &mut ev);
+            ui.windows_mut().raise_window(win, &mut ev);
             self.scratch.append(&mut ev);
             return win;
         }
@@ -1484,11 +1594,199 @@ impl Client {
         win
     }
 
+    // -------------------------------------------------------------------------
+    // Window geometry, remembered between runs
+    // -------------------------------------------------------------------------
+
+    /// The persistence key for a window: what it is *for*, and what scopes it.
+    ///
+    /// `None` for anything that is not one of the client's windows — a widget
+    /// id, or the toolkit's own Dock, whose size is computed from the buttons
+    /// in it and would be wrong the moment a different set of windows was
+    /// docked.
+    ///
+    /// [`Role`] cannot be the key: it holds a [`ServerId`], which is a counter
+    /// that starts at 1 on every run. The address is what survives, which is
+    /// the same call [`store::history_key`] made for the history folder and for
+    /// the same reason.
+    fn geom_key(&self, ui: &Ui, id: WidgetId) -> Option<(String, String)> {
+        if let Some(s) = ids::server_of(id) {
+            let role = match ids::block_of(id)?.1 {
+                ids::Block::Server => "chat",
+                ids::Block::Files => "files",
+                ids::Block::Upload => "upload",
+                // ONE line for every conversation, not one per correspondent:
+                // a nickname is not stable and a user id is per-session, so
+                // there is no honest key. What a person arranges is "where my
+                // message windows go", not "where Bob's window goes".
+                //
+                // And it speaks only while it is the ONLY conversation on
+                // screen. Two of them are a CASCADE — `pm::STAGGER`, six deep —
+                // and a cascade has no single box to be. Writing one anyway
+                // would mean the second window silently overruled where you
+                // dragged the first.
+                ids::Block::Pm(_) => {
+                    return (conversations(ui) == 1).then(|| ("pm".to_string(), String::new()))
+                }
+            };
+            let st = self.server(s)?;
+            return Some((role.to_string(), store::history_key(&st.host, st.port)));
+        }
+        let role = match id {
+            ids::SIDEBAR_WIN => "sidebar",
+            ids::CONNECT_WIN => "connect",
+            ids::BOOK_WIN => "book",
+            ids::BOOK_EDIT_WIN => "book.edit",
+            ids::MESSAGES_WIN => "messages",
+            ids::TRANSFERS_WIN => "transfers",
+            ids::NEWS_WIN => "news",
+            ids::NEWS_COMPOSE_WIN => "news.compose",
+            ids::IDENTITY_WIN => "identity",
+            _ => return None,
+        };
+        Some((role.to_string(), String::new()))
+    }
+
+    /// Put a window that has just been built back where it was last run.
+    ///
+    /// The five steps of the geometry contract, in order, and the order is the
+    /// point: a size is restored even when a position is refused, because the
+    /// size is never the thing that puts a window out of reach.
+    ///
+    /// 1. **Sanity** happened in [`store::Geometry::read`] — a line that does
+    ///    not parse, or asks for a window two billion pixels wide, was dropped
+    ///    when the file was read rather than clamped here, so that corruption
+    ///    is visible as "the window opened where the client puts it" instead of
+    ///    as a window welded to the edge of the screen.
+    /// 2. **Size**, clamped to the window's own minimum and to the screen.
+    /// 3. **Reachability** — see [`reachable`]. A position that fails is
+    ///    dropped and the module's own origin (and its stagger) stands.
+    /// 4. **The fallback** is therefore free: the window is already at it.
+    /// 5. **The sidebar is special.** It carries Exit and is the only way out
+    ///    of the client, so it is put back at its own `(10, 10)` explicitly
+    ///    rather than left to whatever built it.
+    ///
+    /// A window that is not resizable keeps the size it was built with. Its
+    /// layout is fixed — the connect box, the settings form, the upload dialog
+    /// — and a remembered size from a run with a different `.hap` would cut a
+    /// button in half.
+    fn place(&mut self, ui: &mut Ui, id: WidgetId) {
+        if !self.placed.insert(id) {
+            return;
+        }
+        let Some((role, scope)) = self.geom_key(ui, id) else {
+            return;
+        };
+        let Some(saved) = self.geometry.get(&role, &scope) else {
+            return;
+        };
+        let screen = ui.windows().screen();
+        let Some(w) = ui.windows().window(id) else {
+            return;
+        };
+        let (resizable, min_w, min_h) = (w.resizable, w.min_w, w.min_h);
+        if resizable {
+            let nw = saved.w.clamp(min_w, screen.0.max(min_w));
+            let nh = saved.h.clamp(min_h, screen.1.max(min_h));
+            // `os_resized` and not `Window::resize`, and the difference is the
+            // `WindowResized` it emits. `resize` runs `reflow`, which stretches
+            // the biggest list and moves what is anchored to an edge; it is
+            // `serverwin::relayout` and its three siblings — which hang off the
+            // EVENT — that put the entry box, the status line and the button
+            // row where a taller window wants them. A size restored without the
+            // event is a window that looks right only after the first drag.
+            let mut ev = Vec::new();
+            ui.windows_mut().os_resized(id, nw, nh, &mut ev);
+            self.scratch.append(&mut ev);
+        }
+        let Some(w) = ui.windows_mut().window_mut(id) else {
+            return;
+        };
+        let here = w.rect();
+        if reachable(saved.x, saved.y, here.w, screen) {
+            w.move_to(saved.x, saved.y);
+        } else if id == ids::SIDEBAR_WIN {
+            w.move_to(SIDEBAR_ORIGIN.x, SIDEBAR_ORIGIN.y);
+        }
+    }
+
+    /// Offer every window that has not had one yet its remembered box.
+    ///
+    /// A sweep and not a call at each of the eleven places a window is built:
+    /// two of them are inside `book.rs`'s own event handling and one is inside
+    /// `connect`'s, so a per-site call would have to change three modules'
+    /// signatures to reach them, and the twelfth site somebody adds would be
+    /// the one that quietly forgot.
+    ///
+    /// Run at the end of `Client::new` as well as from `on_frame`, so that a
+    /// window built before the platform exists is already in the right place
+    /// the first time the Runner creates it, rather than being created at the
+    /// module's origin and jumping a frame later.
+    fn place_new(&mut self, ui: &mut Ui) {
+        let ids: Vec<WidgetId> = ui.windows().iter().map(|w| w.id()).collect();
+        for id in ids {
+            self.place(ui, id);
+        }
+    }
+
+    /// Notice where the windows are, and write it down at most once a second.
+    ///
+    /// A diff and not an event: no `WindowMoved` variant exists, deliberately.
+    /// Nothing in the application reacts to a move, the only reader is this
+    /// function, and a variant that fired on every pixel of a drag would put a
+    /// hundred events a second through `on_frame`'s dispatch for nobody.
+    ///
+    /// `force` is a close or an exit: the last thing you did to a window must
+    /// not be the thing that was still waiting for the debounce.
+    ///
+    /// Failure is silent, as everything in [`store`] is — *a log must not break
+    /// a chat*, and a window position must not either.
+    fn remember_geometry(&mut self, ui: &Ui, force: bool) {
+        let seen: Vec<(WidgetId, Rect)> =
+            ui.windows().iter().map(|w| (w.id(), w.rect())).collect();
+        for (id, r) in seen {
+            // **Only windows that have been PLACED.** A window is built at its
+            // module's own origin and moved to its saved box a moment later by
+            // `place_new`; between those two things its rect is the origin, and
+            // recording it here overwrites the very line `place_new` is about
+            // to read. Measured before this guard: opening a connection wrote
+            // `chat (40,60) -> (300,96)` into memory and to disk, so the user's
+            // arrangement was destroyed on every connect — for the window they
+            // are most likely to have arranged.
+            //
+            // `place_new`'s own doc comment exists to warn about this hazard and
+            // `self.placed` is the set it maintains; it simply was not asked.
+            if !self.placed.contains(&id) {
+                continue;
+            }
+            let Some((role, scope)) = self.geom_key(ui, id) else {
+                continue;
+            };
+            let box_ = store::Geom {
+                x: r.x,
+                y: r.y,
+                w: r.w,
+                h: r.h,
+            };
+            self.geom_pending |= self.geometry.set(&role, &scope, box_);
+        }
+        if !self.geom_pending {
+            return;
+        }
+        let now = ui.now();
+        if !force && now - self.geom_flushed < GEOM_FLUSH_S {
+            return;
+        }
+        self.geom_flushed = now;
+        self.geom_pending = false;
+        let _ = self.geometry.save();
+    }
+
     /// Close a window and let the events it produced back through dispatch, so
     /// the registry entry goes with it.
     fn close_window(&mut self, ui: &mut Ui, id: WidgetId) {
         let mut ev = Vec::new();
-        ui.desktop_mut().close_window(id, &mut ev);
+        ui.windows_mut().close_window(id, &mut ev);
         self.scratch.append(&mut ev);
     }
 
@@ -2344,7 +2642,7 @@ impl Client {
         if fresh {
             // *"605 to every live server — the Refresh button, and the window's
             // opening."* Only on a fresh open: raising a window that is already
-            // up must not re-ask every server on the desktop.
+            // up must not re-ask every server on screen.
             self.on_news_action(ui, news::Action::RefreshAll);
         } else {
             self.refresh_news(ui);
@@ -2470,7 +2768,7 @@ mod tests {
         let mut ui = ui();
         let c = Client::new_headless(&mut ui, Args::default());
         drop(c);
-        let w = ui.desktop().window(ids::SIDEBAR_WIN).unwrap();
+        let w = ui.windows().window(ids::SIDEBAR_WIN).unwrap();
         assert_eq!(w.title, "KDX");
         assert!(!w.closable && !w.resizable && !w.maximizable);
         for i in 0..ids::SIDEBAR_ITEMS.len() {
@@ -2490,7 +2788,262 @@ mod tests {
             .is_none());
     }
 
-    /// The connect box is up on the first frame, because an empty desktop
+    // -------------------------------------------------------------------------
+    // Window geometry, remembered between runs
+    // -------------------------------------------------------------------------
+
+    /// The whole promise, end to end: drag a window, quit, come back, and it is
+    /// where you left it — through the real file, in a `~/.kdx` of this test's
+    /// own.
+    #[test]
+    fn a_window_comes_back_where_it_was_left() {
+        home("a_window_comes_back_where_it_was_left");
+        {
+            let mut ui = ui();
+            let mut c = Client::new_headless(&mut ui, Args::default());
+            let st = ServerState::new(1, "kdx.example", 10700);
+            let (link, _rx) = session::fake_link(1);
+            c.attach_for_test(st, link);
+            c.open_server_window(&mut ui, 1);
+
+            // What a window manager does: `Moved` and `Resized` arrive as the
+            // person drags, and the client only ever mirrors them.
+            let win = ids::server_win(1);
+            let mut ev = Vec::new();
+            ui.windows_mut().os_moved(win, 123, 45);
+            ui.windows_mut().os_resized(win, 500, 320, &mut ev);
+            // The clock is pinned at 0, so the debounce would hold the write
+            // back for a second. `Next::Exit` is what flushes it, and quitting
+            // is exactly when it has to.
+            c.quit = true;
+            c.on_frame(&mut ui, &[]);
+        }
+        // The file itself, so this is not a test of an in-memory map.
+        let g = store::Geometry::load();
+        assert_eq!(
+            g.get("chat", &store::history_key("kdx.example", 10700)),
+            Some(store::Geom { x: 123, y: 45, w: 500, h: 320 })
+        );
+
+        // A second run, a fresh everything, the same address.
+        let mut ui = ui();
+        let mut c = Client::new_headless(&mut ui, Args::default());
+        let st = ServerState::new(1, "kdx.example", 10700);
+        let (link, _rx) = session::fake_link(1);
+        c.attach_for_test(st, link);
+        c.open_server_window(&mut ui, 1);
+        c.on_frame(&mut ui, &[]);
+        let r = ui.windows().window(ids::server_win(1)).unwrap().rect();
+        assert_eq!((r.x, r.y, r.w, r.h), (123, 45, 500, 320));
+    }
+
+    /// **A restored size travels as a `WindowResized`.**
+    ///
+    /// `Window::resize` runs `reflow`, which stretches the biggest list — but
+    /// `serverwin::relayout` and its three siblings hang off the EVENT, and
+    /// they are what put the typing box, the status line and the button row
+    /// where a window of that size wants them. Restoring a size with a bare
+    /// `resize` is a window that only looks right after the first drag, and
+    /// nothing about the picture would say so.
+    #[test]
+    fn restoring_a_size_reports_it_as_a_resize() {
+        home("restoring_a_size_reports_it_as_a_resize");
+        let mut g = store::Geometry::default();
+        g.set(
+            "chat",
+            &store::history_key("kdx.example", 10700),
+            store::Geom { x: 120, y: 80, w: 520, h: 340 },
+        );
+        g.save().expect("write");
+
+        let mut ui = ui();
+        let mut c = Client::new_headless(&mut ui, Args::default());
+        let st = ServerState::new(1, "kdx.example", 10700);
+        let (link, _rx) = session::fake_link(1);
+        c.attach_for_test(st, link);
+        c.open_server_window(&mut ui, 1);
+        c.scratch.clear();
+        c.place_new(&mut ui);
+        assert!(
+            c.scratch.iter().any(|e| e.id == ids::server_win(1)
+                && e.kind == EventKind::WindowResized),
+            "the restore did not report a resize: {:?}",
+            c.scratch
+        );
+    }
+
+    /// **The address is the key, not the announced name.** A board that renames
+    /// itself must not lose where its window was, for the reason
+    /// `store::history_key` gives about the history folder.
+    #[test]
+    fn the_geometry_key_is_the_address_and_not_the_name() {
+        home("the_geometry_key_is_the_address_and_not_the_name");
+        let mut ui = ui();
+        let mut c = Client::new_headless(&mut ui, Args::default());
+        let mut st = ServerState::new(1, "kdx.example", 10700);
+        st.name = "The Sample Board".into();
+        let (link, _rx) = session::fake_link(1);
+        c.attach_for_test(st, link);
+        c.open_server_window(&mut ui, 1);
+        assert_eq!(
+            c.geom_key(&ui, ids::server_win(1)),
+            Some(("chat".to_string(), "kdx.example_10700".to_string()))
+        );
+        // And the browser for the same server files under the same address
+        // with a role of its own, so the two windows do not overwrite one
+        // another.
+        assert_eq!(
+            c.geom_key(&ui, ids::files_win(1)),
+            Some(("files".to_string(), "kdx.example_10700".to_string()))
+        );
+    }
+
+    /// A saved position that no display can reach is refused and **the size is
+    /// still restored**. A window whose title bar is above the top of the
+    /// screen cannot be dragged, and on some window managers cannot be closed.
+    #[test]
+    fn a_window_saved_off_the_screen_is_brought_back() {
+        home("a_window_saved_off_the_screen_is_brought_back");
+        // Written by hand rather than by dragging: the point is a file that
+        // came from a machine with a different display, which is the case the
+        // rule exists for.
+        let mut g = store::Geometry::default();
+        g.set(
+            "chat",
+            &store::history_key("kdx.example", 10700),
+            store::Geom { x: 4000, y: -600, w: 520, h: 340 },
+        );
+        g.save().expect("write");
+
+        let mut ui = ui();
+        let mut c = Client::new_headless(&mut ui, Args::default());
+        let st = ServerState::new(1, "kdx.example", 10700);
+        let (link, _rx) = session::fake_link(1);
+        c.attach_for_test(st, link);
+        c.open_server_window(&mut ui, 1);
+        c.place_new(&mut ui);
+        let r = ui.windows().window(ids::server_win(1)).unwrap().rect();
+        assert_eq!((r.w, r.h), (520, 340), "the size is not what put it out of reach");
+        assert_ne!((r.x, r.y), (4000, -600), "a window nobody can grab was restored");
+        assert!(
+            reachable(r.x, r.y, r.w, ui.windows().screen()),
+            "and where it landed has to be reachable: {r:?}"
+        );
+    }
+
+    /// The grab strip, stated on its own. The top 32 logical pixels of the
+    /// outer rect must overlap the screen by 100x24 — a window whose BODY is
+    /// visible but whose top is not is the case that matters.
+    #[test]
+    fn the_reachability_rule_is_about_the_top_of_the_window() {
+        let screen = (1024, 768);
+        assert!(reachable(10, 10, 400, screen));
+        // Entirely off to the right, off the bottom, and above the top.
+        assert!(!reachable(1020, 10, 400, screen));
+        assert!(!reachable(10, 800, 400, screen));
+        assert!(!reachable(10, -40, 400, screen));
+        // The body is on screen but the title bar is not: this is the one a
+        // rule about "is any of it visible" would have let through.
+        assert!(!reachable(10, -33, 400, screen));
+        // A sliver at the right edge is not enough to grab.
+        assert!(!reachable(1000, 10, 400, screen));
+    }
+
+    /// One `pm` line for every conversation, and it speaks only while there is
+    /// one conversation to speak for. Two of them are a cascade, and a cascade
+    /// has no single box to be.
+    #[test]
+    fn conversations_share_one_line_and_only_when_there_is_one_of_them() {
+        home("conversations_share_one_line_and_only_when_there_is_one_of_them");
+        let mut ui = ui();
+        let mut c = Client::new_headless(&mut ui, Args::default());
+        let mut st = ServerState::new(1, "kdx.example", 10700);
+        st.users = vec![
+            kdx_net::messages::UserRecord { user_id: 41, name: "wren".into(), ..Default::default() },
+            kdx_net::messages::UserRecord { user_id: 42, name: "rook".into(), ..Default::default() },
+        ];
+        let (link, _rx) = session::fake_link(1);
+        c.attach_for_test(st, link);
+
+        c.open_pm(&mut ui, 1, 41);
+        assert_eq!(
+            c.geom_key(&ui, ids::pm_win(1, 0)),
+            Some(("pm".to_string(), String::new()))
+        );
+        c.open_pm(&mut ui, 1, 42);
+        assert_eq!(
+            c.geom_key(&ui, ids::pm_win(1, 0)),
+            None,
+            "two conversations are a cascade and neither speaks for the line"
+        );
+        assert_eq!(c.geom_key(&ui, ids::pm_win(1, 1)), None);
+    }
+
+    /// The Dock is the toolkit's, and its size is computed from the buttons in
+    /// it. Remembering a box for it would be remembering the shape of whatever
+    /// happened to be minimised last time.
+    #[test]
+    fn the_dock_is_not_remembered() {
+        home("the_dock_is_not_remembered");
+        let mut ui = ui();
+        let c = Client::new_headless(&mut ui, Args::default());
+        assert_eq!(c.geom_key(&ui, kdx_ui::window::DOCK_WINDOW_ID), None);
+    }
+
+    /// **The vendor's own window names**, from
+    /// `captures/rustsrv-oracle/download-oracle.txt` line 13 — a dump of
+    /// `xdotool search --name . getwindowname` against the real KDX client:
+    ///
+    /// ```text
+    /// KDX|KDX Address Book|KDX Private Messages|KDX News|KDX|
+    /// KDX User List|host.docker.internal:10799 Info|
+    /// Chat: host.docker.internal:10799|Files @ host.docker.internal:10799|
+    /// KDX File Transfers|KDX Dock|
+    /// ```
+    ///
+    /// Every window we HAVE is titled the way the vendor titles it. The ones
+    /// the vendor has and we do not — `KDX User List`, `<host> Info`,
+    /// `Tracker:`, `Local Error` — are deliberately not invented: our user list
+    /// lives in the chat window by an earlier decision (*"the pair that has to
+    /// agree — who is here, and who said that — belongs side by side"*), and a
+    /// title without the window behind it would be worse than no title.
+    ///
+    /// This test exists because these strings are **evidence**, and evidence
+    /// that nothing checks is a comment.
+    #[test]
+    fn every_window_is_titled_the_way_the_vendor_titles_it() {
+        home("every_window_is_titled_the_way_the_vendor_titles_it");
+        let mut ui = ui();
+        let mut c = Client::new_headless(&mut ui, Args::default());
+        let mut st = ServerState::new(1, "host.docker.internal", 10799);
+        // The board announces a name. Not one of the titles below moves.
+        st.name = "PreterHuman".into();
+        let (link, _rx) = session::fake_link(1);
+        c.attach_for_test(st, link);
+        c.open_server_window(&mut ui, 1);
+        c.open_files(&mut ui);
+        c.open_messages(&mut ui);
+        c.open_transfers(&mut ui);
+        c.open_news(&mut ui);
+        c.open_book(&mut ui);
+
+        let title = |id| {
+            ui.windows()
+                .window(id)
+                .unwrap_or_else(|| panic!("window {id:#x} is not open"))
+                .title
+                .clone()
+        };
+        assert_eq!(title(ids::SIDEBAR_WIN), "KDX");
+        assert_eq!(title(ids::BOOK_WIN), "KDX Address Book");
+        assert_eq!(title(ids::MESSAGES_WIN), "KDX Private Messages");
+        assert_eq!(title(ids::TRANSFERS_WIN), "KDX File Transfers");
+        assert_eq!(title(ids::NEWS_WIN), "KDX News");
+        assert_eq!(title(ids::server_win(1)), "Chat: host.docker.internal:10799");
+        assert_eq!(title(ids::files_win(1)), "Files @ host.docker.internal:10799");
+    }
+
+    /// The connect box is up on the first frame, because an empty screen
     /// looks broken.
     #[test]
     fn the_connect_box_is_open_from_the_start() {
@@ -2500,7 +3053,7 @@ mod tests {
         assert!(connect::is_open(&ui));
     }
 
-    /// The registry is a hint and the desktop is the authority: a window that
+    /// The registry is a hint and the window set is the authority: a window that
     /// has been closed is not returned even before the `WindowClosed` arrives.
     #[test]
     fn the_registry_never_hands_back_a_window_that_is_gone() {
@@ -2514,10 +3067,10 @@ mod tests {
         assert!(c.registry.win(&ui, Role::Server(1)).is_some());
 
         let mut ev = Vec::new();
-        ui.desktop_mut().close_window(ids::server_win(1), &mut ev);
+        ui.windows_mut().close_window(ids::server_win(1), &mut ev);
         assert!(
             c.registry.win(&ui, Role::Server(1)).is_none(),
-            "the desktop is the authority, not the map"
+            "the window set is the authority, not the map"
         );
         // And the `WindowClosed` clears the entry, so the next open builds one.
         for e in &ev {
@@ -2540,7 +3093,7 @@ mod tests {
         assert_eq!(ui.user_scale(), 1.5);
         assert_eq!(c.settings.name, "from-the-command-line");
         // The measurer moved with it — a width measured at 1.0 is wrong at 1.5.
-        assert_eq!(c.measure.scale(), ui.scale());
+        assert_eq!(c.measure.scale(), ui.user_scale());
     }
 
 
@@ -2603,7 +3156,7 @@ mod tests {
         let mut ui = ui();
         let mut c = Client::new_headless(&mut ui, Args::default());
         let _rx = attached(&mut c, 1);
-        assert!(ui.desktop().window(news::WIN).is_none());
+        assert!(ui.windows().window(news::WIN).is_none());
 
         c.sender()
             .send(Inbound {
@@ -2784,7 +3337,7 @@ mod tests {
         let b = attached(&mut c, 2);
 
         c.open_news(&mut ui);
-        assert!(ui.desktop().window(news::WIN).is_some());
+        assert!(ui.windows().window(news::WIN).is_some());
         let want = (
             wirenews::op::GET_NEWSGROUP_LIST,
             wirenews::GET_NEWSGROUP_LIST_PAYLOAD.to_vec(),
@@ -2859,14 +3412,14 @@ mod tests {
         }
         for id in [pm::WIN, xferwin::WIN, identity::WIN] {
             assert_eq!(
-                ui.desktop().windows().filter(|w| w.id() == id).count(),
+                ui.windows().iter().filter(|w| w.id() == id).count(),
                 1,
                 "{id:#x}"
             );
         }
     }
 
-    /// A picture of the desktop with slice 7's windows on it, **put there by
+    /// A contact sheet of slice 7's windows, **put there by
     /// the shell** rather than by each module's own shot.
     ///
     /// Every module has an example that photographs its window alone; none of
@@ -2876,8 +3429,8 @@ mod tests {
     /// at a screen*, and two windows landing exactly on top of each other is an
     /// overflow no single-window picture has.
     #[test]
-    fn shot_the_slice_7_desktop() {
-        home("shot_the_slice_7_desktop");
+    fn shot_the_slice_7_windows() {
+        home("shot_the_slice_7_windows");
         let mut ui = ui();
         let mut c = Client::new_headless(&mut ui, Args::default());
         let _a = attached(&mut c, 1);
@@ -2909,7 +3462,7 @@ mod tests {
         let mut seen: Vec<(i32, i32)> = Vec::new();
         for id in [news::WIN, xferwin::WIN, pm::WIN, identity::WIN] {
             let r = ui
-                .desktop()
+                .windows()
                 .window(id)
                 .unwrap_or_else(|| panic!("{id:#x} did not open"))
                 .rect();
@@ -2921,7 +3474,7 @@ mod tests {
         assert_eq!(c.server(1).unwrap().newsgroups.len(), 2);
 
         let out = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/slice7.png");
-        ui.render_once(Some(&out));
+        ui.render_sheet(Some(&out));
     }
 
     /// An `Inbound` for a server nobody has heard of changes nothing at all.
@@ -2942,6 +3495,6 @@ mod tests {
         .unwrap();
         c.on_frame(&mut ui, &[]);
         assert!(c.servers.is_empty());
-        assert!(ui.desktop().window(ids::server_win(999)).is_none());
+        assert!(ui.windows().window(ids::server_win(999)).is_none());
     }
 }

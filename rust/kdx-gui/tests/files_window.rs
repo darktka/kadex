@@ -39,7 +39,7 @@ use kdx_net::files::{
 use kdx_ui::app::Ui;
 use kdx_ui::list::ListView;
 use kdx_ui::widgets::{find, MouseButton};
-use kdx_ui::{Event, Point, Rect, Widget, WidgetId};
+use kdx_ui::{Event, Point, Rect, WidgetId};
 
 // =============================================================================
 // Fixtures
@@ -158,7 +158,7 @@ fn column(ui: &Ui, s: ServerId, col: usize) -> Vec<String> {
 }
 
 fn list(ui: &Ui, s: ServerId) -> Option<&ListView> {
-    let w = ui.desktop().window(ids::files_win(s))?;
+    let w = ui.windows().window(ids::files_win(s))?;
     find(&w.content, ids::files_list(s))?
         .as_any()
         .downcast_ref::<ListView>()
@@ -166,7 +166,7 @@ fn list(ui: &Ui, s: ServerId) -> Option<&ListView> {
 
 /// What the browser's own status line says.
 fn status_line(ui: &Ui, s: ServerId) -> String {
-    let Some(w) = ui.desktop().window(ids::files_win(s)) else {
+    let Some(w) = ui.windows().window(ids::files_win(s)) else {
         return String::new();
     };
     find(&w.content, ids::files_status(s))
@@ -175,27 +175,28 @@ fn status_line(ui: &Ui, s: ServerId) -> String {
         .unwrap_or_default()
 }
 
-/// The absolute rect of one widget, so a click lands on the thing itself and
-/// not on a coordinate somebody wrote down.
+/// The rect of one widget in its WINDOW's client coordinates, so a click lands
+/// on the thing itself and not on a coordinate somebody wrote down.
+///
+/// It used to add the window's position and the content panel's border. Neither
+/// exists to add: input arrives per window and the content panel is
+/// `(0, 0, w, h)`.
 fn abs_rect(ui: &Ui, win: WidgetId, id: WidgetId) -> Rect {
-    let w = ui.desktop().window(win).expect("window");
-    let wr = w.rect();
-    let cr = w.content.base().rect;
-    let r = find(&w.content, id).expect("widget").base().rect;
-    Rect::new(wr.x + cr.x + r.x, wr.y + cr.y + r.y, r.w, r.h)
+    let w = ui.windows().window(win).expect("window");
+    find(&w.content, id).expect("widget").base().rect
 }
 
-fn click(c: &mut Client, ui: &mut Ui, p: Point) {
+fn click(c: &mut Client, ui: &mut Ui, win: WidgetId, p: Point) {
     let mut ev: Vec<Event> = Vec::new();
-    ui.mouse_move(p, &mut ev);
-    ui.mouse_down(p, MouseButton::Primary, &mut ev);
-    ui.mouse_up(p, MouseButton::Primary, &mut ev);
+    ui.mouse_move(win, p, &mut ev);
+    ui.mouse_down(win, p, MouseButton::Primary, &mut ev);
+    ui.mouse_up(win, p, MouseButton::Primary, &mut ev);
     c.on_frame(ui, &ev);
 }
 
 fn click_widget(c: &mut Client, ui: &mut Ui, win: WidgetId, id: WidgetId) {
     let r = abs_rect(ui, win, id);
-    click(c, ui, Point::new(r.x + r.w / 2, r.y + r.h / 2));
+    click(c, ui, win, Point::new(r.x + r.w / 2, r.y + r.h / 2));
 }
 
 /// Open the browser the way a person does: the sidebar button.
@@ -206,7 +207,7 @@ fn open_browser(c: &mut Client, ui: &mut Ui, s: ServerId) {
         .expect("the sidebar has a File Browser button");
     click_widget(c, ui, ids::SIDEBAR_WIN, ids::sb_item(i));
     assert!(
-        ui.desktop().window(ids::files_win(s)).is_some(),
+        ui.windows().window(ids::files_win(s)).is_some(),
         "clicking File Browser must open the browser for the active server"
     );
 }
@@ -321,12 +322,13 @@ fn kind_word_0x44_is_a_container_that_can_be_opened() {
     // And it opens. Double-click row 0 and a 400 for it goes out.
     let r = abs_rect(&ui, ids::files_win(s), ids::files_list(s));
     let p = Point::new(r.x + 20, r.y + 24);
+    let win = ids::files_win(s);
     let mut ev: Vec<Event> = Vec::new();
-    ui.mouse_move(p, &mut ev);
-    ui.mouse_down(p, MouseButton::Primary, &mut ev);
-    ui.mouse_up(p, MouseButton::Primary, &mut ev);
-    ui.mouse_down(p, MouseButton::Primary, &mut ev);
-    ui.mouse_up(p, MouseButton::Primary, &mut ev);
+    ui.mouse_move(win, p, &mut ev);
+    ui.mouse_down(win, p, MouseButton::Primary, &mut ev);
+    ui.mouse_up(win, p, MouseButton::Primary, &mut ev);
+    ui.mouse_down(win, p, MouseButton::Primary, &mut ev);
+    ui.mouse_up(win, p, MouseButton::Primary, &mut ev);
     c.on_frame(&mut ui, &ev);
     assert_eq!(
         browsed(&rx),
@@ -365,12 +367,13 @@ fn the_up_row_shifts_every_index_by_one() {
     // Descend, and everything moves down one.
     let r = abs_rect(&ui, ids::files_win(s), ids::files_list(s));
     let p = Point::new(r.x + 20, r.y + 24);
+    let win = ids::files_win(s);
     let mut ev: Vec<Event> = Vec::new();
-    ui.mouse_move(p, &mut ev);
-    ui.mouse_down(p, MouseButton::Primary, &mut ev);
-    ui.mouse_up(p, MouseButton::Primary, &mut ev);
-    ui.mouse_down(p, MouseButton::Primary, &mut ev);
-    ui.mouse_up(p, MouseButton::Primary, &mut ev);
+    ui.mouse_move(win, p, &mut ev);
+    ui.mouse_down(win, p, MouseButton::Primary, &mut ev);
+    ui.mouse_up(win, p, MouseButton::Primary, &mut ev);
+    ui.mouse_down(win, p, MouseButton::Primary, &mut ev);
+    ui.mouse_up(win, p, MouseButton::Primary, &mut ev);
     c.on_frame(&mut ui, &ev);
     assert_eq!(browsed(&rx), vec![vec!["sub".to_string()]]);
 
@@ -401,12 +404,13 @@ fn up_asks_for_the_parent_path() {
         let row = rows.iter().position(|n| n == "a").unwrap() as i32;
         let r = abs_rect(&ui, ids::files_win(s), ids::files_list(s));
         let p = Point::new(r.x + 20, r.y + 14 + row * 16 + 8);
+        let win = ids::files_win(s);
         let mut ev: Vec<Event> = Vec::new();
-        ui.mouse_move(p, &mut ev);
-        ui.mouse_down(p, MouseButton::Primary, &mut ev);
-        ui.mouse_up(p, MouseButton::Primary, &mut ev);
-        ui.mouse_down(p, MouseButton::Primary, &mut ev);
-        ui.mouse_up(p, MouseButton::Primary, &mut ev);
+        ui.mouse_move(win, p, &mut ev);
+        ui.mouse_down(win, p, MouseButton::Primary, &mut ev);
+        ui.mouse_up(win, p, MouseButton::Primary, &mut ev);
+        ui.mouse_down(win, p, MouseButton::Primary, &mut ev);
+        ui.mouse_up(win, p, MouseButton::Primary, &mut ev);
         c.on_frame(&mut ui, &ev);
     }
     let went = browsed(&rx);
@@ -593,7 +597,7 @@ fn download_and_upload_wait_for_the_105() {
 }
 
 fn enabled(ui: &Ui, s: ServerId, id: WidgetId) -> bool {
-    let w = ui.desktop().window(ids::files_win(s)).expect("window");
+    let w = ui.windows().window(ids::files_win(s)).expect("window");
     find(&w.content, id).expect("button").base().enabled
 }
 
@@ -659,11 +663,11 @@ fn reopening_the_browser_refills_it() {
     let before = names_on_screen(&ui, s);
     assert_eq!(before, vec!["sub", "a.txt"]);
 
-    // Shut it the way the person does, through the desktop.
+    // Shut it the way the person does, through the window set.
     let mut ev: Vec<Event> = Vec::new();
-    ui.desktop_mut().close_window(ids::files_win(s), &mut ev);
+    ui.windows_mut().close_window(ids::files_win(s), &mut ev);
     c.on_frame(&mut ui, &ev);
-    assert!(ui.desktop().window(ids::files_win(s)).is_none());
+    assert!(ui.windows().window(ids::files_win(s)).is_none());
 
     // Open it again. **Nothing may free state on close** (app contract §3.4),
     // so the listing is still there and must be drawn.
@@ -708,14 +712,14 @@ fn the_upload_refusal_says_why_and_not_only_how_much() {
 
     let i = ids::FILE_BUTTONS.iter().position(|n| *n == "Upload").unwrap();
     click_widget(&mut c, &mut ui, ids::files_win(s), ids::files_btn(s, i));
-    assert!(ui.desktop().window(ids::upload_win(s)).is_some());
+    assert!(ui.windows().window(ids::upload_win(s)).is_some());
 
     let msg = "this build holds an upload in memory twice (\u{a7}7.4 sends a file as one \
                frame), so 64 MiB is the ceiling; the fix is a streaming frame encoder \
                in kdx-net.";
     files::set_upload_message(&mut ui, s, msg);
 
-    let w = ui.desktop().window(ids::upload_win(s)).unwrap();
+    let w = ui.windows().window(ids::upload_win(s)).unwrap();
     let lv = find(&w.content, ids::upload_msg(s))
         .and_then(|w| w.as_any().downcast_ref::<ListView>())
         .expect("the message area is a list, so a sentence can fold");

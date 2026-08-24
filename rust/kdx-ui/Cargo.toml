@@ -66,11 +66,26 @@ license.workspace = true
 # Note that memmap2 is NOT among them, though the contract lists it: winit's
 # `wayland` feature needs it and we keep `wayland`.
 #
-# The flags stay regardless of the smaller number. A 2D rasteriser arriving to
-# draw a title bar we draw ourselves is the wrong shape for this crate whether
-# it costs thirteen crates or three, and the visible cost - an undecorated
-# top-level window on Wayland - is arguably the correct look for a client whose
-# content is a canvas full of self-drawn windows.
+# The flags stay regardless of the smaller number: seven crates including a
+# whole 2D rasteriser is the wrong shape for a dependency budget this small.
+#
+# BUT THE OLD JUSTIFICATION FOR THE VISIBLE COST DOES NOT SURVIVE, and it is
+# rewritten here rather than quietly left in place. It used to read: "the
+# visible cost - an undecorated top-level window on Wayland - is arguably the
+# correct look for a client whose content is a canvas full of self-drawn
+# windows." The content is no longer a canvas full of self-drawn windows. Every
+# KDX window is now a real top-level OS window and the platform draws its frame,
+# which is what the vendor's client does and what our own harness proves it does
+# by finding its windows with `xdotool search --name`.
+#
+# So the honest statement of the cost is: X11, macOS and Windows give every one
+# of those windows server-side decorations and this flag changes nothing there;
+# a Wayland session loses decorations entirely and keeps only whatever title the
+# compositor shows in its own switcher. Wayland is not a platform this project
+# tests on, and Wayland also refuses window positioning outright (see
+# `app.rs::Runner::reconcile`), so it is already the degraded target. That is a
+# reason to keep the flag with the cost named, not a reason to call the cost
+# correct.
 #
 # LICENCES, read off each crate's own manifest rather than remembered:
 #

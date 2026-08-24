@@ -1,4 +1,4 @@
-//! The News window's artifacts: four pictures, written to `captures/rust10/`.
+//! The News window's artifacts: four pictures, written to `captures/rust12/`.
 //!
 //! Headless — no window, no event loop, no display server and no network. It
 //! builds `ServerState`s by hand, opens the real [`news::open`] on a real `Ui`
@@ -43,7 +43,7 @@ use kdx_ui::list::ListView;
 use kdx_ui::widgets::{widget_mut, Event, EventKind};
 
 fn out(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../captures/rust10");
+    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../captures/rust12");
     let _ = std::fs::create_dir_all(&d);
     d.join(format!("{name}.png"))
 }
@@ -53,20 +53,19 @@ fn main() {
     let (mut ui, win, servers) = board();
     let refs: Vec<&ServerState> = servers.iter().collect();
     select(&mut ui, win, &refs, 1, 0);
-    ui.render_once(Some(&out("gui-news")));
+    ui.render_sheet(Some(&out("gui-news")));
 
     // --- the same window at the smallest size it allows ---------------------
     //
-    // Through `Window::resize`, which is what the desktop's own drag calls, so
+    // Through `Window::resize`, which is what the window manager's own drag calls, so
     // `reflow` runs exactly as it would under the mouse; then `relayout`, which
     // is what the shell calls on the `WindowResized` that follows.
     {
-        let th = ui.theme().clone();
-        if let Some(w) = ui.desktop_mut().window_mut(win) {
-            w.resize(420, 320, &th);
+        if let Some(w) = ui.windows_mut().window_mut(win) {
+            w.resize(420, 320);
         }
         news::relayout(&mut ui, win);
-        ui.render_once(Some(&out("gui-news-narrow")));
+        ui.render_sheet(Some(&out("gui-news-narrow")));
     }
 
     // --- the reply, over the reader ----------------------------------------
@@ -80,32 +79,31 @@ fn main() {
         .expect("a post to answer");
     let mut ev = Vec::new();
     newspost::open(&mut ui, 1, 1, "General News", Some(&parent), &mut ev);
-    ui.render_once(Some(&out("gui-news-reply")));
+    ui.render_sheet(Some(&out("gui-news-reply")));
 
     // --- the same compose window dragged to the smallest it allows ---------
     //
-    // Through `Window::resize` and then the `WindowResized` the desktop sends
+    // Through `Window::resize` and then the `WindowResized` the toolkit sends
     // after it, which is the road a real drag takes. `Post` is the widget to
     // look for: `reflow` alone put it off the bottom of the frame, and a
     // compose window with a draft in it and no Post button is the worst thing
     // this window can be.
     {
-        let th = ui.theme().clone();
-        if let Some(w) = ui.desktop_mut().window_mut(newspost::WIN) {
-            w.resize(120, 80, &th);
+        if let Some(w) = ui.windows_mut().window_mut(newspost::WIN) {
+            w.resize(120, 80);
         }
         newspost::on_event(
             &mut ui,
             &Event::new(newspost::WIN, EventKind::WindowResized),
         );
-        ui.render_once(Some(&out("gui-news-reply-small")));
+        ui.render_sheet(Some(&out("gui-news-reply-small")));
     }
 
     // --- every peer string at its wire maximum ------------------------------
     let (mut ui, win, servers) = worst_case();
     let refs: Vec<&ServerState> = servers.iter().collect();
     select(&mut ui, win, &refs, 1, 0);
-    ui.render_once(Some(&out("gui-news-long")));
+    ui.render_sheet(Some(&out("gui-news-long")));
 
     for n in [
         "gui-news",
@@ -123,7 +121,7 @@ fn main() {
 /// one that was assembled.
 fn select(ui: &mut Ui, win: kdx_ui::WidgetId, servers: &[&ServerState], tree: usize, post: usize) {
     for (id, row) in [(news::WIN + 0x01, tree), (news::WIN + 0x02, post)] {
-        if let Some(w) = ui.desktop_mut().window_mut(win) {
+        if let Some(w) = ui.windows_mut().window_mut(win) {
             if let Some(lv) = widget_mut::<ListView>(w.content_mut(), id) {
                 lv.set_selected(Some(row));
             }
@@ -133,11 +131,14 @@ fn select(ui: &mut Ui, win: kdx_ui::WidgetId, servers: &[&ServerState], tree: us
     news::refresh(ui, win, servers);
 }
 
-/// A desktop of 1024x768 logical pixels with the clock pinned — the flashing
+/// A screen of 1024x768 logical pixels with the clock pinned — the flashing
 /// title bar is a function of `now`, and a picture of an animation taken at
 /// whatever time it happened to be is not reproducible.
 fn ui_at(scale: f32) -> Ui {
-    let mut ui = Ui::new((1024.0 * scale) as u32, (768.0 * scale) as u32);
+    // The LOGICAL screen, whatever the scale. `Ui::new` used to take a pixel
+    // size, which is why this was multiplied; it takes the screen the windows
+    // are placed on now, and a logical pixel is the same pixel at every scale.
+    let mut ui = Ui::new(1024, 768);
     ui.set_scale(scale);
     ui.set_clock(Some(0.0));
     ui

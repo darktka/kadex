@@ -140,8 +140,11 @@ pub fn owns(id: WidgetId) -> bool {
 // `th.button_h` at build time, in [`Geom`] — a `.hap` with a taller row moves
 // the buttons rather than pushing them off.
 
-const WIN_W: i32 = 440;
-const CONTENT_W: i32 = WIN_W - 2;
+// The CLIENT width — the OS draws the frame now, so the two are the same
+// number and `CONTENT_W` is kept only because the layout below is written in
+// terms of it. It used to be `WIN_W - 2`, the frame's own border.
+const WIN_W: i32 = 438;
+const CONTENT_W: i32 = WIN_W;
 const GAP: i32 = 12;
 const LABEL_X: i32 = GAP;
 /// Wide enough for `Background Color:` in this theme's font, with room to
@@ -296,7 +299,7 @@ pub enum Action {
 // Building the window
 // =============================================================================
 
-/// Build the window and put it on the desktop; returns its id.
+/// Build the window and put it on the window set; returns its id.
 ///
 /// **Never registers itself** (app contract §3.2): `Client::show` is the only
 /// place raise-or-build is written.
@@ -309,9 +312,8 @@ pub fn open(ui: &mut Ui, now: &Chosen, history: bool, _ev: &mut Vec<Event>) -> W
     let g = geom(&th);
     let mut win = Window::new(
         WIN,
-        Rect::new(260, 110, WIN_W, g.content_h + th.title_h + 2),
+        Rect::new(260, 110, WIN_W, g.content_h),
         "KDX Settings",
-        &th,
     )
     // A form has nothing to expand into: every row is a label and a fixed
     // field, and the icon preview is 64 pixels whatever the window is. The
@@ -356,7 +358,7 @@ pub fn open(ui: &mut Ui, now: &Chosen, history: bool, _ev: &mut Vec<Event>) -> W
                     .text(text::clip(value, text::CLIP_CELL))
                     // Return anywhere in this window means Save, which is the
                     // default button. Said explicitly: a field that consumes
-                    // Return reports it consumed and the desktop's
+                    // Return reports it consumed and the window set's
                     // default-button fall-through then does not fire.
                     .submit_on_enter(true),
             ));
@@ -444,7 +446,7 @@ pub fn open(ui: &mut Ui, now: &Chosen, history: bool, _ev: &mut Vec<Event>) -> W
             .width(300),
         ));
 
-        // "Close", spelled exactly that, because `Desktop::on_key` answers
+        // "Close", spelled exactly that, because `WindowSet::on_key` answers
         // Escape by looking for a button named `Cancel` or `Close`.
         let right = CONTENT_W - GAP - BUTTON_W;
         for (id, x, text, default) in [
@@ -458,21 +460,21 @@ pub fn open(ui: &mut Ui, now: &Chosen, history: bool, _ev: &mut Vec<Event>) -> W
         }
     }
 
-    let id = ui.desktop_mut().add_window(win);
+    let id = ui.windows_mut().add_window(win);
     // After `add_window`, because both go through the same functions the Load
     // button uses — one writer per widget, not two.
     set_status(ui, HINT);
     if let Some(ic) = picked() {
         set_preview(ui, &ic);
     }
-    ui.desktop_mut().set_focus(Some(F_NAME));
+    ui.windows_mut().set_focus(Some(F_NAME));
     id
 }
 
-/// Is the window on screen? The desktop is the authority, never a remembered
+/// Is the window on screen? The window set is the authority, never a remembered
 /// flag.
 pub fn is_open(ui: &Ui) -> bool {
-    ui.desktop().window(WIN).is_some()
+    ui.windows().window(WIN).is_some()
 }
 
 /// A flat 32x32 of one colour, for the preview when no picture has been
@@ -503,14 +505,14 @@ fn preview_image(background: Color) -> Rc<IndexedImage> {
 /// whole point is the clause at the end — app contract §2.5's *name the reason,
 /// not only the number*.
 pub fn set_status(ui: &mut Ui, text: &str) {
-    let scale = ui.scale();
+    let scale = ui.user_scale();
     let th = ui.theme().clone();
     // Clipped first, and this one is not ours: `IconError::Unreadable` carries
     // the `png` crate's own message, which formats bytes the FILE chose.
     // `icon::CLIP_MESSAGE` exists for exactly that, and the cap is applied here
     // as well as there so every caller writes a bounded label.
     let safe = text::clip(text, icon::CLIP_MESSAGE);
-    let Some(w) = ui.desktop_mut().window_mut(WIN) else {
+    let Some(w) = ui.windows_mut().window_mut(WIN) else {
         return;
     };
     let Some(lv) = widget_mut::<ListView>(w.content_mut(), STATUS) else {
@@ -540,13 +542,13 @@ pub fn set_status(ui: &mut Ui, text: &str) {
         rows.len()
     ];
     lv.set_rows(rows, styles);
-    ui.desktop_mut().mark_dirty();
+    ui.windows_mut().mark_dirty();
 }
 
 /// Show this picture in the preview.
 fn set_preview(ui: &mut Ui, ic: &Icon) {
     let img = icon::to_image(ic);
-    let Some(w) = ui.desktop_mut().window_mut(WIN) else {
+    let Some(w) = ui.windows_mut().window_mut(WIN) else {
         return;
     };
     if let Some(v) = widget_mut::<IconView>(w.content_mut(), PREVIEW) {
@@ -557,7 +559,7 @@ fn set_preview(ui: &mut Ui, ic: &Icon) {
 /// Repaint one swatch. Called after a colour box is parsed, so the square
 /// beside it always shows what the text in it means.
 fn set_swatch(ui: &mut Ui, id: WidgetId, c: Color) {
-    let Some(w) = ui.desktop_mut().window_mut(WIN) else {
+    let Some(w) = ui.windows_mut().window_mut(WIN) else {
         return;
     };
     if let Some(p) = widget_mut::<Panel>(w.content_mut(), id) {
@@ -566,7 +568,7 @@ fn set_swatch(ui: &mut Ui, id: WidgetId, c: Color) {
 }
 
 fn field(ui: &mut Ui, id: WidgetId) -> String {
-    ui.desktop_mut()
+    ui.windows_mut()
         .window_mut(WIN)
         .and_then(|w| widget_mut::<TextField>(w.content_mut(), id))
         .map(|f| f.value().trim().to_string())
@@ -761,7 +763,7 @@ fn rgb(c: Color) -> [u8; 3] {
 // Tests
 // =============================================================================
 //
-// What is here is what needs no desktop: the colour parser and the payload.
+// What is here is what needs no window on a screen: the colour parser and the payload.
 // Everything that needs a click is `tests/pm_and_icons.rs`'s neighbour
 // `tests/icons.rs`, which owns the decoder's own surface.
 
@@ -778,7 +780,7 @@ mod tests {
     /// Every row of the message area, joined — it folds, so a sentence is
     /// several rows and the assertion is about the sentence.
     fn said(ui: &Ui) -> String {
-        let w = ui.desktop().window(WIN).expect("the window");
+        let w = ui.windows().window(WIN).expect("the window");
         kdx_ui::widgets::find(&w.content, STATUS)
             .and_then(|w| w.as_any().downcast_ref::<ListView>())
             .map(|lv| {
@@ -828,7 +830,7 @@ mod tests {
         let mut ev = Vec::new();
         forget();
         open(&mut ui, &stock(), true, &mut ev);
-        let w = ui.desktop().window(WIN).expect("the window");
+        let w = ui.windows().window(WIN).expect("the window");
         assert_eq!(w.title, "KDX Settings");
         assert!(!w.resizable);
         for id in [F_NAME, F_DESC, F_FG, F_BG, F_FILE, SW_FG, SW_BG, PREVIEW, STATUS, CB_HISTORY] {
@@ -870,7 +872,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        if let Some(w) = ui.desktop_mut().window_mut(WIN) {
+        if let Some(w) = ui.windows_mut().window_mut(WIN) {
             if let Some(f) = widget_mut::<TextField>(w.content_mut(), F_NAME) {
                 f.set_value("   ");
             }
@@ -890,7 +892,7 @@ mod tests {
             .join("../target/test-home/identity-not-a-png");
         std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
         std::fs::write(&bad, b"GIF89a").unwrap();
-        if let Some(w) = ui.desktop_mut().window_mut(WIN) {
+        if let Some(w) = ui.windows_mut().window_mut(WIN) {
             if let Some(f) = widget_mut::<TextField>(w.content_mut(), F_FILE) {
                 f.set_value(bad.display().to_string());
             }
@@ -927,7 +929,7 @@ mod tests {
             "that picture is 100000x100000; this client decodes up to 8192 pixels on a side",
         );
 
-        let w = ui.desktop().window(WIN).expect("the window");
+        let w = ui.windows().window(WIN).expect("the window");
         let content = w.content.base().rect;
         let every = [
             F_NAME, F_DESC, F_FG, F_BG, F_FILE, SW_FG, SW_BG, PREVIEW, STATUS, CB_HISTORY, B_LOAD,
@@ -959,7 +961,7 @@ mod tests {
             }
         }
         let out = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/identity.png");
-        ui.render_once(Some(&out));
+        ui.render_sheet(Some(&out));
     }
 
     /// A long refusal FOLDS rather than being cut off at the clause that
@@ -977,7 +979,7 @@ mod tests {
         }
         .to_string();
         set_status(&mut ui, &long);
-        let w = ui.desktop().window(WIN).unwrap();
+        let w = ui.windows().window(WIN).unwrap();
         let rows = kdx_ui::widgets::find(&w.content, STATUS)
             .and_then(|w| w.as_any().downcast_ref::<ListView>())
             .map(|lv| lv.rows().len())

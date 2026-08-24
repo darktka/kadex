@@ -36,7 +36,7 @@ use kdx_ui::{Widget, WidgetId};
 // The harness
 // =============================================================================
 
-/// A desktop with a pinned clock, and a `~/.kdx` of this test's own.
+/// A screen with a pinned clock, and a `~/.kdx` of this test's own.
 ///
 /// The root is set even though nothing in `news.rs` reads the disk: app
 /// contract §7 makes it the rule for every test in the slice, and a test that
@@ -99,7 +99,7 @@ fn through_608(gid: u32, msgs: &[NewsMessage]) -> Vec<NewsMessage> {
 }
 
 fn list(ui: &Ui, win: WidgetId, id: WidgetId) -> &ListView {
-    find(&ui.desktop().window(win).expect("the window").content, id)
+    find(&ui.windows().window(win).expect("the window").content, id)
         .expect("the list")
         .as_any()
         .downcast_ref::<ListView>()
@@ -107,7 +107,7 @@ fn list(ui: &Ui, win: WidgetId, id: WidgetId) -> &ListView {
 }
 
 fn status_of(ui: &Ui, win: WidgetId, id: WidgetId) -> String {
-    find(&ui.desktop().window(win).expect("the window").content, id)
+    find(&ui.windows().window(win).expect("the window").content, id)
         .and_then(|w| w.as_any().downcast_ref::<Label>())
         .map(|l| l.text().to_string())
         .unwrap_or_default()
@@ -116,7 +116,7 @@ fn status_of(ui: &Ui, win: WidgetId, id: WidgetId) -> String {
 /// Click row `row` of a list: set the selection the way the widget would, then
 /// hand the module the event the widget would emit.
 fn click(ui: &mut Ui, win: WidgetId, id: WidgetId, row: usize) -> Event {
-    if let Some(w) = ui.desktop_mut().window_mut(win) {
+    if let Some(w) = ui.windows_mut().window_mut(win) {
         if let Some(lv) = widget_mut::<ListView>(w.content_mut(), id) {
             lv.set_selected(Some(row));
         }
@@ -370,10 +370,11 @@ fn the_reader_folds_one_post_and_only_when_the_width_changes() {
     assert_eq!(news::folds(), before + 1, "a refresh must not re-fold");
 
     // Taller, same width: the pane's width did not change, so nothing folds.
-    let th = ui.theme().clone();
+    // 698, not 700: `Window::resize` takes a CLIENT size now, and 698 is what
+    // a 700-pixel outer window used to leave inside the border we drew.
     let w0 = news::read_width(&ui);
-    if let Some(w) = ui.desktop_mut().window_mut(win) {
-        w.resize(700, 700, &th);
+    if let Some(w) = ui.windows_mut().window_mut(win) {
+        w.resize(698, 700);
     }
     news::relayout(&mut ui, win);
     assert_eq!(news::read_width(&ui), w0, "the width must not have moved");
@@ -381,8 +382,8 @@ fn the_reader_folds_one_post_and_only_when_the_width_changes() {
     assert_eq!(list(&ui, win, READER).rows().len(), tall);
 
     // Narrower: the width changed, so the post is folded once, into more rows.
-    if let Some(w) = ui.desktop_mut().window_mut(win) {
-        w.resize(460, 700, &th);
+    if let Some(w) = ui.windows_mut().window_mut(win) {
+        w.resize(458, 700);
     }
     news::relayout(&mut ui, win);
     assert!(news::read_width(&ui) < w0);
@@ -608,7 +609,7 @@ fn a_reply_opens_quoted_and_refuses_what_the_wire_would_cut() {
     assert_eq!(newspost::target(), Some((1, 3)));
 
     let title = find(
-        &ui.desktop().window(win).unwrap().content,
+        &ui.windows().window(win).unwrap().content,
         newspost::WIN + 0x01,
     )
     .unwrap()
@@ -620,7 +621,7 @@ fn a_reply_opens_quoted_and_refuses_what_the_wire_would_cut() {
     assert_eq!(title, "Re: The Question");
 
     // Over-long: refused, with the number in the message, and NOT sent short.
-    if let Some(w) = ui.desktop_mut().window_mut(win) {
+    if let Some(w) = ui.windows_mut().window_mut(win) {
         if let Some(f) = widget_mut::<TextField>(w.content_mut(), newspost::WIN + 0x01) {
             f.set_value("T".repeat(kdx_net::news::TITLE_MAX + 1));
         }
@@ -632,7 +633,7 @@ fn a_reply_opens_quoted_and_refuses_what_the_wire_would_cut() {
     assert!(msg.contains("128"), "{msg}");
 
     // Trimmed: it goes, as the 611 `kdx-net` builds.
-    if let Some(w) = ui.desktop_mut().window_mut(win) {
+    if let Some(w) = ui.windows_mut().window_mut(win) {
         if let Some(f) = widget_mut::<TextField>(w.content_mut(), newspost::WIN + 0x01) {
             f.set_value("Re: The Question");
         }
@@ -660,7 +661,7 @@ fn a_reply_opens_quoted_and_refuses_what_the_wire_would_cut() {
     assert_eq!(got.body, body);
 
     // An empty title is refused too, and the window stays up to be corrected.
-    if let Some(w) = ui.desktop_mut().window_mut(win) {
+    if let Some(w) = ui.windows_mut().window_mut(win) {
         if let Some(f) = widget_mut::<TextField>(w.content_mut(), newspost::WIN + 0x01) {
             f.set_value("   ");
         }
@@ -674,7 +675,7 @@ fn a_reply_opens_quoted_and_refuses_what_the_wire_would_cut() {
 // The window itself
 // =============================================================================
 
-/// Escape closes both windows, because the Desktop finds a button by NAME and
+/// Escape closes both windows, because the WindowSet finds a button by NAME and
 /// there is no other mechanism. Renaming either would take Escape away
 /// silently.
 #[test]
@@ -683,7 +684,7 @@ fn escape_finds_a_button_in_both_windows() {
     let a = server(1, "Board A");
     let mut ev = Vec::new();
     let win = news::open(&mut ui, &[&a], &mut ev);
-    let b = find(&ui.desktop().window(win).unwrap().content, B_CLOSE)
+    let b = find(&ui.windows().window(win).unwrap().content, B_CLOSE)
         .unwrap()
         .as_any()
         .downcast_ref::<Button>()
@@ -692,7 +693,7 @@ fn escape_finds_a_button_in_both_windows() {
 
     let cw = newspost::open(&mut ui, 1, 1, "General News", None, &mut ev);
     let b = find(
-        &ui.desktop().window(cw).unwrap().content,
+        &ui.windows().window(cw).unwrap().content,
         newspost::WIN + 0x04,
     )
     .unwrap()
@@ -716,22 +717,21 @@ fn the_compose_window_keeps_its_post_button_when_it_is_dragged_small() {
     let mut ui = ui();
     let mut ev = Vec::new();
     let win = newspost::open(&mut ui, 1, 1, "General News", None, &mut ev);
-    let th = ui.theme().clone();
 
     // 120x80 is smaller than the window's own minimum, so this is the smallest
     // shape a person can drag it into.
     for (w, h) in [(120, 80), (900, 700), (120, 80)] {
-        if let Some(x) = ui.desktop_mut().window_mut(win) {
-            x.resize(w, h, &th);
+        if let Some(x) = ui.windows_mut().window_mut(win) {
+            x.resize(w, h);
         }
         newspost::on_event(&mut ui, &Event::new(win, EventKind::WindowResized));
 
-        let panel = ui.desktop().window(win).unwrap().content.base().rect;
+        let panel = ui.windows().window(win).unwrap().content.base().rect;
         for (id, name) in [
             (newspost::WIN + 0x03, "Post"),
             (newspost::WIN + 0x04, "Cancel"),
         ] {
-            let b = find(&ui.desktop().window(win).unwrap().content, id)
+            let b = find(&ui.windows().window(win).unwrap().content, id)
                 .unwrap_or_else(|| panic!("{name} is gone at {w}x{h}"))
                 .base()
                 .rect;
@@ -745,7 +745,7 @@ fn the_compose_window_keeps_its_post_button_when_it_is_dragged_small() {
             );
         }
         // And the body box is still something a person can type in.
-        let body = find(&ui.desktop().window(win).unwrap().content, newspost::WIN + 0x02)
+        let body = find(&ui.windows().window(win).unwrap().content, newspost::WIN + 0x02)
             .unwrap()
             .base()
             .rect;

@@ -1,48 +1,74 @@
-//! Window chrome, and the desktop that manages windows.
+//! The client's windows, and the set that owns them.
 //!
-//! A port of `impl/kdxui/window.py`.
+//! A port of `impl/kdxui/window.py`, **less its chrome**.
 //!
-//! KDX draws its own title bars rather than asking the platform for one, which
-//! is why its windows look the same everywhere — and why the whole look is ours
-//! to reproduce. The title bar, close box, striped window-menu button, resize
-//! grip and drag behaviour below are all drawn by us into a pixel buffer; the
-//! platform contributes exactly one window, and everything the user thinks of
-//! as "a window" lives inside it.
+//! # What changed in this round, and why it had to
 //!
-//! # What changed on the way across, and why
+//! Until now this file drew KDX's title bars, close boxes, striped window-menu
+//! buttons and resize grips into one pixel buffer, and every "window" the user
+//! saw lived inside a single operating-system window. That model came from
+//! `impl/kdxui/`, where a Tk canvas was a drawing target, and it was carried
+//! into Rust without anyone checking it against the thing being reproduced.
+//!
+//! It does not match the vendor. The harness finds the vendor's windows with
+//! `xdotool search --name` and moves them one at a time, which it could not do
+//! if they were painted regions of one canvas, and a real window dump from the
+//! vendor's client lists fourteen separate top-level windows
+//! (`captures/rustsrv-oracle/download-oracle.txt:13`). So: **one OS window per
+//! KDX window**, the platform draws the frame, and this file keeps only what a
+//! window *is* — a title, a content panel, a layout that reflows, a focus, and
+//! the commands behind its menu.
+//!
+//! Everything the platform now supplies is gone: `paint_chrome`, `face`,
+//! `paint_grip`, the four hit tests, the button geometry constants,
+//! `toggle_maximize` and `content_extent` (the OS maximizes), the title-bar
+//! drag, the resize grip, the z-ordered pile, and `Desktop::children`. What is
+//! left is the part that was never chrome, and it is most of the file's value:
+//! [`Window::reflow`], the popup-menu machinery, focus and keyboard routing,
+//! and the redraw discipline.
+//!
+//! # What survives from the Python, and how
 //!
 //! * **No callbacks.** `window.py` wired `Window.on_close`, `Window.on_resize`,
-//!   `Desktop.on_add` and `Desktop.on_activate` as Python closures that captured
-//!   the desktop and then mutated it. In Rust that is a borrow of the thing that
-//!   owns the widget, from inside the widget. Instead every one of them is an
-//!   [`EventKind`] appended to the caller's `&mut Vec<Event>`; the application
-//!   reads the stream and decides. `on_resize` in particular is gone: a window
-//!   that is resized always [`Window::reflow`]s and emits
-//!   [`EventKind::WindowResized`], and an application that wants a hand-written
-//!   layout reacts to that event.
-//! * **No parent pointers.** `Widget.parent` does not exist here, so the two
-//!   places that walked outwards — the second-click bubble and the wheel bubble
-//!   — walk back out of a recursion instead ([`widgets::route_wheel`], and
-//!   [`Desktop::on_context`] below).
-//! * **`Desktop` is not a `Widget`.** It has no parent, is never drawn as one,
-//!   and its `draw` takes no origin. It is the root, and the root is a
-//!   different kind of thing.
+//!   `Desktop.on_add` and `Desktop.on_activate` as closures that captured the
+//!   desktop and then mutated it. In Rust that is a borrow of the thing that
+//!   owns the widget, from inside the widget. Each one is an [`EventKind`]
+//!   appended to the caller's `&mut Vec<Event>` instead. `on_resize` in
+//!   particular is gone: a window that is resized always [`Window::reflow`]s and
+//!   emits [`EventKind::WindowResized`].
+//! * **No parent pointers.** The two places that walked outwards — the
+//!   second-click bubble and the wheel bubble — walk back out of a recursion
+//!   ([`crate::widgets::route_wheel`], and [`WindowSet::on_context`] below).
 //! * **`Desktop.blinkers` is gone**, and that is a bug fix — see
-//!   [`Desktop::needs_redraw`].
+//!   [`WindowSet::needs_redraw`].
 //!
-//! Two defects in the Python are fixed here rather than ported; both are called
-//! out where they live: `Window::maximize_hit` gating on `minimizable`
-//! (§[`Window::maximize_x`]) and the unreachable tail of
-//! `Window.toggle_maximize` ([`Window::toggle_maximize`]).
+//! # The vocabulary of events did not change
+//!
+//! [`EventKind::WindowClosed`], [`EventKind::WindowResized`] and
+//! [`EventKind::WindowActivated`] now originate from the operating system
+//! rather than from a hit test on a title bar, but they are the same variants
+//! carrying the same window [`WidgetId`], so nothing downstream had to be
+//! rewritten to hear them. No variant was added and none was removed. In
+//! particular there is deliberately **no `WindowMoved`**: nothing in the
+//! application reacts to a move, the only consumer is geometry persistence,
+//! which diffs once a tick, and a variant that fired on every pixel of a drag
+//! would put a hundred events a second through the application's dispatch for
+//! no reader.
+//!
+//! # One behaviour is lost, and it cannot be got back
+//!
+//! `window.py::Desktop._hover_activate` made the window under the pointer the
+//! active one without being clicked — a real Haxial convention. A window
+//! manager decides what has the keyboard now; we cannot make it activate a
+//! window on pointer entry, and *pretending* to (flagging a window active while
+//! the OS keeps sending keys elsewhere) would be worse than not doing it. See
+//! [`WindowSet::set_active`].
 
-use std::any::Any;
-
-use crate::surface::{Anchor, Point, Rect, Surface};
-use crate::theme::{Color, Theme};
+use crate::surface::{Point, Rect, Surface};
+use crate::theme::Theme;
 use crate::widgets::{
-    any_stale, draw_tree, find, fit_text, largest_of_role, locate_mut, route_wheel, Base, Button,
-    Ctx, Event, EventKind, Key, Menu, MenuIcon, MenuItem, Mods, MouseButton, Panel, Role, Widget,
-    WidgetId, DOUBLE_CLICK_S,
+    any_stale, draw_tree, find, largest_of_role, locate_mut, route_wheel, Button, Ctx, Event,
+    EventKind, Key, Menu, MenuIcon, MenuItem, Mods, MouseButton, Panel, Role, Widget, WidgetId,
 };
 
 // =============================================================================
@@ -62,22 +88,21 @@ use crate::widgets::{
 /// widgets from 0 upward, as `kdx_gui.py` does, never comes near it.
 pub const RESERVED_ID_BASE: WidgetId = 0xFFF0_0000;
 
-const POPUP_ID: WidgetId = RESERVED_ID_BASE;
-const DOCK_WINDOW_ID: WidgetId = RESERVED_ID_BASE + 1;
+/// The one popup menu, whatever it is showing.
+pub const POPUP_ID: WidgetId = RESERVED_ID_BASE;
+/// The Dock — a real top-level window, and the vendor has one too: `KDX Dock`
+/// is in its own window list.
+pub const DOCK_WINDOW_ID: WidgetId = RESERVED_ID_BASE + 1;
 /// The Dock's n-th button. `DOCK_BUTTON_BASE + n` restores `docked[n]`.
-const DOCK_BUTTON_BASE: WidgetId = RESERVED_ID_BASE + 0x100;
+pub const DOCK_BUTTON_BASE: WidgetId = RESERVED_ID_BASE + 0x100;
 
 /// What a picked [`MenuItem`] means.
 ///
 /// Everything **below** [`menu_action::APP_BASE`] is the toolkit's own and the
-/// [`Desktop`] acts on it itself, taking the event back out of the stream so the
-/// application never sees it. Everything at or above it is the application's and
-/// arrives as [`EventKind::MenuPicked`].
+/// [`WindowSet`] acts on it itself, taking the event back out of the stream so
+/// the application never sees it. Everything at or above it is the
+/// application's and arrives as [`EventKind::MenuPicked`].
 pub mod menu_action {
-    /// "Maximize" on the window menu.
-    pub const MAXIMIZE: u32 = 0x01;
-    /// "Restore Size" — the same command on an already-maximized window.
-    pub const RESTORE: u32 = 0x02;
     /// "Minimize To Dock".
     pub const MINIMIZE: u32 = 0x03;
     /// "Close Window".
@@ -85,7 +110,7 @@ pub mod menu_action {
 
     /// The F1 window switcher: `RAISE_BASE + n` raises the n-th entry it
     /// listed. Not an absolute window id, because a `WidgetId` is 32 bits and
-    /// this has to fit below [`APP_BASE`]; the [`super::Desktop`] keeps the
+    /// this has to fit below [`APP_BASE`]; the [`super::WindowSet`] keeps the
     /// list the indices refer to.
     pub const RAISE_BASE: u32 = 0x0100;
     /// One past the last usable switcher slot, so the switcher can never write
@@ -94,23 +119,43 @@ pub mod menu_action {
 
     /// The first action the application may use.
     pub const APP_BASE: u32 = 0x1000;
+
+    // MAXIMIZE and RESTORE used to live here. The operating system maximizes a
+    // window now, and a menu command that duplicated its title-bar button would
+    // be a second, disagreeing authority over the same geometry.
 }
 
 // =============================================================================
 // Window
 // =============================================================================
 
-/// One of the client's own windows: a frame, a title bar with four controls, a
-/// content panel and a resize grip.
+/// One of the client's own windows: a title, a content panel, and the state the
+/// platform mirrors.
 ///
-/// A `Window`'s `rect` **is** its position on the desktop. The desktop draws
-/// every window at origin `(0, 0)` and has no scroll of its own, so unlike every
-/// other widget a window's parent-relative coordinates and its absolute ones are
-/// the same numbers. That is what lets the hit tests below take a bare point,
-/// which is what the port contract asks for and what `window.py` got from
-/// `abs_origin()`.
+/// **No longer a `Widget`.** It was one only so that a desktop could draw it
+/// inside itself; there is no desktop, and a window is not a thing drawn inside
+/// something. Its content [`Panel`] still is, which is what keeps
+/// [`crate::theme::retheme`], [`draw_tree`] and every widget helper working on
+/// it unchanged — call them on `window.content`.
 pub struct Window {
-    base: Base,
+    id: WidgetId,
+    /// The window's OUTER position and its CLIENT size, both in LOGICAL pixels.
+    ///
+    /// `x`, `y` mirror what the OS reports (`WindowEvent::Moved`); `w`, `h`
+    /// mirror `inner_size()` divided by this window's scale. Headless, they are
+    /// simply what the application asked for.
+    ///
+    /// **THIS IS NO LONGER A FRAME RECT**: there is no frame. `content` is
+    /// `Rect::new(0, 0, rect.w, rect.h)`, so a child's parent-relative
+    /// coordinates are also its client-relative ones and a whole class of
+    /// offset arithmetic disappears.
+    ///
+    /// **It is a mirror, and mirrors lie briefly.** Between an application
+    /// moving a window and the reconcile pass telling the platform, and again
+    /// between the platform moving it and `Moved` arriving, this is not what is
+    /// on screen. Nothing should read it and expect authority except the thing
+    /// that persists geometry, which wants the last known good value anyway.
+    rect: Rect,
     pub title: String,
     pub closable: bool,
     pub minimizable: bool,
@@ -119,12 +164,6 @@ pub struct Window {
     /// there is nothing for it to maximize into.
     pub maximizable: bool,
     pub resizable: bool,
-    pub active: bool,
-    /// Frames left to flash the title bar. A window raises this when it has
-    /// something new; the [`Desktop`] counts it down while drawing, and hover or
-    /// a click clears it.
-    pub flash: u32,
-    pub maximized: bool,
     pub min_w: i32,
     pub min_h: i32,
     /// Extra commands for the window menu, prepended and followed by a
@@ -133,24 +172,45 @@ pub struct Window {
     ///
     /// In the Python this was a *callable* returning items, so it could be
     /// rebuilt per open. Here it is a plain list the application keeps current,
-    /// because a closure on a window is a closure that captures the desktop.
+    /// because a closure on a window is a closure that captures the window set.
     pub extra_menu: Vec<MenuItem>,
-    /// Content lives inside the chrome; children of the window go here.
+    /// This window wants to be noticed.
+    ///
+    /// Was `flash: u32`, a countdown of frames over a title bar we painted. We
+    /// do not paint the title bar, so the platform is asked instead
+    /// (`Window::request_user_attention`, which bounces a Dock icon on macOS and
+    /// flashes a taskbar button on Windows). The flag is what a headless test
+    /// reads, and what the platform mirror is computed from.
+    pub attention: bool,
+    /// Content: children of the window go here.
     ///
     /// A named field, not `children[0]` as the Python had it. Everything
     /// downstream in `kdx_gui.py` indexed or downcast to get at it, and a typed
-    /// field is what the application slice actually wants. `Base::children` on a
-    /// `Window` therefore stays empty, and [`Window::paint`] and
-    /// [`Window::hit`] route into `content` explicitly.
+    /// field is what the application slice actually wants.
     pub content: Panel,
 
-    /// Size and place before Maximize.
-    geom_before_max: Option<Rect>,
+    /// Which widget in THIS window has the keyboard.
+    ///
+    /// Per window and not per client, and that is forced rather than chosen:
+    /// the operating system decides which window keys are delivered to, so one
+    /// global focus would let a keystroke land in a window that is not
+    /// receiving any.
+    focus: Option<WidgetId>,
+    /// Which widget took the last press in THIS window, so moves and the
+    /// release reach the same one — the scrollbar thumb depends on it. Was
+    /// `Desktop::mouse_target`; `Desktop::mouse_win` is gone because the
+    /// platform's `WindowId` already says which window an event is in.
+    mouse_target: Option<WidgetId>,
+    visible: bool,
+    dirty: bool,
+    /// This window's display factor, mirrored from `scale_factor()`. Changes
+    /// when the window crosses displays; 1.0 with no platform behind it.
+    os_scale: f32,
     /// Baseline geometry, captured on the first resize.
     layout0: Option<Layout0>,
 }
 
-/// The frame size a window was designed at, and where its content sat then.
+/// The client size a window was designed at, and where its content sat then.
 ///
 /// [`Window::reflow`] measures from this rather than from the last drag, which
 /// is what stops a window that has been resized twice drifting: `window.py`'s
@@ -164,46 +224,36 @@ struct Layout0 {
 }
 
 impl Window {
-    /// Title-bar button size.
-    pub const BTN: i32 = 13;
-    /// The striped window-menu button is wider.
-    pub const MENU_W: i32 = 34;
-    /// Close box, from the left edge.
-    pub const CLOSE_X: i32 = 4;
-    /// Window menu, from the left edge.
-    pub const MENU_X: i32 = 20;
-    /// Maximize, from the RIGHT edge (so it is negative).
-    pub const MAX_X: i32 = -34;
-    /// Minimize, from the right edge.
-    pub const MIN_X: i32 = -18;
-    /// The resize grip is this square.
-    pub const GRIP: i32 = 12;
-
-    pub fn new(id: WidgetId, rect: Rect, title: impl Into<String>, th: &Theme) -> Window {
+    /// A window of `rect.w` x `rect.h` CLIENT pixels at `rect.x`, `rect.y`.
+    ///
+    /// The `&Theme` argument is gone. The only thing it was ever read for was
+    /// `title_h`, to inset the content panel below a title bar we drew; there is
+    /// no title bar, so the content panel starts at the origin.
+    pub fn new(id: WidgetId, rect: Rect, title: impl Into<String>) -> Window {
         // The content panel carries the WINDOW's id, deliberately. A hit that
         // lands on bare content and on no child means "the window swallowed
         // it", which is exactly what the Python reported by returning the
         // Window itself, and it saves inventing a second identity per window
         // that the application never asked for and could collide with.
-        let content = Panel::new(
-            id,
-            Rect::new(1, th.title_h + 1, rect.w - 2, rect.h - th.title_h - 2),
-        );
+        let content = Panel::new(id, Rect::new(0, 0, rect.w, rect.h));
         Window {
-            base: Base::new(id, rect),
+            id,
+            rect,
             title: title.into(),
             closable: true,
             minimizable: true,
             maximizable: true,
             resizable: true,
-            active: false,
-            flash: 0,
-            maximized: false,
             min_w: 180,
             min_h: 90,
             extra_menu: Vec::new(),
+            attention: false,
             content,
-            geom_before_max: None,
+            focus: None,
+            mouse_target: None,
+            visible: true,
+            dirty: true,
+            os_scale: 1.0,
             layout0: None,
         }
     }
@@ -232,108 +282,78 @@ impl Window {
         &mut self.content
     }
 
-    /// Where the window sits on the desktop.
+    /// Outer position and client size, logical pixels. See [`Window::rect`]'s
+    /// field comment for what "mirror" costs.
     pub fn rect(&self) -> Rect {
-        self.base.rect
+        self.rect
     }
 
     pub fn id(&self) -> WidgetId {
-        self.base.id
+        self.id
     }
 
-    // --- the title bar's four controls ------------------------------------
-    //
-    // Placement and hit testing read the SAME two functions, which is the fix
-    // for the Python's `maximize_hit` bug (see `maximize_x`).
+    pub fn visible(&self) -> bool {
+        self.visible
+    }
 
-    /// Where the maximize button's left edge sits, measured from the window's
-    /// left edge.
+    /// Which widget in this window has the keyboard.
+    pub fn focus(&self) -> Option<WidgetId> {
+        self.focus
+    }
+
+    /// The display factor this window is on. 1.0 with no platform behind it.
+    pub fn os_scale(&self) -> f32 {
+        self.os_scale
+    }
+
+    /// The one drawing and input factor for this window: the text-size setting
+    /// times the display it is on.
+    pub fn scale(&self, user: f32) -> f32 {
+        user * self.os_scale
+    }
+
+    /// Ask for the window to be somewhere else. Logical, outer.
     ///
-    /// **A fixed defect.** `window.py::Window.maximize_hit` reads
-    /// `return self.minimizable and self._in_bar(...)`, so a window that is
-    /// maximizable but *not* minimizable could never be maximized: the button
-    /// was drawn at `MAX_X` and the hit test refused it. Reading the code, the
-    /// `and` is really a statement about *placement* — `MAX_X = -34` only makes
-    /// sense when minimize occupies `-18`. The honest fix is to make the layout
-    /// say so: with no minimize button, maximize moves into the slot at
-    /// `MIN_X`, and because [`Window::paint`] and [`Window::maximize_hit`] both
-    /// call this one function they cannot disagree again.
-    fn maximize_x(&self) -> i32 {
-        self.base.rect.w
-            + if self.minimizable {
-                Self::MAX_X
-            } else {
-                Self::MIN_X
-            }
+    /// The platform is told on the next reconcile; on Wayland it will refuse,
+    /// because a compositor owns placement, and that is not an error worth
+    /// reporting once a frame.
+    pub fn move_to(&mut self, x: i32, y: i32) {
+        self.rect.x = x;
+        self.rect.y = y;
     }
 
-    /// Where the minimize button's left edge sits, from the window's left edge.
-    fn minimize_x(&self) -> i32 {
-        self.base.rect.w + Self::MIN_X
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
     }
 
-    /// The y of the button row inside the title bar.
-    fn button_y(th: &Theme) -> i32 {
-        (th.title_h - Self::BTN) / 2 + 1
-    }
-
-    fn in_bar(&self, p: Point, x0: i32, w: i32, th: &Theme) -> bool {
-        let by = Self::button_y(th);
-        let r = self.base.rect;
-        Rect::new(r.x + x0, r.y + by, w, Self::BTN).contains(p)
-    }
-
-    pub fn title_hit(&self, p: Point, th: &Theme) -> bool {
-        let r = self.base.rect;
-        Rect::new(r.x, r.y, r.w, th.title_h + 1).contains(p)
-    }
-
-    pub fn close_hit(&self, p: Point, th: &Theme) -> bool {
-        self.closable && self.in_bar(p, Self::CLOSE_X, Self::BTN, th)
-    }
-
-    pub fn menu_hit(&self, p: Point, th: &Theme) -> bool {
-        self.in_bar(p, Self::MENU_X, Self::MENU_W, th)
-    }
-
-    pub fn maximize_hit(&self, p: Point, th: &Theme) -> bool {
-        self.maximizable && self.in_bar(p, self.maximize_x(), Self::BTN, th)
-    }
-
-    pub fn minimize_hit(&self, p: Point, th: &Theme) -> bool {
-        self.minimizable && self.in_bar(p, self.minimize_x(), Self::BTN, th)
-    }
-
-    pub fn grip_hit(&self, p: Point) -> bool {
-        let r = self.base.rect;
-        self.resizable
-            && Rect::new(
-                r.right() - Self::GRIP,
-                r.bottom() - Self::GRIP,
-                Self::GRIP,
-                Self::GRIP,
-            )
-            .contains(p)
+    pub fn dirty(&self) -> bool {
+        self.dirty
     }
 
     // --- geometry ----------------------------------------------------------
 
-    /// Set the frame size and move the contents to suit.
+    /// Set the CLIENT size and move the contents to suit.
     ///
     /// The Python offered an `on_resize` hook and fell back to [`Self::reflow`]
     /// only when there was none. There are no callbacks here, so reflow is what
     /// always happens; an application that wants something else reacts to
     /// [`EventKind::WindowResized`] and lays the window out itself.
-    pub fn resize(&mut self, w: i32, h: i32, th: &Theme) {
+    ///
+    /// The `min_w`/`min_h` clamp stays even though the platform is also told
+    /// them (`set_min_inner_size`): it is the headless guarantee, and it is what
+    /// makes the four `reflow_*` tests mean anything with no window manager in
+    /// the room.
+    pub fn resize(&mut self, w: i32, h: i32) {
         if self.layout0.is_none() {
             self.capture_layout();
         }
-        self.base.rect.w = w.max(self.min_w);
-        self.base.rect.h = h.max(self.min_h);
+        self.rect.w = w.max(self.min_w);
+        self.rect.h = h.max(self.min_h);
         let cr = &mut self.content.base_mut().rect;
-        cr.w = self.base.rect.w - 2;
-        cr.h = self.base.rect.h - th.title_h - 2;
+        cr.w = self.rect.w;
+        cr.h = self.rect.h;
         self.reflow();
+        self.dirty = true;
     }
 
     /// Remember where everything started, so [`Self::reflow`] measures from the
@@ -347,13 +367,13 @@ impl Window {
             .map(|c| (c.base().id, c.base().rect))
             .collect();
         self.layout0 = Some(Layout0 {
-            w: self.base.rect.w,
-            h: self.base.rect.h,
+            w: self.rect.w,
+            h: self.rect.h,
             rows,
         });
     }
 
-    /// Grow the main area with the frame and keep the rest anchored.
+    /// Grow the main area with the window and keep the rest anchored.
     ///
     /// Ported whole from `window.py::Window.reflow`, heuristic and reasoning
     /// intact: *no window declares how it should stretch, so the rule is read
@@ -372,8 +392,8 @@ impl Window {
         let Some(Layout0 { w: w0, h: h0, rows }) = self.layout0.clone() else {
             return;
         };
-        let dw = self.base.rect.w - w0;
-        let dh = self.base.rect.h - h0;
+        let dw = self.rect.w - w0;
+        let dh = self.rect.h - h0;
 
         // The main area: the biggest list or text box, measured on the ORIGINAL
         // layout, so repeated drags cannot make a different child win.
@@ -436,78 +456,17 @@ impl Window {
         }
     }
 
-    /// How big the window would have to be to show all of its content.
-    pub fn content_extent(&self, th: &Theme) -> (i32, i32) {
-        let mut w = 0;
-        let mut h = 0;
-        for c in self.content.base().children.iter() {
-            if c.base().visible {
-                w = w.max(c.base().rect.right());
-                h = h.max(c.base().rect.bottom());
-            }
-        }
-        (w + 8, h + th.title_h + 10)
-    }
-
-    /// Grow to fit the content, or go back to where it was.
+    /// The commands behind a second-click that nothing else wanted — *"It can
+    /// also be displayed by second-clicking anywhere in the title bar."*
     ///
-    /// The documentation describes exactly this: Maximize *"expands the window
-    /// to display all of its contents"*, and second-clicking it *"returns the
-    /// window to its previous size/location"*.
-    ///
-    /// `window.py:289-292` has four lines of unreachable code after both
-    /// branches return; they are not ported.
-    pub fn toggle_maximize(&mut self, bounds: (i32, i32), th: &Theme) {
-        if self.maximized {
-            if let Some(g) = self.geom_before_max {
-                self.base.rect.x = g.x;
-                self.base.rect.y = g.y;
-                self.maximized = false;
-                self.resize(g.w, g.h, th);
-                return;
-            }
-        }
-        self.geom_before_max = Some(self.base.rect);
-        let (mut w, mut h) = self.content_extent(th);
-        if w <= self.base.rect.w && h <= self.base.rect.h {
-            // Nothing is clipped, so there is nothing to "expand to show". Take
-            // the free room instead, which is what a maximize button is for and
-            // what every window can now do.
-            w = bounds.0 - self.base.rect.x - 8;
-            h = bounds.1 - self.base.rect.y - 8;
-        }
-        w = w.min(bounds.0 - self.base.rect.x - 4);
-        h = h.min(bounds.1 - self.base.rect.y - 4);
-        let (cw, ch) = (self.base.rect.w, self.base.rect.h);
-        self.resize(cw.max(w), ch.max(h), th);
-        self.maximized = true;
-    }
-
-    /// The commands behind the striped button, and behind a second-click
-    /// anywhere in the title bar — *"It can also be displayed by second-clicking
-    /// anywhere in the title bar."*
-    ///
-    /// One divergence, and it is a small invention rather than a port: the
-    /// Python offered "Maximize" unconditionally, even on a window that declares
-    /// `maximizable = False` and therefore draws no maximize button. Since
-    /// [`Window::maximize_x`] now makes the button and its hit test agree, a
-    /// menu command that the window says it does not support would be the one
-    /// remaining lie, so it is gated too.
+    /// Maximize and Restore Size are no longer offered. The platform's own
+    /// maximize button does that job, and this menu would have been a second
+    /// authority over the same geometry that could disagree with it.
     pub fn window_menu(&self) -> Vec<MenuItem> {
         let mut items: Vec<MenuItem> = Vec::new();
         if !self.extra_menu.is_empty() {
             items.extend(self.extra_menu.iter().cloned());
             items.push(MenuItem::separator());
-        }
-        if self.maximizable {
-            items.push(
-                if self.maximized {
-                    MenuItem::new("Restore Size", menu_action::RESTORE)
-                } else {
-                    MenuItem::new("Maximize", menu_action::MAXIMIZE)
-                }
-                .icon(MenuIcon::Gear),
-            );
         }
         if self.minimizable {
             items.push(
@@ -519,295 +478,100 @@ impl Window {
         }
         items
     }
-
-    // --- painting ----------------------------------------------------------
-
-    /// The frame, the title bar and its four controls. Content and grip are
-    /// drawn by [`Window::paint`], which calls this first.
-    fn paint_chrome(&mut self, s: &mut dyn Surface, at: Point, cx: &Ctx) {
-        let th = cx.theme;
-        let (x, y) = (at.x, at.y);
-        let (w, h) = (self.base.rect.w, self.base.rect.h);
-        s.fill(Rect::new(x, y, w, h), th.body);
-        s.outline(Rect::new(x, y, w, h), th.border);
-
-        let mut bar = if self.active { th.accent_hi } else { th.chrome };
-        if self.flash > 0 && (self.flash / 8) % 2 == 0 {
-            bar = th.flash;
-        }
-        s.fill(Rect::new(x + 1, y + 1, w - 2, th.title_h), bar);
-
-        // The title lives between the controls, not across them. It used to be
-        // drawn at full length whatever its size, so a window named after a
-        // server ran under the window-menu button on one side and the minimize
-        // box on the other.
-        let left = Self::MENU_X + Self::MENU_W + 6;
-        let right = if self.maximizable {
-            self.maximize_x()
-        } else if self.minimizable {
-            self.minimize_x()
-        } else {
-            w
-        };
-        let room = (right - left - 6).max(20);
-        let fitted = fit_text(s, &self.title, room, th.font);
-        // Centre it in the room it HAS, not on the window: centring a truncated
-        // title on the whole width still pushed its start under the window-menu
-        // button on a narrow window. `div_euclid` and not `/` because these are
-        // Python `//` and a window narrower than its own chrome makes `right`
-        // negative — which `Desktop::set_size` can do on a very small display.
-        s.text(
-            Point::new(x + (left + right).div_euclid(2), y + 1 + th.title_h / 2),
-            &fitted,
-            th.title_text,
-            th.font,
-            Anchor::Center,
-        );
-
-        // The title bar carries four controls, in the places the original puts
-        // them: close and the window menu at the left, maximize and minimize at
-        // the right. Glyphs are drawn in the TEXT colour — the original's are
-        // white on dark grey, and drawing them in the bevel shadow made them
-        // almost invisible.
-        let b = Self::BTN;
-        let by = Self::button_y(th);
-
-        if self.closable {
-            let bx = x + Self::CLOSE_X;
-            self.face(s, bx, y + by, b, th);
-            // An X, drawn as points so neither stroke can leave the button.
-            for d in 0..(b - 7) {
-                for t in 0..2 {
-                    s.fill(Rect::new(bx + 3 + d + t, y + by + 3 + d, 1, 1), th.text);
-                    s.fill(Rect::new(bx + b - 4 - d - t, y + by + 3 + d, 1, 1), th.text);
-                }
-            }
-        }
-
-        // The window-menu button: broad and striped, as the original draws it.
-        let mx = x + Self::MENU_X;
-        self.face(s, mx, y + by, Self::MENU_W, th);
-        // The diagonals are clipped BY HAND, and they stay that way. The raster
-        // backend does clip for real, unlike `TkSurface`, whose `push_clip` only
-        // culled whole shapes — which is why these used to smear across the
-        // title bar and over the close box. They are kept because they are
-        // cheap, exact, and a golden image of them is a better regression test
-        // than trusting the clip.
-        let (l, r) = (mx + 2, mx + Self::MENU_W - 3);
-        let (top, bot) = (y + by + 2, y + by + b - 3);
-        let mut i = -b;
-        while i < Self::MENU_W {
-            // 45 degrees, up and to the right. `y0` is always `bot`, so two of
-            // the four bounds below are constants; they are written out anyway,
-            // exactly as the Python has them, so the two can be compared.
-            let (x0, y0) = (mx + i, bot);
-            let t0 = 0.max(l - x0).max(y0 - bot);
-            let t1 = b.min(r - x0).min(y0 - top);
-            for t in t0..=t1 {
-                s.fill(Rect::new(x0 + t, y0 - t, 1, 1), th.text);
-            }
-            i += 4;
-        }
-
-        // Bars as rectangles: exact, and they cannot slope.
-        let cy = y + by + b / 2;
-        if self.maximizable {
-            let bx = x + self.maximize_x(); // maximize: a plus
-            self.face(s, bx, y + by, b, th);
-            s.fill(Rect::new(bx + 3, cy - 1, b - 6, 2), th.text);
-            s.fill(Rect::new(bx + b / 2 - 1, y + by + 3, 2, b - 6), th.text);
-        }
-        if self.minimizable {
-            let bx = x + self.minimize_x(); // minimize: a bar
-            self.face(s, bx, y + by, b, th);
-            s.fill(Rect::new(bx + 3, cy - 1, b - 6, 2), th.text);
-        }
-    }
-
-    /// One title-bar button face: a raised bevel on the light body colour.
-    fn face(&self, s: &mut dyn Surface, bx: i32, by: i32, w: i32, th: &Theme) {
-        let r = Rect::new(bx, by, w, Self::BTN);
-        s.fill(r, th.body_light);
-        s.bevel(r, th.bevel_hi, th.bevel_lo, true);
-    }
-
-    /// The resize grip: a stack of diagonal dashes in the bottom-right corner.
-    fn paint_grip(&self, s: &mut dyn Surface, at: Point, th: &Theme) {
-        let gx = at.x + self.base.rect.w - Self::GRIP - 1;
-        let gy = at.y + self.base.rect.h - Self::GRIP - 1;
-        let mut i = 2;
-        while i < Self::GRIP - 1 {
-            for t in 0..=i {
-                s.fill(
-                    Rect::new(gx + Self::GRIP - 2 - t, gy + Self::GRIP - 2 - (i - t), 1, 1),
-                    th.bevel_hi,
-                );
-            }
-            i += 3;
-        }
-    }
-}
-
-/// `Widget::remap_colors` recurses through `Base::children`, and a `Window`'s
-/// content panel is a named field rather than a child — so the window forwards
-/// into it by hand. `theme::retheme`'s doc names this case.
-fn remap_tree(node: &mut dyn Widget, f: &dyn Fn(Color) -> Color) {
-    node.remap_colors(f);
-    for c in node.base_mut().children.iter_mut() {
-        remap_tree(c.as_mut(), f);
-    }
-}
-
-impl Widget for Window {
-    fn base(&self) -> &Base {
-        &self.base
-    }
-
-    fn base_mut(&mut self) -> &mut Base {
-        &mut self.base
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    /// Chrome, then content, then the grip.
-    ///
-    /// `Base::children` is empty on a window, so this one method paints the
-    /// whole thing and `draw_tree(window)` is correct without knowing that
-    /// `content` exists. `window.py` split this between `paint` (chrome) and
-    /// `draw` (chrome, then children, then grip) because `Widget.draw` was
-    /// inherited; here `paint` IS the window.
-    fn paint(&mut self, s: &mut dyn Surface, at: Point, cx: &Ctx) {
-        self.paint_chrome(s, at, cx);
-        let th = cx.theme;
-        let (w, h) = (self.base.rect.w, self.base.rect.h);
-        // Clip content to the frame so a too-wide field cannot spill outside.
-        s.push_clip(Rect::new(
-            at.x + 1,
-            at.y + th.title_h + 1,
-            w - 2,
-            h - th.title_h - 2,
-        ));
-        draw_tree(&mut self.content, s, at, cx);
-        s.pop_clip();
-        if self.resizable {
-            self.paint_grip(s, at, th);
-        }
-    }
-
-    /// The chrome swallows hits that land on it, so drags work.
-    fn hit(&self, p: Point, origin: Point, th: &Theme) -> Option<WidgetId> {
-        if !self.base.visible {
-            return None;
-        }
-        let r = self.base.rect.at(origin);
-        if !r.contains(p) {
-            return None;
-        }
-        if self.title_hit(p, th) {
-            return Some(self.base.id);
-        }
-        self.content
-            .hit(p, Point::new(r.x, r.y), th)
-            .or(Some(self.base.id))
-    }
-
-    /// A window's content is not in `Base::children`, so the generic walk in
-    /// [`any_stale`] would miss an indicator lamp inside it. Forward.
-    fn stale(&self, now: f64) -> bool {
-        any_stale(&self.content, now)
-    }
-
-    fn remap_colors(&mut self, f: &dyn Fn(Color) -> Color) {
-        remap_tree(&mut self.content, f);
-    }
 }
 
 // =============================================================================
-// Desktop
+// WindowSet
 // =============================================================================
 
-/// The root: owns windows, z-order, focus, the Dock, the popup menu, and all
-/// mouse and keyboard routing.
-///
-/// **Not a `Widget`.** It has no parent, is never drawn inside anything, and its
-/// `draw` takes no origin — `window.py` made it one only because Python's
-/// `Widget` gave it a free `children` list, and inheriting from a thing you are
-/// the root of buys nothing here.
-pub struct Desktop {
-    w: i32,
-    h: i32,
-    /// Bottom to top: `windows.last()` is on top and is drawn last.
-    windows: Vec<Window>,
-    /// Minimized windows, hidden from `windows` and represented by the Dock.
-    docked: Vec<Window>,
-    /// `docked[n]`'s id, so the Dock's n-th button knows what to restore. The
-    /// Python's buttons captured the window in a closure; an id in a parallel
-    /// vector is what replaces that.
-    dock_ids: Vec<WidgetId>,
-    dock_open: bool,
-    focus: Option<WidgetId>,
-    popup: Option<Menu>,
-    /// Where the popup was ASKED for. The clamp in [`Desktop::draw`] measures
-    /// from this each frame, so re-measuring a menu against real font metrics
-    /// cannot walk it across the screen one frame at a time.
-    popup_at: Point,
-    /// Whose window menu the popup is, if it is one. `None` for an application
-    /// menu, whose actions are all at or above [`menu_action::APP_BASE`].
-    popup_owner: Option<WidgetId>,
+/// The open popup menu, and what it belongs to.
+struct Popup {
+    /// Whose menu this is: the window it was opened over. There is no `None`
+    /// any more — every menu is opened from inside some window, which is what
+    /// lets the popup be positioned relative to a window that the platform, not
+    /// we, decided where to put.
+    owner: WidgetId,
+    /// Whose WINDOW MENU it is, for [`WindowSet::run_menu_action`]. `None` for
+    /// an application menu, whose actions are all at or above
+    /// [`menu_action::APP_BASE`].
+    win_owner: Option<WidgetId>,
+    /// Its rect is always at the origin: the menu is drawn into its own
+    /// surface, and where that surface goes is [`WindowSet::popup_origin`].
+    menu: Menu,
+    /// Where it was asked for, in the OWNER's client coordinates.
+    at: Point,
     /// What `RAISE_BASE + n` refers to, for the F1 switcher.
-    popup_targets: Vec<WidgetId>,
-    /// Desktop-level widgets, drawn under every window. `window.py`'s
-    /// `Widget.children` on the `Desktop`.
-    pub children: Vec<Box<dyn Widget>>,
-    dirty: bool,
-    /// Which widget got the last press, and which window it was in, so moves
-    /// and the release reach the same one — the scrollbar thumb depends on it.
-    mouse_target: Option<WidgetId>,
-    mouse_win: Option<WidgetId>,
-    /// `(window, grab offset)`.
-    drag: Option<(WidgetId, i32, i32)>,
-    resizing: Option<(WidgetId, i32, i32)>,
-    last_title_click: (Option<WidgetId>, f64),
-    /// The last theme the desktop was drawn or driven with.
+    targets: Vec<WidgetId>,
+}
+
+/// Every window the client has open, and everything that is about all of them
+/// at once: focus, the Dock, the popup menu, and input routing.
+///
+/// **This was `Desktop`, and the rename is the point.** There is no desktop
+/// under these windows any more — the platform's is. Keeping the old name would
+/// have been the same lie the virtual desktop was.
+///
+/// It owns no platform handle of any kind. A [`Window`] with no OS window
+/// behind it is not a degraded window; it is the normal state of every window
+/// in every test, and it draws.
+pub struct WindowSet {
+    /// Creation order. **NOT z-order** — the platform owns stacking now, and
+    /// the position of a window in this vector means nothing except when it was
+    /// opened.
+    wins: Vec<Window>,
+    /// Which window the platform says has the keyboard (`WindowEvent::Focused`).
+    active: Option<WidgetId>,
+    /// The screen, in LOGICAL pixels: the primary monitor when there is a
+    /// platform, and (1024, 768) when there is not. Replaces `Desktop::{w, h}`,
+    /// and is what the off-screen clamp and a popup's own clamp measure against.
+    screen: (i32, i32),
+    popup: Option<Popup>,
+    popup_dirty: bool,
+    /// Minimized windows, in the order their Dock buttons appear. They stay in
+    /// `wins` and are simply not visible.
+    docked: Vec<WidgetId>,
+    dock_open: bool,
+    /// Windows the application has asked to be brought forward, drained by
+    /// whatever is driving the platform. A queue and not a flag because two
+    /// raises in one tick are two raises.
+    raise_pending: Vec<WidgetId>,
+    /// The last theme the set was drawn or driven with.
     ///
     /// A small piece of state the Python did not need, because `THEME` was a
-    /// global. [`Desktop::minimize`] has to BUILD widgets — the Dock window and
-    /// a button per docked window — and the port contract gives it no `&Theme`
-    /// to build them from. Rather than widen the signature (another agent's
-    /// files are written against it), the desktop remembers the theme it last
+    /// global. [`WindowSet::minimize`] has to BUILD widgets — the Dock window
+    /// and a button per docked window — and has no `&Theme` to build them from.
+    /// Rather than widen the signature, the set remembers the theme it last
     /// saw. It is refreshed by every method that takes a `Ctx`, so the only way
     /// to get a stale one is to minimize a window before the first frame.
     theme: Theme,
+    /// Bumped by anything that changed about the windows: one added or closed,
+    /// a move, a resize, a visibility, an activation, a menu.
+    ///
+    /// It is deliberately NOT a licence to skip work, and the reason is worth
+    /// writing down rather than discovering: [`Window::title`] is a public field
+    /// that the application assigns to directly, so a title change cannot bump
+    /// anything. Whatever drives the platform therefore compares the values it
+    /// last applied on every pass and does not read this at all. What it *is*
+    /// good for is the other direction — a caller that wants to know whether
+    /// any geometry moved since it last looked, without diffing every window,
+    /// which is what persisting window positions needs.
+    generation: u64,
 }
 
-impl Desktop {
-    pub fn new(w: i32, h: i32) -> Desktop {
-        Desktop {
-            w,
-            h,
-            windows: Vec::new(),
-            docked: Vec::new(),
-            dock_ids: Vec::new(),
-            dock_open: false,
-            focus: None,
+impl WindowSet {
+    /// `w` and `h` are the SCREEN, in logical pixels.
+    pub fn new(w: i32, h: i32) -> WindowSet {
+        WindowSet {
+            wins: Vec::new(),
+            active: None,
+            screen: (w, h),
             popup: None,
-            popup_at: Point::default(),
-            popup_owner: None,
-            popup_targets: Vec::new(),
-            children: Vec::new(),
-            dirty: true,
-            mouse_target: None,
-            mouse_win: None,
-            drag: None,
-            resizing: None,
-            last_title_click: (None, 0.0),
+            popup_dirty: false,
+            docked: Vec::new(),
+            dock_open: false,
+            raise_pending: Vec::new(),
             theme: Theme::default(),
+            generation: 1,
         }
     }
 
@@ -817,240 +581,359 @@ impl Desktop {
         }
     }
 
-    pub fn size(&self) -> (i32, i32) {
-        (self.w, self.h)
+    /// The screen, in logical pixels.
+    pub fn screen(&self) -> (i32, i32) {
+        self.screen
     }
 
-    /// The desktop got bigger or smaller in LOGICAL pixels.
+    /// The screen changed size, or was learnt for the first time.
     ///
-    /// Which happens when the text size changes: the buffer is the same number
-    /// of screen pixels, but at 150% there is less room measured in the units
-    /// the windows are laid out in. Windows that would now be off the edge are
-    /// brought back, because a title bar you cannot reach is a window you cannot
-    /// move.
-    pub fn set_size(&mut self, w: i32, h: i32, th: &Theme) {
-        self.w = w;
-        self.h = h;
-        let (dw, dh) = (self.w, self.h);
-        for win in self.windows.iter_mut() {
-            let r = win.rect();
+    /// Windows that would now be off the edge are brought back, because a
+    /// window whose top you cannot reach is a window you cannot move — and on
+    /// some window managers cannot close. This is `Desktop::set_size`'s clamp,
+    /// kept whole, and it is the headless implementation of the reachability
+    /// rule that geometry restore needs.
+    pub fn set_screen(&mut self, w: i32, h: i32) {
+        self.screen = (w, h);
+        let (dw, dh) = self.screen;
+        for win in self.wins.iter_mut() {
+            let r = win.rect;
             let nw = r.w.min(dw.max(120));
             let nh = r.h.min(dh.max(80));
             if nw != r.w || nh != r.h {
-                win.resize(nw, nh, th);
+                win.resize(nw, nh);
             }
-            let r = win.base.rect;
-            win.base.rect.x = r.x.min(dw - 60).max(0);
-            win.base.rect.y = r.y.min(dh - 20).max(0);
+            win.rect.x = win.rect.x.min(dw - 60).max(0);
+            win.rect.y = win.rect.y.min(dh - 20).max(0);
+            win.dirty = true;
         }
-        self.dirty = true;
+        self.generation += 1;
+    }
+
+    /// How far this set has moved, for whatever is mirroring it onto a
+    /// platform. See the field comment for what it does *not* cover.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     // --- the window list ---------------------------------------------------
 
     fn win_index(&self, id: WidgetId) -> Option<usize> {
-        self.windows.iter().position(|w| w.base.id == id)
+        self.wins.iter().position(|w| w.id == id)
     }
 
     pub fn window(&self, id: WidgetId) -> Option<&Window> {
-        self.windows.iter().find(|w| w.base.id == id)
+        self.wins.iter().find(|w| w.id == id)
     }
 
     pub fn window_mut(&mut self, id: WidgetId) -> Option<&mut Window> {
-        self.windows.iter_mut().find(|w| w.base.id == id)
+        self.generation += 1;
+        self.wins.iter_mut().find(|w| w.id == id)
     }
 
-    /// Bottom to top — paint order.
-    pub fn windows(&self) -> impl Iterator<Item = &Window> {
-        self.windows.iter()
+    /// Every window, in creation order.
+    ///
+    /// Named `iter` and not `windows` so that `ui.windows().iter()` reads as
+    /// what it is instead of `ui.windows().windows()`.
+    pub fn iter(&self) -> impl Iterator<Item = &Window> {
+        self.wins.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.wins.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.wins.is_empty()
     }
 
     /// Minimized windows, in the order their Dock buttons appear.
     pub fn docked(&self) -> impl Iterator<Item = &Window> {
-        self.docked.iter()
+        self.docked.iter().filter_map(|id| self.window(*id))
     }
 
-    /// Add a window and bring it to the front.
+    /// Add a window.
     ///
-    /// No `Event` for this one, and it is the one place the Python's
-    /// `on_activate` hook is deliberately not translated: the caller has just
-    /// built the window and knows it is now in front, so telling it so would be
-    /// a message from itself.
+    /// No `Event`, and that is the one place the Python's `on_activate` hook is
+    /// deliberately not translated: the caller has just built the window and
+    /// knows it is now in front, so telling it so would be a message from
+    /// itself. The window does become the active one, because that is what
+    /// every window manager does with a window that has just opened, and a
+    /// headless run must agree with the platform it is standing in for.
     pub fn add_window(&mut self, win: Window) -> WidgetId {
-        let id = win.base.id;
-        self.windows.push(win);
-        self.bring_to_front(id);
-        self.dirty = true;
+        let id = win.id;
+        self.wins.push(win);
+        self.active = Some(id);
+        self.raise_pending.push(id);
+        self.generation += 1;
         id
     }
 
-    /// Move a window to the top of the pile and make it the active one, without
-    /// announcing it.
-    fn bring_to_front(&mut self, id: WidgetId) {
-        if let Some(i) = self.win_index(id) {
-            let w = self.windows.remove(i);
-            self.windows.push(w);
-        }
-        for w in self.windows.iter_mut() {
-            w.active = w.base.id == id;
-            if w.base.id == id {
-                w.flash = 0;
-            }
-        }
-        self.dirty = true;
-    }
-
+    /// Ask the platform to bring `id` forward, and treat it as active meanwhile.
+    ///
+    /// `bring_to_front` is gone with the pile it reordered. This really raises:
+    /// the request is drained by whatever is driving the platform, which calls
+    /// `winit::Window::focus_window`.
     pub fn raise_window(&mut self, id: WidgetId, ev: &mut Vec<Event>) {
         if self.win_index(id).is_none() {
             return;
         }
-        let already = self.windows.last().map(|w| w.base.id) == Some(id)
-            && self.window(id).map(|w| w.active) == Some(true);
-        self.bring_to_front(id);
-        if !already {
-            ev.push(Event::new(id, EventKind::WindowActivated));
+        if self.docked.contains(&id) {
+            self.restore(id, ev);
+            return;
         }
+        self.raise_pending.push(id);
+        self.generation += 1;
+        self.set_active(Some(id), ev);
+    }
+
+    /// Take the raise requests. Empty is the normal answer.
+    pub fn take_raises(&mut self) -> Vec<WidgetId> {
+        std::mem::take(&mut self.raise_pending)
     }
 
     pub fn close_window(&mut self, id: WidgetId, ev: &mut Vec<Event>) {
         let Some(i) = self.win_index(id) else {
             return;
         };
-        let win = self.windows.remove(i);
-        // Drop a focus that pointed inside the window that just went away. The
-        // Python held a widget REFERENCE and simply kept it alive; an id can be
-        // handed out again, and a stale one silently giving the keyboard to an
-        // unrelated widget is worse than a dangling reference.
-        if let Some(f) = self.focus {
-            if find(&win.content, f).is_some() {
-                self.focus = None;
-            }
+        let was_active = self.active_window() == Some(id);
+        self.wins.remove(i);
+        self.docked.retain(|d| *d != id);
+        self.raise_pending.retain(|r| *r != id);
+        if self.active == Some(id) {
+            self.active = None;
         }
-        if self.mouse_win == Some(id) {
-            self.mouse_win = None;
-            self.mouse_target = None;
+        // A menu belonging to a window that has gone is a menu over nothing.
+        if self.popup.as_ref().map(|p| p.owner) == Some(id) {
+            self.close_menu();
         }
         ev.push(Event::new(id, EventKind::WindowClosed));
-        self.hand_on_activation(win.active, ev);
-        self.dirty = true;
+        self.generation += 1;
+        if self.docked.is_empty() && self.dock_open {
+            self.sync_dock();
+        }
+        self.hand_on_activation(was_active, ev);
     }
 
-    /// The active window has just gone away — closed or docked. Give the flag to
-    /// whatever is now on top.
+    /// The active window has just gone away — closed or docked. Give the
+    /// keyboard to whatever is left.
     ///
     /// A small addition rather than a port: `window.py` left the flag nowhere,
-    /// so after closing the front window NOTHING was drawn active while
-    /// [`Desktop::active_window`]'s fallback still handed that window the
-    /// keyboard. It is the same disagreement between the flag and the pile that
-    /// `active_window` documents, seen from the other end.
+    /// so after closing the front window NOTHING was active while
+    /// [`WindowSet::active_window`]'s fallback still handed that window the
+    /// keyboard.
     fn hand_on_activation(&mut self, was_active: bool, ev: &mut Vec<Event>) {
         if !was_active {
             return;
         }
-        if let Some(next) = self.windows.last().map(|w| w.base.id) {
-            self.bring_to_front(next);
-            ev.push(Event::new(next, EventKind::WindowActivated));
+        self.active = None;
+        if let Some(next) = self.wins.iter().rev().find(|w| w.visible).map(|w| w.id) {
+            self.set_active(Some(next), ev);
         }
     }
 
-    /// Which window is drawn active and takes the keyboard.
+    /// Which window has the keyboard.
     ///
     /// **A divergence, and a defect found in the Python.**
-    /// `window.py::Desktop._active_window` returns `self.windows[-1]` — the
-    /// TOPMOST window — while `_hover_activate` sets the `active` flag on the
-    /// window under the pointer *without reordering the pile*, and its own
-    /// comment says the active window is the one that "takes the keyboard".
-    /// The two disagree: hover over a lower window and Return still fired the
-    /// topmost window's default button. Here the flag is the authority, and the
-    /// pile is only the fallback when nothing is flagged.
+    /// `window.py::Desktop._active_window` returned `self.windows[-1]` — the
+    /// TOPMOST window — while `_hover_activate` set the `active` flag on the
+    /// window under the pointer *without reordering the pile*. The two
+    /// disagreed: hover over a lower window and Return still fired the topmost
+    /// window's default button. The flag is the authority and the pile is only
+    /// the fallback, and that survives here with the operating system supplying
+    /// the flag: `active` is what `WindowEvent::Focused` last said, and the
+    /// last-created visible window is what a headless run falls back to.
     pub fn active_window(&self) -> Option<WidgetId> {
-        self.windows
-            .iter()
-            .rev()
-            .find(|w| w.active)
-            .or_else(|| self.windows.last())
-            .map(|w| w.base.id)
+        self.active
+            .filter(|id| self.window(*id).map(|w| w.visible).unwrap_or(false))
+            .or_else(|| self.wins.iter().rev().find(|w| w.visible).map(|w| w.id))
+    }
+
+    /// The platform says this window gained the keyboard.
+    ///
+    /// **Hover-activation is gone and cannot come back.** `window.py` made the
+    /// window under the pointer active without a click, which was a real Haxial
+    /// convention. A window manager owns that decision now; flagging a window
+    /// active while the OS delivers keys elsewhere would give the keyboard to a
+    /// window that is not receiving any, which is worse than losing the
+    /// convention. This is a forced behaviour loss, recorded where the
+    /// behaviour used to live.
+    pub fn set_active(&mut self, id: Option<WidgetId>, ev: &mut Vec<Event>) {
+        if self.active == id {
+            return;
+        }
+        self.active = id;
+        if let Some(id) = id {
+            if let Some(w) = self.wins.iter_mut().find(|w| w.id == id) {
+                // Whatever it wanted noticing about has now been noticed.
+                w.attention = false;
+                w.dirty = true;
+            }
+            self.generation += 1;
+            ev.push(Event::new(id, EventKind::WindowActivated));
+        }
+    }
+
+    /// Ask the platform to flag this window as wanting attention.
+    pub fn request_attention(&mut self, id: WidgetId) {
+        if self.active_window() == Some(id) {
+            return; // it is already the one you are looking at
+        }
+        if let Some(w) = self.wins.iter_mut().find(|w| w.id == id) {
+            w.attention = true;
+            w.dirty = true;
+        }
+        self.generation += 1;
+    }
+
+    // --- the platform's mirrors -------------------------------------------
+    //
+    // Public so that a headless test can pretend to be a window manager, which
+    // is how everything below `Runner` stays testable with no screen.
+
+    /// This window is on a display with a different factor.
+    pub fn set_os_scale(&mut self, id: WidgetId, k: f32) {
+        if let Some(w) = self.wins.iter_mut().find(|w| w.id == id) {
+            if (w.os_scale - k).abs() > f32::EPSILON {
+                w.os_scale = k.max(0.1);
+                // The LOGICAL size does not change — only how many device
+                // pixels it is drawn into. No reflow, and no WindowResized.
+                w.dirty = true;
+            }
+        }
+    }
+
+    /// The platform moved this window. Logical, outer.
+    ///
+    /// No event: see the module comment on the `WindowMoved` that deliberately
+    /// does not exist.
+    pub fn os_moved(&mut self, id: WidgetId, x: i32, y: i32) {
+        if let Some(w) = self.wins.iter_mut().find(|w| w.id == id) {
+            if (w.rect.x, w.rect.y) != (x, y) {
+                w.rect.x = x;
+                w.rect.y = y;
+                self.generation += 1;
+            }
+        }
+    }
+
+    /// The platform resized this window. Logical, client.
+    pub fn os_resized(&mut self, id: WidgetId, w: i32, h: i32, ev: &mut Vec<Event>) {
+        let Some(win) = self.wins.iter_mut().find(|x| x.id == id) else {
+            return;
+        };
+        if win.rect.w == w.max(win.min_w) && win.rect.h == h.max(win.min_h) {
+            return;
+        }
+        win.resize(w, h);
+        self.generation += 1;
+        ev.push(Event::new(id, EventKind::WindowResized));
     }
 
     // --- focus -------------------------------------------------------------
 
+    /// Which widget in the ACTIVE window has the keyboard.
     pub fn focus(&self) -> Option<WidgetId> {
-        self.focus
+        self.active_window()
+            .and_then(|id| self.window(id))
+            .and_then(|w| w.focus)
     }
 
+    /// Give the keyboard to `id`, in whichever window it lives in.
+    ///
+    /// `None` clears the focus of every window, which is what "nothing has
+    /// focus" means when there is more than one window to have it in.
     pub fn set_focus(&mut self, id: Option<WidgetId>) {
-        if self.focus == id {
+        let Some(target) = id else {
+            let held: Vec<(WidgetId, WidgetId)> = self
+                .wins
+                .iter()
+                .filter_map(|w| w.focus.map(|f| (w.id, f)))
+                .collect();
+            for (wid, f) in held {
+                if let Some((w, _)) = self.locate(wid, f) {
+                    w.on_focus(false);
+                }
+                if let Some(w) = self.wins.iter_mut().find(|w| w.id == wid) {
+                    w.focus = None;
+                    w.dirty = true;
+                }
+            }
+            return;
+        };
+        let Some(wid) = self.window_of(target) else {
+            return;
+        };
+        let old = self.window(wid).and_then(|w| w.focus);
+        if old == Some(target) {
             return;
         }
-        if let Some(old) = self.focus {
-            let win = self.window_of(old);
-            if let Some((w, _)) = self.locate(win, old) {
+        if let Some(o) = old {
+            if let Some((w, _)) = self.locate(wid, o) {
                 w.on_focus(false);
             }
         }
-        self.focus = id;
-        if let Some(new) = id {
-            let win = self.window_of(new);
-            if let Some((w, _)) = self.locate(win, new) {
-                w.on_focus(true);
-            }
+        if let Some(w) = self.wins.iter_mut().find(|w| w.id == wid) {
+            w.focus = Some(target);
+            w.dirty = true;
         }
-        self.dirty = true;
+        if let Some((w, _)) = self.locate(wid, target) {
+            w.on_focus(true);
+        }
     }
 
-    /// Which window a widget lives in, or `None` for a desktop-level widget.
+    /// Which window a widget lives in.
     fn window_of(&self, id: WidgetId) -> Option<WidgetId> {
-        self.windows
+        self.wins
             .iter()
-            .find(|w| w.base.id != id && find(&w.content, id).is_some())
-            .map(|w| w.base.id)
+            .find(|w| find(&w.content, id).is_some())
+            .map(|w| w.id)
     }
 
-    /// A widget by id, with its PARENT's absolute origin — what every input
-    /// method wants.
-    fn locate(
-        &mut self,
-        win_id: Option<WidgetId>,
-        target: WidgetId,
-    ) -> Option<(&mut dyn Widget, Point)> {
-        match win_id {
-            Some(wid) => {
-                let win = self.windows.iter_mut().find(|w| w.base.id == wid)?;
-                let at = Point::new(win.base.rect.x, win.base.rect.y);
-                locate_mut(&mut win.content, target, at)
-            }
-            None => {
-                for c in self.children.iter_mut() {
-                    if let Some(found) = locate_mut(c.as_mut(), target, Point::default()) {
-                        return Some(found);
-                    }
-                }
-                None
-            }
-        }
+    /// A widget by id, with its PARENT's origin in CLIENT coordinates — what
+    /// every input method wants.
+    ///
+    /// The content panel sits at `(0, 0)` now, so the walk starts at the origin
+    /// and a widget's parent-relative coordinates are already its
+    /// client-relative ones.
+    fn locate(&mut self, win: WidgetId, target: WidgetId) -> Option<(&mut dyn Widget, Point)> {
+        let win = self.wins.iter_mut().find(|w| w.id == win)?;
+        locate_mut(&mut win.content, target, Point::default())
     }
 
     // --- painting and the redraw decision ----------------------------------
 
-    pub fn dirty(&self) -> bool {
-        self.dirty
-    }
-
+    /// Mark every window out of date.
+    ///
+    /// Kept at this granularity because that is what the 238 call sites in the
+    /// application mean by it. A client that finds this too broad should reach
+    /// for [`WindowSet::mark_dirty_window`], pointing it at the window it
+    /// actually touched — which every one of those call sites already knows.
     pub fn mark_dirty(&mut self) {
-        self.dirty = true;
+        for w in self.wins.iter_mut() {
+            w.dirty = true;
+        }
+        self.popup_dirty = true;
     }
 
-    /// True when the screen is out of date. Asked once a frame, **before**
-    /// drawing.
+    pub fn mark_dirty_window(&mut self, id: WidgetId) {
+        if let Some(w) = self.wins.iter_mut().find(|w| w.id == id) {
+            w.dirty = true;
+        }
+    }
+
+    /// True when this window's picture is out of date. Asked once a frame,
+    /// **before** drawing.
     ///
     /// THE BUG THIS SHAPE EXISTS TO PREVENT, in `app.py`'s own words:
-    /// [`Desktop::draw`] clears `dirty` when it finishes, and the app only draws
-    /// when it is set, so *"a check made at the end of a draw could never fire
-    /// the next one, because the next draw is exactly what it would be asking
-    /// for. A flashing title bar used to stop on whichever half of its cycle it
-    /// happened to be drawn in, and started again only when unrelated traffic
-    /// dirtied the desktop."* Clock-driven animation is therefore asked here,
-    /// and only here.
+    /// [`WindowSet::draw_window`] clears `dirty` when it finishes, and the app
+    /// only draws when it is set, so *"a check made at the end of a draw could
+    /// never fire the next one, because the next draw is exactly what it would
+    /// be asking for. A flashing title bar used to stop on whichever half of its
+    /// cycle it happened to be drawn in, and started again only when unrelated
+    /// traffic dirtied the desktop."* Clock-driven animation is therefore asked
+    /// here, and only here. The granularity moved from one desktop to one
+    /// window; the shape did not.
     ///
     /// **`Desktop.blinkers` is gone, and that is a bug fix.** It was a list the
     /// *application* appended to and nothing ever removed from: close a window
@@ -1059,79 +942,86 @@ impl Desktop {
     /// process exited. Walking the tree costs a few dozen `stale()` calls a
     /// frame on a tree of tens of nodes, and a closed window is simply not in
     /// the tree.
-    pub fn needs_redraw(&self, now: f64) -> bool {
-        self.dirty
-            || self.windows.iter().any(|w| w.flash > 0)
-            || self.windows.iter().any(|w| any_stale(&w.content, now))
-            || self.children.iter().any(|c| any_stale(c.as_ref(), now))
+    pub fn needs_redraw(&self, id: WidgetId, now: f64) -> bool {
+        match self.window(id) {
+            Some(w) => w.visible && (w.dirty || any_stale(&w.content, now)),
+            None => false,
+        }
     }
 
-    pub fn draw(&mut self, s: &mut dyn Surface, cx: &Ctx) {
+    /// Draw one window's client area. `s` is that window's own surface, so the
+    /// content panel is drawn at the origin.
+    pub fn draw_window(&mut self, id: WidgetId, s: &mut dyn Surface, cx: &Ctx) {
+        self.draw_window_at(id, Point::default(), s, cx);
+    }
+
+    /// The same, into a surface where this window's client area does not start
+    /// at the origin — which happens in exactly one place, and it is not the
+    /// running client: [`crate::app::Ui::render_sheet`].
+    pub fn draw_window_at(&mut self, id: WidgetId, at: Point, s: &mut dyn Surface, cx: &Ctx) {
         self.note_theme(cx);
-        // The countdown animations run here because they are counted in FRAMES,
-        // not in seconds: a window flashes for so many drawn frames.
-        for w in self.windows.iter_mut() {
-            if w.flash > 0 {
-                w.flash -= 1;
-            }
-        }
-        s.clear(cx.theme.black);
-        for c in self.children.iter_mut() {
-            draw_tree(c.as_mut(), s, Point::default(), cx);
-        }
-        for w in self.windows.iter_mut() {
-            draw_tree(w, s, Point::default(), cx);
-        }
-        if let Some(p) = self.popup.as_mut() {
-            // The only place a `Surface` is available before paint, and it is
-            // enough: `Menu::new` can only guess its width, `measure` fixes it
-            // against real font metrics, and the clamp then keeps the corrected
-            // box on screen. `Menu.__init__` in the Python estimated
-            // `22 + max(80, len(label) * 7)` — seven pixels per character, which
-            // is right for the mono font and wrong for the proportional bold one
-            // it actually draws in, so a long label ran off the edge.
-            p.measure(s, cx);
-            let r = p.base().rect;
-            p.base_mut().rect.x = self.popup_at.x.min(self.w - r.w).max(0);
-            p.base_mut().rect.y = self.popup_at.y.min(self.h - r.h).max(0);
-            draw_tree(p, s, Point::default(), cx);
-        }
+        let Some(w) = self.wins.iter_mut().find(|w| w.id == id) else {
+            return;
+        };
+        draw_tree(&mut w.content, s, at, cx);
         // Nothing else clears this. See `needs_redraw`.
-        self.dirty = false;
+        w.dirty = false;
     }
 
     // --- popup menus -------------------------------------------------------
+    //
+    // Decision 2 of this round: the drawn menus stay. The vendor's own menu is
+    // an in-window control too — the harness clicks it at coordinates inside
+    // the client's window — so this is faithful as well as cheap, and it is why
+    // this crate needs no native menu bar and therefore no AppKit and no
+    // `unsafe`.
+    //
+    // The popup does NOT live inside its owner's client area. `commands_menu`
+    // in the client is nineteen rows at an 18-pixel row height — over 340
+    // logical pixels — and the sidebar it is opened from is barely 300 tall, so
+    // a menu clamped inside its owner would have commands that cannot be
+    // clicked. `menu.rs` has no scrolling by design. So a popup is measured
+    // here, positioned here, and drawn into a surface of its own; whatever is
+    // driving the platform gives that surface an undecorated always-on-top
+    // window, and a headless caller composites it onto a contact sheet.
 
-    /// Show `items` at `at`. The application's own menus come through here, and
-    /// their actions must all be at or above [`menu_action::APP_BASE`].
-    pub fn open_menu(&mut self, at: Point, items: Vec<MenuItem>) {
-        self.popup_owner = None;
-        self.popup_targets.clear();
-        self.open_menu_inner(at, items);
+    /// Show `items` at `at`, in `owner`'s CLIENT coordinates.
+    ///
+    /// The application's own menus come through here, and their actions must
+    /// all be at or above [`menu_action::APP_BASE`].
+    pub fn open_menu(&mut self, owner: WidgetId, at: Point, items: Vec<MenuItem>) {
+        self.open_menu_inner(owner, None, at, items, Vec::new());
     }
 
-    fn open_menu_inner(&mut self, at: Point, items: Vec<MenuItem>) {
+    fn open_menu_inner(
+        &mut self,
+        owner: WidgetId,
+        win_owner: Option<WidgetId>,
+        at: Point,
+        items: Vec<MenuItem>,
+        targets: Vec<WidgetId>,
+    ) {
         if items.is_empty() {
-            self.popup = None;
+            self.close_menu();
             return;
         }
-        let mut m = Menu::new(POPUP_ID, at, items);
-        // A provisional clamp on the provisional size; `draw` re-clamps once the
-        // menu has measured itself.
-        let r = m.base().rect;
-        m.base_mut().rect.x = at.x.min(self.w - r.w).max(0);
-        m.base_mut().rect.y = at.y.min(self.h - r.h).max(0);
-        self.popup_at = at;
-        self.popup = Some(m);
-        self.dirty = true;
+        self.popup = Some(Popup {
+            owner,
+            win_owner,
+            // At the origin, always: the menu is drawn into its own surface.
+            menu: Menu::new(POPUP_ID, Point::default(), items),
+            at,
+            targets,
+        });
+        self.popup_dirty = true;
+        self.generation += 1;
     }
 
     pub fn close_menu(&mut self) {
         if self.popup.is_some() {
             self.popup = None;
-            self.popup_owner = None;
-            self.popup_targets.clear();
-            self.dirty = true;
+            self.popup_dirty = true;
+            self.generation += 1;
         }
     }
 
@@ -1139,11 +1029,104 @@ impl Desktop {
         self.popup.is_some()
     }
 
+    /// Which window the open menu belongs to.
+    pub fn popup_owner(&self) -> Option<WidgetId> {
+        self.popup.as_ref().map(|p| p.owner)
+    }
+
+    /// The open menu's size in logical pixels — valid once
+    /// [`WindowSet::measure_popup`] has run.
+    pub fn popup_size(&self) -> Option<(i32, i32)> {
+        self.popup.as_ref().map(|p| {
+            let r = p.menu.base().rect;
+            (r.w, r.h)
+        })
+    }
+
+    /// Where the open menu was asked for, in its OWNER's client coordinates.
+    ///
+    /// Whatever is driving the platform wants this and not
+    /// [`WindowSet::popup_origin`]: it knows where the owner's *client area*
+    /// actually is (`inner_position`), where this set only knows the outer
+    /// corner it was last told about.
+    pub fn popup_at(&self) -> Option<Point> {
+        self.popup.as_ref().map(|p| p.at)
+    }
+
+    /// Where the open menu goes, in SCREEN logical pixels, clamped so that all
+    /// of it is reachable.
+    ///
+    /// `Menu::new` can only guess its own width — `Menu.__init__` in the Python
+    /// estimated `22 + max(80, len(label) * 7)`, seven pixels per character,
+    /// which is right for the mono font and wrong for the proportional bold one
+    /// it actually draws in, so a long label ran off the edge. The clamp is
+    /// therefore applied to the MEASURED size, and it measures against the
+    /// screen because the menu is not inside its owner.
+    pub fn popup_origin(&self) -> Option<Point> {
+        let p = self.popup.as_ref()?;
+        let o = self.window(p.owner).map(|w| w.rect).unwrap_or_default();
+        let r = p.menu.base().rect;
+        // `div`-free clamp, and `.max(0)` last so a menu taller than the screen
+        // starts at the top rather than above it.
+        Some(Point::new(
+            (o.x + p.at.x).min(self.screen.0 - r.w).max(0),
+            (o.y + p.at.y).min(self.screen.1 - r.h).max(0),
+        ))
+    }
+
+    /// Fix the open menu's size against real font metrics.
+    ///
+    /// `Menu::measure` takes any `&mut dyn Surface`, which is what lets a popup
+    /// be sized before its window exists — and what lets a test check its
+    /// placement with nothing on screen at all.
+    pub fn measure_popup(&mut self, s: &mut dyn Surface, cx: &Ctx) {
+        self.note_theme(cx);
+        if let Some(p) = self.popup.as_mut() {
+            p.menu.measure(s, cx);
+        }
+    }
+
+    /// True when the popup's picture is out of date.
+    pub fn popup_dirty(&self) -> bool {
+        self.popup_dirty
+    }
+
+    /// Draw the open menu, with `origin` the top-left of the surface it is
+    /// going into: `Point::default()` for a window of its own,
+    /// [`WindowSet::popup_origin`] for a contact sheet.
+    pub fn draw_popup(&mut self, s: &mut dyn Surface, origin: Point, cx: &Ctx) {
+        self.note_theme(cx);
+        if let Some(p) = self.popup.as_mut() {
+            draw_tree(&mut p.menu, s, origin, cx);
+        }
+        self.popup_dirty = false;
+    }
+
+    /// A press inside the popup, in the popup's OWN logical coordinates.
+    pub fn popup_mouse_down(&mut self, p: Point, b: MouseButton, cx: &Ctx, ev: &mut Vec<Event>) {
+        self.note_theme(cx);
+        let before = ev.len();
+        if let Some(pp) = self.popup.as_mut() {
+            pp.menu.on_mouse_down(p, Point::default(), b, cx, ev);
+        }
+        self.take_menu_picks(ev, before);
+        self.popup_dirty = true;
+    }
+
+    /// Motion inside the popup, in the popup's OWN logical coordinates.
+    pub fn popup_mouse_move(&mut self, p: Point, cx: &Ctx, ev: &mut Vec<Event>) {
+        self.note_theme(cx);
+        if let Some(pp) = self.popup.as_mut() {
+            pp.menu.on_mouse_move(p, Point::default(), cx, ev);
+        }
+        self.popup_dirty = true;
+    }
+
     /// F1: a popup listing every window; pick one to bring it to the front.
     pub fn window_switcher(&mut self) {
         let mut items = Vec::new();
         let mut targets = Vec::new();
-        for w in self.windows.iter().rev() {
+        for w in self.wins.iter().rev() {
             // The switcher's actions have to fit between RAISE_BASE and
             // APP_BASE, so the list is capped rather than allowed to run into
             // the application's range. 3 840 slots against a client that opens
@@ -1163,19 +1146,18 @@ impl Desktop {
                 label,
                 menu_action::RAISE_BASE + targets.len() as u32,
             ));
-            targets.push(w.base.id);
+            targets.push(w.id);
         }
         if items.is_empty() {
             return;
         }
-        self.open_menu_inner(Point::new(40, 40), items);
-        self.popup_owner = None;
-        self.popup_targets = targets;
+        let owner = self.active_window().unwrap_or(targets[0]);
+        self.open_menu_inner(owner, None, Point::new(40, 40), items, targets);
     }
 
     /// Act on the toolkit's own menu actions and take them out of the stream, so
     /// the application only ever sees its own.
-    fn take_menu_picks(&mut self, ev: &mut Vec<Event>, from: usize, cx: &Ctx) {
+    fn take_menu_picks(&mut self, ev: &mut Vec<Event>, from: usize) {
         let mut i = from;
         let mut picked = false;
         while i < ev.len() {
@@ -1192,34 +1174,26 @@ impl Desktop {
                 continue;
             }
             ev.remove(i);
-            self.run_menu_action(action, ev, cx);
+            self.run_menu_action(action, ev);
         }
         if picked {
             self.close_menu();
         }
     }
 
-    fn run_menu_action(&mut self, action: u32, ev: &mut Vec<Event>, cx: &Ctx) {
+    fn run_menu_action(&mut self, action: u32, ev: &mut Vec<Event>) {
         if (menu_action::RAISE_BASE..menu_action::RAISE_END).contains(&action) {
             let n = (action - menu_action::RAISE_BASE) as usize;
-            if let Some(&id) = self.popup_targets.get(n) {
+            let target = self.popup.as_ref().and_then(|p| p.targets.get(n).copied());
+            if let Some(id) = target {
                 self.raise_window(id, ev);
             }
             return;
         }
-        let Some(owner) = self.popup_owner else {
+        let Some(owner) = self.popup.as_ref().and_then(|p| p.win_owner) else {
             return;
         };
-        let bounds = (self.w, self.h);
         match action {
-            menu_action::MAXIMIZE | menu_action::RESTORE => {
-                let th = cx.theme.clone();
-                if let Some(w) = self.window_mut(owner) {
-                    w.toggle_maximize(bounds, &th);
-                }
-                ev.push(Event::new(owner, EventKind::WindowResized));
-                self.dirty = true;
-            }
             menu_action::MINIMIZE => self.minimize(owner, ev),
             menu_action::CLOSE => self.close_window(owner, ev),
             _ => {}
@@ -1227,6 +1201,11 @@ impl Desktop {
     }
 
     // --- the Dock ----------------------------------------------------------
+    //
+    // Kept, on evidence: `KDX Dock` is a top-level window in the vendor's own
+    // window list. The only thing this round changed is what "hidden" means —
+    // a docked window sets `visible = false`, which the platform mirrors with
+    // `set_visible(false)`, instead of being lifted out of a draw list.
 
     /// Hide `id` and put a button for it in the Dock — *"The window is hidden,
     /// and a button to represent it is added to a dock window."*
@@ -1234,55 +1213,59 @@ impl Desktop {
         if id == DOCK_WINDOW_ID {
             return; // the Dock cannot dock itself
         }
-        let Some(i) = self.win_index(id) else {
-            return;
-        };
-        if self.dock_ids.contains(&id) {
+        if self.win_index(id).is_none() || self.docked.contains(&id) {
             return;
         }
-        let win = self.windows.remove(i);
-        if self.mouse_win == Some(id) {
-            self.mouse_win = None;
-            self.mouse_target = None;
+        let was_active = self.active_window() == Some(id);
+        if let Some(w) = self.wins.iter_mut().find(|w| w.id == id) {
+            w.visible = false;
+            w.mouse_target = None;
         }
-        let was_active = win.active;
-        self.docked.push(win);
+        self.docked.push(id);
+        self.generation += 1;
         ev.push(Event::new(id, EventKind::WindowMinimized));
         self.sync_dock();
-        // After the Dock, so that a Dock raised onto the top of the pile is what
-        // ends up active — which is what the Python's `_sync_dock` did too, by
-        // raising it last.
+        // After the Dock, so that a Dock that has just appeared is what ends up
+        // active — which is what the Python's `_sync_dock` did too, by raising
+        // it last.
         self.hand_on_activation(was_active, ev);
     }
 
     pub fn restore(&mut self, id: WidgetId, ev: &mut Vec<Event>) {
-        let Some(i) = self.docked.iter().position(|w| w.base.id == id) else {
+        let Some(i) = self.docked.iter().position(|d| *d == id) else {
             return;
         };
-        let win = self.docked.remove(i);
-        self.add_window(win);
+        self.docked.remove(i);
+        if let Some(w) = self.wins.iter_mut().find(|w| w.id == id) {
+            w.visible = true;
+            w.dirty = true;
+        }
+        self.generation += 1;
         ev.push(Event::new(id, EventKind::WindowRestored));
         self.sync_dock();
+        self.raise_pending.push(id);
+        self.active = Some(id);
     }
 
     /// Rebuild the Dock from `docked`.
     fn sync_dock(&mut self) {
-        self.dock_ids = self.docked.iter().map(|w| w.base.id).collect();
         if self.docked.is_empty() {
             if let Some(i) = self.win_index(DOCK_WINDOW_ID) {
-                self.windows.remove(i);
+                self.wins.remove(i);
+                if self.active == Some(DOCK_WINDOW_ID) {
+                    self.active = None;
+                }
             }
             self.dock_open = false;
-            self.dirty = true;
+            self.generation += 1;
             return;
         }
         let th = self.theme.clone();
         if !self.dock_open || self.win_index(DOCK_WINDOW_ID).is_none() {
             let dock = Window::new(
                 DOCK_WINDOW_ID,
-                Rect::new(20, self.h - 200, 210, 40),
+                Rect::new(20, self.screen.1 - 200, 210, 8),
                 "KDX Dock",
-                &th,
             )
             .closable(false)
             .minimizable(false)
@@ -1291,10 +1274,10 @@ impl Desktop {
             self.add_window(dock);
             self.dock_open = true;
         }
-        let n = self.docked.len() as i32;
         let titles: Vec<String> = self
             .docked
             .iter()
+            .filter_map(|id| self.window(*id))
             .map(|w| {
                 if w.title.is_empty() {
                     "(untitled)".to_string()
@@ -1303,7 +1286,8 @@ impl Desktop {
                 }
             })
             .collect();
-        if let Some(dock) = self.window_mut(DOCK_WINDOW_ID) {
+        let n = titles.len() as i32;
+        if let Some(dock) = self.wins.iter_mut().find(|w| w.id == DOCK_WINDOW_ID) {
             dock.content.base_mut().children.clear();
             for (i, t) in titles.iter().enumerate() {
                 let b = Button::new(
@@ -1316,12 +1300,15 @@ impl Desktop {
                 .height(20);
                 dock.content.base_mut().children.push(Box::new(b));
             }
-            dock.base.rect.h = th.title_h + 8 + n * 22;
-            dock.content.base_mut().rect.h = dock.base.rect.h - th.title_h - 2;
+            // Set directly rather than through `resize`: the Dock is exactly as
+            // tall as its buttons, which is well under any sane `min_h`, and it
+            // has no layout to reflow.
+            dock.rect.h = 8 + n * 22;
+            dock.content.base_mut().rect.h = dock.rect.h;
+            dock.dirty = true;
         }
-        // Keep it on top of the pile.
-        self.bring_to_front(DOCK_WINDOW_ID);
-        self.dirty = true;
+        self.raise_pending.push(DOCK_WINDOW_ID);
+        self.generation += 1;
     }
 
     /// A Dock button was clicked: restore its window, and swallow the click so
@@ -1334,7 +1321,7 @@ impl Desktop {
                 EventKind::Clicked => ev[i].id.checked_sub(DOCK_BUTTON_BASE),
                 _ => None,
             };
-            match hit.and_then(|n| self.dock_ids.get(n as usize).copied()) {
+            match hit.and_then(|n| self.docked.get(n as usize).copied()) {
                 Some(id) => {
                     ev.remove(i);
                     restore.push(id);
@@ -1348,133 +1335,65 @@ impl Desktop {
     }
 }
 
-// --- input routing ---------------------------------------------------------
+// =============================================================================
+// Input routing
+// =============================================================================
+//
+// Every method here takes the window the event arrived in and a point in that
+// window's CLIENT coordinates. That is what the platform hands us — a
+// `WindowId` and a position inside it — and it is what removes `Desktop`'s two
+// hardest pieces of arithmetic: `topmost`, which had to decide which window a
+// bare desktop coordinate belonged to, and the parent-origin offsets, which are
+// now all zero.
 
-impl Desktop {
-    /// `(the window under `p`, the widget under `p`)`.
-    ///
-    /// Both, and separately, because the Python's own comment records the bug
-    /// that comes of confusing them: *"`_topmost` returns (window, widget), not
-    /// a window — reading it as one raised on every mouse move, which silently
-    /// broke event handling."*
-    fn topmost(&self, p: Point, th: &Theme) -> (Option<WidgetId>, Option<WidgetId>) {
-        for w in self.windows.iter().rev() {
-            if let Some(id) = w.hit(p, Point::default(), th) {
-                return (Some(w.base.id), Some(id));
-            }
-        }
-        for c in self.children.iter().rev() {
-            if let Some(id) = c.hit(p, Point::default(), th) {
-                return (None, Some(id));
-            }
-        }
-        (None, None)
-    }
-
-    pub fn on_mouse_down(&mut self, p: Point, b: MouseButton, cx: &Ctx, ev: &mut Vec<Event>) {
+impl WindowSet {
+    pub fn on_mouse_down(
+        &mut self,
+        win: WidgetId,
+        p: Point,
+        b: MouseButton,
+        cx: &Ctx,
+        ev: &mut Vec<Event>,
+    ) {
         self.note_theme(cx);
-        if let Some(popup) = self.popup.as_mut() {
-            if popup.base().rect.contains(p) {
-                let before = ev.len();
-                popup.on_mouse_down(p, Point::default(), b, cx, ev);
-                self.take_menu_picks(ev, before, cx);
-            } else {
-                self.close_menu();
-            }
-            self.dirty = true;
+        // Dismissal path three of four: a press in any other window closes an
+        // open menu, and is swallowed. The other three are a pick, Escape, and
+        // the popup window losing focus.
+        if self.popup.is_some() {
+            self.close_menu();
+            self.mark_dirty_window(win);
             return;
         }
         if b != MouseButton::Primary {
-            self.on_context(p, cx, ev);
+            self.on_context(win, p, cx, ev);
             return;
         }
-
         let th = cx.theme;
-        let (win_id, target) = self.topmost(p, th);
-        if let Some(wid) = win_id {
-            self.raise_window(wid, ev);
-            let (close, menu, maxi, mini, grip, title, menu_x, rect) = {
-                let w = match self.window(wid) {
-                    Some(w) => w,
-                    None => return,
-                };
-                (
-                    w.close_hit(p, th),
-                    w.menu_hit(p, th),
-                    w.maximize_hit(p, th),
-                    w.minimize_hit(p, th),
-                    w.grip_hit(p),
-                    w.title_hit(p, th),
-                    Window::MENU_X,
-                    w.rect(),
-                )
-            };
-            if close {
-                self.close_window(wid, ev);
-                return;
-            }
-            if menu {
-                let items = self
-                    .window(wid)
-                    .map(|w| w.window_menu())
-                    .unwrap_or_default();
-                self.open_menu_inner(Point::new(rect.x + menu_x, rect.y + th.title_h + 1), items);
-                self.popup_owner = Some(wid);
-                return;
-            }
-            if maxi {
-                let bounds = (self.w, self.h);
-                let theme = th.clone();
-                if let Some(w) = self.window_mut(wid) {
-                    w.toggle_maximize(bounds, &theme);
-                }
-                ev.push(Event::new(wid, EventKind::WindowResized));
-                self.dirty = true;
-                return;
-            }
-            if mini {
-                self.minimize(wid, ev);
-                return;
-            }
-            if grip {
-                self.resizing = Some((wid, p.x - rect.right(), p.y - rect.bottom()));
-                return;
-            }
-            if title {
-                // "Double-clicking the title bar is another way of minimizing."
-                if self.last_title_click.0 == Some(wid)
-                    && cx.now - self.last_title_click.1 < DOUBLE_CLICK_S
-                {
-                    self.last_title_click = (None, 0.0);
-                    self.minimize(wid, ev);
-                    return;
-                }
-                self.last_title_click = (Some(wid), cx.now);
-                self.drag = Some((wid, p.x - rect.x, p.y - rect.y));
-                return;
-            }
-        }
-
+        let target = match self.window(win) {
+            Some(w) => w.content.hit(p, Point::default(), th),
+            None => return,
+        };
         if let Some(t) = target {
-            // `target == win_id` means the click landed on the window's own
-            // body and on no child — the Python's `target is win`, whose
-            // handlers are all the base class's no-ops.
-            if Some(t) != win_id {
+            // `target == win` means the click landed on the window's own body
+            // and on no child — the Python's `target is win`, whose handlers are
+            // all the base class's no-ops.
+            if t != win {
                 let focusable = self
-                    .locate(win_id, t)
+                    .locate(win, t)
                     .map(|(w, _)| w.focusable())
                     .unwrap_or(false);
                 if focusable {
                     self.set_focus(Some(t));
                 }
-                if let Some((w, o)) = self.locate(win_id, t) {
+                if let Some((w, o)) = self.locate(win, t) {
                     w.on_mouse_down(p, o, b, cx, ev);
                 }
-                self.mouse_target = Some(t);
-                self.mouse_win = win_id;
+                if let Some(w) = self.wins.iter_mut().find(|w| w.id == win) {
+                    w.mouse_target = Some(t);
+                }
             }
         }
-        self.dirty = true;
+        self.mark_dirty_window(win);
     }
 
     /// Second-click: ask the widget under the cursor for its commands.
@@ -1484,144 +1403,84 @@ impl Desktop {
     /// parent pointers and no callbacks here, so the shape changes: the widget
     /// is handed the [`MouseButton::Secondary`] press and answers by emitting
     /// [`EventKind::ContextRequested`], the **application** decides what the
-    /// items are and calls [`Desktop::open_menu`], and the desktop supplies the
+    /// items are and calls [`WindowSet::open_menu`], and the set supplies the
     /// window-menu fallback itself when nobody answered.
     ///
     /// "Nobody answered" is read off the event stream — no new event means no
-    /// widget wanted the click. The window is raised BEFORE the mark is taken,
-    /// so its own `WindowActivated` cannot be mistaken for an answer.
-    pub fn on_context(&mut self, p: Point, cx: &Ctx, ev: &mut Vec<Event>) {
+    /// widget wanted the click.
+    pub fn on_context(&mut self, win: WidgetId, p: Point, cx: &Ctx, ev: &mut Vec<Event>) {
         self.close_menu();
-        let (win_id, target) = self.topmost(p, cx.theme);
-        if let Some(wid) = win_id {
-            self.raise_window(wid, ev);
-        }
+        let th = cx.theme;
+        let target = match self.window(win) {
+            Some(w) => w.content.hit(p, Point::default(), th),
+            None => return,
+        };
         let before = ev.len();
         if let Some(t) = target {
-            if Some(t) != win_id {
-                if let Some((w, o)) = self.locate(win_id, t) {
+            if t != win {
+                if let Some((w, o)) = self.locate(win, t) {
                     w.on_mouse_down(p, o, MouseButton::Secondary, cx, ev);
                 }
             }
         }
         if ev.len() > before {
-            self.dirty = true;
+            self.mark_dirty_window(win);
             return;
         }
         // Nothing under the cursor offers commands; the window still does. "It
         // can also be displayed by second-clicking anywhere in the title bar."
-        if let Some(wid) = win_id {
-            let items = self
-                .window(wid)
-                .map(|w| w.window_menu())
-                .unwrap_or_default();
-            self.open_menu_inner(p, items);
-            self.popup_owner = Some(wid);
-        }
-        self.dirty = true;
+        // We have no title bar to second-click, so anywhere in the window is
+        // where that gesture had to go.
+        let items = self.window(win).map(|w| w.window_menu()).unwrap_or_default();
+        self.open_menu_inner(win, Some(win), p, items, Vec::new());
+        self.mark_dirty_window(win);
     }
 
-    pub fn on_mouse_up(&mut self, p: Point, b: MouseButton, cx: &Ctx, ev: &mut Vec<Event>) {
+    pub fn on_mouse_up(
+        &mut self,
+        win: WidgetId,
+        p: Point,
+        b: MouseButton,
+        cx: &Ctx,
+        ev: &mut Vec<Event>,
+    ) {
         self.note_theme(cx);
-        if let Some((wid, _, _)) = self.resizing.take() {
-            ev.push(Event::new(wid, EventKind::WindowResized));
-        }
-        self.drag = None;
-        if let Some(t) = self.mouse_target.take() {
-            let win = self.mouse_win.take();
+        let target = self
+            .wins
+            .iter_mut()
+            .find(|w| w.id == win)
+            .and_then(|w| w.mouse_target.take());
+        if let Some(t) = target {
             let before = ev.len();
             if let Some((w, o)) = self.locate(win, t) {
                 w.on_mouse_up(p, o, b, cx, ev);
             }
             self.take_dock_clicks(ev, before);
         }
-        self.dirty = true;
+        self.mark_dirty_window(win);
     }
 
-    pub fn on_mouse_move(&mut self, p: Point, cx: &Ctx, ev: &mut Vec<Event>) {
+    pub fn on_mouse_move(&mut self, win: WidgetId, p: Point, cx: &Ctx, ev: &mut Vec<Event>) {
         self.note_theme(cx);
-        if let Some(popup) = self.popup.as_mut() {
-            // Plain motion reaches us now (for menu hover), so only the popup
-            // reacts to it; a drag still needs a pressed button below.
-            popup.on_mouse_move(p, Point::default(), cx, ev);
-            self.dirty = true;
-            return;
-        }
-        if let Some((wid, ox, oy)) = self.resizing {
-            let th = cx.theme.clone();
-            if let Some(w) = self.window_mut(wid) {
-                let r = w.rect();
-                let (nw, nh) = (p.x - ox - r.x, p.y - oy - r.y);
-                w.resize(nw, nh, &th);
-                w.maximized = false;
-            }
-            self.dirty = true;
-            return;
-        }
-        if let Some((wid, ox, oy)) = self.drag {
-            if let Some(w) = self.window_mut(wid) {
-                w.base.rect.x = p.x - ox;
-                w.base.rect.y = p.y - oy;
-            }
-            self.dirty = true;
-            return;
-        }
-        if let Some(t) = self.mouse_target {
+        let target = self.window(win).and_then(|w| w.mouse_target);
+        if let Some(t) = target {
             // Widgets that track drags (the scrollbar thumb) need the moves too;
             // without this the press arrives and the drag never does.
-            let win = self.mouse_win;
             if let Some((w, o)) = self.locate(win, t) {
                 w.on_mouse_move(p, o, cx, ev);
             }
-            self.dirty = true;
-            return;
+            self.mark_dirty_window(win);
         }
-        self.hover_activate(p, cx, ev);
     }
 
-    /// Haxial convention: the window under the pointer becomes the active one
-    /// without being clicked.
-    ///
-    /// Only *activation* follows the mouse — which window is drawn active and
-    /// takes the keyboard. The stacking order is deliberately left alone: a
-    /// window that raised itself as the pointer crossed it would shuffle the
-    /// screen out from under the reader, and clicking still raises.
-    fn hover_activate(&mut self, p: Point, cx: &Ctx, ev: &mut Vec<Event>) {
-        let (win_id, _widget) = self.topmost(p, cx.theme);
-        let Some(wid) = win_id else {
-            return;
-        };
-        if self.window(wid).map(|w| w.active) == Some(true) {
-            return;
-        }
-        for w in self.windows.iter_mut() {
-            w.active = w.base.id == wid;
-            if w.base.id == wid {
-                // A flashing window has been noticed once the pointer reaches it.
-                w.flash = 0;
-            }
-        }
-        ev.push(Event::new(wid, EventKind::WindowActivated));
-        self.dirty = true;
-    }
-
-    pub fn on_wheel(&mut self, p: Point, rows: i32, cx: &Ctx, ev: &mut Vec<Event>) {
+    pub fn on_wheel(&mut self, win: WidgetId, p: Point, rows: i32, cx: &Ctx, ev: &mut Vec<Event>) {
         self.note_theme(cx);
-        for w in self.windows.iter_mut().rev() {
-            if !w.base.visible || !w.base.rect.contains(p) {
-                continue;
-            }
-            let at = Point::new(w.base.rect.x, w.base.rect.y);
-            if route_wheel(&mut w.content, p, at, rows, cx, ev) {
-                self.dirty = true;
-            }
-            return; // the topmost window swallows the notch either way
+        let mut wanted = false;
+        if let Some(w) = self.wins.iter_mut().find(|w| w.id == win) {
+            wanted = route_wheel(&mut w.content, p, Point::default(), rows, cx, ev);
         }
-        for c in self.children.iter_mut().rev() {
-            if route_wheel(c.as_mut(), p, Point::default(), rows, cx, ev) {
-                self.dirty = true;
-                return;
-            }
+        if wanted {
+            self.mark_dirty_window(win);
         }
     }
 
@@ -1631,37 +1490,47 @@ impl Desktop {
     /// The Haxial documentation calls out this split between typing a return and
     /// hitting the default button.
     pub fn insert_newline(&mut self) {
-        if let Some(f) = self.focus {
-            let win = self.window_of(f);
+        let Some(win) = self.active_window() else {
+            return;
+        };
+        if let Some(f) = self.window(win).and_then(|w| w.focus) {
             if let Some((w, _)) = self.locate(win, f) {
                 w.insert_newline();
             }
         }
-        self.dirty = true;
+        self.mark_dirty_window(win);
     }
 
-    /// Give the key to whoever has focus. `true` if they consumed it.
+    /// Give the key to whoever has focus in `win`. `true` if they consumed it.
     fn deliver_key(
         &mut self,
+        win: WidgetId,
         k: Key,
         ch: Option<char>,
         m: Mods,
         cx: &Ctx,
         ev: &mut Vec<Event>,
     ) -> bool {
-        let Some(f) = self.focus else {
+        let Some(f) = self.window(win).and_then(|w| w.focus) else {
             return false;
         };
-        let win = self.window_of(f);
         match self.locate(win, f) {
             Some((w, _)) => w.on_key(k, ch, m, cx, ev),
             None => false,
         }
     }
 
-    pub fn on_key(&mut self, k: Key, ch: Option<char>, m: Mods, cx: &Ctx, ev: &mut Vec<Event>) {
+    pub fn on_key(
+        &mut self,
+        win: WidgetId,
+        k: Key,
+        ch: Option<char>,
+        m: Mods,
+        cx: &Ctx,
+        ev: &mut Vec<Event>,
+    ) {
         self.note_theme(cx);
-        self.dirty = true;
+        self.mark_dirty_window(win);
 
         // alt/command/control/shift-Return is a newline, not a send. `app.py`
         // bound five separate Tk sequences for this, each in a `try` because
@@ -1674,7 +1543,8 @@ impl Desktop {
 
         if k == Key::Escape {
             // Escape closes a popup first, then clears a list's filter, then
-            // acts as Cancel — all three documented Haxial conventions.
+            // acts as Cancel — all three documented Haxial conventions. This is
+            // dismissal path two of the popup's four.
             if self.popup.is_some() {
                 self.close_menu();
                 return;
@@ -1682,15 +1552,13 @@ impl Desktop {
             // The Python asked `getattr(self.focus, "filter", "")` before
             // handing Escape over. Here the widget answers for itself: a list
             // being filtered consumes the key, and one that is not does not.
-            if self.deliver_key(k, ch, m, cx, ev) {
+            if self.deliver_key(win, k, ch, m, cx, ev) {
                 return;
             }
-            if let Some(wid) = self.active_window() {
-                if let Some(bid) = self.find_button(wid, false, &["Cancel", "Close"]) {
-                    ev.push(Event::new(bid, EventKind::Clicked));
-                } else if self.window(wid).map(|w| w.closable) == Some(true) {
-                    self.close_window(wid, ev);
-                }
+            if let Some(bid) = self.find_button(win, false, &["Cancel", "Close"]) {
+                ev.push(Event::new(bid, EventKind::Clicked));
+            } else if self.window(win).map(|w| w.closable) == Some(true) {
+                self.close_window(win, ev);
             }
             return;
         }
@@ -1700,45 +1568,41 @@ impl Desktop {
             return;
         }
 
-        if self.focus.is_none() && matches!(k, Key::Up | Key::Down | Key::PageUp | Key::PageDown) {
+        let has_focus = self.window(win).map(|w| w.focus.is_some()).unwrap_or(false);
+        if !has_focus && matches!(k, Key::Up | Key::Down | Key::PageUp | Key::PageDown) {
             // Arrow keys should work on the window you are looking at, without
             // having to click a row first. Nothing has focus until something is
-            // clicked, so hand these to the active window's main list; the list
-            // itself already starts from the top when nothing is selected.
-            if let Some(wid) = self.active_window() {
-                let lv = self
-                    .window(wid)
-                    .and_then(|w| largest_of_role(&w.content, Role::List));
-                if let Some(lv) = lv {
-                    self.set_focus(Some(lv));
-                    self.deliver_key(k, ch, m, cx, ev);
-                    return;
-                }
+            // clicked, so hand these to this window's main list; the list itself
+            // already starts from the top when nothing is selected.
+            let lv = self
+                .window(win)
+                .and_then(|w| largest_of_role(&w.content, Role::List));
+            if let Some(lv) = lv {
+                self.set_focus(Some(lv));
+                self.deliver_key(win, k, ch, m, cx, ev);
+                return;
             }
         }
 
-        if self.deliver_key(k, ch, m, cx, ev) {
+        if self.deliver_key(win, k, ch, m, cx, ev) {
             return;
         }
 
-        // Nobody consumed it. If it was Return, the active window's default
-        // button is what it meant — the case the Haxial documentation
-        // describes: *"If you pressed the main Enter/Return key and it did
-        // nothing, it is probably because the window is allowing new lines to be
-        // typed into text boxes."* The Python decided this by
-        // `getattr(self.focus, "on_enter") or isinstance(self.focus, TextArea)`;
-        // the boolean return is the same decision, made by the widget that
-        // actually knows.
+        // Nobody consumed it. If it was Return, this window's default button is
+        // what it meant — the case the Haxial documentation describes: *"If you
+        // pressed the main Enter/Return key and it did nothing, it is probably
+        // because the window is allowing new lines to be typed into text
+        // boxes."* The Python decided this by `getattr(self.focus, "on_enter")
+        // or isinstance(self.focus, TextArea)`; the boolean return is the same
+        // decision, made by the widget that actually knows.
         //
         // The click is SYNTHESISED as an event rather than delivered as a
         // press-and-release, because that is what the Python's `b.on_click(b)`
         // was: the action, not the gesture. A pressed-looking button would then
         // need un-pressing, and nothing releases it.
         if k == Key::Enter {
-            if let Some(wid) = self.active_window() {
-                if let Some(bid) = self.find_button(wid, true, &[]) {
-                    ev.push(Event::new(bid, EventKind::Clicked));
-                }
+            if let Some(bid) = self.find_button(win, true, &[]) {
+                ev.push(Event::new(bid, EventKind::Clicked));
             }
         }
     }
@@ -1787,6 +1651,12 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::any::Any;
+
+    use crate::app::Ui;
+    use crate::raster::assert_golden;
+    use crate::surface::Surface;
+    use crate::widgets::{Base, Label, Light, MenuIcon, TextField};
 
     /// Where this round's picture artifacts are written: the workspace's own
     /// `target/artifacts/`, beside `target/golden/`.
@@ -1797,9 +1667,6 @@ mod tests {
             .join("artifacts")
             .join(name)
     }
-    use crate::app::Ui;
-    use crate::raster::assert_golden;
-    use crate::widgets::{Label, TextField};
 
     /// A stand-in for a `ListView` or a `TextArea`.
     ///
@@ -1863,7 +1730,7 @@ mod tests {
         }
     }
 
-    fn wheeled(d: &Desktop, win: WidgetId, id: WidgetId) -> i32 {
+    fn wheeled(d: &WindowSet, win: WidgetId, id: WidgetId) -> i32 {
         find(&d.window(win).unwrap().content, id)
             .and_then(|w| w.as_any().downcast_ref::<Stub>())
             .map(|s| s.wheeled)
@@ -1893,13 +1760,16 @@ mod tests {
     }
 
     // --- reflow ------------------------------------------------------------
+    //
+    // Unchanged in substance: `Window::resize` lost its `&Theme` argument and
+    // its numbers are now a CLIENT size rather than a frame size, which is the
+    // whole of the edit. The layout arithmetic is the same arithmetic.
 
     /// Layout 1: a list with a button under it. The list takes the room, the
     /// button rides down with the bottom edge.
     #[test]
     fn reflow_main_list_grows_and_the_row_below_moves_down() {
-        let th = Theme::default();
-        let mut w = Window::new(1, Rect::new(0, 0, 300, 200), "L1", &th);
+        let mut w = Window::new(1, Rect::new(0, 0, 300, 200), "L1");
         w.content_mut().base_mut().add(Box::new(Stub::new(
             10,
             Rect::new(4, 4, 290, 150),
@@ -1910,7 +1780,7 @@ mod tests {
             Rect::new(4, 158, 80, 20),
             Role::Plain,
         )));
-        w.resize(360, 260, &th);
+        w.resize(360, 260);
 
         assert_eq!(rect_of(&w, 10), Rect::new(4, 4, 290 + 60, 150 + 60));
         assert_eq!(stretched(&w, 10), (60, 60));
@@ -1924,8 +1794,7 @@ mod tests {
     /// condition that produces negative sizes and nobody varies it.
     #[test]
     fn reflow_moves_what_is_to_the_right_and_survives_shrinking() {
-        let th = Theme::default();
-        let mut w = Window::new(1, Rect::new(0, 0, 400, 240), "L2", &th);
+        let mut w = Window::new(1, Rect::new(0, 0, 400, 240), "L2");
         w.content_mut().base_mut().add(Box::new(Stub::new(
             10,
             Rect::new(4, 4, 300, 200),
@@ -1937,14 +1806,14 @@ mod tests {
             Role::Plain,
         )));
 
-        w.resize(500, 300, &th);
+        w.resize(500, 300);
         assert_eq!(rect_of(&w, 11).x, 310 + 100);
 
         // Back down, and past the minimum: `resize` clamps, and reflow must
         // still measure from the ORIGINAL layout, not from the last drag.
         // 50 and not 100: `min_h` is 90, so a height of 100 would not clamp
         // and the test would silently stop testing the clamp.
-        w.resize(50, 50, &th);
+        w.resize(50, 50);
         assert_eq!(w.rect().w, w.min_w);
         assert_eq!(w.rect().h, w.min_h);
         assert_eq!(rect_of(&w, 11).x, 310 + (w.min_w - 400));
@@ -1955,8 +1824,7 @@ mod tests {
     /// is no main area, so nothing moves and nothing grows.
     #[test]
     fn reflow_without_a_main_area_moves_nothing() {
-        let th = Theme::default();
-        let mut w = Window::new(1, Rect::new(0, 0, 300, 200), "L3", &th);
+        let mut w = Window::new(1, Rect::new(0, 0, 300, 200), "L3");
         w.content_mut().base_mut().add(Box::new(Stub::new(
             10,
             Rect::new(4, 4, 100, 20),
@@ -1967,7 +1835,7 @@ mod tests {
             Rect::new(4, 40, 100, 20),
             Role::Button,
         )));
-        w.resize(600, 500, &th);
+        w.resize(600, 500);
         assert_eq!(rect_of(&w, 10), Rect::new(4, 4, 100, 20));
         assert_eq!(rect_of(&w, 11), Rect::new(4, 40, 100, 20));
     }
@@ -1977,8 +1845,7 @@ mod tests {
     /// `on_stretch` on a non-main child.
     #[test]
     fn reflow_grows_a_row_as_wide_as_the_main_area() {
-        let th = Theme::default();
-        let mut w = Window::new(1, Rect::new(0, 0, 300, 200), "L4", &th);
+        let mut w = Window::new(1, Rect::new(0, 0, 300, 200), "L4");
         w.content_mut().base_mut().add(Box::new(Stub::new(
             10,
             Rect::new(4, 4, 290, 120),
@@ -1990,85 +1857,38 @@ mod tests {
             Rect::new(4, 130, 290, 40),
             Role::List,
         )));
-        w.resize(340, 200, &th);
+        w.resize(340, 200);
         assert_eq!(rect_of(&w, 11).w, 290 + 40);
         assert_eq!(stretched(&w, 11), (40, 0));
     }
 
-    // --- the two fixed defects --------------------------------------------
-
-    /// `window.py::Window.maximize_hit` returned `self.minimizable and ...`, so
-    /// this window could never be maximized. Both halves are checked: the hit
-    /// test accepts, and it accepts at the place the button is now DRAWN.
+    /// The content panel fills the client area exactly, with no inset for a
+    /// title bar that no longer exists — and every child keeps the coordinates
+    /// it was declared with, which is what makes the fold from frame sizes to
+    /// client sizes purely arithmetic.
     #[test]
-    fn a_maximizable_window_without_minimize_can_be_maximized() {
-        let th = Theme::default();
-        let w = Window::new(1, Rect::new(0, 0, 300, 200), "M", &th).minimizable(false);
-        let by = Window::button_y(&th);
-        // With no minimize button, maximize takes the slot at MIN_X.
-        let at = Point::new(300 + Window::MIN_X + 3, by + 3);
-        assert!(w.maximize_hit(at, &th), "hit test must accept");
-        assert!(!w.minimize_hit(at, &th));
-        // And the old slot is now empty.
-        assert!(!w.maximize_hit(Point::new(300 + Window::MAX_X + 3, by + 3), &th));
-
-        // With minimize back, the two occupy their own slots and neither
-        // answers for the other.
-        let w = Window::new(1, Rect::new(0, 0, 300, 200), "M", &th);
-        assert!(w.maximize_hit(Point::new(300 + Window::MAX_X + 3, by + 3), &th));
-        assert!(w.minimize_hit(Point::new(300 + Window::MIN_X + 3, by + 3), &th));
-        assert!(!w.maximize_hit(Point::new(300 + Window::MIN_X + 3, by + 3), &th));
-    }
-
-    #[test]
-    fn toggle_maximize_goes_there_and_comes_back() {
-        let th = Theme::default();
-        let mut w = Window::new(1, Rect::new(30, 40, 300, 200), "Z", &th);
-        w.content_mut().base_mut().add(Box::new(Stub::new(
-            10,
-            Rect::new(4, 4, 400, 300),
-            Role::List,
-        )));
-        let before = w.rect();
-
-        w.toggle_maximize((800, 600), &th);
-        assert!(w.maximized);
-        assert!(w.rect().w > before.w && w.rect().h > before.h);
-        assert!(w.rect().right() <= 800 && w.rect().bottom() <= 600);
-
-        w.toggle_maximize((800, 600), &th);
-        assert!(!w.maximized);
-        assert_eq!(w.rect(), before, "second click returns it to where it was");
-    }
-
-    /// Content bigger than the frame: Maximize "expands the window to display
-    /// all of its contents" rather than taking the whole screen.
-    #[test]
-    fn maximize_expands_to_the_content_when_the_content_is_bigger() {
-        let th = Theme::default();
-        let mut w = Window::new(1, Rect::new(0, 0, 200, 120), "Z", &th);
-        w.content_mut().base_mut().add(Box::new(Stub::new(
-            10,
-            Rect::new(4, 4, 400, 300),
-            Role::List,
-        )));
-        let (ew, eh) = w.content_extent(&th);
-        w.toggle_maximize((2000, 2000), &th);
-        assert_eq!(w.rect().w, ew);
-        assert_eq!(w.rect().h, eh);
+    fn the_content_panel_is_the_whole_client_area() {
+        let mut w = Window::new(1, Rect::new(30, 40, 300, 200), "C");
+        assert_eq!(w.content.base().rect, Rect::new(0, 0, 300, 200));
+        w.content_mut()
+            .base_mut()
+            .add(Box::new(Label::new(9, Point::new(8, 8), "hi")));
+        w.resize(400, 260);
+        assert_eq!(w.content.base().rect, Rect::new(0, 0, 400, 260));
+        assert_eq!(rect_of(&w, 9), Rect::new(8, 8, 0, 14));
     }
 
     #[test]
     fn window_menu_offers_only_what_the_window_supports() {
-        let th = Theme::default();
-        let w = Window::new(1, Rect::new(0, 0, 300, 200), "W", &th)
+        // Maximize is the platform's now, so a window that can neither be
+        // closed nor docked has no window menu at all — where it used to offer
+        // a lone "Maximize".
+        let w = Window::new(1, Rect::new(0, 0, 300, 200), "W")
             .closable(false)
             .minimizable(false);
-        let items = w.window_menu();
-        let actions: Vec<u32> = items.iter().map(|i| i.action).collect();
-        assert_eq!(actions, vec![menu_action::MAXIMIZE]);
+        assert!(w.window_menu().is_empty());
 
-        let mut w = Window::new(1, Rect::new(0, 0, 300, 200), "W", &th).maximizable(false);
+        let mut w = Window::new(1, Rect::new(0, 0, 300, 200), "W").maximizable(false);
         w.extra_menu
             .push(MenuItem::new("Clear Text", menu_action::APP_BASE));
         let items = w.window_menu();
@@ -2078,73 +1898,131 @@ mod tests {
         assert_eq!(actions, vec![menu_action::MINIMIZE, menu_action::CLOSE]);
     }
 
-    // --- the desktop -------------------------------------------------------
+    // --- the window set ----------------------------------------------------
 
-    fn desk() -> (Desktop, Theme) {
-        (Desktop::new(640, 480), Theme::default())
+    fn desk() -> (WindowSet, Theme) {
+        (WindowSet::new(640, 480), Theme::default())
     }
 
     fn ctx<'a>(th: &'a Theme, now: f64) -> Ctx<'a> {
         Ctx { theme: th, now }
     }
 
+    /// Was `z_order_and_activation`, which asserted that raising a window moved
+    /// it up a pile this crate kept. There is no pile — the window manager owns
+    /// stacking — so what survives is the half that was always the real claim:
+    /// activation follows what the platform says, and `raise_window` asks the
+    /// platform for it.
     #[test]
-    fn z_order_and_activation() {
-        let (mut d, th) = desk();
+    fn activation_follows_the_os_focus() {
+        let (mut d, _th) = desk();
         let mut ev = Vec::new();
-        d.add_window(Window::new(1, Rect::new(0, 0, 200, 120), "a", &th));
-        d.add_window(Window::new(2, Rect::new(220, 0, 200, 120), "b", &th));
-        assert_eq!(d.active_window(), Some(2));
-        d.raise_window(1, &mut ev);
+        d.add_window(Window::new(1, Rect::new(0, 0, 200, 120), "a"));
+        d.add_window(Window::new(2, Rect::new(220, 0, 200, 120), "b"));
+        assert_eq!(d.active_window(), Some(2), "the newest window has it");
+
+        // The platform says the pointer went somewhere else.
+        d.set_active(Some(1), &mut ev);
         assert_eq!(d.active_window(), Some(1));
-        assert_eq!(d.windows().map(|w| w.id()).collect::<Vec<_>>(), vec![2, 1]);
         assert!(ev
             .iter()
             .any(|e| e.kind == EventKind::WindowActivated && e.id == 1));
+
+        // And an application raise is a REQUEST to the platform, taken exactly
+        // once.
+        let _ = d.take_raises();
+        ev.clear();
+        d.raise_window(2, &mut ev);
+        assert_eq!(d.take_raises(), vec![2]);
+        assert!(d.take_raises().is_empty());
+        assert_eq!(d.active_window(), Some(2));
     }
 
-    /// Hover changes which window is active and NOTHING else — the stacking
-    /// order is deliberately left alone.
+    /// Was `dragging_a_title_bar_moves_the_window_and_the_grip_resizes_it`. The
+    /// gesture is the window manager's; the LAYOUT claim it was really making —
+    /// that a resize reflows the content and says so — is what survives, and it
+    /// is now driven the way the platform drives it.
     #[test]
-    fn hover_activates_without_raising() {
+    fn os_resized_reflows_and_reports() {
+        let (mut d, _th) = desk();
+        let mut ev = Vec::new();
+        let mut w = Window::new(1, Rect::new(40, 40, 300, 200), "w");
+        w.content_mut().base_mut().add(Box::new(Stub::new(
+            10,
+            Rect::new(4, 4, 290, 150),
+            Role::List,
+        )));
+        d.add_window(w);
+
+        d.os_moved(1, 90, 90);
+        assert_eq!(d.window(1).unwrap().rect().x, 90);
+        assert_eq!(d.window(1).unwrap().rect().y, 90);
+
+        d.os_resized(1, 360, 240, &mut ev);
+        assert_eq!(d.window(1).unwrap().rect().w, 360);
+        assert_eq!(rect_of(d.window(1).unwrap(), 10), Rect::new(4, 4, 350, 190));
+        assert!(ev.iter().any(|e| e.kind == EventKind::WindowResized));
+
+        // A resize to the size it already is says nothing at all: the platform
+        // repeats itself, and a `WindowResized` per repeat is a relayout per
+        // repeat.
+        ev.clear();
+        d.os_resized(1, 360, 240, &mut ev);
+        assert!(ev.is_empty());
+    }
+
+    /// Was `double_click_on_the_title_bar_docks_and_the_dock_restores`. There is
+    /// no title bar to double-click, so the gesture is the window menu's
+    /// "Minimize To Dock"; the Dock itself is unchanged and is still what the
+    /// vendor has (`KDX Dock` is in its own window list).
+    #[test]
+    fn the_window_menu_docks_and_the_dock_restores() {
         let (mut d, th) = desk();
         let mut ev = Vec::new();
-        d.add_window(Window::new(1, Rect::new(0, 0, 300, 200), "a", &th));
-        d.add_window(Window::new(2, Rect::new(400, 0, 200, 120), "b", &th));
-        let order_before: Vec<_> = d.windows().map(|w| w.id()).collect();
-        d.on_mouse_move(Point::new(50, 100), &ctx(&th, 0.0), &mut ev);
-        assert_eq!(d.active_window(), Some(1));
-        assert_eq!(
-            d.windows().map(|w| w.id()).collect::<Vec<_>>(),
-            order_before
+        d.add_window(Window::new(7, Rect::new(40, 40, 300, 200), "Chat"));
+
+        // A second-click on the window's own body offers the window menu.
+        d.on_mouse_down(
+            7,
+            Point::new(100, 100),
+            MouseButton::Secondary,
+            &ctx(&th, 0.0),
+            &mut ev,
         );
-    }
+        assert!(d.menu_open());
+        let n = d
+            .window(7)
+            .unwrap()
+            .window_menu()
+            .iter()
+            .position(|i| i.action == menu_action::MINIMIZE)
+            .unwrap();
+        let y = menu_row_y(&d, &th, n);
+        d.popup_mouse_down(Point::new(10, y), MouseButton::Primary, &ctx(&th, 0.0), &mut ev);
 
-    /// Two clicks on the title bar inside `DOUBLE_CLICK_S` minimize the window,
-    /// a Dock appears, and its button restores it. Then the same two clicks
-    /// SLOWER, which must only drag.
-    #[test]
-    fn double_click_on_the_title_bar_docks_and_the_dock_restores() {
-        let (mut d, th) = desk();
-        let mut ev = Vec::new();
-        d.add_window(Window::new(7, Rect::new(40, 40, 300, 200), "Chat", &th));
-        let title = Point::new(150, 45);
-
-        d.on_mouse_down(title, MouseButton::Primary, &ctx(&th, 0.0), &mut ev);
-        d.on_mouse_up(title, MouseButton::Primary, &ctx(&th, 0.0), &mut ev);
-        d.on_mouse_down(title, MouseButton::Primary, &ctx(&th, 0.2), &mut ev);
-        assert!(d.window(7).is_none(), "the window is hidden");
+        assert!(!d.window(7).unwrap().visible(), "the window is hidden");
         assert_eq!(d.docked().count(), 1);
         assert!(ev.iter().any(|e| e.kind == EventKind::WindowMinimized));
         let dock = d.window(DOCK_WINDOW_ID).expect("a Dock appeared");
-        let dr = dock.rect();
         let br = dock.content.base().children[0].base().rect;
-        let btn = Point::new(dr.x + 1 + br.x + 5, dr.y + th.title_h + 1 + br.y + 5);
+        let btn = Point::new(br.x + 5, br.y + 5);
 
         ev.clear();
-        d.on_mouse_down(btn, MouseButton::Primary, &ctx(&th, 1.0), &mut ev);
-        d.on_mouse_up(btn, MouseButton::Primary, &ctx(&th, 1.0), &mut ev);
-        assert!(d.window(7).is_some(), "restored");
+        d.on_mouse_down(
+            DOCK_WINDOW_ID,
+            btn,
+            MouseButton::Primary,
+            &ctx(&th, 1.0),
+            &mut ev,
+        );
+        d.on_mouse_up(
+            DOCK_WINDOW_ID,
+            btn,
+            MouseButton::Primary,
+            &ctx(&th, 1.0),
+            &mut ev,
+        );
+        assert!(d.window(7).unwrap().visible(), "restored");
         assert!(
             d.window(DOCK_WINDOW_ID).is_none(),
             "the empty Dock goes away"
@@ -2152,52 +2030,9 @@ mod tests {
         // The Dock's own button must never reach the application.
         assert!(!ev.iter().any(|e| e.id >= DOCK_BUTTON_BASE));
         assert!(ev.iter().any(|e| e.kind == EventKind::WindowRestored));
-
-        // Vary the condition: the SAME two clicks, further apart in time.
-        ev.clear();
-        d.on_mouse_down(title, MouseButton::Primary, &ctx(&th, 10.0), &mut ev);
-        d.on_mouse_up(title, MouseButton::Primary, &ctx(&th, 10.0), &mut ev);
-        d.on_mouse_down(title, MouseButton::Primary, &ctx(&th, 11.0), &mut ev);
-        assert!(d.window(7).is_some(), "a slow double click is two drags");
     }
 
-    #[test]
-    fn dragging_a_title_bar_moves_the_window_and_the_grip_resizes_it() {
-        let (mut d, th) = desk();
-        let mut ev = Vec::new();
-        d.add_window(Window::new(1, Rect::new(40, 40, 300, 200), "w", &th));
-        d.on_mouse_down(
-            Point::new(150, 45),
-            MouseButton::Primary,
-            &ctx(&th, 0.0),
-            &mut ev,
-        );
-        d.on_mouse_move(Point::new(200, 95), &ctx(&th, 0.0), &mut ev);
-        assert_eq!(d.window(1).unwrap().rect().x, 90);
-        assert_eq!(d.window(1).unwrap().rect().y, 90);
-        d.on_mouse_up(
-            Point::new(200, 95),
-            MouseButton::Primary,
-            &ctx(&th, 0.0),
-            &mut ev,
-        );
-
-        let r = d.window(1).unwrap().rect();
-        let grip = Point::new(r.right() - 4, r.bottom() - 4);
-        d.on_mouse_down(grip, MouseButton::Primary, &ctx(&th, 1.0), &mut ev);
-        d.on_mouse_move(
-            Point::new(grip.x + 60, grip.y + 40),
-            &ctx(&th, 1.0),
-            &mut ev,
-        );
-        assert_eq!(d.window(1).unwrap().rect().w, 360);
-        assert_eq!(d.window(1).unwrap().rect().h, 240);
-        ev.clear();
-        d.on_mouse_up(grip, MouseButton::Primary, &ctx(&th, 1.0), &mut ev);
-        assert!(ev.iter().any(|e| e.kind == EventKind::WindowResized));
-    }
-
-    /// The middle of menu row `n`, exactly.
+    /// The middle of menu row `n`, exactly, in the POPUP's own coordinates.
     ///
     /// Menu rows are NOT uniform — a separator is `Menu::SEP_H` tall and a
     /// command is `theme.row_h` — so a test that multiplies by a row height
@@ -2205,11 +2040,11 @@ mod tests {
     /// constants are private to `widgets.rs`; they are repeated here rather than
     /// widened, and if they ever change this fails loudly, which is the right
     /// way round.
-    fn menu_row_y(d: &Desktop, th: &Theme, n: usize) -> i32 {
+    fn menu_row_y(d: &WindowSet, th: &Theme, n: usize) -> i32 {
         const PAD: i32 = 4;
         const SEP_H: i32 = 5;
-        let m = d.popup.as_ref().expect("a menu is open");
-        let mut y = m.base().rect.y + PAD;
+        let m = &d.popup.as_ref().expect("a menu is open").menu;
+        let mut y = PAD;
         for (i, it) in m.items().iter().enumerate() {
             let step = if it.is_separator() { SEP_H } else { th.row_h };
             if i == n {
@@ -2226,8 +2061,9 @@ mod tests {
     fn an_application_menu_action_reaches_the_application() {
         let (mut d, th) = desk();
         let mut ev = Vec::new();
-        d.add_window(Window::new(1, Rect::new(20, 20, 300, 200), "w", &th));
+        d.add_window(Window::new(1, Rect::new(20, 20, 300, 200), "w"));
         d.open_menu(
+            1,
             Point::new(100, 100),
             vec![
                 MenuItem::new("Get Info", menu_action::APP_BASE),
@@ -2236,12 +2072,11 @@ mod tests {
                 MenuItem::new("Kick", menu_action::APP_BASE + 2).disabled(),
             ],
         );
-        let x = d.popup.as_ref().unwrap().base().rect.x + 10;
 
         // A separator is not a command: clicking one does nothing at all, and in
         // particular does not close the menu.
-        d.on_mouse_down(
-            Point::new(x, menu_row_y(&d, &th, 1)),
+        d.popup_mouse_down(
+            Point::new(10, menu_row_y(&d, &th, 1)),
             MouseButton::Primary,
             &ctx(&th, 0.0),
             &mut ev,
@@ -2249,8 +2084,8 @@ mod tests {
         assert!(ev.is_empty() && d.menu_open());
 
         // Nor is a disabled item.
-        d.on_mouse_down(
-            Point::new(x, menu_row_y(&d, &th, 3)),
+        d.popup_mouse_down(
+            Point::new(10, menu_row_y(&d, &th, 3)),
             MouseButton::Primary,
             &ctx(&th, 0.0),
             &mut ev,
@@ -2258,8 +2093,8 @@ mod tests {
         assert!(ev.is_empty() && d.menu_open());
 
         let y = menu_row_y(&d, &th, 2);
-        d.on_mouse_down(
-            Point::new(x, y),
+        d.popup_mouse_down(
+            Point::new(10, y),
             MouseButton::Primary,
             &ctx(&th, 0.0),
             &mut ev,
@@ -2274,37 +2109,34 @@ mod tests {
         assert!(!d.menu_open(), "a pick closes the menu");
     }
 
-    /// The window menu's own commands are acted on by the desktop and taken out
-    /// of the stream, so the application never sees a number it did not issue.
+    /// The window menu's own commands are acted on by the set and taken out of
+    /// the stream, so the application never sees a number it did not issue.
     #[test]
     fn window_menu_actions_never_reach_the_application() {
         let (mut d, th) = desk();
         let mut ev = Vec::new();
-        d.add_window(Window::new(3, Rect::new(20, 20, 300, 200), "w", &th));
+        d.add_window(Window::new(3, Rect::new(20, 20, 300, 200), "w"));
 
-        // The striped button opens it.
-        let bx = 20 + Window::MENU_X + 2;
-        let by = 20 + Window::button_y(&th) + 2;
         d.on_mouse_down(
-            Point::new(bx, by),
-            MouseButton::Primary,
+            3,
+            Point::new(80, 80),
+            MouseButton::Secondary,
             &ctx(&th, 0.0),
             &mut ev,
         );
         assert!(d.menu_open());
-        assert_eq!(d.popup_owner, Some(3));
+        assert_eq!(d.popup.as_ref().unwrap().win_owner, Some(3));
 
-        // [Maximize, Minimize To Dock, Close Window]
+        // [Minimize To Dock, Close Window]
         let items = d.window(3).unwrap().window_menu();
         let n = items
             .iter()
             .position(|i| i.action == menu_action::MINIMIZE)
             .unwrap();
-        let x = d.popup.as_ref().unwrap().base().rect.x + 10;
         let y = menu_row_y(&d, &th, n);
         ev.clear();
-        d.on_mouse_down(
-            Point::new(x, y),
+        d.popup_mouse_down(
+            Point::new(10, y),
             MouseButton::Primary,
             &ctx(&th, 0.0),
             &mut ev,
@@ -2315,32 +2147,57 @@ mod tests {
             "a toolkit action never reaches the application"
         );
         assert!(ev.iter().any(|e| e.kind == EventKind::WindowMinimized));
-        assert!(d.window(3).is_none() && d.docked().count() == 1);
+        assert!(!d.window(3).unwrap().visible() && d.docked().count() == 1);
     }
 
     /// Second-click with nothing offering commands falls back to the window
     /// menu — *"It can also be displayed by second-clicking anywhere in the
-    /// title bar."*
+    /// title bar."* We have no title bar, so anywhere in the window is where
+    /// that gesture went.
     #[test]
     fn second_click_falls_back_to_the_window_menu() {
         let (mut d, th) = desk();
         let mut ev = Vec::new();
-        d.add_window(Window::new(1, Rect::new(20, 20, 300, 200), "w", &th));
+        d.add_window(Window::new(1, Rect::new(20, 20, 300, 200), "w"));
         d.on_mouse_down(
+            1,
             Point::new(100, 100),
             MouseButton::Secondary,
             &ctx(&th, 0.0),
             &mut ev,
         );
         assert!(d.menu_open());
-        assert_eq!(d.popup_owner, Some(1));
+        assert_eq!(d.popup.as_ref().unwrap().win_owner, Some(1));
+        // And it is placed where the click was, in the OWNER's coordinates.
+        assert_eq!(d.popup_at(), Some(Point::new(100, 100)));
+    }
+
+    /// A menu is clamped so that all of it is on the screen, measured against
+    /// the screen and not against the window it was opened from — because it is
+    /// not inside that window any more.
+    #[test]
+    fn a_menu_near_the_edge_is_pulled_back_onto_the_screen() {
+        let (mut d, th) = desk();
+        let mut s = crate::raster::NullSurface::new(1.0);
+        d.add_window(Window::new(1, Rect::new(500, 400, 120, 70), "w"));
+        d.open_menu(
+            1,
+            Point::new(100, 60),
+            vec![MenuItem::new("Disconnect From Server", menu_action::APP_BASE)],
+        );
+        d.measure_popup(&mut s, &ctx(&th, 0.0));
+        let (w, h) = d.popup_size().unwrap();
+        let at = d.popup_origin().unwrap();
+        assert!(at.x + w <= 640, "{at:?} + {w} ran off the right edge");
+        assert!(at.y + h <= 480, "{at:?} + {h} ran off the bottom");
+        assert!(at.x >= 0 && at.y >= 0);
     }
 
     #[test]
     fn escape_then_enter_find_the_right_buttons() {
         let (mut d, th) = desk();
         let mut ev = Vec::new();
-        let mut w = Window::new(1, Rect::new(0, 0, 300, 200), "w", &th);
+        let mut w = Window::new(1, Rect::new(0, 0, 300, 200), "w");
         w.content_mut().base_mut().add(Box::new(
             Button::new(10, Point::new(10, 10), 80, "OK", &th).default(true),
         ));
@@ -2353,11 +2210,11 @@ mod tests {
         )));
         d.add_window(w);
 
-        d.on_key(Key::Enter, None, Mods::default(), &ctx(&th, 0.0), &mut ev);
+        d.on_key(1, Key::Enter, None, Mods::default(), &ctx(&th, 0.0), &mut ev);
         assert_eq!(ev, vec![Event::new(10, EventKind::Clicked)]);
 
         ev.clear();
-        d.on_key(Key::Escape, None, Mods::default(), &ctx(&th, 0.0), &mut ev);
+        d.on_key(1, Key::Escape, None, Mods::default(), &ctx(&th, 0.0), &mut ev);
         assert_eq!(ev, vec![Event::new(11, EventKind::Clicked)]);
     }
 
@@ -2368,7 +2225,7 @@ mod tests {
     fn enter_falls_through_only_when_nobody_consumed_it() {
         let (mut d, th) = desk();
         let mut ev = Vec::new();
-        let mut w = Window::new(1, Rect::new(0, 0, 300, 200), "w", &th);
+        let mut w = Window::new(1, Rect::new(0, 0, 300, 200), "w");
         w.content_mut().base_mut().add(Box::new(
             Button::new(10, Point::new(10, 60), 80, "Send", &th).default(true),
         ));
@@ -2381,78 +2238,118 @@ mod tests {
         d.add_window(w);
 
         d.set_focus(Some(20));
-        d.on_key(Key::Enter, None, Mods::default(), &ctx(&th, 0.0), &mut ev);
+        d.on_key(1, Key::Enter, None, Mods::default(), &ctx(&th, 0.0), &mut ev);
         assert!(!ev.contains(&Event::new(10, EventKind::Clicked)));
 
         ev.clear();
         d.set_focus(Some(21));
-        d.on_key(Key::Enter, None, Mods::default(), &ctx(&th, 0.0), &mut ev);
+        d.on_key(1, Key::Enter, None, Mods::default(), &ctx(&th, 0.0), &mut ev);
         assert!(ev.contains(&Event::new(10, EventKind::Clicked)));
+    }
+
+    /// Focus is PER WINDOW, and that is forced by the platform: keys arrive
+    /// with the window they were typed into, so a focus shared between windows
+    /// would deliver a keystroke to a window that is not receiving any.
+    #[test]
+    fn focus_is_per_window_and_keys_go_to_the_window_they_arrived_in() {
+        let (mut d, th) = desk();
+        let mut ev = Vec::new();
+        for id in [1u32, 2] {
+            let mut w = Window::new(id, Rect::new(0, 0, 300, 200), "w");
+            w.content_mut().base_mut().add(Box::new(TextField::new(
+                id * 10,
+                Point::new(10, 10),
+                200,
+                &th,
+            )));
+            d.add_window(w);
+        }
+        d.set_focus(Some(10));
+        d.set_focus(Some(20));
+        assert_eq!(d.window(1).unwrap().focus(), Some(10), "window 1 kept its own");
+        assert_eq!(d.window(2).unwrap().focus(), Some(20));
+
+        // A key in window 1 reaches window 1's field, whatever window 2 thinks.
+        d.on_key(1, Key::Char, Some('x'), Mods::default(), &ctx(&th, 0.0), &mut ev);
+        let f = find(&d.window(1).unwrap().content, 10)
+            .and_then(|w| w.as_any().downcast_ref::<TextField>())
+            .unwrap();
+        assert_eq!(f.value(), "x");
+        let g = find(&d.window(2).unwrap().content, 20)
+            .and_then(|w| w.as_any().downcast_ref::<TextField>())
+            .unwrap();
+        assert_eq!(g.value(), "");
     }
 
     #[test]
     fn f1_lists_the_windows_and_picking_one_raises_it() {
         let (mut d, th) = desk();
         let mut ev = Vec::new();
-        d.add_window(Window::new(1, Rect::new(0, 0, 200, 120), "first", &th));
-        d.add_window(Window::new(2, Rect::new(220, 0, 200, 120), "second", &th));
-        d.on_key(Key::F1, None, Mods::default(), &ctx(&th, 0.0), &mut ev);
+        d.add_window(Window::new(1, Rect::new(0, 0, 200, 120), "first"));
+        d.add_window(Window::new(2, Rect::new(220, 0, 200, 120), "second"));
+        d.on_key(2, Key::F1, None, Mods::default(), &ctx(&th, 0.0), &mut ev);
         assert!(d.menu_open());
-        // Listed top down, so "first" is the second row.
+        // Listed newest first, so "first" is the second row.
         assert_eq!(
             d.popup
                 .as_ref()
                 .unwrap()
+                .menu
                 .items()
                 .iter()
                 .map(|i| i.label.as_str())
                 .collect::<Vec<_>>(),
             vec!["second", "first"]
         );
-        let x = d.popup.as_ref().unwrap().base().rect.x + 10;
         let y = menu_row_y(&d, &th, 1);
         ev.clear();
-        d.on_mouse_down(
-            Point::new(x, y),
+        let _ = d.take_raises();
+        d.popup_mouse_down(
+            Point::new(10, y),
             MouseButton::Primary,
             &ctx(&th, 0.0),
             &mut ev,
         );
         assert_eq!(d.active_window(), Some(1));
+        assert_eq!(d.take_raises(), vec![1], "and the platform is asked");
         assert!(!ev
             .iter()
             .any(|e| matches!(e.kind, EventKind::MenuPicked(_))));
     }
 
-    /// A title bar you cannot reach is a window you cannot move.
+    /// A window whose top you cannot reach is a window you cannot move.
+    ///
+    /// Was `set_size_brings_windows_back_on_screen`, and it is the same clamp:
+    /// the one piece of the dying `Desktop::set_size` worth keeping, because it
+    /// is what makes the off-screen rule testable with no display.
     #[test]
-    fn set_size_brings_windows_back_on_screen() {
-        let (mut d, th) = desk();
-        d.add_window(Window::new(1, Rect::new(500, 400, 300, 200), "w", &th));
-        d.set_size(320, 240, &th);
+    fn set_screen_brings_windows_back_on_screen() {
+        let (mut d, _th) = desk();
+        d.add_window(Window::new(1, Rect::new(500, 400, 300, 200), "w"));
+        d.set_screen(320, 240);
         let r = d.window(1).unwrap().rect();
         assert!(r.x <= 320 - 60 && r.y <= 240 - 20);
         assert!(r.x >= 0 && r.y >= 0);
         assert!(r.w <= 320 && r.h <= 240);
     }
 
-    /// Closing or docking the active window must hand the flag on, or nothing is
-    /// drawn active while `active_window` still hands somebody the keyboard.
+    /// Closing or docking the active window must hand the keyboard on, or
+    /// nothing is active while `active_window` still hands somebody the
+    /// keyboard.
     #[test]
     fn activation_is_handed_on_when_the_active_window_goes_away() {
-        let (mut d, th) = desk();
+        let (mut d, _th) = desk();
         let mut ev = Vec::new();
-        d.add_window(Window::new(1, Rect::new(0, 0, 200, 120), "a", &th));
-        d.add_window(Window::new(2, Rect::new(0, 0, 200, 120), "b", &th));
+        d.add_window(Window::new(1, Rect::new(0, 0, 200, 120), "a"));
+        d.add_window(Window::new(2, Rect::new(0, 0, 200, 120), "b"));
         assert_eq!(d.active_window(), Some(2));
 
         d.close_window(2, &mut ev);
         assert_eq!(d.active_window(), Some(1));
-        assert!(d.window(1).unwrap().active, "and it is DRAWN active");
         assert!(ev.contains(&Event::new(1, EventKind::WindowActivated)));
 
         // Docking the last one leaves the Dock itself, which is a window like
-        // any other and is what the pointer will find.
+        // any other and is what the platform will hand the keyboard to.
         ev.clear();
         d.minimize(1, &mut ev);
         assert_eq!(d.active_window(), Some(DOCK_WINDOW_ID));
@@ -2465,7 +2362,7 @@ mod tests {
     fn a_wheel_notch_bubbles_outwards_until_something_wants_it() {
         let (mut d, th) = desk();
         let mut ev = Vec::new();
-        let mut w = Window::new(1, Rect::new(0, 0, 300, 200), "w", &th);
+        let mut w = Window::new(1, Rect::new(0, 0, 300, 200), "w");
         let mut outer = Stub::new(10, Rect::new(0, 0, 280, 160), Role::Plain).wheeling();
         // An inner widget that does NOT want the wheel, sitting on one that does.
         outer.base_mut().add(Box::new(Stub::new(
@@ -2481,43 +2378,55 @@ mod tests {
         d.add_window(w);
 
         // Over the widget that declines: the notch bubbles out to its parent.
-        d.on_wheel(Point::new(40, 40), 3, &ctx(&th, 0.0), &mut ev);
+        d.on_wheel(1, Point::new(40, 40), 3, &ctx(&th, 0.0), &mut ev);
         assert_eq!(wheeled(&d, 1, 11), 0);
         assert_eq!(wheeled(&d, 1, 10), 3);
 
         // Over the one that takes it: the parent never sees it.
-        d.on_wheel(Point::new(40, 100), -3, &ctx(&th, 0.0), &mut ev);
+        d.on_wheel(1, Point::new(40, 100), -3, &ctx(&th, 0.0), &mut ev);
         assert_eq!(wheeled(&d, 1, 12), -3);
         assert_eq!(wheeled(&d, 1, 10), 3, "unchanged");
     }
 
     /// THE REGRESSION TEST for the bug the whole redraw model exists to
-    /// prevent: a flashing title bar must ask for the frame AFTER the one it was
-    /// just drawn in.
+    /// prevent: something that animates must ask for the frame AFTER the one it
+    /// was just drawn in.
+    ///
+    /// It used to be a flashing title bar, counted in frames. There is no title
+    /// bar, so the animation is an indicator lamp inside the content, counted in
+    /// seconds — but the claim is the one that mattered all along: **the
+    /// decision to draw is made before drawing, and a draw is the only thing
+    /// that clears `dirty`.**
     #[test]
-    fn a_flashing_window_keeps_asking_for_frames_after_a_draw() {
+    fn something_animating_keeps_asking_for_frames_after_a_draw() {
         let mut ui = Ui::new(200, 120);
         ui.set_clock(Some(0.0));
-        let th = ui.theme().clone();
-        let w = Window::new(1, Rect::new(0, 0, 180, 100), "w", &th);
-        ui.desktop_mut().add_window(w);
-        // AFTER adding, deliberately: `add_window` raises, and raising a window
-        // is one of the two things that clear a flash (hover is the other).
-        ui.desktop_mut().window_mut(1).unwrap().flash = 20;
+        let mut w = Window::new(1, Rect::new(0, 0, 180, 100), "w");
+        let mut lamp = Light::new(9, Point::new(10, 10), 15);
+        lamp.set_alert(true);
+        w.content_mut().base_mut().add(Box::new(lamp));
+        ui.windows_mut().add_window(w);
 
-        for i in 0..20 {
+        // 0.4 s a frame, and the number is not arbitrary: `Light::RATE` is 2.5
+        // phase changes a second, so 0.4 s is exactly one phase and every frame
+        // below lands on the other half from the one before it. Half a second a
+        // frame does NOT — 1.5 s and 2.0 s are both phase 1 — and a test that
+        // used it would pass four times and then fail, which is how this
+        // comment came to be here.
+        for i in 0..8 {
+            ui.set_clock(Some(i as f64 * 0.4));
             assert!(
-                ui.needs_redraw(),
-                "frame {i}: a flashing window must ask for the next frame"
+                ui.needs_redraw(1),
+                "frame {i}: something animating must ask for the next frame"
             );
-            ui.render_once(None);
+            ui.render_window(1, None);
             assert!(
-                !ui.desktop().dirty(),
+                !ui.windows().window(1).unwrap().dirty(),
                 "frame {i}: draw is the only thing that clears dirty"
             );
         }
-        // The flash has run out and nothing else is animating.
-        assert!(!ui.needs_redraw());
+        // Same instant, already drawn: nothing is out of date.
+        assert!(!ui.needs_redraw(1));
     }
 
     /// The other half of that model: `dirty` alone, with no animation at all.
@@ -2525,52 +2434,48 @@ mod tests {
     fn dirty_is_cleared_by_drawing_and_by_nothing_else() {
         let mut ui = Ui::new(120, 80);
         ui.set_clock(Some(0.0));
-        assert!(ui.desktop().dirty());
-        ui.render_once(None);
-        assert!(!ui.desktop().dirty());
-        assert!(!ui.needs_redraw());
-        ui.desktop_mut().mark_dirty();
-        assert!(ui.needs_redraw());
+        ui.windows_mut()
+            .add_window(Window::new(1, Rect::new(0, 0, 100, 60), "w"));
+        assert!(ui.needs_redraw(1));
+        ui.render_window(1, None);
+        assert!(!ui.needs_redraw(1));
+        ui.windows_mut().mark_dirty();
+        assert!(ui.needs_redraw(1));
     }
 
     // --- the round's artifact ---------------------------------------------
 
-    /// A whole desktop, drawn headless: three windows — one active, one
-    /// flashing, one maximized — an open popup menu, the Dock, and a resize
-    /// grip on every resizable window.
+    /// The whole client on one contact sheet, drawn headless: four windows at
+    /// their own places on the screen, an open popup menu, and the Dock.
     ///
-    /// The clock is pinned at 0, so the picture is the same every time it is
-    /// asked for; the flash counter is set to 17 because [`Desktop::draw`]
-    /// decrements it BEFORE painting and `(16 / 8) % 2 == 0` is the half of the
-    /// cycle that shows the flash colour.
+    /// **This is not how the client draws.** Each of these windows is presented
+    /// to the platform on its own, with the platform's own frame around it; this
+    /// picture exists so that one image can be looked at instead of eight. Which
+    /// is why it has no title bars in it: they are not ours to draw any more.
     #[test]
-    fn golden_desktop() {
+    fn golden_sheet() {
         let mut ui = Ui::new(640, 460);
         ui.set_clock(Some(0.0));
         let th = ui.theme().clone();
         let mut ev = Vec::new();
 
-        // A maximized window at the back.
-        let mut back = Window::new(1, Rect::new(8, 8, 240, 150), "Files - kdx.example.org", &th);
+        // A file browser at the back.
+        let mut back = Window::new(1, Rect::new(8, 8, 240, 150), "Files @ kdx.example.org:10999");
         back.content_mut().base_mut().add(Box::new(Stub::new(
             100,
-            Rect::new(4, 24, 320, 200),
+            Rect::new(4, 24, 232, 120),
             Role::List,
         )));
-        // Above the main area on purpose: `reflow` moves anything BELOW the main
-        // area down by the whole of the growth, which for a maximize is more
-        // room than the window has — so a caption under the list is a caption
-        // you cannot see. That is the heuristic behaving exactly as written.
         back.content_mut().base_mut().add(Box::new(Label::new(
             101,
             Point::new(10, 12),
             "3 items, 1.4 MB",
         )));
-        back.toggle_maximize((640, 460), &th);
-        ui.desktop_mut().add_window(back);
+        ui.windows_mut().add_window(back);
 
-        // A window asking for attention.
-        let mut flashing = Window::new(2, Rect::new(14, 290, 250, 150), "New Message", &th);
+        // A window asking for attention. The platform flashes a taskbar entry
+        // for it now; the flag is all this crate keeps.
+        let mut flashing = Window::new(2, Rect::new(14, 290, 250, 150), "KDX Private Messages");
         flashing.content_mut().base_mut().add(Box::new(Label::new(
             20,
             Point::new(10, 24),
@@ -2579,26 +2484,24 @@ mod tests {
         flashing.content_mut().base_mut().add(Box::new(
             Button::new(21, Point::new(10, 96), 90, "Reply", &th).default(true),
         ));
-        ui.desktop_mut().add_window(flashing);
+        ui.windows_mut().add_window(flashing);
 
         // A window that will be minimized, so the Dock has something in it.
-        ui.desktop_mut().add_window(Window::new(
+        ui.windows_mut().add_window(Window::new(
             3,
             Rect::new(300, 60, 200, 110),
-            "Transfers",
-            &th,
+            "KDX File Transfers",
         ));
-        ui.desktop_mut().minimize(3, &mut ev);
-        // The Dock places itself at (20, h - 200); moved here only so that this
-        // one picture can show it, the flashing window and the popup at once.
-        {
-            let dock = ui.desktop_mut().window_mut(DOCK_WINDOW_ID).unwrap();
-            dock.base.rect.x = 285;
-            dock.base.rect.y = 385;
+        ui.windows_mut().minimize(3, &mut ev);
+        // The Dock places itself at (20, screen_h - 200); moved here only so
+        // that this one picture can show it, the messages window and the popup
+        // at once.
+        if let Some(dock) = ui.windows_mut().window_mut(DOCK_WINDOW_ID) {
+            dock.move_to(285, 385);
         }
 
-        // The active window, on top, with a field and a button.
-        let mut front = Window::new(4, Rect::new(250, 120, 320, 180), "Chat - #main", &th);
+        // The active window, with a field and a button.
+        let mut front = Window::new(4, Rect::new(250, 120, 320, 180), "Chat: kdx.example.org:10999");
         front.content_mut().base_mut().add(Box::new(Label::new(
             40,
             Point::new(10, 18),
@@ -2610,15 +2513,14 @@ mod tests {
         front.content_mut().base_mut().add(Box::new(
             Button::new(42, Point::new(10, 70), 90, "Send", &th).default(true),
         ));
-        ui.desktop_mut().add_window(front);
-        ui.desktop_mut().raise_window(4, &mut ev);
-        // Set AFTER every raise: raising a window clears its flash, so a flash
-        // set at build time would never survive to be drawn.
-        ui.desktop_mut().window_mut(2).unwrap().flash = 17;
+        ui.windows_mut().add_window(front);
+        ui.windows_mut().request_attention(2);
 
-        // And a context menu, opened where a second-click would have.
-        ui.desktop_mut().open_menu(
-            Point::new(285, 298),
+        // And a context menu, opened where a second-click would have — in the
+        // chat window's own client coordinates.
+        ui.windows_mut().open_menu(
+            4,
+            Point::new(35, 178),
             vec![
                 MenuItem::new("Get Info", menu_action::APP_BASE).icon(MenuIcon::Info),
                 MenuItem::new("Send Message", menu_action::APP_BASE + 1).icon(MenuIcon::Chat),
@@ -2633,8 +2535,8 @@ mod tests {
         // Beside the goldens, in the WORKSPACE target directory: a bare
         // relative path would land in `kdx-ui/target/`, a second target tree
         // inside the crate that nothing else uses and nobody would find.
-        let path = artifact_path("desktop.png");
-        let buf = ui.render_once(Some(&path));
-        assert_golden("desktop", &buf, 0x755b9c87357a2bb3);
+        let path = artifact_path("sheet.png");
+        let buf = ui.render_sheet(Some(&path));
+        assert_golden("sheet", &buf, 0x8851_fc96_75e6_a136);
     }
 }

@@ -19,7 +19,7 @@
 //! # Every entry point is a no-op when the window is closed
 //!
 //! [`failed`], [`set_message`], [`set_busy`] and [`fill`] all begin by asking
-//! the desktop for the window and returning if it is not there. That is §10's
+//! the window set for the window and returning if it is not there. That is §10's
 //! second lesson applied: *"any new `if the window exists` you write must be in
 //! a `refresh`, never in an `apply`."* Nothing in this file holds state — the
 //! widgets are the state — so there is no half-updated model to leave behind
@@ -68,8 +68,8 @@ use crate::session::Dial;
 // `ids.rs` owns the window's own id and reserves the block after it ("+ 0x01..
 // its children"); the children are named here, beside the code that builds
 // them, because nothing outside this file has any business finding a field by
-// id. They must still be unique across the WHOLE desktop, not just this
-// window: `Desktop::window_of` scans every window to route focus.
+// id. They must still be unique across the WHOLE client, not just this
+// window: `WindowSet::window_of` scans every window to route focus.
 
 /// The window itself.
 pub const WIN: WidgetId = ids::CONNECT_WIN;
@@ -173,7 +173,7 @@ pub struct Prefill {
 pub enum Action {
     /// Nothing to do; the window has already updated itself.
     None,
-    /// Close the window (Cancel, or Escape, which the Desktop turns into a
+    /// Close the window (Cancel, or Escape, which the WindowSet turns into a
     /// click on the button *named* `Cancel`).
     Cancel,
     /// Dial this. The window has already disabled its button and said what it
@@ -187,7 +187,7 @@ pub enum Action {
 
 /// The window's geometry, `connect_window` verbatim: `Window(220, 60, 402, 262,
 /// title="KDX Connect")`.
-const GEOM: Rect = Rect::new(220, 60, 402, 262);
+const GEOM: Rect = Rect::new(220, 60, 400, 242);
 
 /// The four rows, top to bottom. The order is load-bearing: the address book
 /// and the tracker both fill "the fields" positionally.
@@ -215,12 +215,12 @@ const GUEST_HINT: &str = "Leave the login empty to log in as the server's guest 
 /// `pre` is applied in both cases so that picking a second address book entry
 /// while the box is open retypes it rather than being ignored.
 pub fn open(ui: &mut Ui, ident: &Identity, pre: Option<&Prefill>, ev: &mut Vec<Event>) -> WidgetId {
-    if ui.desktop().window(WIN).is_some() {
-        ui.desktop_mut().raise_window(WIN, ev);
+    if ui.windows().window(WIN).is_some() {
+        ui.windows_mut().raise_window(WIN, ev);
     } else {
         let th = ui.theme().clone();
         let win = build(&th, ident);
-        ui.desktop_mut().add_window(win);
+        ui.windows_mut().add_window(win);
     }
     if let Some(p) = pre {
         fill(ui, p);
@@ -228,21 +228,21 @@ pub fn open(ui: &mut Ui, ident: &Identity, pre: Option<&Prefill>, ev: &mut Vec<E
     WIN
 }
 
-/// Is the window on screen? The desktop is the authority, never a remembered
+/// Is the window on screen? The window set is the authority, never a remembered
 /// flag — `_open` asked `w in self.app.desktop.windows` at every use site.
 pub fn is_open(ui: &Ui) -> bool {
-    ui.desktop().window(WIN).is_some()
+    ui.windows().window(WIN).is_some()
 }
 
 /// Close it. A no-op if it is not open, so the shell can call this on
 /// `NetEvent::Opened` without asking first — the person may well have closed
 /// the box while the handshake was running.
 pub fn close(ui: &mut Ui, ev: &mut Vec<Event>) {
-    ui.desktop_mut().close_window(WIN, ev);
+    ui.windows_mut().close_window(WIN, ev);
 }
 
 fn build(th: &Theme, ident: &Identity) -> Window {
-    let mut win = Window::new(WIN, GEOM, "KDX Connect", th);
+    let mut win = Window::new(WIN, GEOM, "KDX Connect");
     let c: &mut Panel = win.content_mut();
 
     // The Python's defaults, minus the pre-filled admin login. `127.0.0.1`
@@ -265,7 +265,7 @@ fn build(th: &Theme, ident: &Identity) -> Window {
                 .text(value)
                 .secret(*fid == F_PASSWORD)
                 // Return in any field means Connect. Said explicitly rather
-                // than left to `Desktop::on_key`'s default-button fall-through:
+                // than left to `WindowSet::on_key`'s default-button fall-through:
                 // a field that consumes Return reports it consumed, and the
                 // fall-through then does NOT fire, so relying on it would make
                 // the behaviour depend on which box the caret was in.
@@ -287,9 +287,9 @@ fn build(th: &Theme, ident: &Identity) -> Window {
     // `max_w` is not decoration. A `ConnError` sentence is long — the refusal
     // one names three causes — and a `Label` has width 0 and draws until it
     // runs out of text, so without a cap a failure message walks out of the
-    // window and across the desktop. That is a real report against the Python's
-    // sidebar (`Label`'s own doc comment says so); here it is clipped with an
-    // ellipsis at 360 px, which stops it 22 px short of the content's edge.
+    // window and over whatever is behind it. That is a real report against the
+    // Python's sidebar (`Label`'s own doc comment says so); here it is clipped
+    // with an ellipsis at 360 px, which stops it 22 px short of the edge.
     c.base_mut().add(Box::new(
         Label::new(MESSAGE, Point::new(18, 160), GUEST_HINT)
             .color(th.text_dim)
@@ -297,7 +297,7 @@ fn build(th: &Theme, ident: &Identity) -> Window {
             .max_w(360),
     ));
 
-    // "Cancel", spelled exactly that, because `Desktop::on_key` answers Escape
+    // "Cancel", spelled exactly that, because `WindowSet::on_key` answers Escape
     // by looking for a button named `Cancel` or `Close`. Renaming it to
     // "Close" would still work; renaming it to "Dismiss" would silently break
     // the Escape key with nothing to notice.
@@ -323,7 +323,7 @@ fn build(th: &Theme, ident: &Identity) -> Window {
 /// Everything below goes through this. It is `&mut` even for reads because
 /// `Window` exposes `content_mut` and no immutable twin; see the report.
 fn content(ui: &mut Ui) -> Option<&mut Panel> {
-    ui.desktop_mut().window_mut(WIN).map(|w| w.content_mut())
+    ui.windows_mut().window_mut(WIN).map(|w| w.content_mut())
 }
 
 fn field_text(ui: &mut Ui, id: WidgetId) -> String {
@@ -355,7 +355,7 @@ pub fn fill(ui: &mut Ui, p: &Prefill) {
             Tone::Error,
         );
     }
-    ui.desktop_mut().mark_dirty();
+    ui.windows_mut().mark_dirty();
 }
 
 /// How a message reads.
@@ -380,20 +380,20 @@ pub fn set_message(ui: &mut Ui, text: &str, tone: Tone) {
         // because the label was built WITH a colour; see `build`.
         l.remap_colors(&|_| color);
     }
-    ui.desktop_mut().mark_dirty();
+    ui.windows_mut().mark_dirty();
 }
 
 /// Grey the Connect button out while a dial is in flight, and put it back.
 ///
 /// `_connect_worker`'s `go.enabled = False` / `_connect_failed`'s
 /// `go.enabled = True`. It also stops Return from starting a second dial:
-/// `Desktop::find_button` skips a disabled button, so the key falls through to
+/// `WindowSet::find_button` skips a disabled button, so the key falls through to
 /// nothing rather than to a button that is merely drawn grey.
 pub fn set_busy(ui: &mut Ui, busy: bool) {
     if let Some(b) = content(ui).and_then(|c| widget_mut::<Button>(c, BTN_CONNECT)) {
         b.base_mut().enabled = !busy;
     }
-    ui.desktop_mut().mark_dirty();
+    ui.windows_mut().mark_dirty();
 }
 
 /// The dial failed. Message in red, button back, window kept.
@@ -614,7 +614,7 @@ fn parse_port(text: &str) -> Result<u16, String> {
 // =============================================================================
 //
 // No screen and no socket. Where a test is about a gesture rather than about a
-// value it drives `Ui::mouse_down`/`key` and lets the Desktop route, which is
+// value it drives `Ui::mouse_down`/`key` and lets the WindowSet route, which is
 // the same call the winit shell makes — `kdx_gui.py`'s selftest carries the
 // reason: *"driving `on_select` directly proves the handler works and nothing
 // about whether a click reaches it."*
@@ -632,7 +632,7 @@ mod tests {
         }
     }
 
-    /// A desktop with the window on it, and the clock pinned so nothing in a
+    /// A window set with the window on it, and the clock pinned so nothing in a
     /// test depends on how long it took to run.
     fn opened() -> Ui {
         let mut ui = Ui::new(1024, 768);
@@ -677,16 +677,20 @@ mod tests {
             .enabled
     }
 
-    /// Where a content-relative point is on the desktop. The window is at
-    /// `GEOM` and its content panel at `(1, title_h + 1)`.
-    fn at(ui: &Ui, x: i32, y: i32) -> Point {
-        Point::new(GEOM.x + 1 + x, GEOM.y + ui.theme().title_h + 1 + y)
+    /// A content-relative point, which is now simply a client point.
+    ///
+    /// It used to add the window's own position and the frame's border, because
+    /// input arrived in desktop coordinates. Input arrives per window now and
+    /// the content panel is `(0, 0, w, h)`, so the conversion is the identity —
+    /// kept as a function so the call sites still say what they mean.
+    fn at(_ui: &Ui, x: i32, y: i32) -> Point {
+        Point::new(x, y)
     }
 
     fn click(ui: &mut Ui, p: Point) -> Vec<Event> {
         let mut ev = Vec::new();
-        ui.mouse_down(p, MouseButton::Primary, &mut ev);
-        ui.mouse_up(p, MouseButton::Primary, &mut ev);
+        ui.mouse_down(WIN, p, MouseButton::Primary, &mut ev);
+        ui.mouse_up(WIN, p, MouseButton::Primary, &mut ev);
         ev
     }
 
@@ -803,8 +807,8 @@ mod tests {
     fn escape_is_cancel_and_return_is_connect() {
         let mut ui = opened();
         let mut ev = Vec::new();
-        ui.key(Key::Escape, None, Mods::default(), &mut ev);
-        // The Desktop finds the button by its NAME. If somebody renames
+        ui.key(WIN, Key::Escape, None, Mods::default(), &mut ev);
+        // The WindowSet finds the button by its NAME. If somebody renames
         // "Cancel", this is the test that notices.
         assert_eq!(ev, vec![Event::new(BTN_CANCEL, EventKind::Clicked)]);
         assert!(matches!(
@@ -814,7 +818,7 @@ mod tests {
 
         // Return with nothing focused: the window's default button.
         let mut ev = Vec::new();
-        ui.key(Key::Enter, None, Mods::default(), &mut ev);
+        ui.key(WIN, Key::Enter, None, Mods::default(), &mut ev);
         assert_eq!(ev, vec![Event::new(BTN_CONNECT, EventKind::Clicked)]);
         assert!(matches!(
             on_event(&mut ui, &ev[0], &ident()),
@@ -832,7 +836,7 @@ mod tests {
             let p = at(&ui, 200, 14 + row * 30 + 6);
             click(&mut ui, p);
             let mut ev = Vec::new();
-            ui.key(Key::Enter, None, Mods::default(), &mut ev);
+            ui.key(WIN, Key::Enter, None, Mods::default(), &mut ev);
             assert_eq!(
                 ev,
                 vec![Event::new(id, EventKind::Submitted)],
@@ -868,7 +872,7 @@ mod tests {
         assert!(!connect_enabled(&mut ui));
 
         let mut ev = Vec::new();
-        ui.key(Key::Enter, None, Mods::default(), &mut ev);
+        ui.key(WIN, Key::Enter, None, Mods::default(), &mut ev);
         assert!(ev.is_empty(), "a disabled default button is not a button");
     }
 
@@ -948,7 +952,7 @@ mod tests {
         set(&mut ui, F_ADDRESS, "typed.example");
         let mut ev = Vec::new();
         open(&mut ui, &ident(), None, &mut ev);
-        assert_eq!(ui.desktop().windows().count(), 1);
+        assert_eq!(ui.windows().iter().count(), 1);
         // No prefill: what was typed is still there.
         assert_eq!(field_text(&mut ui, F_ADDRESS), "typed.example");
 
@@ -957,7 +961,7 @@ mod tests {
             ..Prefill::default()
         };
         open(&mut ui, &ident(), Some(&pre), &mut ev);
-        assert_eq!(ui.desktop().windows().count(), 1);
+        assert_eq!(ui.windows().iter().count(), 1);
         assert_eq!(field_text(&mut ui, F_ADDRESS), "book.example");
     }
 

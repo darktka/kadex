@@ -72,9 +72,10 @@ use crate::text::{self, CLIP_CELL};
 // worth of content; everything else is the Python's shape — log left, members
 // right, a one-line entry under the log that grows, Send beside it.
 
-/// Outer size of a server window at scale 1.0.
-const WIN_W: i32 = 660;
-const WIN_H: i32 = 430;
+/// Client size of a server window at scale 1.0 — the OS supplies the frame
+/// now, so these are the drawable area, not the outer rectangle.
+const WIN_W: i32 = 658;
+const WIN_H: i32 = 410;
 
 /// Each new window is offset by this much, wrapping after six, so the sixth
 /// connection does not open exactly under the fifth — `_make_chat_window`'s
@@ -136,8 +137,8 @@ const MAX_ENTRY_ROWS: usize = 4;
 /// 180x90, which for this layout leaves a NEGATIVE log height; the clamps below
 /// cope with it, but a window you can drag into nonsense is a window somebody
 /// will drag into nonsense.
-const MIN_W: i32 = 320;
-const MIN_H: i32 = 200;
+const MIN_W: i32 = 318;
+const MIN_H: i32 = 180;
 
 /// The chat log's one column.
 ///
@@ -162,10 +163,10 @@ const DEFAULT_LOG_W: i32 = LOG_COL_W - CELL_MARGIN;
 // Building
 // =============================================================================
 
-/// Build the window for `st` and put it on the desktop; returns its id.
+/// Build the window for `st` and put it on the window set; returns its id.
 ///
 /// `nth` is how many server windows have been opened this run, for the
-/// stagger. The caller keeps the id in its registry, but the desktop remains
+/// stagger. The caller keeps the id in its registry, but the window set remains
 /// the authority on whether the window is still there — see [`refresh`].
 ///
 /// The keyboard goes to the entry straight away. A chat window that makes you
@@ -179,7 +180,6 @@ pub fn open(ui: &mut Ui, st: &ServerState, nth: usize) -> WidgetId {
         ids::server_win(s),
         Rect::new(ORIGIN_X + off, ORIGIN_Y + off, WIN_W, WIN_H),
         title_for(st),
-        &th,
     );
     win.min_w = MIN_W;
     win.min_h = MIN_H;
@@ -190,7 +190,7 @@ pub fn open(ui: &mut Ui, st: &ServerState, nth: usize) -> WidgetId {
     // `Clear Text` arrives as a bare `act::CLEAR_CHAT` with no server in it —
     // `EventKind::MenuPicked` carries the popup's id, not the window the popup
     // was asked for — so the shell has to answer it against the ACTIVE server.
-    // That is correct here rather than merely convenient: `Desktop::on_context`
+    // That is correct here rather than merely convenient: `WindowSet::on_context`
     // raises the window under the pointer before it opens its menu, so the
     // window whose menu you are looking at is the active one. It is stated
     // because it is the one path by which a second server's transcript could be
@@ -252,8 +252,8 @@ pub fn open(ui: &mut Ui, st: &ServerState, nth: usize) -> WidgetId {
     c.add(Box::new(send));
     c.add(Box::new(status));
 
-    let id = ui.desktop_mut().add_window(win);
-    ui.desktop_mut().set_focus(Some(ids::chat_entry(s)));
+    let id = ui.windows_mut().add_window(win);
+    ui.windows_mut().set_focus(Some(ids::chat_entry(s)));
     refresh(
         ui,
         id,
@@ -268,28 +268,55 @@ pub fn open(ui: &mut Ui, st: &ServerState, nth: usize) -> WidgetId {
     id
 }
 
-/// What the title bar says.
+/// What the OPERATING SYSTEM's title bar says: `Chat: host:port`.
 ///
-/// The server's own name for itself (105) when it has sent one, else the
-/// address — `kdx_gui.py::on_server_info`, which does the same and for the same
-/// reason: a name is what a person recognises a board by, and until it arrives
-/// the address is all there is.
+/// The vendor's own window list — `captures/rustsrv-oracle/download-oracle.txt`
+/// line 13, taken with `xdotool search --name . getwindowname` against the real
+/// client — reads `Chat: host.docker.internal:10799`. Not the announced name,
+/// and not the link state.
 ///
-/// A dead link says so in the title, because a window full of readable
-/// conversation with a disabled Send button is otherwise indistinguishable from
-/// a quiet room. App contract §2 spells this `"<label> (disconnected)"` and §5
-/// gives the base title as the name; §5 wins here, since `label` already
-/// carries the address in brackets and `"Server (host:port) (disconnected)"`
-/// reads like a stutter.
+/// This used to be the announced name (105) with `" (disconnected)"` appended,
+/// which was right when we painted the title bar ourselves and it was the only
+/// place the window could say either thing. It is wrong now, for the reason
+/// [`store::history_key`](crate::store::history_key) already gives about the
+/// history folder: *a server can rename itself at any time … the name is for
+/// reading; the address is for filing*. A title that changes when the operator
+/// renames the board, or when the link drops, is a title nothing can search
+/// for — and finding a window by name is exactly what a title is for once the
+/// window is the window manager's.
+///
+/// The name and the link state are not lost: [`status_line`] puts both on the
+/// window's own status label, which `refresh` rewrites on every call anyway.
 pub fn title_for(st: &ServerState) -> String {
-    let base = if st.name.is_empty() {
-        format!("{}:{}", st.host, st.port)
-    } else {
-        st.name.clone()
+    format!("Chat: {}:{}", st.host, st.port)
+}
+
+/// The status label's text: the announced name, then whatever
+/// [`ServerState::status`] holds.
+///
+/// This exists because [`title_for`] stopped carrying either. `st.status` is
+/// already `"disconnected"` or `"disconnected: <why>"` when the link is down
+/// (`state::apply`), so the second half needs no help; the first half is the
+/// 105 name, which is what a person recognises a board by and which now has
+/// nowhere else to appear.
+pub fn status_line(st: &ServerState) -> String {
+    // The link state is read off `st.link`, NOT off `st.status`.
+    // `state::apply` does write `"disconnected"` / `"disconnected: <why>"`
+    // into `status` when a `Closed` arrives, so on the live path the two
+    // agree — but a status line that says the link is down only when some
+    // earlier code remembered to say so is a status line that will one day be
+    // quietly stale, and since the title stopped carrying it this is the ONLY
+    // place a dead link is visible. So it is derived here, in the same words
+    // `state::apply` uses, so the label and the chat line read alike.
+    let state = match &st.link {
+        LinkState::Down(why) if why.is_empty() => "disconnected".to_string(),
+        LinkState::Down(why) => format!("disconnected: {why}"),
+        _ => st.status.clone(),
     };
-    match st.link {
-        LinkState::Down(_) => format!("{base} (disconnected)"),
-        _ => base,
+    match (st.name.is_empty(), state.is_empty()) {
+        (true, _) => state,
+        (false, true) => st.name.clone(),
+        (false, false) => format!("{} — {}", st.name, state),
     }
 }
 
@@ -299,7 +326,7 @@ pub fn title_for(st: &ServerState) -> String {
 
 /// Copy `st` onto the window's widgets. A no-op when the window is not there.
 ///
-/// The `ui.desktop_mut().window_mut(win)` below is **the only place the client
+/// The `ui.windows_mut().window_mut(win)` below is **the only place the client
 /// asks whether something is on screen** (app contract §3). Every caller may
 /// call this for any server at any time, including one whose window the person
 /// closed a minute ago.
@@ -312,7 +339,7 @@ pub fn title_for(st: &ServerState) -> String {
 /// until the next event; a missed `Change::title` leaves a window claiming to
 /// be connected to a server that hung up. Only one of those is worth a flag.
 pub fn refresh(ui: &mut Ui, win: WidgetId, st: &ServerState, what: Change) {
-    let Some(w) = ui.desktop_mut().window_mut(win) else {
+    let Some(w) = ui.windows_mut().window_mut(win) else {
         return;
     };
     w.title = title_for(st);
@@ -326,7 +353,7 @@ pub fn refresh(ui: &mut Ui, win: WidgetId, st: &ServerState, what: Change) {
         set_chat_rows(c, st);
     }
     if let Some(l) = widget_mut::<Label>(c, ids::srv_status(st.id)) {
-        l.set_text(st.status.clone());
+        l.set_text(status_line(st));
     }
     // A dead link cannot carry a chat line, so the two things that would try
     // are turned off. `Button` honours `enabled` — it draws itself grey and
@@ -439,7 +466,7 @@ fn set_chat_rows(content: &mut Panel, st: &ServerState) {
 /// Overwritten by the next [`refresh`], deliberately: the label belongs to the
 /// server, and anything worth keeping belongs in `ServerState::status`.
 pub fn set_status(ui: &mut Ui, server: ServerId, text: &str) {
-    let Some(w) = ui.desktop_mut().window_mut(ids::server_win(server)) else {
+    let Some(w) = ui.windows_mut().window_mut(ids::server_win(server)) else {
         return;
     };
     set_status_in(w, server, text);
@@ -458,7 +485,7 @@ fn set_status_in(w: &mut Window, server: ServerId, text: &str) {
 
 /// Answer a `WindowResized` by fixing what [`Window::reflow`] cannot know.
 ///
-/// Reflow has already run — the desktop calls it from `Window::resize`, before
+/// Reflow has already run — the toolkit calls it from `Window::resize`, before
 /// the event is emitted — and it has done everything that follows from "the
 /// chat log is the main area". Two things do not follow from that:
 ///
@@ -478,7 +505,7 @@ pub fn relayout(ui: &mut Ui, win: WidgetId) {
     let Some(s) = ids::server_of(win) else {
         return;
     };
-    let Some(w) = ui.desktop_mut().window_mut(win) else {
+    let Some(w) = ui.windows_mut().window_mut(win) else {
         return;
     };
     fit(w, s);
@@ -496,7 +523,7 @@ pub fn relayout(ui: &mut Ui, win: WidgetId) {
 /// screen, which is the whole point of a box that grows.
 pub fn on_grew(ui: &mut Ui, server: ServerId, rows: usize) {
     let th = ui.theme().clone();
-    let Some(w) = ui.desktop_mut().window_mut(ids::server_win(server)) else {
+    let Some(w) = ui.windows_mut().window_mut(ids::server_win(server)) else {
         return;
     };
     let h = th.row_h * rows.clamp(1, MAX_ENTRY_ROWS) as i32 + 6;
@@ -583,7 +610,7 @@ fn fit(w: &mut Window, s: ServerId) {
 /// be drawn is the fix, and it has to read the column because `reflow` widens
 /// the last column on every drag.
 pub fn log_width(ui: &Ui, server: ServerId) -> i32 {
-    ui.desktop()
+    ui.windows()
         .window(ids::server_win(server))
         .and_then(|w| find(&w.content, ids::chat_log(server)))
         .and_then(|w| w.as_any().downcast_ref::<ListView>())
@@ -610,7 +637,7 @@ pub enum Action {
     /// A second-click on the chat log asked for commands.
     ///
     /// The shell opens `menu::chat_context_menu(row)` at `at` — it owns the
-    /// desktop and therefore the popup — and remembers `line` for
+    /// window set and therefore the popup — and remembers `line` for
     /// `Command::CopyLine`, which is the one command in that menu that needs to
     /// know what was clicked on. The row travels too, because `menu.rs` greys
     /// `Copy Line` rather than dropping it when the click landed past the end.
@@ -637,7 +664,7 @@ pub enum Action {
 /// The shell routes here on `ids::server_of(e.id)`, so `st` is the state of the
 /// server whose window fired, and `e.id` is one of this window's ids. Anything
 /// this file can do to its own widgets it does here; anything that needs the
-/// desktop, the session or another server comes back as an [`Action`].
+/// window set, the session or another server comes back as an [`Action`].
 pub fn handle(ui: &mut Ui, st: &ServerState, e: &Event) -> Option<Action> {
     let s = st.id;
     match (&e.kind, e.id) {
@@ -703,10 +730,10 @@ fn send(ui: &mut Ui, st: &ServerState) -> Option<Action> {
     let th = ui.theme().clone();
     let body;
     {
-        let w = ui.desktop_mut().window_mut(ids::server_win(s))?;
+        let w = ui.windows_mut().window_mut(ids::server_win(s))?;
         let t = widget_mut::<TextArea>(w.content_mut(), ids::chat_entry(s))?;
         // `TextArea` does not test `Base::enabled` anywhere. `Button` honours
-        // it and so does `Desktop`'s default-button search; the text widgets do
+        // it and so does `WindowSet`'s default-button search; the text widgets do
         // not, so a link that has gone down leaves a box you can still type
         // into. Refusing here is what keeps the typing out of a socket that is
         // not there. The toolkit-side fix is one line in `kdx-ui/src/list.rs`
@@ -803,7 +830,7 @@ mod tests {
 
     /// `(chat log, user list, entry)` rects, in content coordinates.
     fn rects(ui: &Ui, s: ServerId) -> (Rect, Rect, Rect) {
-        let w = ui.desktop().window(ids::server_win(s)).unwrap();
+        let w = ui.windows().window(ids::server_win(s)).unwrap();
         let get = |id| find(&w.content, id).unwrap().base().rect;
         (
             get(ids::chat_log(s)),
@@ -813,7 +840,7 @@ mod tests {
     }
 
     fn content_h(ui: &Ui, s: ServerId) -> i32 {
-        ui.desktop()
+        ui.windows()
             .window(ids::server_win(s))
             .unwrap()
             .content
@@ -857,7 +884,7 @@ mod tests {
             let mut st = state(LinkState::Up);
             st.id = nth as ServerId + 1;
             let id = open(&mut ui, &st, nth);
-            let r = ui.desktop().window(id).unwrap().rect();
+            let r = ui.windows().window(id).unwrap().rect();
             assert_eq!((r.x, r.y), (ORIGIN_X + want, ORIGIN_Y + want));
         }
     }
@@ -897,7 +924,6 @@ mod tests {
         let mut ui = ui();
         let st = state(LinkState::Up);
         let id = open(&mut ui, &st, 0);
-        let th = ui.theme().clone();
         for (w, h) in [
             (320, 200),
             (100, 60),
@@ -906,7 +932,7 @@ mod tests {
             (400, 210),
             (320, 200),
         ] {
-            ui.desktop_mut().window_mut(id).unwrap().resize(w, h, &th);
+            ui.windows_mut().window_mut(id).unwrap().resize(w, h);
             relayout(&mut ui, id);
             invariants(&ui, st.id);
             let r = rects(&ui, st.id);
@@ -921,11 +947,10 @@ mod tests {
         let mut ui = ui();
         let st = state(LinkState::Up);
         let id = open(&mut ui, &st, 0);
-        let th = ui.theme().clone();
-        ui.desktop_mut()
+        ui.windows_mut()
             .window_mut(id)
             .unwrap()
-            .resize(500, 300, &th);
+            .resize(500, 300);
         relayout(&mut ui, id);
         on_grew(&mut ui, st.id, 3);
         let before = rects(&ui, st.id);
@@ -987,10 +1012,25 @@ mod tests {
         st.link = LinkState::Down("the server closed the connection".into());
         refresh(&mut ui, id, &st, Change::default());
 
+        // The title is now STABLE — `Chat: <host>:<port>`, the vendor's own
+        // form — and deliberately carries neither the announced name nor the
+        // link state. `title_for` says why: once the window belongs to the
+        // window manager, a title that changes when the operator renames the
+        // board, or when the link drops, is a title nothing can search for.
+        // This used to assert "board (disconnected)", which was right only
+        // while we painted the title bar ourselves.
         assert_eq!(
-            ui.desktop().window(id).unwrap().title,
-            "board (disconnected)"
+            ui.windows().window(id).unwrap().title,
+            format!("Chat: {}:{}", st.host, st.port),
+            "the title is the address and stays put"
         );
+        // Neither fact is lost, and this test already proves the second one
+        // further down: `status(&ui, st.id)` is "not connected". The announced
+        // name reaches the same label through `status_line`, which reads
+        // `ServerState::status` — a field `state::apply` writes and this unit
+        // test never runs, so asserting on it HERE would be asserting on the
+        // fixture rather than on the window. That is what the first draft of
+        // this comment did, and the test told me so.
         let a = handle(
             &mut ui,
             &st,
@@ -1013,12 +1053,12 @@ mod tests {
         let st = state(LinkState::Up);
         let id = open(&mut ui, &st, 0);
         let mut ev = Vec::new();
-        ui.desktop_mut().close_window(id, &mut ev);
+        ui.windows_mut().close_window(id, &mut ev);
         refresh(&mut ui, id, &st, everything());
         set_status(&mut ui, st.id, "gone");
         relayout(&mut ui, id);
         on_grew(&mut ui, st.id, 3);
-        assert!(ui.desktop().window(id).is_none());
+        assert!(ui.windows().window(id).is_none());
     }
 
     #[test]
@@ -1031,13 +1071,27 @@ mod tests {
         assert_eq!(log_width(&ui, st.id), LOG_COL_W - CELL_MARGIN);
         // Open and dragged wider: the column follows the frame, and so does
         // the width lines are wrapped to.
-        let th = ui.theme().clone();
-        ui.desktop_mut()
+        // Asserted as a RELATIONSHIP, not as arithmetic on the old constants.
+        // `resize` used to include the chrome we drew ourselves; the OS draws
+        // the frame now, so any sum written against those constants is off by
+        // the border that no longer exists — this line wanted 643 and got 645.
+        // What the test is actually for is that the log column follows the
+        // frame, and that survives whoever owns the border.
+        let before = log_width(&ui, st.id);
+        let (was_w, was_h) = {
+            let w = ui.windows().window(id).unwrap();
+            (w.rect().w, w.rect().h)
+        };
+        ui.windows_mut()
             .window_mut(id)
             .unwrap()
-            .resize(860, 430, &th);
+            .resize(was_w + 200, was_h);
         relayout(&mut ui, id);
-        assert_eq!(log_width(&ui, st.id), LOG_COL_W - CELL_MARGIN + 200);
+        assert_eq!(
+            log_width(&ui, st.id),
+            before + 200,
+            "the column follows the frame, pixel for pixel"
+        );
     }
 
     /// The user list is the SERVER's, and an empty name is still a person.
@@ -1046,7 +1100,7 @@ mod tests {
         let mut ui = ui();
         let st = state(LinkState::Up);
         let id = open(&mut ui, &st, 0);
-        let w = ui.desktop_mut().window_mut(id).unwrap();
+        let w = ui.windows_mut().window_mut(id).unwrap();
         let lv = widget_mut::<ListView>(w.content_mut(), ids::user_list(1)).unwrap();
         assert_eq!(lv.rows().len(), 2);
         assert_eq!(lv.rows()[0][0].as_str(), "sysop");
@@ -1162,14 +1216,14 @@ mod tests {
     // --- small helpers ----------------------------------------------------
 
     fn set_entry(ui: &mut Ui, s: ServerId, t: &str) {
-        let w = ui.desktop_mut().window_mut(ids::server_win(s)).unwrap();
+        let w = ui.windows_mut().window_mut(ids::server_win(s)).unwrap();
         widget_mut::<TextArea>(w.content_mut(), ids::chat_entry(s))
             .unwrap()
             .set_text(t);
     }
 
     fn entry_text(ui: &Ui, s: ServerId) -> String {
-        let w = ui.desktop().window(ids::server_win(s)).unwrap();
+        let w = ui.windows().window(ids::server_win(s)).unwrap();
         find(&w.content, ids::chat_entry(s))
             .unwrap()
             .as_any()
@@ -1179,7 +1233,7 @@ mod tests {
     }
 
     fn status(ui: &Ui, s: ServerId) -> String {
-        let w = ui.desktop().window(ids::server_win(s)).unwrap();
+        let w = ui.windows().window(ids::server_win(s)).unwrap();
         find(&w.content, ids::srv_status(s))
             .unwrap()
             .as_any()
@@ -1190,7 +1244,7 @@ mod tests {
     }
 
     fn chat_rows_on_screen(ui: &Ui, s: ServerId) -> usize {
-        let w = ui.desktop().window(ids::server_win(s)).unwrap();
+        let w = ui.windows().window(ids::server_win(s)).unwrap();
         find(&w.content, ids::chat_log(s))
             .unwrap()
             .as_any()
