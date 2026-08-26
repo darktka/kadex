@@ -229,6 +229,19 @@ pub const UPLOAD_HEADER_LEN: usize = 0x4c;
 /// A 416 payload is exactly this long (§7.4).
 pub const UPLOAD_READY_LEN: usize = 24;
 
+/// Where a 415 declares the byte length of its **trailing** path block (§7.4).
+///
+/// The block's length is this field and is never derived from the payload's
+/// end: the four strings sit between the header and the block, so the only way
+/// to find where the path starts is to add up the four `u8` lengths at
+/// [`UPLOAD_STRING_LENS`], and the only way to know where it stops is this.
+pub const UPLOAD_PATH_LEN_OFF: usize = 0x46;
+/// The four `u8` string lengths — filename, mime, Mac type, Mac creator — in
+/// the order their strings follow the header (§7.4).
+pub const UPLOAD_STRING_LENS: usize = 0x48;
+/// `+0x30` of a 415, which a real client sets to [`KIND_FILE`] (§7.4).
+pub const UPLOAD_KIND_OFF: usize = 0x30;
+
 /// How much of the one data frame to hand the socket per write — **in either
 /// direction** (§7.4).
 ///
@@ -2786,6 +2799,146 @@ pub fn build_upload_request(req: &UploadRequest<'_>) -> Result<Vec<u8>, PathErro
     Ok(head)
 }
 
+/// The 415 Upload File payload as a **server** reads it (§7.4).
+///
+/// The mirror of [`build_upload_request`], and it has to walk rather than
+/// index: the four strings sit between the fixed header and the destination
+/// path, each with its own `u8` length, so the path block does not begin at a
+/// constant offset. [`UploadHeader::path_at`] is where that walk ended.
+///
+/// # The path is handed back twice, and only one of them may touch a disk
+///
+/// [`UploadHeader::dest`] is the lenient decode, for a log line, exactly as
+/// [`DownloadRequest::path`] is: [`parse_path`] falls back to latin-1 per byte
+/// and never fails, so a component of `\xE9` becomes `"é"` — a *different*
+/// name on disk from the one the peer asked for. A server resolves
+/// `payload[path_at..path_at + path_len]` through its own strict decode
+/// (`kdx-server`'s `files_srv::request_path`) and uses these components for
+/// nothing else.
+///
+/// # What is not checked here
+///
+/// [`UploadHeader::filename`] is a name off the wire and this parser does not
+/// judge it. `.`, `..`, a path separator, a leading dot and an over-long
+/// component are all `check_component`'s to refuse, in the one place that rule
+/// lives; a second copy of it here is a second place for it to be wrong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadHeader {
+    /// The file's **total** size, `u64be` at `+0x00` — not the size of what is
+    /// about to arrive. A resumed upload sends `size - resume` bytes and still
+    /// declares `size` here, which is what makes the completed length
+    /// checkable at the end.
+    ///
+    /// Read wide for [`build_upload_request`]'s reason: §7.4 documents a
+    /// `u32be` at `+0x04`, the header is zero-filled, and the two readings are
+    /// byte-identical below 2^32.
+    ///
+    /// **Attacker-controlled and about to size a disk write.** Nothing may be
+    /// allocated from it.
+    pub size: u64,
+    /// `u64be` at `+0x18` — milliseconds since 1900-01-01 UTC (§6.3).
+    pub created: u64,
+    /// `u64be` at `+0x20`.
+    pub modified: u64,
+    /// `u32be` at `+0x30`, [`KIND_FILE`] in every 415 seen. Kept rather than
+    /// asserted: §7.4 records the value and not a rule that a server checks it.
+    pub kind_word: u32,
+    /// The name the file is to be stored under, from `+0x4c`.
+    pub filename: String,
+    /// The mime type the client guessed; [`DEFAULT_MIME`] when it did not.
+    pub mime: String,
+    /// Mac file type; may be empty.
+    pub ftype: String,
+    /// Mac creator; may be empty.
+    pub creator: String,
+    /// Where the destination path block starts in the payload — after the
+    /// header and the four strings.
+    pub path_at: usize,
+    /// Its declared byte length, the `u16be` at `+0x46`.
+    pub path_len: usize,
+    /// The destination **folder**, decoded leniently. See the type's docs.
+    pub dest: ParsedPath,
+}
+
+/// Read a 415 payload, or `None` if it is not one.
+///
+/// `None` covers a payload shorter than the `0x4c` header, four string lengths
+/// that run past its end, and a declared path block that does the same. **It
+/// means answer nothing at all**, as it does for [`parse_download_request`]:
+/// §7.4 is `CONFIRMED` that the vendor silently drops a transfer request
+/// without its fixed header, so a caller must not turn this into an error
+/// frame.
+///
+/// Nothing is indexed and nothing is allocated from a declared length: every
+/// slice is taken with `get`, every offset is added with `checked_add`, and the
+/// only allocations are the four strings, each bounded by a `u8`.
+pub fn parse_upload_request(payload: &[u8]) -> Option<UploadHeader> {
+    if payload.len() < UPLOAD_HEADER_LEN {
+        return None;
+    }
+    let size = be64(payload, 0x00)?;
+    let created = be64(payload, 0x18)?;
+    let modified = be64(payload, 0x20)?;
+    let kind_word = be32(payload, UPLOAD_KIND_OFF)?;
+    let path_len = be16(payload, UPLOAD_PATH_LEN_OFF)? as usize;
+
+    // Four `u8` lengths, then the four strings in the same order, then the
+    // path. The walk is what finds the block; the declared length is what ends
+    // it.
+    let mut at = UPLOAD_HEADER_LEN;
+    let mut strings: [String; 4] = Default::default();
+    for (i, slot) in strings.iter_mut().enumerate() {
+        let n = *payload.get(UPLOAD_STRING_LENS + i)? as usize;
+        let end = at.checked_add(n)?;
+        *slot = text(payload.get(at..end)?);
+        at = end;
+    }
+    let path_at = at;
+    let block = payload.get(path_at..path_at.checked_add(path_len)?)?;
+    let [filename, mime, ftype, creator] = strings;
+    Some(UploadHeader {
+        size,
+        created,
+        modified,
+        kind_word,
+        filename,
+        mime,
+        ftype,
+        creator,
+        path_at,
+        path_len,
+        dest: parse_path(block),
+    })
+}
+
+/// The largest 417 this link will accept, given how much of the file is still
+/// owed (§7.4).
+///
+/// [`download_payload_cap`] the other way round, and it does the same two jobs:
+/// it is what [`Conn::set_max_payload`] is told, so a peer that declares more
+/// than the file it announced is refused at the header — and because a 417 is
+/// read straight to disk, that cap is also the only thing standing between a
+/// declared size and an unbounded write. A client that says "20 bytes" and then
+/// streams gigabytes is stopped by the first frame header, before a byte of its
+/// body is read.
+///
+/// **No `round16` here, unlike the download side.** That allowance exists
+/// because a *sender* may declare the padded length of a double-encrypted 414;
+/// nothing in §7.4 double-encrypts an upload, and the §3.2 padding of a 417 is
+/// past the declared length rather than inside it, so a peer with a whole file
+/// to send has no reason to declare more than it holds.
+///
+/// Saturates at [`FRAME_PAYLOAD_MAX`] — a file at or above 4 GiB cannot be
+/// declared in one frame at all (§3.1) — and never falls below
+/// [`TRANSFER_CONTROL_FLOOR`], so the terminator and any type-1 still fit.
+///
+/// [`Conn::set_max_payload`]: crate::conn::Conn::set_max_payload
+pub fn upload_payload_cap(remaining: u64) -> u32 {
+    u32::try_from(remaining)
+        .unwrap_or(u32::MAX)
+        .max(TRANSFER_CONTROL_FLOOR)
+}
+
 /// The 416 resume point: how many bytes of this file the server already holds
 /// (§7.4).
 ///
@@ -4419,5 +4572,135 @@ mod tests {
             parse_file_info(&info).expect("our own 410 parses").type_tag,
             "exttype/bin"
         );
+    }
+
+    // --- §7.4: reading a 415 -----------------------------------------------
+
+    /// The four refusals, each an offset that a lenient reader would have
+    /// invented a value for.
+    #[test]
+    fn a_415_that_does_not_add_up_is_none_rather_than_a_guess() {
+        let good = build_upload_request(&UploadRequest {
+            dest: &["Uploads [UL]"],
+            filename: "hello.txt",
+            mime: "text/plain",
+            ftype: "TEXT",
+            creator: "ttxt",
+            size: 1147,
+            created: 1,
+            modified: 2,
+        })
+        .expect("encodes");
+        assert!(parse_upload_request(&good).is_some(), "the control case");
+
+        // Shorter than the fixed header.
+        assert_eq!(parse_upload_request(&good[..UPLOAD_HEADER_LEN - 1]), None);
+        // A string length that runs past the end. `0xff` for the filename is
+        // more than the payload holds, and the Python's `body[a:b]` would hand
+        // back a short slice and carry on with a truncated name.
+        let mut short_string = good.clone();
+        short_string[UPLOAD_STRING_LENS] = 0xff;
+        assert_eq!(parse_upload_request(&short_string), None);
+        // A declared path block that runs past the end. This is the one that
+        // matters most: it is the length the *server* slices the destination
+        // out of.
+        let mut long_block = good.clone();
+        long_block[UPLOAD_PATH_LEN_OFF] = 0xff;
+        long_block[UPLOAD_PATH_LEN_OFF + 1] = 0xff;
+        assert_eq!(parse_upload_request(&long_block), None);
+        // An empty payload is not a 415 either — and it is what a peer that
+        // sends a bare 415 header sends.
+        assert_eq!(parse_upload_request(&[]), None);
+    }
+
+    /// The path block is found by **walking** the four strings, not by
+    /// indexing a constant.
+    ///
+    /// Rule 5 of `HANDOFF.md`: give the strings distinct lengths, or a wrong
+    /// stride walks correctly by coincidence. 2/5/9/3 here, and the assertion
+    /// is on the offset itself rather than only on what came out of it.
+    #[test]
+    fn the_415_path_block_starts_after_four_strings_of_different_lengths() {
+        let req = UploadRequest {
+            dest: &["a", "bb", "ccc"],
+            filename: "ab",
+            mime: "cdefg",
+            ftype: "hijklmnop",
+            creator: "qrs",
+            size: 7,
+            created: 8,
+            modified: 9,
+        };
+        let body = build_upload_request(&req).expect("encodes");
+        let head = parse_upload_request(&body).expect("parses");
+        assert_eq!(head.path_at, UPLOAD_HEADER_LEN + 2 + 5 + 9 + 3);
+        assert_eq!(head.filename, "ab");
+        assert_eq!(head.mime, "cdefg");
+        assert_eq!(head.ftype, "hijklmnop");
+        assert_eq!(head.creator, "qrs");
+        assert_eq!(head.dest.components, ["a", "bb", "ccc"]);
+        // Every byte accounted for (rule 4).
+        assert_eq!(head.path_at + head.path_len, body.len());
+    }
+
+    /// An upload into the share root: the destination block is the two zero
+    /// bytes `build_path(&[])` writes, and the components are empty.
+    #[test]
+    fn a_415_for_the_root_carries_an_empty_path_block_and_not_no_block() {
+        let empty: [&str; 0] = [];
+        let body = build_upload_request(&UploadRequest::new(&empty, "a.txt", 0)).expect("encodes");
+        let head = parse_upload_request(&body).expect("parses");
+        assert_eq!(head.path_len, 2, "a count of zero is still two bytes");
+        assert!(head.dest.components.is_empty());
+        assert_eq!(head.path_at + head.path_len, body.len());
+    }
+
+    /// A filename this parser will not judge, and a `size` nothing may be
+    /// allocated from.
+    #[test]
+    fn a_415_hands_a_hostile_name_and_a_huge_size_straight_through() {
+        // `check_component` is the one place that rule lives (kdx-server), so
+        // the parser's job here is to hand the bytes back unchanged rather
+        // than to sanitise them halfway.
+        let body = build_upload_request(&UploadRequest {
+            dest: &[],
+            filename: "../../etc/passwd",
+            mime: DEFAULT_MIME,
+            ftype: "",
+            creator: "",
+            size: u64::MAX,
+            created: 0,
+            modified: 0,
+        })
+        .expect("encodes");
+        let head = parse_upload_request(&body).expect("parses");
+        assert_eq!(head.filename, "../../etc/passwd");
+        assert_eq!(head.size, u64::MAX);
+        // And the cap it feeds saturates rather than wrapping to nothing.
+        assert_eq!(upload_payload_cap(head.size), u32::MAX);
+    }
+
+    /// The cap a 417 is read under: the file's remainder, floored so that a
+    /// refusal still fits and saturated so that a huge declaration cannot
+    /// wrap.
+    #[test]
+    fn the_417_cap_is_the_remainder_floored_and_saturated() {
+        assert_eq!(upload_payload_cap(0), TRANSFER_CONTROL_FLOOR);
+        assert_eq!(upload_payload_cap(1), TRANSFER_CONTROL_FLOOR);
+        assert_eq!(
+            upload_payload_cap(u64::from(TRANSFER_CONTROL_FLOOR) + 1),
+            TRANSFER_CONTROL_FLOOR + 1
+        );
+        assert_eq!(upload_payload_cap(200_003), 200_003);
+        assert_eq!(upload_payload_cap(FRAME_PAYLOAD_MAX), u32::MAX);
+        // Above the frame ceiling it stops at the ceiling instead of wrapping
+        // to a small number, which is the failure mode `as u32` would have.
+        assert_eq!(upload_payload_cap(FRAME_PAYLOAD_MAX + 1), u32::MAX);
+        assert_eq!(upload_payload_cap(u64::MAX), u32::MAX);
+        // Unlike the download side there is no `round16` allowance: nothing
+        // in §7.4 double-encrypts an upload. 200 003 is deliberately not a
+        // multiple of 16, which is the only size at which the two differ.
+        assert_eq!(download_payload_cap(200_003, true), 200_016);
+        assert_eq!(upload_payload_cap(200_003), 200_003);
     }
 }

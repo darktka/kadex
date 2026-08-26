@@ -92,7 +92,7 @@
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::SystemTime;
@@ -2172,10 +2172,11 @@ pub fn serve_transfer(
     // frame carrying a whole file, and no *request* this server reads on a
     // transfer link is larger than a path block. A **download** never widens
     // it — the big frame goes the other way, and a write is not measured
-    // against this — but the upload half will have to: a 417 carries the whole
-    // file in one frame (§7.4), so the arm below must raise the cap for the
-    // data direction before it reads one. `files::download_payload_cap` is the
-    // download-side answer to the same question and is the shape to copy.
+    // against this. An **upload** does widen it, but only once it has a number
+    // to widen it to: [`serve_upload`] raises the cap to
+    // `files::upload_payload_cap(remaining)` after the 415 has said how large
+    // the file is, so the request itself is still read under this bound and a
+    // peer cannot get a large frame past the server by asking for one.
     conn.set_max_payload(REQUEST_MAX_PAYLOAD);
 
     let (hdr, body) = conn.read_frame()?;
@@ -2188,14 +2189,378 @@ pub fn serve_transfer(
             serve_download(conn, tree, acl, who, &body, reference)?;
             Ok(())
         }
-        // 415 Upload belongs to the upload half of §7.4, which is not in this
-        // module. Wire it here when it lands: parse the 415, answer 416 with the
-        // resume point taken from the `.part` file, stream the 417 run to disk
-        // and finish with 418. Until then the link closes, which a client sees
-        // as a failed transfer rather than as a silent success.
-        files::op::UPLOAD => Ok(()),
+        files::op::UPLOAD => {
+            serve_upload(conn, tree, acl, who, &body, reference)?;
+            Ok(())
+        }
         _ => Ok(()),
     }
+}
+
+/// The name a half-received upload is parked under, until its terminator
+/// arrives (§7.4).
+///
+/// `.name.part` — **dot-prefixed, which the Python's `name.part` is not**, and
+/// that leading dot is the whole point. [`Tree::list`] skips dotfiles and
+/// [`check_component`] refuses a component that starts with one, so a partial
+/// file here is invisible to a listing *and* unreachable by name: it cannot be
+/// downloaded, renamed, moved, aliased or deleted while it is being written.
+/// `impl/kdxsrv` writes `name.part`, which is an ordinary visible file — a
+/// second client can list it, and download half of a file that is still
+/// arriving and get a plausible truncated copy with no indication it is one.
+///
+/// The vendor's own partial is `name.prt` (§7.4, from the run where a second
+/// 417 killed the link and left one behind). Nothing depends on either
+/// spelling: a partial is only ever found again by the server that wrote it,
+/// through the 415 that resumes it, so this name is an implementation choice
+/// and not a wire fact.
+fn part_name(name: &str) -> String {
+    format!(".{name}.part")
+}
+
+/// The destinations being written **right now**, so two uploads cannot share
+/// one `.part` file.
+///
+/// Without this, two clients uploading the same name into the same folder both
+/// stat the partial, both get the same resume point, and both append: the file
+/// that lands is the two streams interleaved at slice boundaries, at a length
+/// that passes the completion check about half the time. It is not exotic —
+/// two people dropping the same file into `Uploads [UL]` is the ordinary way
+/// to reach it, and a retry after a timeout races the connection it is
+/// retrying.
+///
+/// A `static` for [`TRANSFERS`]'s reason: nothing on the path from the accept
+/// to here carries a place to put it. Keyed by the **canonicalised parent plus
+/// the partial's name**, so two spellings of one folder — an alias, a
+/// case-folded volume — are one key rather than two.
+static UPLOADING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// A claim on one upload destination, released however the transfer ends.
+struct UploadSlot(PathBuf);
+
+impl UploadSlot {
+    /// `None` when somebody else is already writing this exact partial.
+    fn claim(path: &Path) -> Option<UploadSlot> {
+        let mut live = recover(UPLOADING.lock());
+        if live.iter().any(|p| p == path) {
+            return None;
+        }
+        live.push(path.to_path_buf());
+        Some(UploadSlot(path.to_path_buf()))
+    }
+}
+
+impl Drop for UploadSlot {
+    fn drop(&mut self) {
+        let mut live = recover(UPLOADING.lock());
+        // `retain` and not `remove(i)`: a slot released while the thread is
+        // unwinding must not be able to panic a second time.
+        live.retain(|p| p != &self.0);
+    }
+}
+
+/// 415 → 416 → a run of 417 → 418. Returns the number of **file** bytes
+/// received on this link.
+///
+/// The mirror of [`serve_download`], and the asymmetries are the interesting
+/// part.
+///
+/// # The run is a loop, and the download's is not
+///
+/// §7.4 is `CONFIRMED` that *one* 414 carries a whole file down, and equally
+/// `CONFIRMED` that the vendor's own **client** sends many 417 frames for a
+/// large file — *"the 'one data frame' rule is a limit of the original
+/// server's reader, not of the protocol … so a server must loop"*. So this
+/// reads until the zero-length 417 rather than accepting exactly one frame,
+/// and the `.part` file is what makes the count invisible to everything else.
+///
+/// # Nothing is held in memory, and nothing is allocated from a declared size
+///
+/// [`Conn::read_frame_to`] pours a frame straight into the file through one
+/// [`kdx_net::conn::STREAM_SLICE`] buffer, so a 3 GB upload costs the same as
+/// a 3 KB one. The 415's `size` is a peer-chosen `u64` and is used for exactly
+/// two things: the cap the data frames are read under, and the length the
+/// finished file is checked against. It never sizes an allocation and it never
+/// pre-extends the file.
+///
+/// # What bounds how much a peer may write
+///
+/// [`files::upload_payload_cap`] of what the file still owes, set **after** the
+/// 415 is read and **before** the first 417. A frame header claiming more than
+/// the remainder is refused by [`Conn`] before a byte of its body is read, and
+/// the running total is checked against the same remainder as the frames
+/// arrive, so a peer that declares twenty bytes cannot write a terabyte
+/// however many frames it sends. Without both halves an upload is a disk-fill
+/// with a login attached.
+///
+/// # A file that does not weigh what it was declared to weigh is not published
+///
+/// The terminator means "that was all of it", so at that point what arrived
+/// must be the size the 415 announced. If it is not, this **keeps the partial
+/// and refuses** rather than renaming a short or long file into place.
+/// `impl/kdxsrv` renames whatever it got, which turns a client that died
+/// mid-frame into a plausible-looking truncated file in the share — the
+/// silent-wrong-output failure `HANDOFF.md` is about. Keeping the partial also
+/// leaves the transfer resumable, which renaming it does not.
+pub fn serve_upload(
+    conn: &mut Conn,
+    tree: &Tree,
+    acl: &[FolderAccessItem],
+    who: &TransferBinding,
+    body: &[u8],
+    reference: u32,
+) -> Result<u64, ServeError> {
+    let opcode = files::op::UPLOAD;
+    // §7.4: a transfer request without its fixed header is **silently
+    // dropped** by the vendor — no reply, no error — so neither does this.
+    let Some(req) = files::parse_upload_request(body) else {
+        return Ok(0);
+    };
+
+    // The account gate: §7.5 bitmap byte 1 bit 0x10, the "Can Upload Files"
+    // the vendor's own class editor writes (§7.4's "+0x45"). Download is
+    // 0x20 at the same byte; the two are one bit apart and swapping them
+    // would let every downloader upload.
+    if !(who.admin || privileges::has_bit(&who.class_bitmap, privileges::bit::UPLOAD)) {
+        deny(conn, opcode, (1, 20), reference)?;
+        return Err(ServeError::Denied("the account may not upload"));
+    }
+
+    // The strict decode, from the raw block the header pointed at — never from
+    // `req.dest`, which is the lenient one and is fit for a log line only. The
+    // block's bounds are the parser's: it walked the four strings to find the
+    // start and read the `u16be` at +0x46 for the length.
+    let block = body.get(req.path_at..req.path_at + req.path_len).unwrap_or(&[]);
+    let dest = match request_path(block) {
+        Ok(p) => p,
+        Err(e) => {
+            deny(conn, opcode, e.wire_code(true), reference)?;
+            return Err(ServeError::Tree(e));
+        }
+    };
+
+    // The destination must be a folder that is there. `resolve` canonicalises
+    // and confines to the share root; `is_dir` is the part it does not do,
+    // because a file resolves perfectly well.
+    let folder = match tree.resolve(&dest) {
+        Ok(real) if real.is_dir() => real,
+        Ok(_) => {
+            deny(conn, opcode, (3, 104), reference)?;
+            return Err(ServeError::Tree(TreeError::NotAFolder));
+        }
+        Err(e) => {
+            deny(conn, opcode, e.wire_code(true), reference)?;
+            return Err(ServeError::Tree(e));
+        }
+    };
+
+    // The name, judged in the one place that rule lives. `resolve_child` runs
+    // `check_component` over it — `.`, `..`, a separator, a NUL, a leading dot,
+    // over 255 bytes, and the Windows device names — so a filename of
+    // `../../etc/passwd` dies here and not in a `join`.
+    let target = match tree.resolve_child(&dest, &req.filename) {
+        Ok(p) => p,
+        Err(e) => {
+            deny(conn, opcode, e.wire_code(false), reference)?;
+            return Err(ServeError::Tree(e));
+        }
+    };
+
+    // §7.8, on the destination folder. `create_files` is what an upload needs
+    // and it is deliberately **all** it needs when the name is new: that is
+    // what makes `Admin Dropbox [DB]` a drop box — files may go in and the
+    // folder cannot be read back — so requiring `see_folder` here would break
+    // the one folder shape the stock share exists to demonstrate.
+    //
+    // `Tree::may_in` and not the free `may_in_folder`: the free function picks
+    // the §7.8 item by String-comparing the path's top component, which an
+    // alias or a case-folding volume walks straight past (see
+    // `serve_download`, where that was a live drop-box read).
+    let allowed = |privilege: &str| -> Result<bool, TreeError> {
+        tree.may_in(acl, who.admin, who.class_id, &dest, privilege)
+    };
+    match allowed("create_files") {
+        Ok(true) => {}
+        Ok(false) => {
+            deny(conn, opcode, (1, 20), reference)?;
+            return Err(ServeError::Denied("the account may not create files here"));
+        }
+        Err(e) => {
+            deny(conn, opcode, e.wire_code(true), reference)?;
+            return Err(ServeError::Tree(e));
+        }
+    }
+
+    // Replacing something that is already there is a second question, and a
+    // different privilege answers it.
+    match fs::symlink_metadata(&target) {
+        // A folder is never replaceable by a file, whatever the account may do.
+        Ok(md) if md.is_dir() => {
+            deny(conn, opcode, (3, 103), reference)?;
+            return Err(ServeError::Tree(TreeError::NotAFile));
+        }
+        Ok(_) => {
+            // **Ours, and stated as ours.** §7.8 names `modify_file_contents`
+            // (bit 17, `LIKELY`) and nothing has measured what a vendor server
+            // demands for an upload over an existing file; `impl/kdxsrv`
+            // demands nothing and overwrites silently, which lets an account
+            // with `create_files` alone destroy a file it may not delete,
+            // rename or even read. Requiring the privilege whose name says
+            // "modify file contents" is the reading that costs nothing if it
+            // is wrong — an account that may overwrite is given the bit — and
+            // costs somebody their file if it is right and absent.
+            match allowed("modify_file_contents") {
+                Ok(true) => {}
+                Ok(false) => {
+                    deny(conn, opcode, (1, 20), reference)?;
+                    return Err(ServeError::Denied(
+                        "the account may not overwrite a file here",
+                    ));
+                }
+                Err(e) => {
+                    deny(conn, opcode, e.wire_code(true), reference)?;
+                    return Err(ServeError::Tree(e));
+                }
+            }
+        }
+        // Not there is the ordinary case and needs nothing further.
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            deny(conn, opcode, (1, 20), reference)?;
+            return Err(ServeError::Tree(TreeError::Io(e)));
+        }
+    }
+
+    // The partial is built from the **resolved** folder and never through
+    // `resolve_child`, exactly as `Tree::trash` is and for the same reason: the
+    // resolver refuses a leading dot, so a resolver-built partial path could
+    // not be produced at all.
+    let partial = folder.join(part_name(&req.filename));
+    let Some(_slot) = UploadSlot::claim(&partial) else {
+        deny(conn, opcode, (1, 20), reference)?;
+        return Err(ServeError::Denied("that file is already being uploaded"));
+    };
+
+    // The resume point: how much of this file is already here (§7.4). A
+    // partial that cannot be stat'd for any reason other than absence is
+    // treated as absent — starting over is always correct, and a resume point
+    // taken from an error is not.
+    let resume = match fs::metadata(&partial) {
+        Ok(md) => md.len(),
+        Err(_) => 0,
+    };
+    // A partial **longer than the file being announced** is not a resume
+    // point: it is a different file under the same name, or a truncated
+    // announcement. Sending it back would ask the client to send a negative
+    // number of bytes, which it clamps to zero — and then the terminator
+    // arrives with the old bytes still in place and the length check fails
+    // for a reason nobody can read. Start over instead.
+    let resume = if resume > req.size { 0 } else { resume };
+    let mut owed = req.size - resume;
+
+    // Everything below this line is a reply to the 415 (§8), and the 416 is
+    // the last frame that can still be turned into a refusal: after it the
+    // client is sending file bytes.
+    conn.send_reply(
+        files::op::UPLOAD_R,
+        &files::build_upload_ready(resume),
+        reference,
+    )?;
+
+    // The cap for the data direction, now that there is a number for it. Set
+    // after the 416 and before the first 417, so the *request* was read under
+    // `REQUEST_MAX_PAYLOAD` and only the file's own remainder widens it.
+    conn.set_max_payload(files::upload_payload_cap(owed));
+
+    // Append, and create only if the resume point is zero — a `.part` that
+    // vanished between the stat and here would otherwise reappear empty and
+    // the file would silently lose its first `resume` bytes.
+    let mut file = match fs::OpenOptions::new()
+        .create(resume == 0)
+        .append(true)
+        .open(&partial)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            deny(conn, opcode, (1, 20), reference)?;
+            return Err(ServeError::Tree(TreeError::Io(e)));
+        }
+    };
+
+    // One buffer for the whole run, sized once. The frame is not materialised:
+    // `read_frame_streaming` hands back a reader over the payload with the
+    // §3.2 tail padding already dropped, so what reaches the file is the
+    // declared length and nothing else.
+    let mut buf = vec![0u8; UPLOAD_SLICE];
+    let mut received = 0u64;
+    loop {
+        // **The header is judged before a byte of its body reaches the file.**
+        // `Conn::read_frame_to` would pour the payload in first and hand back
+        // the header afterwards, so a stray frame in the middle of the run
+        // would already have been appended to the partial by the time its
+        // opcode could be looked at.
+        let mut data = conn.read_frame_streaming()?;
+        let hdr = *data.header();
+        if hdr.msgtype != files::op::UPLOAD_D {
+            // Anything but a 417 in the data run: the link is finished. No
+            // reply — the same silence a transfer link answers an unexpected
+            // opcode with (§6 N-15) — and the partial stays for a later 415.
+            return Err(ServeError::Denied("a non-417 frame in the data run"));
+        }
+        let n = u64::from(hdr.length);
+        if n == 0 {
+            break;
+        }
+        // The cap makes a single over-long frame impossible; this makes a
+        // *run* of them impossible. Both are needed, because the cap is per
+        // frame and never falls below `TRANSFER_CONTROL_FLOOR`: without this,
+        // a peer declaring twenty bytes could still send 4 KiB frames for as
+        // long as it liked.
+        owed = match owed.checked_sub(n) {
+            Some(left) => left,
+            None => return Err(ServeError::Denied("more file than the 415 declared")),
+        };
+        loop {
+            let got = data.read_chunk(&mut buf)?;
+            if got == 0 {
+                break;
+            }
+            if let Err(e) = file.write_all(&buf[..got]) {
+                // A full disk, mid-frame. The rest of the payload is still on
+                // the socket and there is no boundary to find past it, so the
+                // link ends here — with the partial holding what did arrive.
+                return Err(ServeError::Tree(TreeError::Io(e)));
+            }
+        }
+        received += n;
+        conn.set_max_payload(files::upload_payload_cap(owed));
+    }
+
+    // The terminator says that was all of it, so what is on disk must be what
+    // the 415 announced. Everything else is a failed transfer that keeps its
+    // partial.
+    let total = resume + received;
+    if total != req.size {
+        deny(conn, opcode, (1, 20), reference)?;
+        return Err(ServeError::Denied(
+            "the upload ended at a length the 415 did not declare",
+        ));
+    }
+    // Flush before the rename, not after: `File`'s own `Drop` swallows a
+    // failed write, and the rename is what makes the file visible.
+    if let Err(e) = file.sync_all() {
+        deny(conn, opcode, (1, 20), reference)?;
+        return Err(ServeError::Tree(TreeError::Io(e)));
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&partial, &target) {
+        deny(conn, opcode, (1, 20), reference)?;
+        return Err(ServeError::Tree(TreeError::Io(e)));
+    }
+
+    // A length-0 418 confirms it (§7.4).
+    conn.send_reply(files::op::UPLOAD_C, &[], reference)?;
+    Ok(received)
 }
 
 /// 412 → 413 → **one** 414 → an empty 414. Returns the number of **file** bytes
@@ -2581,8 +2946,8 @@ fn read_fill(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    // `Read` is already in scope from the module's own imports.
-    use std::io::Write as _;
+    // `Read` and `Write` are both in scope from the module's own imports —
+    // `serve_upload` needs `Write` to pour a 417 into a file.
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -3988,6 +4353,650 @@ declared={:<7} body on the wire={:<7} (413 size={})",
         let (_hdr, payload) = read_frame_raw(&mut far, &ek);
         let e = messages::parse_error(&payload).expect("a type-1");
         assert_eq!((e.major, e.minor), (3, 103));
+    }
+
+    // --- §7.4 the upload half ---------------------------------------------
+
+    /// One 415, built the way `kdx-net`'s client builds it.
+    fn upload_415(dest: &[&str], name: &str, size: u64) -> Vec<u8> {
+        files::build_upload_request(&files::UploadRequest {
+            dest,
+            filename: name,
+            mime: "application/octet-stream",
+            ftype: "",
+            creator: "",
+            size,
+            created: 0x0000_03a2_51fd_7b80,
+            modified: 0x0000_03a2_51fd_7b80,
+        })
+        .expect("a 415")
+    }
+
+    /// A frame, or `None` at end of stream — which is how a refused transfer
+    /// link ends, and what `read_frame_raw` panics on.
+    fn try_read_frame(s: &mut TcpStream, ek: &ExpandedKey) -> Option<(Header, Vec<u8>)> {
+        let mut h = [0u8; HEADER_LEN];
+        if s.read_exact(&mut h).is_err() {
+            return None;
+        }
+        let hdr = Header::from_bytes(&header::decode(&decrypt_block(ek, &h)));
+        let len = hdr.length as usize;
+        if len == 0 {
+            return Some((hdr, Vec::new()));
+        }
+        let pad = (BLOCK_LEN - len % BLOCK_LEN) % BLOCK_LEN;
+        let mut raw = vec![0u8; len + pad];
+        s.read_exact(&mut raw).ok()?;
+        let mut plain = ecb_decrypt(ek, &raw)?;
+        plain.truncate(len);
+        Some((hdr, plain))
+    }
+
+    /// Drive the **client** half of an upload from a second thread.
+    ///
+    /// The server writes a 416 and then reads a run that may be far larger
+    /// than the socket buffer, so the two halves have to run at once or the
+    /// sizes worth testing deadlock — the mirror of [`drain`].
+    ///
+    /// Reads one frame first: a 416 means go on, anything else (a type-1) is
+    /// the whole exchange and comes straight back. Then sends each chunk as
+    /// its own 417, sends the zero-length terminator, and reads until the
+    /// link closes.
+    fn upload_client(
+        mut far: TcpStream,
+        ek: ExpandedKey,
+        reference: u32,
+        chunks: Vec<Vec<u8>>,
+        terminate: bool,
+    ) -> std::thread::JoinHandle<Vec<(Header, Vec<u8>)>> {
+        std::thread::spawn(move || {
+            let mut frames = Vec::new();
+            // Deadlines, because both ends live in one test process: the
+            // server-side `Conn` is still open while `join` waits, so a client
+            // that reads "until the link closes" would be waiting for a close
+            // the test itself is holding.
+            let deadline = Some(std::time::Duration::from_secs(20));
+            far.set_read_timeout(deadline).expect("a read deadline");
+            far.set_write_timeout(deadline).expect("a write deadline");
+            let Some(first) = try_read_frame(&mut far, &ek) else {
+                return frames;
+            };
+            let go = first.0.msgtype == files::op::UPLOAD_R;
+            frames.push(first);
+            if !go {
+                return frames;
+            }
+            for chunk in &chunks {
+                if far
+                    .write_all(&frame::encode(&ek, files::op::UPLOAD_D, chunk, reference, 0))
+                    .is_err()
+                {
+                    return frames;
+                }
+            }
+            if !terminate {
+                // No terminator means the client went away mid-run, which is
+                // what a resume is a resume *of*. Returning here drops the
+                // socket, so the server sees the hang-up rather than both ends
+                // waiting for the other — the deadlock this test harness had
+                // in its first draft.
+                return frames;
+            }
+            let _ = far.write_all(&frame::encode(&ek, files::op::UPLOAD_D, b"", reference, 0));
+                while let Some(f) = try_read_frame(&mut far, &ek) {
+                // A 418 finishes the transfer and a type-1 refuses it;
+                // either way nothing more is coming, and waiting for the close
+                // would be waiting for the test to end.
+                let done =
+                    f.0.msgtype == files::op::UPLOAD_C || f.0.msgtype == messages::op::ERROR;
+                frames.push(f);
+                if done {
+                    break;
+                }
+            }
+            frames
+        })
+    }
+
+    /// An account that may upload but is not an administrator.
+    fn uploader() -> TransferBinding {
+        downloader(privileges::STOCK_USER)
+    }
+
+    /// The same account with *Can Upload Files* cleared.
+    ///
+    /// Built rather than taken from a stock class on purpose: **every** stock
+    /// class may upload. `STOCK_GUEST`'s byte 1 is `0x30`, which is `0x20`
+    /// download and `0x10` upload both set — a stock vendor server lets a
+    /// guest upload, and a test that assumed otherwise would have been
+    /// asserting the opposite of what it looked like it asserted.
+    fn no_uploader() -> TransferBinding {
+        let mut bits = privileges::STOCK_USER;
+        bits[privileges::bit::UPLOAD.0] &= !privileges::bit::UPLOAD.1;
+        downloader(bits)
+    }
+
+    /// [`pair`], with the timeouts `serve_transfer` would have set.
+    ///
+    /// Calling `serve_upload` directly skips that, and the failure mode is
+    /// nasty: a test whose refusal does not fire blocks in the 417 read loop
+    /// for ever instead of failing. With a deadline it fails, and says so.
+    fn upload_pair() -> (Conn, TcpStream, ExpandedKey) {
+        let (mut conn, far, ek) = pair();
+        let deadline = Some(std::time::Duration::from_secs(20));
+        conn.set_read_timeout(deadline).expect("a read deadline");
+        conn.set_write_timeout(deadline).expect("a write deadline");
+        (conn, far, ek)
+    }
+
+    /// A deterministic body of `n` bytes, distinct at every offset so a
+    /// misplaced slice shows up as wrong content and not only as a wrong
+    /// length.
+    fn body_of(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn an_upload_is_416_then_a_417_run_then_418_and_the_file_lands() {
+        // 200 003 bytes: past `UPLOAD_SLICE`, so the streaming read runs three
+        // full buffers and a remainder, and not a multiple of 16, so the §3.2
+        // padding of the last frame is a real trim rather than a no-op. Both
+        // are `HANDOFF.md` rule 2 — a size too small cannot discriminate.
+        let (_dir, tree) = share("upload");
+        let body = body_of(200_003);
+        let acl = stock_folder_access();
+        let who = uploader();
+
+        let (mut conn, far, ek) = upload_pair();
+        let reference = 0x3095_1825u32;
+        let client = upload_client(far, ek, reference, vec![body.clone()], true);
+        let request = upload_415(&["Uploads [UL]"], "hello.bin", body.len() as u64);
+        let got = serve_upload(&mut conn, &tree, &acl, &who, &request, reference)
+            .expect("the upload runs");
+        assert_eq!(got, body.len() as u64);
+        let frames = client.join().expect("the client thread");
+
+        let [(h416, p416), (h418, p418)] = frames.as_slice() else {
+            panic!("an upload is a 416 and a 418, and this was {}", frames.len());
+        };
+        for hdr in [h416, h418] {
+            // §8: a reply echoes the request's reference and sets the counter
+            // to 1. The vendor client refuses a transfer frame that does not.
+            assert_eq!(hdr.field0, reference, "§8: a reply echoes the reference");
+            assert_eq!(hdr.counter, 1, "§8: a reply's counter is 1");
+        }
+        assert_eq!(h416.msgtype, files::op::UPLOAD_R);
+        assert_eq!(p416.len(), files::UPLOAD_READY_LEN);
+        assert_eq!(
+            files::parse_upload_ready(p416),
+            Some(0),
+            "nothing was held, so the resume point is 0"
+        );
+        assert_eq!(h418.msgtype, files::op::UPLOAD_C);
+        assert!(p418.is_empty(), "a 418 is length 0");
+
+        // The file, byte for byte — not merely the right length.
+        let landed = tree.root().join("Uploads [UL]").join("hello.bin");
+        assert_eq!(fs::read(&landed).expect("the file landed"), body);
+        // And no partial left behind.
+        assert!(!tree
+            .root()
+            .join("Uploads [UL]")
+            .join(part_name("hello.bin"))
+            .exists());
+    }
+
+    #[test]
+    fn a_417_run_of_many_frames_arrives_whole_and_in_order() {
+        // §7.4: *"the 'one data frame' rule is a limit of the original
+        // server's reader, not of the protocol — the original client sends
+        // many 417 frames for a large file, so a server must loop."* This is
+        // that loop, and `HANDOFF.md` rule 3: one iteration hides the whole
+        // question of how the frames join up.
+        //
+        // Four frames of deliberately different lengths — 1, 65 536, 3 and
+        // 100 000 — so a wrong stride cannot walk correctly by coincidence,
+        // and two of them straddle `UPLOAD_SLICE`.
+        let (_dir, tree) = share("upload-run");
+        let sizes = [1usize, 65_536, 3, 100_000];
+        let body = body_of(sizes.iter().sum());
+        let mut chunks = Vec::new();
+        let mut at = 0usize;
+        for n in sizes {
+            chunks.push(body[at..at + n].to_vec());
+            at += n;
+        }
+        let acl = stock_folder_access();
+        let who = uploader();
+
+        let (mut conn, far, ek) = upload_pair();
+        let client = upload_client(far, ek, 9, chunks, true);
+        let request = upload_415(&["Uploads [UL]"], "many.bin", body.len() as u64);
+        let got =
+            serve_upload(&mut conn, &tree, &acl, &who, &request, 9).expect("the upload runs");
+        assert_eq!(got, body.len() as u64);
+        let frames = client.join().expect("the client thread");
+        assert_eq!(frames.len(), 2, "still one 416 and one 418");
+        assert_eq!(frames[1].0.msgtype, files::op::UPLOAD_C);
+        assert_eq!(
+            fs::read(tree.root().join("Uploads [UL]").join("many.bin")).expect("landed"),
+            body
+        );
+    }
+
+    #[test]
+    fn an_interrupted_upload_resumes_from_the_416_and_the_file_is_whole() {
+        // The measurement §7.4 records, reproduced: interrupt a 200 000-byte
+        // upload mid-run, ask again, and the 416 answers with what is held —
+        // `00000000 00018000` in the live capture, 98 304 — and sending from
+        // there completes the file byte for byte.
+        let (_dir, tree) = share("upload-resume");
+        let body = body_of(200_000);
+        let acl = stock_folder_access();
+        let who = uploader();
+        let folder = tree.root().join("Uploads [UL]");
+
+        // First attempt: 98 304 bytes and then a hang-up, with no terminator.
+        let (mut conn, far, ek) = upload_pair();
+        let client = upload_client(far, ek, 1, vec![body[..98_304].to_vec()], false);
+        let request = upload_415(&["Uploads [UL]"], "big.bin", body.len() as u64);
+        let err = serve_upload(&mut conn, &tree, &acl, &who, &request, 1)
+            .expect_err("the client went away");
+        assert!(matches!(err, ServeError::Conn(_)), "{err:?}");
+        drop(client.join().expect("the client thread"));
+
+        // Nothing published, and the partial holds exactly what arrived.
+        assert!(!folder.join("big.bin").exists(), "nothing is published early");
+        let partial = folder.join(part_name("big.bin"));
+        assert_eq!(
+            fs::metadata(&partial).expect("a partial").len(),
+            98_304,
+            "the partial is what the resume point is read from"
+        );
+
+        // Second attempt: the same 415, and the 416 says where to start.
+        let (mut conn, far, ek) = upload_pair();
+        let client = upload_client(far, ek, 2, vec![body[98_304..].to_vec()], true);
+        let got = serve_upload(&mut conn, &tree, &acl, &who, &request, 2).expect("resumes");
+        assert_eq!(got, (body.len() - 98_304) as u64, "only the remainder moved");
+        let frames = client.join().expect("the client thread");
+        assert_eq!(
+            files::parse_upload_ready(&frames[0].1),
+            Some(98_304),
+            "§7.4: the resume point is what the server already holds"
+        );
+        assert_eq!(frames[1].0.msgtype, files::op::UPLOAD_C);
+        assert_eq!(fs::read(folder.join("big.bin")).expect("landed"), body);
+        assert!(!partial.exists(), "the partial is renamed, not copied");
+    }
+
+    #[test]
+    fn a_partial_upload_is_invisible_to_a_listing_and_unreachable_by_name() {
+        // The reason the partial is dot-prefixed and `impl/kdxsrv`'s is not:
+        // a visible `name.part` can be listed and downloaded while it is still
+        // arriving, which hands somebody a truncated file that looks whole.
+        let (_dir, tree) = share("upload-partial");
+        let acl = stock_folder_access();
+        let who = uploader();
+
+        let (mut conn, far, ek) = upload_pair();
+        let client = upload_client(far, ek, 3, vec![body_of(4096)], false);
+        let request = upload_415(&["Uploads [UL]"], "half.bin", 8192);
+        let _ = serve_upload(&mut conn, &tree, &acl, &who, &request, 3);
+        drop(client.join().expect("the client thread"));
+        assert!(tree
+            .root()
+            .join("Uploads [UL]")
+            .join(part_name("half.bin"))
+            .exists());
+
+        // Not in the listing.
+        let listing = tree.list(&["Uploads [UL]".to_string()]).expect("a listing");
+        assert!(
+            listing.is_empty(),
+            "a partial must not be listed: {:?}",
+            listing.iter().map(|i| &i.name).collect::<Vec<_>>()
+        );
+        // And not reachable by its name either — `check_component` refuses a
+        // leading dot, so there is no §7.3 path that names it.
+        let err = tree
+            .info(&[
+                "Uploads [UL]".to_string(),
+                part_name("half.bin"),
+            ])
+            .expect_err("a dotfile is not addressable");
+        assert!(matches!(err, TreeError::BadComponent { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn an_upload_that_ends_at_the_wrong_length_is_refused_and_keeps_its_partial() {
+        // The terminator means "that was all of it", so at that point what
+        // arrived must be what the 415 announced. `impl/kdxsrv` renames
+        // whatever it got, which publishes a truncated file that looks whole —
+        // the silent-wrong-output failure `HANDOFF.md` exists to prevent.
+        let (_dir, tree) = share("upload-short");
+        let acl = stock_folder_access();
+        let who = uploader();
+
+        let (mut conn, far, ek) = upload_pair();
+        let client = upload_client(far, ek, 4, vec![body_of(100)], true);
+        let request = upload_415(&["Uploads [UL]"], "short.bin", 200);
+        let err = serve_upload(&mut conn, &tree, &acl, &who, &request, 4)
+            .expect_err("100 bytes is not 200");
+        assert!(matches!(err, ServeError::Denied(_)), "{err:?}");
+        let frames = client.join().expect("the client thread");
+
+        // A 416, then a type-1 — and no 418, which is what a client waits for.
+        assert_eq!(frames[0].0.msgtype, files::op::UPLOAD_R);
+        let last = frames.last().expect("a refusal");
+        assert_eq!(last.0.msgtype, messages::op::ERROR);
+        let e = messages::parse_error(&last.1).expect("a type-1");
+        assert_eq!((e.major, e.minor), (1, 20));
+        assert_eq!(e.opcode, files::op::UPLOAD);
+
+        let folder = tree.root().join("Uploads [UL]");
+        assert!(!folder.join("short.bin").exists(), "nothing published");
+        assert_eq!(
+            fs::metadata(folder.join(part_name("short.bin")))
+                .expect("the partial stays, so the transfer can be resumed")
+                .len(),
+            100
+        );
+    }
+
+    #[test]
+    fn a_417_run_longer_than_the_415_declared_is_stopped() {
+        // Both halves of the bound, in one test. The per-frame cap refuses a
+        // single frame larger than the file owes; the running total refuses a
+        // *run* of small ones. Without the second, `TRANSFER_CONTROL_FLOOR`
+        // lets a peer that declared twenty bytes write 4 KiB frames for ever.
+        let (_dir, tree) = share("upload-over");
+        let acl = stock_folder_access();
+        let who = uploader();
+
+        // One frame larger than the declaration: refused at the header, before
+        // a byte of its body is read. 5000 bytes rather than something huge
+        // because the *cap* is `max(remaining, TRANSFER_CONTROL_FLOOR)` — 4096
+        // here — and because a frame the server never drains has to fit the
+        // socket buffer or this test waits out its own write deadline.
+        let (mut conn, far, ek) = upload_pair();
+        let client = upload_client(far, ek, 5, vec![body_of(5000)], true);
+        let request = upload_415(&["Uploads [UL]"], "over.bin", 20);
+        let err = serve_upload(&mut conn, &tree, &acl, &who, &request, 5)
+            .expect_err("5000 bytes were not offered");
+        assert!(
+            matches!(err, ServeError::Conn(ConnError::FrameTooLarge { .. })),
+            "{err:?}"
+        );
+        // Neither of these refusals answers: §6 N-15's rule for a frame a
+        // transfer link will not serve is to close without a reply, and a peer
+        // that has already sent more than it offered is not owed an
+        // explanation. So the test has to close the server end itself, or the
+        // client waits out its own deadline for a frame that is not coming.
+        conn.shutdown().expect("close the server end");
+        drop(client.join().expect("the client thread"));
+        assert!(!tree.root().join("Uploads [UL]").join("over.bin").exists());
+
+        // Many small frames that add up past it: refused on the total. Each is
+        // under `TRANSFER_CONTROL_FLOOR`, so no single header is refusable.
+        let (mut conn, far, ek) = upload_pair();
+        let chunks = vec![body_of(1000); 4];
+        let client = upload_client(far, ek, 6, chunks, true);
+        let request = upload_415(&["Uploads [UL]"], "creep.bin", 1500);
+        let err = serve_upload(&mut conn, &tree, &acl, &who, &request, 6)
+            .expect_err("4000 bytes were not offered either");
+        assert!(matches!(err, ServeError::Denied(_)), "{err:?}");
+        conn.shutdown().expect("close the server end");
+        drop(client.join().expect("the client thread"));
+        assert!(!tree.root().join("Uploads [UL]").join("creep.bin").exists());
+    }
+
+    #[test]
+    fn the_upload_gates_are_the_account_bit_then_the_folder_then_the_name() {
+        let (_dir, tree) = share("upload-gates");
+        let acl = stock_folder_access();
+
+        // 1. The account bit — §7.5 byte 1 `0x10`, one bit away from
+        // download's `0x20`.
+        assert!(
+            privileges::has_bit(&privileges::STOCK_GUEST, privileges::bit::UPLOAD),
+            "every stock class may upload, guest included — so the account \
+             that may not has to be built"
+        );
+        let (mut conn, mut far, ek) = upload_pair();
+        let who = no_uploader();
+        let request = upload_415(&["Uploads [UL]"], "no.bin", 4);
+        let err = serve_upload(&mut conn, &tree, &acl, &who, &request, 7)
+            .expect_err("a guest may not upload");
+        assert!(matches!(err, ServeError::Denied(_)), "{err:?}");
+        let (hdr, payload) = read_frame_raw(&mut far, &ek);
+        assert_eq!(hdr.msgtype, messages::op::ERROR);
+        let e = messages::parse_error(&payload).expect("a type-1");
+        assert_eq!((e.major, e.minor), (1, 20));
+        // Refused before the 416, so the client is never told to send.
+        assert_eq!(hdr.field0, 7);
+
+        // 2. The name. `check_component` is the gate and it runs before a byte
+        // of the file is asked for.
+        for name in ["../../etc/passwd", "..", ".hidden", ""] {
+            let (mut conn, mut far, ek) = upload_pair();
+            let request = upload_415(&[], name, 4);
+            let err = serve_upload(&mut conn, &tree, &acl, &uploader(), &request, 8)
+                .expect_err("{name} is not a filename");
+            assert!(matches!(err, ServeError::Tree(_)), "{name:?}: {err:?}");
+            let (hdr, _) = read_frame_raw(&mut far, &ek);
+            assert_eq!(hdr.msgtype, messages::op::ERROR, "{name:?}");
+        }
+        assert!(!tree.root().join("passwd").exists());
+
+        // 3. A destination that is not a folder.
+        write_file(tree.root(), "a.txt", b"hi");
+        let (mut conn, mut far, ek) = upload_pair();
+        let request = upload_415(&["a.txt"], "b.txt", 4);
+        let err = serve_upload(&mut conn, &tree, &acl, &uploader(), &request, 10)
+            .expect_err("a file is not a destination");
+        assert!(matches!(err, ServeError::Tree(TreeError::NotAFolder)), "{err:?}");
+        let (hdr, payload) = read_frame_raw(&mut far, &ek);
+        assert_eq!(hdr.msgtype, messages::op::ERROR);
+        let e = messages::parse_error(&payload).expect("a type-1");
+        assert_eq!((e.major, e.minor), (3, 104));
+
+        // 4. §7.8, and it is why every upload test above names a folder: the
+        // stock `[Default]` item does **not** give a User `create_files`, so
+        // the share root is not writable by an ordinary account on a fresh
+        // server. `Uploads [UL]` is the folder that exists to be written to.
+        let mask = tree
+            .folder_mask_at(&acl, privileges::USER_CLASS, &[])
+            .expect("the root's mask");
+        assert!(!privileges::folder_allows(mask, "create_files"));
+        let (mut conn, mut far, ek) = upload_pair();
+        let request = upload_415(&[], "root.bin", 4);
+        let err = serve_upload(&mut conn, &tree, &acl, &uploader(), &request, 11)
+            .expect_err("the root is not a drop box");
+        assert!(matches!(err, ServeError::Denied(_)), "{err:?}");
+        let (hdr, payload) = read_frame_raw(&mut far, &ek);
+        assert_eq!(hdr.msgtype, messages::op::ERROR);
+        assert_eq!(
+            messages::parse_error(&payload).map(|e| (e.major, e.minor)),
+            Some((1, 20))
+        );
+        assert!(!tree.root().join("root.bin").exists());
+    }
+
+    #[test]
+    fn an_upload_into_a_drop_box_needs_create_files_and_not_see_folder() {
+        // The stock `Admin Dropbox [DB]` is the shape the share exists to
+        // demonstrate: a User may put a file in and may not read the folder
+        // back. Requiring `see_folder` for an upload would break exactly that,
+        // so the gate is `create_files` alone.
+        let (_dir, tree) = share("upload-dropbox");
+        let acl = stock_folder_access();
+        let who = uploader();
+        let mask = tree
+            .folder_mask_at(&acl, who.class_id, &["Admin Dropbox [DB]".to_string()])
+            .expect("a mask");
+        assert!(
+            privileges::folder_allows(mask, "create_files"),
+            "the stock DB item lets a User create files"
+        );
+        assert!(
+            !privileges::folder_allows(mask, "see_folder_content"),
+            "and not read them back — that is what makes it a drop box"
+        );
+
+        let body = body_of(64);
+        let (mut conn, far, ek) = upload_pair();
+        let client = upload_client(far, ek, 11, vec![body.clone()], true);
+        let request = upload_415(&["Admin Dropbox [DB]"], "drop.bin", body.len() as u64);
+        serve_upload(&mut conn, &tree, &acl, &who, &request, 11).expect("a drop box takes it");
+        drop(client.join().expect("the client thread"));
+        assert_eq!(
+            fs::read(tree.root().join("Admin Dropbox [DB]").join("drop.bin")).expect("landed"),
+            body
+        );
+        // And the folder still cannot be read back by that account.
+        let listed = tree
+            .visible_in(
+                &acl,
+                who.admin,
+                who.class_id,
+                &["Admin Dropbox [DB]".to_string()],
+                tree.list(&["Admin Dropbox [DB]".to_string()]).expect("a listing"),
+            )
+            .expect("a filtered listing");
+        assert!(listed.is_empty(), "a drop box does not list what is in it");
+    }
+
+    #[test]
+    fn overwriting_a_file_that_is_already_there_needs_modify_file_contents() {
+        // Ours, and §7.8's own vocabulary: `impl/kdxsrv` overwrites silently,
+        // so an account with `create_files` alone can destroy a file it may
+        // not delete, rename or read.
+        let (_dir, tree) = share("upload-overwrite");
+        let folder = tree.root().join("Uploads [UL]");
+        write_file(&folder, "keep.bin", b"the original");
+        let who = uploader();
+
+        // Without the bit: refused, and the original is untouched.
+        let mut acl = stock_folder_access();
+        for item in acl.iter_mut() {
+            item.class_privileges[who.class_id as usize] =
+                privileges::folder_privilege_mask(&["see_folder", "create_files"]);
+        }
+        let (mut conn, mut far, ek) = upload_pair();
+        let request = upload_415(&["Uploads [UL]"], "keep.bin", 4);
+        let err = serve_upload(&mut conn, &tree, &acl, &who, &request, 12)
+            .expect_err("no modify_file_contents");
+        assert!(matches!(err, ServeError::Denied(_)), "{err:?}");
+        let (hdr, payload) = read_frame_raw(&mut far, &ek);
+        assert_eq!(hdr.msgtype, messages::op::ERROR);
+        assert_eq!(
+            messages::parse_error(&payload).map(|e| (e.major, e.minor)),
+            Some((1, 20))
+        );
+        assert_eq!(fs::read(folder.join("keep.bin")).expect("still there"), b"the original");
+
+        // With it: the file is replaced.
+        for item in acl.iter_mut() {
+            item.class_privileges[who.class_id as usize] = privileges::folder_privilege_mask(&[
+                "see_folder",
+                "create_files",
+                "modify_file_contents",
+            ]);
+        }
+        let body = body_of(4);
+        let (mut conn, far, ek) = upload_pair();
+        let client = upload_client(far, ek, 13, vec![body.clone()], true);
+        serve_upload(&mut conn, &tree, &acl, &who, &request, 13).expect("the bit is there now");
+        drop(client.join().expect("the client thread"));
+        assert_eq!(fs::read(folder.join("keep.bin")).expect("replaced"), body);
+    }
+
+    #[test]
+    fn two_uploads_of_one_name_do_not_share_a_partial() {
+        // Two clients dropping the same file into `Uploads [UL]` is the
+        // ordinary way to reach this, and a retry after a timeout races the
+        // connection it is retrying. Both would stat the same partial, get the
+        // same resume point and append: what lands is the two streams
+        // interleaved, at a length that passes the completion check about half
+        // the time.
+        //
+        // Driven through `UploadSlot` rather than through two live links and a
+        // sleep: what is being asserted is that the claim excludes, and a test
+        // that has to guess how long the first upload takes to reach its read
+        // loop asserts the timing instead.
+        let (_dir, tree) = share("upload-race");
+        let acl = stock_folder_access();
+        let who = uploader();
+        let folder = tree.root().join("Uploads [UL]");
+        let partial = folder.join(part_name("same.bin"));
+
+        // The claim is exclusive, and a second one for the same path fails
+        // whether or not the file exists yet.
+        let held = UploadSlot::claim(&partial).expect("the first claim");
+        assert!(UploadSlot::claim(&partial).is_none(), "two claims on one path");
+        // A different name in the same folder is not blocked.
+        let other = UploadSlot::claim(&folder.join(part_name("else.bin")));
+        assert!(other.is_some(), "one busy name does not close the folder");
+        drop(other);
+
+        // An upload for the claimed name is refused before its 416, so the
+        // client is never told to start sending.
+        let (mut conn, mut far, ek) = upload_pair();
+        let request = upload_415(&["Uploads [UL]"], "same.bin", 8192);
+        let err = serve_upload(&mut conn, &tree, &acl, &who, &request, 15)
+            .expect_err("the partial is claimed");
+        assert!(matches!(err, ServeError::Denied(_)), "{err:?}");
+        let (hdr, payload) = read_frame_raw(&mut far, &ek);
+        assert_eq!(hdr.msgtype, messages::op::ERROR, "refused before any 416");
+        assert_eq!(
+            messages::parse_error(&payload).map(|e| (e.major, e.minor)),
+            Some((1, 20))
+        );
+        assert!(!partial.exists(), "and nothing was written under the claim");
+
+        // Released, and the same upload goes through.
+        drop(held);
+        let body = body_of(8192);
+        let (mut conn, far, ek) = upload_pair();
+        let client = upload_client(far, ek, 16, vec![body.clone()], true);
+        serve_upload(&mut conn, &tree, &acl, &who, &request, 16).expect("the claim is free");
+        drop(client.join().expect("the client thread"));
+        assert_eq!(fs::read(folder.join("same.bin")).expect("landed"), body);
+    }
+
+    #[test]
+    fn the_transfer_link_dispatches_a_415_as_well_as_a_412() {
+        // §6 N-15's other half: the link serves both transfer requests and
+        // nothing else, and the 415 arm was `Ok(())` — a silent close that a
+        // client reads as a failed transfer — until this slice.
+        let (_dir, tree) = share("dispatch-415");
+        let acl = stock_folder_access();
+        let who = uploader();
+        let body = body_of(64);
+
+        let (mut conn, mut far, ek) = upload_pair();
+        let request = upload_415(&["Uploads [UL]"], "via-dispatch.bin", body.len() as u64);
+        far.write_all(&frame::encode(&ek, files::op::UPLOAD, &request, 21, 0))
+            .expect("a 415");
+        let client = std::thread::spawn(move || {
+            let (hdr, payload) = try_read_frame(&mut far, &ek).expect("a 416");
+            assert_eq!(hdr.msgtype, files::op::UPLOAD_R);
+            assert_eq!(files::parse_upload_ready(&payload), Some(0));
+            far.write_all(&frame::encode(&ek, files::op::UPLOAD_D, &body, 21, 0))
+                .expect("the data");
+            far.write_all(&frame::encode(&ek, files::op::UPLOAD_D, b"", 21, 0))
+                .expect("the terminator");
+            let (done, _) = try_read_frame(&mut far, &ek).expect("a 418");
+            assert_eq!(done.msgtype, files::op::UPLOAD_C);
+            assert_eq!(done.field0, 21);
+        });
+        serve_transfer(&mut conn, &tree, &acl, &who).expect("serves an upload");
+        client.join().expect("the client thread");
+        assert_eq!(
+            fs::read(tree.root().join("Uploads [UL]").join("via-dispatch.bin")).expect("landed"),
+            body_of(64)
+        );
     }
 
     #[test]

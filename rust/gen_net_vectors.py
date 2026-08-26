@@ -57,6 +57,12 @@ def hexs(b):
     return bytes(b).hex() if b else "-"
 
 
+def wire_(s):
+    """`impl/kdx.messages.wire`, so a vector can measure a string the way the
+    builder does without importing a private name twice."""
+    return messages.wire(s)
+
+
 def txt(s):
     """A text field: the hex of its UTF-8, so it cannot contain a space."""
     return hexs(s.encode("utf-8")) if s else "-"
@@ -958,6 +964,47 @@ for count in (0, 1, 3):
         assert h["size"] == min(sz, 0xFFFFFFFF), h
     assert len(body) % 4 == 0, len(body)
     emit("searchreply", count, hexs(body))
+
+
+# 415 Upload File - the request a server has to read back. `impl/kdx` builds
+# it, the vendor's own server accepts it (impl/upload_test.py round-trips a
+# file byte for byte), so these bytes are what a real 415 looks like from the
+# side that has been proven on the wire.
+#
+# The four strings are the discriminating part: they sit between the fixed
+# header and the destination path, so a parser that indexes the path at a
+# constant offset walks into the middle of a string. Lengths are varied
+# deliberately - 2/5/9/3 in one row, an empty Mac type and creator in another,
+# both u8 caps in a third - because equal lengths let a wrong stride land
+# correctly by coincidence (HANDOFF.md, rule 5).
+UPLOADS = [
+    # dest, filename, size, mime, ftype, creator
+    ([], "a.txt", 0, "text/plain", "", ""),
+    (["Uploads [UL]"], "hello.txt", 1147, "text/plain", "TEXT", "ttxt"),
+    (["a", "bb", "ccc"], "cdefg.txt", 0xFFFFFFFF, "ab", "hijklmnop", "qrs"),
+    # \u00a72: a name whose byte length is not its character length.
+    (["caf\u00e9"], "sm\u00f8rrebr\u00f8d.bin", 4096,
+     "application/octet-stream", "", ""),
+    # Both u8 caps at once, and a path block over 255 bytes.
+    (["y" * 100, "z" * 100, "w" * 100], "n" * 255, 200003, "m" * 255, "", ""),
+]
+for dest, filename, size, mime, ftype, creator in UPLOADS:
+    body = messages.build_upload_request(dest, filename, size, mime=mime,
+                                         ftype=ftype, creator=creator)
+    # The three things the vector is asserting about itself, so a bad row in
+    # this file fails here and not in Rust.
+    assert struct.unpack_from(">I", body, 0x04)[0] == size & 0xFFFFFFFF
+    assert (struct.unpack_from(">H", body, 0x46)[0]
+            == len(messages.build_path(dest)))
+    assert body[0x48] == len(wire_(filename)) and body[0x49] == len(wire_(mime))
+    emit("uploadrequest", txt(filename), txt(mime),
+         txt(ftype) if ftype else "-", txt(creator) if creator else "-",
+         size, len(dest), " ".join(txt(c) for c in dest) or "-", hexs(body))
+
+# 416 Upload File (R) - the resume point, which is the field that was recorded
+# at the wrong offset for a whole revision (\u00a77.4).
+for _resume in (0, 98304, 0xFFFFFFFF):
+    emit("uploadready", _resume, hexs(records.upload_ready(_resume)))
 
 
 with open(os.path.join(OUT, "vectors.txt"), "w") as fh:

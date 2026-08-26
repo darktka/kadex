@@ -127,6 +127,8 @@ fn every_vector_is_covered() {
         // §7.3 file management and §7.9 search.
         "createfolder", "filesearch", "fsitems", "fsmove", "path",
         "searchreply", "setfileinfo",
+        // §7.4 the transfer connection.
+        "uploadready", "uploadrequest",
     ];
     for kind in seen.keys() {
         assert!(
@@ -1149,4 +1151,114 @@ fn file_search_reply_matches_the_python() {
         saw_several,
         "no multi-hit 453 vector: a missing pad cannot show with one record"
     );
+}
+
+/// 415 Upload File, both directions, against the Python's own bytes.
+///
+/// The encode side is `build_upload_request` and the decode side is
+/// `parse_upload_request`, and the vector is what makes the pair non-circular:
+/// the bytes come from `impl/kdx/messages.py`, which the vendor's own server
+/// accepts (`impl/upload_test.py` round-trips a file byte for byte), so
+/// agreeing with them is not agreeing with ourselves.
+///
+/// The **path offset** is the whole point. Four strings of independent lengths
+/// sit between the fixed header and the destination path, so a parser that
+/// reads the path at a constant offset lands inside a string; the vectors vary
+/// the four lengths on purpose, including a row where two of them are at the
+/// `u8` cap.
+#[test]
+fn upload_request_matches_the_python() {
+    let recs = of("uploadrequest");
+    assert!(!recs.is_empty());
+    let mut saw_a_long_block = false;
+    for r in &recs {
+        let filename = utf8(&field(r, 1));
+        let mime = utf8(&field(r, 2));
+        let ftype = if field(r, 3) == "-" {
+            String::new()
+        } else {
+            utf8(&field(r, 3))
+        };
+        let creator = if field(r, 4) == "-" {
+            String::new()
+        } else {
+            utf8(&field(r, 4))
+        };
+        let size: u64 = num(r, 5);
+        let count: usize = num(r, 6);
+        let dest = names(r, 7, count);
+        let want = unhex(&field(r, 7 + count.max(1)));
+
+        // Encode: byte for byte what the Python builds.
+        let refs: Vec<&str> = dest.iter().map(|s| s.as_str()).collect();
+        let req = files::UploadRequest {
+            dest: &refs,
+            filename: &filename,
+            mime: &mime,
+            ftype: &ftype,
+            creator: &creator,
+            size,
+            // The Python's own default, so the vector's timestamp bytes are
+            // reproduced rather than stamped with now.
+            created: 0x0000_03a2_51fd_7b80,
+            modified: 0x0000_03a2_51fd_7b80,
+        };
+        let got = files::build_upload_request(&req).expect("encodes");
+        assert_eq!(hex(&got), hex(&want), "415 for {filename:?}");
+
+        // Decode: every field back out, and the path block found by walking
+        // rather than by indexing.
+        let head = files::parse_upload_request(&want).expect("parses");
+        assert_eq!(head.size, size, "415 size for {filename:?}");
+        assert_eq!(head.filename, filename);
+        assert_eq!(head.mime, mime);
+        assert_eq!(head.ftype, ftype);
+        assert_eq!(head.creator, creator);
+        assert_eq!(head.kind_word, files::KIND_FILE);
+        assert_eq!(head.created, 0x0000_03a2_51fd_7b80);
+        assert_eq!(head.modified, 0x0000_03a2_51fd_7b80);
+        assert_eq!(head.dest.components, dest, "the destination folder");
+
+        // The walk lands exactly on the end of the payload: the strings, the
+        // declared block and the header account for every byte. This is
+        // HANDOFF.md's rule 4 — a parser that stops early looks fine when you
+        // only print the first field.
+        assert_eq!(
+            head.path_at + head.path_len,
+            want.len(),
+            "415 for {filename:?}: {} header+strings and {} of path, in {} bytes",
+            head.path_at,
+            head.path_len,
+            want.len()
+        );
+        // And the declared block is the one `build_path` would produce.
+        assert_eq!(
+            hex(&want[head.path_at..]),
+            hex(&files::build_path(&refs).expect("a block")),
+        );
+        saw_a_long_block |= head.path_len > 0xff;
+    }
+    assert!(
+        saw_a_long_block,
+        "no 415 vector with a path block over 255 bytes: a u8 read of the \
+         u16be at +0x46 agrees with a u16be one below 256"
+    );
+}
+
+/// 416 Upload File (R) — the resume point, at the offset that was wrong for a
+/// whole revision (§7.4).
+#[test]
+fn upload_ready_matches_the_python() {
+    let recs = of("uploadready");
+    assert!(!recs.is_empty());
+    for r in &recs {
+        let resume: u64 = num(r, 1);
+        let want = unhex(&field(r, 2));
+        assert_eq!(want.len(), files::UPLOAD_READY_LEN);
+        assert_eq!(hex(&files::build_upload_ready(resume)), hex(&want), "416");
+        assert_eq!(files::parse_upload_ready(&want), Some(resume));
+        // `[8..16]` stays the "whole range" marker whatever the resume point
+        // is — the bytes an earlier parser read as the offset.
+        assert_eq!(&want[8..16], &files::DOWNLOAD_WHOLE_FILE);
+    }
 }

@@ -2588,6 +2588,31 @@ is the protocol's own rule rather than a workaround.
 
 **Completion — 418 Upload File (C).** Server sends a length-0 418 to confirm.
 
+`OPEN` — **two things a server has to decide about a 415 that nothing has
+measured.** Both were reached by writing the serving half in `kdx-server` and
+finding no recorded answer; both are now cheap, because `KDXServer.lexe` runs
+natively on an x86-64 Linux host.
+
+*What a vendor server demands to upload **over a file that is already there**.*
+§7.8's folder table has a privilege named *Modify File Contents* (bit 17,
+`LIKELY`), and it is the obvious candidate, but nothing has watched a vendor
+server refuse or allow the case. It matters: with no such check an account that
+holds only *Create Files* can destroy a file it may not delete, rename or even
+read. `impl/kdxsrv` overwrites unconditionally; `kdx-server` requires
+*Modify File Contents* and says at the code that the reading is its own.
+*Experiment:* a stock server, a `Uploads [UL]` holding a file, and a class
+carrying *Create Files* with and without *Modify File Contents* — upload the
+same name each way and read the reply.
+
+*What a vendor server does with an upload that **terminates at the wrong
+length**.* The zero-length 417 means "that was all of it", so at that point
+what arrived either is or is not the size the 415 declared. `impl/kdxsrv`
+renames whatever it received into place, which publishes a truncated file that
+looks whole; `kdx-server` refuses and keeps the partial, which also leaves the
+transfer resumable. *Experiment:* send a 415 declaring *n*, a 417 carrying
+*n/2*, then the terminator, and list the folder.
+
+
 `CONFIRMED` — **the transfer opener carries the client's own user id and not a
 constant**, on the upload side exactly as on the download side. The id is the
 `u64be` at `+0x20` of Server Info (105), the same message that carries the

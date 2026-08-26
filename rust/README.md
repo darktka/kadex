@@ -11,7 +11,7 @@ rust/
   kdx-proto/   cipher, key schedule, framing        <- done
   kdx-net/     handshake, connections, messages     <- done (client path)
   kdx-cli/     a scriptable client                  <- done
-  kdx-server/  the daemon                           <- done, writes included
+  kdx-server/  the daemon                           <- done, transfers both ways
   kdx-ui/      the widget toolkit, a port of kdxui  <- done
   kdx-gui/     the client itself, a port of kdx_gui.py  <- chat, files, news
 ```
@@ -374,6 +374,100 @@ Two things it would be easy to get wrong, and both are tested:
   class's mask, and switching class redraws them; without the write-back,
   ticking class 1's boxes and then glancing at class 2 throws class 1's edits
   away silently.
+
+## kdxd takes uploads — 415, 416, 417, 418
+
+The last thing on the transfer link that said *not implemented*. `files_srv.rs`
+answered a 415 with `Ok(())` — a silent close, which a client reads as a failed
+transfer — while the download half beside it had been complete since slice 10.
+Now it is 415 → 416 → a run of 417 → 418, and `impl/kdxsrv`'s half is the
+reference it was written against.
+
+The asymmetries with the download are the whole of the interest.
+
+**The run is a loop, and the download's is not.** §7.4 is `CONFIRMED` both that
+one 414 carries a whole file *down* and that the vendor's own client sends many
+417 frames for a large file going *up* — "the 'one data frame' rule is a limit
+of the original server's reader, not of the protocol … so a server must loop."
+So this reads until the zero-length 417 rather than accepting exactly one
+frame. The test sends four frames of 1, 65 536, 3 and 100 000 bytes, because
+one iteration hides the entire question of how frames join up.
+
+**Nothing is held and nothing is sized by the peer.** `Conn::read_frame_streaming`
+pours each frame into the `.part` file through one 64 KiB buffer, so a 3 GB
+upload costs what a 3 KB one costs. The 415's `size` is a peer-chosen `u64` and
+is used for exactly two things — the cap the data frames are read under, and
+the length the finished file is checked against. It never sizes an allocation.
+
+**What bounds how much a peer may write** is new, and it is two halves that are
+both needed. `files::upload_payload_cap(remaining)` is set after the 415 and
+before the first 417, so a frame header claiming more than the file still owes
+is refused before a byte of its body is read; and the running total is checked
+against the same remainder as frames arrive, because the cap never falls below
+`TRANSFER_CONTROL_FLOOR` and a peer that declared twenty bytes could otherwise
+send 4 KiB frames for as long as it liked. Without both, an upload is a
+disk-fill with a login attached.
+
+### Three places this does not copy the Python
+
+Each is a defect in `impl/kdxsrv` that shows up only with a second client, a
+hostile one, or bad luck.
+
+**A partial upload is `.name.part`, not `name.part`.** The leading dot is
+load-bearing: `Tree::list` skips dotfiles and `check_component` refuses a
+component that starts with one, so a half-received file is invisible to a
+listing *and* unreachable by name — it cannot be downloaded, renamed, moved or
+deleted while it is arriving. The Python's is an ordinary visible file, so a
+second client can list it and download half of a file that is still being
+written, and get a plausible truncated copy with nothing to say it is one.
+
+**A file that does not weigh what it was declared to weigh is not published.**
+The terminator means "that was all of it", so what is on disk must then be the
+size the 415 announced. The Python renames whatever it got. `kdx-server`
+refuses and keeps the partial — which is also the only outcome that leaves the
+transfer resumable, since the resume point is read from the partial's length.
+
+**Overwriting an existing file needs `modify_file_contents`.** §7.8 has a
+privilege whose name says exactly this (bit 17, `LIKELY`), and the Python
+checks nothing — so an account holding only *Create Files* can destroy a file
+it may not delete, rename or read. This is **our reading and is marked as
+ours**, at the code and in protocol.md §7.4's new `OPEN` note: it costs nothing
+if it is wrong (give the class the bit) and costs somebody their file if it is
+right and absent.
+
+### And one thing that is not in the Python at all
+
+`UPLOADING` is a table of the destinations being written right now, and a 415
+for a claimed one is refused before its 416. Two clients dropping the same file
+into `Uploads [UL]` is the *ordinary* way to reach this — as is a retry that
+races the connection it is retrying — and without the claim both stat the same
+partial, both get the same resume point, and both append: what lands is the two
+streams interleaved at slice boundaries, at a length that passes the completion
+check about half the time.
+
+### What the tests are worth
+
+Eighteen new ones. The 415 parser is checked against **byte vectors from the
+Python** (`gen_net_vectors.py` grew an `uploadrequest` and an `uploadready`
+kind), which is not agreeing with ourselves: `impl/kdx` builds the request the
+vendor's own server accepts. The vectors vary the four `u8` string lengths on
+purpose — the path block sits *after* them, so a parser that indexes it at a
+constant offset lands in the middle of a string — and one row's path block is
+over 255 bytes, without which a `u8` read of the `u16be` at `+0x46` would pass.
+
+The server half is driven end to end over a real socket pair: the file lands
+byte for byte (not merely at the right length), an interrupted 200 000-byte
+upload resumes from 98 304 exactly as §7.4's live capture recorded, the partial
+is asserted invisible *and* unaddressable, and each gate — the account bit, the
+name, the destination, `create_files`, `modify_file_contents` — is refused with
+the code it should be refused with.
+
+One of those tests corrected a belief while it was being written: **every stock
+class may upload, Guest included.** `STOCK_GUEST`'s §7.5 byte 1 is `0x30`,
+which is download `0x20` and upload `0x10` both set, so the account that may
+*not* upload has to be built rather than taken from a stock class — and a test
+that assumed otherwise would have been asserting the opposite of what it looked
+like it asserted, silently, because the upload would simply have succeeded.
 
 ## Get Info — one command, two frames
 
@@ -1416,6 +1510,17 @@ checked after every slice that touches the network crate:
     $ otool -L target/release/kdxd
     target/release/kdxd:
             /usr/lib/libSystem.B.dylib
+
+On Linux the same check is `ldd`, and the same answer: libc, libgcc_s and the
+vdso, which is what a Rust binary that links nothing third-party looks like
+there. Measured after the upload half landed, since that is the slice that put
+file writing into the daemon:
+
+    $ ldd target/release/kdxd
+            linux-vdso.so.1
+            libgcc_s.so.1 => /usr/lib/libgcc_s.so.1
+            libc.so.6 => /usr/lib/libc.so.6
+            /lib64/ld-linux-x86-64.so.2
 
 The three DejaVu 2.37 faces in `kdx-ui/fonts/` are `include_bytes!`d into the
 binary (1.8 MB). They are freely-licensed third-party assets, not vendor
