@@ -3434,3 +3434,201 @@ pub fn parse_broadcast_push(payload: &[u8]) -> Option<(u32, String)> {
         text(payload.get(BROADCAST_PUSH_HEAD..)?),
     ))
 }
+
+// --- §7.9 the two monitors — 143 and 803 -----------------------------------
+
+/// The fixed part of one 143 record.
+pub const CONNECTION_HEAD: usize = 0x68;
+
+/// The `0x20` preamble a 803 opens with, before any process record.
+pub const PROCESS_PREAMBLE: usize = 0x20;
+
+/// The fixed part of one 803 record.
+pub const PROCESS_HEAD: usize = 0x3c;
+
+/// One row of the Connection Monitor (§7.9's 143).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Connection {
+    /// `u32be` at `+0x00` — sequential per server, and **not** the user id.
+    pub id: u32,
+    /// `u32be` at `+0x04`. `LIKELY` a task; 0 in every stock record captured.
+    pub task: u32,
+    /// `u64be` at `+0x08` — the detail pane draws this as the login time.
+    pub connected: u64,
+    /// `u64be` at `+0x10`.
+    pub second: u64,
+    /// `u64be` at `+0x18` — drawn as idle time.
+    pub idle_since: u64,
+    pub nickname: String,
+    pub login: String,
+    pub class_name: String,
+    /// `"host:port"`.
+    pub address: String,
+}
+
+/// Read a 143 Connection Monitor Info.
+///
+/// # No preamble, no count, and a `0x68` header
+///
+/// §7.9 is `CONFIRMED` on all three: the reader consumes the buffer, and each
+/// record is a `0x68` header, four `u8` string lengths at `+0x60`, the strings,
+/// and padding to **4**.
+///
+/// # The reading this is not
+///
+/// `impl/kdx/messages.py::parse_connection_monitor` and
+/// `impl/kdxsrv/records.py::connection_monitor` both use a **4-byte preamble,
+/// a `0x64` header, lengths at `+0x5c` and padding to 8** — and every string
+/// still comes out right most of the time, because the two errors cancel: `+4`
+/// on where a record starts and `-4` on where its lengths are.
+///
+/// They come apart when
+/// `roundup8` and `roundup4` of a record's end differ by anything but 4 —
+/// which, since a true record ends at `0x68 + S` and `0x68` is a multiple of
+/// 8, is **`S mod 8` in `{0, 5, 6, 7}`**.
+///
+/// `captures/rust8/EVIDENCE.txt` wrote that set as `{4, 1, 2, 3}`, the
+/// complement, because it derived it from `u = 100 + S` and left the old
+/// reading's own 4-byte preamble out. The correction matters in a practical
+/// way: `captures/mon-143.bin`'s string totals are 42 and 35 — `S mod 8` of 2
+/// and 3 — so the vendor's own capture is in the **agreeing** set and does not
+/// discriminate the two readings at all. `kdx-net/tests/monitors.rs` builds the
+/// case that does, and measures the residues rather than re-deriving them.
+///
+/// On a divergent residue the vendor's own client drew **one** row where a
+/// stock server had five. So this does not port either Python function.
+pub fn parse_connection_monitor(payload: &[u8]) -> Vec<Connection> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + CONNECTION_HEAD <= payload.len() {
+        let lens: [usize; 4] = match payload.get(off + 0x60..off + 0x64) {
+            Some(b) => [b[0] as usize, b[1] as usize, b[2] as usize, b[3] as usize],
+            None => break,
+        };
+        let total: usize = lens.iter().sum();
+        let body = off + CONNECTION_HEAD;
+        if body + total > payload.len() {
+            // A record that claims more than the buffer holds ends the walk
+            // rather than being half-read: there is no count to check it
+            // against, so the buffer IS the check.
+            break;
+        }
+        let (Some(id), Some(task)) = (be32(payload, off), be32(payload, off + 0x04)) else {
+            break;
+        };
+        let mut at = body;
+        let mut take = |n: usize| {
+            let s = text(payload.get(at..at + n).unwrap_or(&[]));
+            at += n;
+            s
+        };
+        out.push(Connection {
+            id,
+            task,
+            connected: be64(payload, off + 0x08).unwrap_or(0),
+            second: be64(payload, off + 0x10).unwrap_or(0),
+            idle_since: be64(payload, off + 0x18).unwrap_or(0),
+            nickname: take(lens[0]),
+            login: take(lens[1]),
+            class_name: take(lens[2]),
+            address: take(lens[3]),
+        });
+        off = round4(body + total);
+    }
+    out
+}
+
+/// Build a 143. The inverse of [`parse_connection_monitor`].
+pub fn build_connection_monitor(rows: &[Connection]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for r in rows {
+        let parts = [
+            wire_capped(&r.nickname, 0xFF),
+            wire_capped(&r.login, 0xFF),
+            wire_capped(&r.class_name, 0xFF),
+            wire_capped(&r.address, 0xFF),
+        ];
+        let mut rec = vec![0u8; CONNECTION_HEAD];
+        rec[0x00..0x04].copy_from_slice(&r.id.to_be_bytes());
+        rec[0x04..0x08].copy_from_slice(&r.task.to_be_bytes());
+        rec[0x08..0x10].copy_from_slice(&r.connected.to_be_bytes());
+        rec[0x10..0x18].copy_from_slice(&r.second.to_be_bytes());
+        rec[0x18..0x20].copy_from_slice(&r.idle_since.to_be_bytes());
+        for (i, p) in parts.iter().enumerate() {
+            // `wire_capped` bounds each to 0xFF.
+            rec[0x60 + i] = p.len() as u8;
+        }
+        for p in &parts {
+            rec.extend_from_slice(p);
+        }
+        rec.resize(round4(rec.len()), 0);
+        out.extend_from_slice(&rec);
+    }
+    out
+}
+
+/// What a 803 says about the host, before any process.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HostMemory {
+    /// `u64be` at `+0x00`.
+    pub in_use: u64,
+    /// `u64be` at `+0x08`.
+    pub total: u64,
+    /// `u32be` at `+0x1c` — **the record count**, and the field that makes the
+    /// preamble more than filler.
+    pub count: u32,
+}
+
+/// One row of the Process Monitor (§7.9's 803).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Process {
+    /// The command line.
+    pub command: String,
+    /// Who it runs as.
+    pub owner: String,
+}
+
+/// Read a 803 Process List.
+///
+/// The `0x20` preamble is **not filler**: `+0x1c` is the record count, and a
+/// client given twenty zero bytes there draws an empty window over a full list.
+pub fn parse_process_list(payload: &[u8]) -> Option<(HostMemory, Vec<Process>)> {
+    if payload.len() < PROCESS_PREAMBLE {
+        return None;
+    }
+    let head = HostMemory {
+        in_use: be64(payload, 0x00)?,
+        total: be64(payload, 0x08)?,
+        count: be32(payload, 0x1c)?,
+    };
+    let mut out = Vec::new();
+    let mut off = PROCESS_PREAMBLE;
+    for _ in 0..head.count {
+        if off + PROCESS_HEAD > payload.len() {
+            break;
+        }
+        let ol = *payload.get(off + 0x39)? as usize;
+        let cl = *payload.get(off + 0x3a)? as usize;
+        let body = off + PROCESS_HEAD;
+        if body + ol + cl > payload.len() {
+            break;
+        }
+        // **The length bytes and the string bodies are in OPPOSITE orders**:
+        // the owner's length is at `+0x39` and the command's at `+0x3a`, and
+        // the bodies are the **command first**, then the owner.
+        //
+        // This is not a subtlety that can be reasoned past — the comment here
+        // originally said so and the code below still read them in the length
+        // order, which slices both strings at the right lengths in the wrong
+        // places. The rendered window showed a process owned by `"sh /"` whose
+        // command was `"mnt/src/docker/tier1_capture.shroot"`, i.e. the real
+        // command's tail with the real owner glued on. Nothing about the bytes
+        // is malformed and no length check can catch it; a person looking at
+        // the screen caught it, which is what `captures/`'s own rule is for.
+        let command = text(payload.get(body..body + cl)?);
+        let owner = text(payload.get(body + cl..body + cl + ol)?);
+        out.push(Process { command, owner });
+        off = round4(body + ol + cl);
+    }
+    Some((head, out))
+}

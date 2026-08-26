@@ -66,6 +66,7 @@ pub mod identity;
 pub mod ids;
 pub mod markdown;
 pub mod menu;
+pub mod monitors;
 pub mod news;
 pub mod newsgroup;
 pub mod newspost;

@@ -59,7 +59,8 @@ use crate::store::{self, LogKind};
 use crate::transfer::{self, Transfer, TransferId, XferMsg};
 use crate::{
     admin, book, chatwin, connect, fileops, files, folderacl, icon, identity, ids, info, menu,
-    news, newsgroup, newspost, pm, roomedit, rooms, serverwin, session, text, xferwin, Args,
+    monitors, news, newsgroup, newspost, pm, roomedit, rooms, serverwin, session, text, xferwin,
+    Args,
 };
 
 use crate::session::{Inbound, LinkState, NetCmd, NetEvent, ServerId, SessionHandle};
@@ -841,6 +842,7 @@ impl Client {
                 self.apply_folderacl_frame(ui, msg.server, *msgtype, payload);
                 self.apply_private_chat_frame(ui, msg.server, *msgtype, payload);
                 self.apply_roomedit_frame(ui, msg.server, *msgtype, payload);
+                self.apply_monitor_frame(ui, msg.server, *msgtype, payload);
             }
 
             // A 301 arrived. **Nothing is opened by it** — *"a window appearing
@@ -1263,6 +1265,10 @@ impl Client {
             // for `fileops::on_event`'s reason.
             (_, id) if fileops::owns(id) => {
                 self.on_fileops_event(ui, e);
+                true
+            }
+            (_, id) if monitors::owns(id) => {
+                self.on_monitor_event(ui, e);
                 true
             }
             (_, id) if roomedit::owns(id) => {
@@ -1740,6 +1746,8 @@ impl Client {
             Command::RoomDelete => self.room_delete_from_context(ui),
             Command::PrivateChat => self.private_chat_from_context(ui),
             Command::RoomSettings => self.room_settings_from_context(ui),
+            Command::ConnMonitor => self.open_monitor(ui, monitors::Which::Connections),
+            Command::ProcMonitor => self.open_monitor(ui, monitors::Which::Processes),
             Command::TransferResume => self.transfer_from_context(ui, true),
             Command::TransferCancel => self.transfer_from_context(ui, false),
             Command::TransferClear => self.on_xfer_action(ui, xferwin::Action::Clear),
@@ -4791,6 +4799,117 @@ impl Client {
         let mut ev = Vec::new();
         rooms::open_delete(ui, server, chat_id, &name, &mut ev);
         self.scratch.append(&mut ev);
+    }
+
+    /// Open a monitor and ask it to fill.
+    fn open_monitor(&mut self, ui: &mut Ui, which: monitors::Which) {
+        let Some(server) = self.active else {
+            self.status(ui, "connect to a server first");
+            return;
+        };
+        let mut ev = Vec::new();
+        monitors::open(ui, which, server, &mut ev);
+        self.scratch.append(&mut ev);
+        // **The order matters for the connection monitor**: §7.9 measured that
+        // a 142 before any 140 answers `1/3`, so the subscription goes first.
+        // The process monitor's single 800 IS its request and is answered with
+        // an 803 directly.
+        for op in monitors::open_requests(which) {
+            self.send_raw(server, *op, Vec::new());
+        }
+    }
+
+    /// One event in a monitor.
+    fn on_monitor_event(&mut self, ui: &mut Ui, e: &Event) {
+        match monitors::on_event(ui, e) {
+            monitors::Action::Ask { server, msgtype } => {
+                if !self.send_raw(server, msgtype, Vec::new()) {
+                    if let Some(w) = monitors::which_of(e.id) {
+                        monitors::set_status(ui, w, "not connected");
+                    }
+                }
+            }
+            monitors::Action::Close { which, server } => {
+                // Unsubscribe before the window goes: a 141 left unsent leaves
+                // a subscription open on the server for a window nobody has.
+                if let Some(server) = server {
+                    self.send_raw(server, monitors::close_request(which), Vec::new());
+                }
+                let mut ev = Vec::new();
+                ui.windows_mut().close_window(
+                    match which {
+                        monitors::Which::Connections => ids::CONN_MONITOR_WIN,
+                        monitors::Which::Processes => ids::PROC_MONITOR_WIN,
+                    },
+                    &mut ev,
+                );
+                self.scratch.append(&mut ev);
+            }
+            monitors::Action::None => {}
+        }
+    }
+
+    /// The frames the two monitors wait for.
+    fn apply_monitor_frame(&mut self, ui: &mut Ui, s: ServerId, msgtype: u32, payload: &[u8]) {
+        match msgtype {
+            143 => {
+                if monitors::watching(monitors::Which::Connections) != Some(s)
+                    || !monitors::is_open(ui, monitors::Which::Connections)
+                {
+                    return;
+                }
+                let rows = kdx_net::messages::parse_connection_monitor(payload);
+                monitors::set_connections(ui, &rows);
+            }
+            803 => {
+                if monitors::watching(monitors::Which::Processes) != Some(s)
+                    || !monitors::is_open(ui, monitors::Which::Processes)
+                {
+                    return;
+                }
+                match kdx_net::messages::parse_process_list(payload) {
+                    Some((host, rows)) => monitors::set_processes(ui, &host, &rows),
+                    None => monitors::set_status(
+                        ui,
+                        monitors::Which::Processes,
+                        "that 803 did not parse",
+                    ),
+                }
+            }
+            1 => {
+                let Some(err) = kdx_net::messages::parse_error(payload) else {
+                    return;
+                };
+                let which = match err.opcode {
+                    140..=142 => monitors::Which::Connections,
+                    800..=802 => monitors::Which::Processes,
+                    _ => return,
+                };
+                if err.ok() || monitors::watching(which) != Some(s) {
+                    return;
+                }
+                monitors::set_status(
+                    ui,
+                    which,
+                    &match (err.major, err.minor) {
+                        // §7.9 names this one specially, and it is worth
+                        // repeating: `1/3` is "the monitor is not open", NOT a
+                        // permissions problem. A client that reported every
+                        // type-1 as denied would send somebody to change an
+                        // account setting over a window they had not opened.
+                        (1, 3) => "the monitor is not open on the server — press                                    Refresh, which sends the 140 again"
+                            .to_string(),
+                        (1, 20) => "your account may not watch this: §7.5's byte 5                                     0x80, Can Get User Info"
+                            .to_string(),
+                        (a, b) => format!(
+                            "the server refused: {}",
+                            kdx_net::messages::error_name(a, b).unwrap_or("no reason given")
+                        ),
+                    },
+                );
+            }
+            _ => {}
+        }
     }
 
     /// `Room Settings…` from the room list's menu (218 → 219 → 220).

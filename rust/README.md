@@ -32,7 +32,7 @@ posting, newsgroup administration (below), user icons, the sidebar and its
 menus, markdown for chat lines, the settings file and the conversation logs.**
 
 What is left is a list rather than a paragraph, and it is in the binary rather
-than in a comment: `menu::DEFERRED` is sixteen commands, each carrying the
+than in a comment: `menu::DEFERRED` is fourteen commands, each carrying the
 seam a later slice hangs it off, and each appears in its own menu **greyed under
 its own label** rather than being absent - because a menu that omits a command
 cannot be told from a server that refused it. Ten of them are the
@@ -138,6 +138,45 @@ commands that used to be grey, each form, and every string at the 255 bytes a
 peer can actually send. The long-name sheet was wrong the first time - it
 photographed row 1 where the listing sorts case-insensitively and the long name
 is row 2 - which is the whole argument for looking at the pictures.
+
+## The two monitors, and a residue nobody had right
+
+`kdxd` already served both, so this is client work — but the wire layer had no
+parser for either, and writing them found two things.
+
+**The 143's two readings agree most of the time.** A superseded one — still live
+in `impl/kdx/messages.py::parse_connection_monitor` — uses a 4-byte preamble, a
+`0x64` header, lengths at `+0x5c` and padding to 8; the true one is no preamble,
+`0x68`, `+0x60` and padding to 4. The two errors *cancel*, `+4` on where a
+record starts against `-4` on where its lengths are, so every string comes out
+right on most inputs.
+
+`captures/rust8/EVIDENCE.txt` worked out the divergent set as `S mod 8 in
+{4,1,2,3}` and it is the **complement**: it derived `u = 100 + S`, leaving the
+old reading's own 4-byte preamble out. A true record ends at `0x68 + S` and
+`0x68` is a multiple of 8, so the set is `{0, 5, 6, 7}`. That is not a
+pedantic correction — `captures/mon-143.bin`'s string totals are 42 and 35, so
+`S mod 8` is 2 and 3 and **the vendor's own capture is in the agreeing set**. A
+test written to expect it to discriminate fails, which is how this was found.
+`kdx-net/tests/monitors.rs` builds the case that does and measures the residues
+rather than re-deriving them.
+
+**The 803's lengths and bodies are in opposite orders.** The owner's length is
+at `+0x39` and the command's at `+0x3a`, and the bodies are the **command
+first**. The parser's own comment said so and the code below it still read them
+in the length order — which slices both strings at the right lengths in the
+wrong places, and produces nothing malformed: the window showed a process owned
+by `"sh /"` running `"mnt/src/docker/tier1_capture.shroot"`, the real command's
+tail with the real owner glued on. No length check can catch that. Rendering
+`mon-803.bin` and looking at it did.
+
+They also open differently, and both are measured. The connection monitor is a
+per-session subscription and a 142 before any 140 answers **`1/3`** — not
+`1/20`, which would mean the account lacks the privilege — so a client that
+read every type-1 as "denied" would send somebody to change an account setting
+over a window they had not opened. The process monitor has no subscription: an
+**800** is what the vendor's client sends to open it and is answered with an 803
+directly, and 802 is the Refresh.
 
 ## The chat trio, and Delete Message
 

@@ -216,6 +216,12 @@ pub const ROOM_DELETE_WIN: WidgetId = 0x0018_0000;
 /// Room Settings — 218 Get Chat, then 220 Set Chat over the 219 it answers.
 pub const ROOM_EDIT_WIN: WidgetId = 0x0019_0000;
 
+/// The Connection Monitor — 140 to open, 142 to poll, 143 to fill (§7.9).
+pub const CONN_MONITOR_WIN: WidgetId = 0x001A_0000;
+
+/// The Process Monitor — 800 to open, 802 to refresh, 803 to fill (§7.9).
+pub const PROC_MONITOR_WIN: WidgetId = 0x001B_0000;
+
 // =============================================================================
 // The sidebar's buttons
 // =============================================================================
@@ -914,6 +920,10 @@ pub mod act {
     pub const ROOM_SETTINGS: u32 = APP_BASE + 0x6c;
     /// 200 Create Private Chat, then a 211 into the id its 216 carries.
     pub const PRIVATE_CHAT: u32 = APP_BASE + 0x6d;
+    /// Open the Connection Monitor (140, then 142).
+    pub const CONN_MONITOR: u32 = APP_BASE + 0x6e;
+    /// Open the Process Monitor (800).
+    pub const PROC_MONITOR: u32 = APP_BASE + 0x6f;
 
     /// `PICK_SERVER + n` makes `servers[n]` the active one — an INDEX into the
     /// slice the menu was built from, not a [`crate::session::ServerId`].
@@ -1321,6 +1331,8 @@ mod tests {
             act::ROOM_DELETE,
             act::ROOM_SETTINGS,
             act::PRIVATE_CHAT,
+            act::CONN_MONITOR,
+            act::PROC_MONITOR,
             act::XFER_RESUME,
             act::XFER_CANCEL,
             act::XFER_CLEAR,

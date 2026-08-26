@@ -152,15 +152,13 @@ pub struct Deferred {
 ///
 /// `static`, not `const`: [`decode`] hands out `&'static Deferred`, and a
 /// `const` has no address to borrow.
-pub static DEFERRED: [&Deferred; 16] = [
+pub static DEFERRED: [&Deferred; 14] = [
     &HISTORY,
     &APPEARANCE,
     &VOICE,
     &ALL_SERVERS,
     &ACCOUNTS,
     &SERVER_SETTINGS,
-    &CONN_MONITOR,
-    &PROC_MONITOR,
     &CHANGE_PASSWORD,
     &COPY_ALL,
     &OPEN_URL,
@@ -244,19 +242,7 @@ static SERVER_SETTINGS: Deferred = Deferred {
     seam: "NetCmd::Raw / NetEvent::Frame",
 };
 
-static CONN_MONITOR: Deferred = Deferred {
-    action: LATER_BASE + 8,
-    label: "Connection Monitor…",
-    name: "Connection Monitor",
-    seam: "NetCmd::Raw / NetEvent::Frame; one ListView refreshed on a push",
-};
 
-static PROC_MONITOR: Deferred = Deferred {
-    action: LATER_BASE + 9,
-    label: "Process Monitor…",
-    name: "Process Monitor",
-    seam: "NetCmd::Raw / NetEvent::Frame; one ListView refreshed on a push",
-};
 
 static CHANGE_PASSWORD: Deferred = Deferred {
     action: LATER_BASE + 10,
@@ -596,6 +582,10 @@ pub enum Command {
     PrivateChat,
     /// 218 Get Chat, then 220 Set Chat over the 219 it answers.
     RoomSettings,
+    /// Open the Connection Monitor (140, then 142).
+    ConnMonitor,
+    /// Open the Process Monitor (800).
+    ProcMonitor,
     /// A command that is in the menu to say it is not built. Unreachable by
     /// clicking — [`kdx_ui::widgets::Menu`] does not emit a pick for a disabled
     /// item — and decodable anyway, so a sidebar button can share the table and
@@ -669,6 +659,8 @@ pub fn decode(action: u32) -> Option<Command> {
         act::ROOM_DELETE => Some(Command::RoomDelete),
         act::PRIVATE_CHAT => Some(Command::PrivateChat),
         act::ROOM_SETTINGS => Some(Command::RoomSettings),
+        act::CONN_MONITOR => Some(Command::ConnMonitor),
+        act::PROC_MONITOR => Some(Command::ProcMonitor),
         NOTICE => Some(Command::Notice),
         a if (act::SCALE..SCALE_END).contains(&a) => {
             Some(Command::Scale(act::SCALES[(a - act::SCALE) as usize]))
@@ -1017,8 +1009,8 @@ fn server_tail(f: &Facts, hidden: usize) -> Vec<MenuItem> {
         later(&ACCOUNTS, MenuIcon::User),
         MenuItem::new("Folder Access\u{2026}", act::FOLDER_ACCESS).icon(MenuIcon::File),
         later(&SERVER_SETTINGS, MenuIcon::Gear),
-        later(&CONN_MONITOR, MenuIcon::Info),
-        later(&PROC_MONITOR, MenuIcon::Gear),
+        MenuItem::new("Connection Monitor\u{2026}", act::CONN_MONITOR).icon(MenuIcon::Info),
+        MenuItem::new("Process Monitor\u{2026}", act::PROC_MONITOR).icon(MenuIcon::Gear),
         later(&CHANGE_PASSWORD, MenuIcon::Gear),
         MenuItem::new("Empty Trash\u{2026}", act::EMPTY_TRASH).icon(MenuIcon::Delete),
         MenuItem::separator(),

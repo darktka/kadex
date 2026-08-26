@@ -471,7 +471,66 @@ fn main() {
         ui.render_sheet(Some(&out("gui-folder-access")));
     }
 
-    println!("wrote captures/rust22/gui-files-*.png, gui-info-*.png and gui-folder-access.png");
+    // --- the two monitors, from the vendor's own captured frames ------------
+    //
+    // Not built here: `captures/mon-143.bin` and `mon-803.bin` are what a real
+    // 1.620 server sent, so these two sheets show the client drawing the
+    // vendor's own bytes rather than a fixture somebody wrote to look right.
+    for (which, file, msgtype) in [
+        (kdx_gui::monitors::Which::Connections, "mon-143.bin", 143u32),
+        (kdx_gui::monitors::Which::Processes, "mon-803.bin", 803),
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../captures")
+            .join(file);
+        let Ok(raw) = std::fs::read(&path) else {
+            println!("SKIP {file}: not in this tree");
+            continue;
+        };
+        let (mut ui, mut c, _rx) = browser(listing.clone());
+        let mut ev: Vec<Event> = Vec::new();
+        kdx_gui::monitors::open(&mut ui, which, 1, &mut ev);
+        c.on_frame(&mut ui, &ev);
+        deliver(&mut c, &mut ui, msgtype, raw);
+        ui.render_sheet(Some(&out(match which {
+            kdx_gui::monitors::Which::Connections => "gui-conn-monitor",
+            kdx_gui::monitors::Which::Processes => "gui-proc-monitor",
+        })));
+    }
+
+    // --- Room Settings, on a voice room -------------------------------------
+    {
+        let (mut ui, mut c, _rx) = browser(listing.clone());
+        let mut ev: Vec<Event> = Vec::new();
+        kdx_gui::roomedit::open(&mut ui, 1, 2, "Voice Chat", &mut ev);
+        c.on_frame(&mut ui, &ev);
+        deliver(
+            &mut c,
+            &mut ui,
+            506,
+            class_list(&["Administrator", "User", "Guest", "Custom Class 1"]),
+        );
+        deliver(
+            &mut c,
+            &mut ui,
+            219,
+            kdx_net::messages::build_chat_info(&kdx_net::messages::ChatInfo {
+                chat_id: 2,
+                token: 0,
+                // Three masks that differ, which is the whole point of showing
+                // three check boxes rather than three levels.
+                join_mask: kdx_net::news::class_mask(&[0, 1, 2]),
+                send_mask: kdx_net::news::class_mask(&[0, 1]),
+                topic_mask: kdx_net::news::class_mask(&[0]),
+                flags: kdx_net::messages::CHAT_FLAG_VOICE as u16,
+                name: "Voice Chat".to_string(),
+                description: "Voice Chat with anyone who joins this chat".to_string(),
+            }),
+        );
+        ui.render_sheet(Some(&out("gui-room-settings")));
+    }
+
+    println!("wrote captures/rust22/gui-*.png");
 }
 
 /// A 506 payload — the shape `kdx-server`'s `build_account_class_list` writes.
