@@ -2902,6 +2902,35 @@ account's **last modifier**, and the editor labels it *Last Modified By*. See
 else again: `build_set_account` writes there the login of the account being
 modified.
 
+`CONFIRMED` — **a 506 record carries the class id at `+0x28`**, and it is not
+merely the index. This section recorded the id as *"the index into the class
+list"*, which agrees on every stock server because the twelve classes come back
+in order — the same shape as §1's recurring failure, where a fixture holds a
+field constant and a variable looks like a constant.
+`captures/acct-506-fresh.bin` carries **0 through 11** at `+0x28` across its
+twelve records. `+0x29` and `+0x2b` are `0xff` on classes 0 and 1 respectively
+and 0 elsewhere; what they mean is `OPEN`.
+
+The two readings agreeing still matters, and is worth keeping: the class id is
+how §7.6's newsgroup masks and §7.8's folder masks number their slots, so all
+three line up with no translation.
+
+`CONFIRMED` — **the vendor pads records with whatever was in its buffer, not
+with zeros.** `captures/acct-503-c0.bin` ends `40`, `acct-510-eve.bin` ends
+`c3 61 bb`, and `mon-143.bin` pads with `2211` and `11`. Nothing reads those
+bytes, so an implementation should pad with zeros and a test should compare the
+meaningful record and its **length** rather than demanding byte-equality —
+which would be asserting that a port reproduces an artefact.
+
+`OPEN` — **no captured 510 can say anything about the override mask.** Both
+committed ones (`acct-510-eve.bin`, `acct-510-zo.bin`) are accounts whose two
+16-byte bitmaps are entirely zero, so a parser that read the mask from the wrong
+offset, or not at all, is indistinguishable from a correct one against them —
+and the defect that field exists to prevent (unticked privileges revoked outright
+rather than inherited, which is how a Guest-class account loses chat) would be
+invisible. *Experiment:* create an account in the vendor's editor with one
+privilege ticked and one untouched, and capture its 510.
+
 `CONFIRMED` — the string lengths in the account records (507/510/511/513) are
 genuine **u8** fields, settled by pushing them past 255: a 300-char login sent
 as a u16be at +0x7a came back in the 513 list as login `"L"` plus real name

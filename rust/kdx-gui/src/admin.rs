@@ -52,12 +52,20 @@ const T_NOTE: WidgetId = TRASH + 0x02;
 const T_OK: WidgetId = TRASH + 0x03;
 const T_CANCEL: WidgetId = TRASH + 0x04;
 
+const PW: WidgetId = ids::PASSWORD_WIN;
+const P_NEW: WidgetId = PW + 0x01;
+const P_AGAIN: WidgetId = PW + 0x02;
+const P_OK: WidgetId = PW + 0x03;
+const P_CANCEL: WidgetId = PW + 0x04;
+const P_MSG: WidgetId = PW + 0x05;
+const P_LABEL: WidgetId = PW + 0x10;
+
 const W: i32 = 400;
 const BUTTON_W: i32 = 90;
 
 pub fn owns(id: WidgetId) -> bool {
     let base = id & !0xFFFF;
-    base == KICK || base == CAST || base == TRASH
+    base == KICK || base == CAST || base == TRASH || base == PW
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,12 +79,96 @@ thread_local! {
     static KICKING: RefCell<Option<KickTarget>> = const { RefCell::new(None) };
     static CASTING: RefCell<Option<ServerId>> = const { RefCell::new(None) };
     static EMPTYING: RefCell<Option<ServerId>> = const { RefCell::new(None) };
+    static REPASSING: RefCell<Option<ServerId>> = const { RefCell::new(None) };
 }
 
 pub fn forget() {
     KICKING.with(|t| *t.borrow_mut() = None);
     CASTING.with(|t| *t.borrow_mut() = None);
     EMPTYING.with(|t| *t.borrow_mut() = None);
+    REPASSING.with(|t| *t.borrow_mut() = None);
+}
+
+/// 550 Change Own Password.
+///
+/// # The plaintext never leaves this process
+///
+/// §7.5's 550 carries a **32-byte master key**, not a password: §4.4 derives it
+/// here, which is why a running server never sees one at all. The box types a
+/// password and sends a key, and the difference is the whole security story of
+/// this protocol — a server that is compromised cannot hand anybody a password
+/// because it has never held one.
+///
+/// Typed twice, because there is no way to check it afterwards: a 551 says the
+/// server took it, and the next login is when a typo shows up.
+pub fn open_password(ui: &mut Ui, server: ServerId, ev: &mut Vec<Event>) -> WidgetId {
+    let th = ui.theme().clone();
+    REPASSING.with(|t| *t.borrow_mut() = Some(server));
+    const H: i32 = 180;
+    let mut win = form(ui, PW, "KDX Change Password", H, ev);
+    {
+        let c: &mut Panel = win.content_mut();
+        for (i, (t, id)) in [("New password", P_NEW), ("Again", P_AGAIN)]
+            .into_iter()
+            .enumerate()
+        {
+            let y = 18 + i as i32 * 30;
+            c.base_mut().add(Box::new(
+                Label::new(P_LABEL + i as WidgetId, Point::new(16, y + 4), t)
+                    .color(th.text_dim)
+                    .font(th.font_small)
+                    .max_w(110),
+            ));
+            c.base_mut().add(Box::new(
+                TextField::new(id, Point::new(132, y), W - 148, &th)
+                    .secret(true)
+                    .submit_on_enter(true),
+            ));
+        }
+        c.base_mut().add(Box::new(
+            Label::new(
+                P_MSG,
+                Point::new(16, 86),
+                "The password itself never leaves this program: what goes on the \
+                 wire is a key derived from it (§4.4).",
+            )
+            .color(th.text_dim)
+            .font(th.font_small)
+            .max_w(W - 32),
+        ));
+        c.base_mut().add(Box::new(
+            Button::new(
+                P_OK,
+                Point::new(W - 2 * BUTTON_W - 22, H - 44),
+                BUTTON_W,
+                "Change",
+                &th,
+            )
+            .default(true),
+        ));
+        c.base_mut().add(Box::new(Button::new(
+            P_CANCEL,
+            Point::new(W - BUTTON_W - 16, H - 44),
+            BUTTON_W,
+            "Cancel",
+            &th,
+        )));
+    }
+    let id = ui.windows_mut().add_window(win);
+    ui.windows_mut().set_focus(Some(P_NEW));
+    id
+}
+
+/// Put a line on the password box.
+pub fn set_password_message(ui: &mut Ui, line: &str) {
+    let clipped = gtext::clip(line, gtext::CLIP_PROSE);
+    let Some(w) = ui.windows_mut().window_mut(PW) else {
+        return;
+    };
+    if let Some(l) = widget_mut::<Label>(w.content_mut(), P_MSG) {
+        l.set_text(clipped);
+    }
+    ui.windows_mut().mark_dirty();
 }
 
 fn form(ui: &mut Ui, id: WidgetId, title: &str, h: i32, ev: &mut Vec<Event>) -> Window {
@@ -291,6 +383,13 @@ pub enum Action {
     Broadcast { server: ServerId, text: String },
     /// 421.
     EmptyTrash { server: ServerId },
+    /// 550 Change Own Password — the **key**, never the password.
+    ChangePassword {
+        server: ServerId,
+        /// Boxed and named for what it is, so nothing in a log or a `Debug`
+        /// can mistake it for a password.
+        master: Box<[u8; 32]>,
+    },
     Close(WidgetId),
 }
 
@@ -299,7 +398,8 @@ impl Action {
         match self {
             Action::Kick { server, .. }
             | Action::Broadcast { server, .. }
-            | Action::EmptyTrash { server } => Some(*server),
+            | Action::EmptyTrash { server }
+            | Action::ChangePassword { server, .. } => Some(*server),
             _ => None,
         }
     }
@@ -313,6 +413,7 @@ impl Action {
                 Some((154, kdx_net::messages::build_broadcast_request(text)))
             }
             Action::EmptyTrash { .. } => Some((421, Vec::new())),
+            Action::ChangePassword { master, .. } => Some((550, master.to_vec())),
             _ => None,
         }
     }
@@ -331,6 +432,10 @@ pub fn on_event(ui: &mut Ui, e: &Event) -> Action {
             None => Action::Close(TRASH),
         },
         (EventKind::Clicked, T_CANCEL) => Action::Close(TRASH),
+        (EventKind::Clicked, P_OK) | (EventKind::Submitted, P_NEW) | (EventKind::Submitted, P_AGAIN) => {
+            password(ui)
+        }
+        (EventKind::Clicked, P_CANCEL) => Action::Close(PW),
         _ => Action::None,
     }
 }
@@ -367,6 +472,43 @@ fn kick(ui: &mut Ui) -> Action {
         }),
         name: t.name,
     }
+}
+
+fn password(ui: &mut Ui) -> Action {
+    let Some(server) = REPASSING.with(|t| *t.borrow()) else {
+        return Action::Close(PW);
+    };
+    let first = field(ui, PW, P_NEW);
+    let again = field(ui, PW, P_AGAIN);
+    if first != again {
+        set_password_message(ui, "the two do not match");
+        return Action::None;
+    }
+    // An empty password is legal — §4.4 derives a key from "" like any other
+    // string — and it is worth saying out loud rather than refusing, because a
+    // server whose account has one lets anybody in who knows the login.
+    if first.is_empty() {
+        set_password_message(
+            ui,
+            "an EMPTY password: anybody who knows this login can be you. Press              Change again to mean it.",
+        );
+        // The second press goes through: the message is a warning and not a
+        // refusal, and this is the one place a form asks twice.
+        REPASSING.with(|t| *t.borrow_mut() = Some(server));
+        if !EMPTY_WARNED.with(|w| w.replace(true)) {
+            return Action::None;
+        }
+    }
+    EMPTY_WARNED.with(|w| w.set(false));
+    Action::ChangePassword {
+        server,
+        master: Box::new(kdx_proto::master_key(first.as_bytes())),
+    }
+}
+
+thread_local! {
+    /// Whether the empty-password warning has been shown once.
+    static EMPTY_WARNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn broadcast(ui: &mut Ui) -> Action {

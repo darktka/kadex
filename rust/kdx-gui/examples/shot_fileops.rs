@@ -530,6 +530,36 @@ fn main() {
         ui.render_sheet(Some(&out("gui-room-settings")));
     }
 
+    // --- Accounts, from the vendor's own 513, 506 and 510 -------------------
+    {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../captures");
+        let (list, classes, one) = (
+            std::fs::read(dir.join("acct-513-multi.bin")),
+            std::fs::read(dir.join("acct-506-fresh.bin")),
+            std::fs::read(dir.join("acct-510-zo.bin")),
+        );
+        if let (Ok(list), Ok(classes), Ok(one)) = (list, classes, one) {
+            let (mut ui, mut c, _rx) = browser(listing.clone());
+            let mut ev: Vec<Event> = Vec::new();
+            kdx_gui::accounts::open(&mut ui, 1, &mut ev);
+            c.on_frame(&mut ui, &ev);
+            deliver(&mut c, &mut ui, 513, list);
+            deliver(&mut c, &mut ui, 506, classes);
+            // One account whose privileges are a MIXTURE, so the three states
+            // are all on screen: the capture's bitmaps are all-zero (every
+            // privilege inherited), so two rows are set here to show `yes` and
+            // `no` beside them.
+            let mut rec = kdx_net::account::parse_account(&one).expect("a 510 parses");
+            rec.perms[1] |= 0x20;
+            rec.mask[1] |= 0x20; // Can Download -> yes
+            rec.mask[2] |= 0x20; // Can Delete   -> no (mask set, value clear)
+            kdx_gui::accounts::set_record(&mut ui, rec);
+            ui.render_sheet(Some(&out("gui-accounts")));
+        } else {
+            println!("SKIP accounts: captures missing");
+        }
+    }
+
     println!("wrote captures/rust22/gui-*.png");
 }
 

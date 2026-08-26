@@ -152,14 +152,12 @@ pub struct Deferred {
 ///
 /// `static`, not `const`: [`decode`] hands out `&'static Deferred`, and a
 /// `const` has no address to borrow.
-pub static DEFERRED: [&Deferred; 14] = [
+pub static DEFERRED: [&Deferred; 12] = [
     &HISTORY,
     &APPEARANCE,
     &VOICE,
     &ALL_SERVERS,
-    &ACCOUNTS,
     &SERVER_SETTINGS,
-    &CHANGE_PASSWORD,
     &COPY_ALL,
     &OPEN_URL,
     &COPY_DESCRIPTION,
@@ -226,13 +224,6 @@ static ALL_SERVERS: Deferred = Deferred {
 };
 
 
-static ACCOUNTS: Deferred = Deferred {
-    action: LATER_BASE + 5,
-    label: "Accounts…",
-    name: "Accounts",
-    seam: "the account opcodes over NetCmd::Raw, read back from NetEvent::Frame; \
-           a different audience, and a later slice",
-};
 
 
 static SERVER_SETTINGS: Deferred = Deferred {
@@ -244,12 +235,6 @@ static SERVER_SETTINGS: Deferred = Deferred {
 
 
 
-static CHANGE_PASSWORD: Deferred = Deferred {
-    action: LATER_BASE + 10,
-    label: "Change Password…",
-    name: "Change Password",
-    seam: "NetCmd::Raw",
-};
 
 
 static COPY_ALL: Deferred = Deferred {
@@ -586,6 +571,10 @@ pub enum Command {
     ConnMonitor,
     /// Open the Process Monitor (800).
     ProcMonitor,
+    /// Open the Accounts editor (512, and a 505 beside it).
+    Accounts,
+    /// Open the Change Own Password box (550).
+    ChangePassword,
     /// A command that is in the menu to say it is not built. Unreachable by
     /// clicking — [`kdx_ui::widgets::Menu`] does not emit a pick for a disabled
     /// item — and decodable anyway, so a sidebar button can share the table and
@@ -661,6 +650,8 @@ pub fn decode(action: u32) -> Option<Command> {
         act::ROOM_SETTINGS => Some(Command::RoomSettings),
         act::CONN_MONITOR => Some(Command::ConnMonitor),
         act::PROC_MONITOR => Some(Command::ProcMonitor),
+        act::ACCOUNTS => Some(Command::Accounts),
+        act::CHANGE_PASSWORD => Some(Command::ChangePassword),
         NOTICE => Some(Command::Notice),
         a if (act::SCALE..SCALE_END).contains(&a) => {
             Some(Command::Scale(act::SCALES[(a - act::SCALE) as usize]))
@@ -1006,12 +997,12 @@ fn server_tail(f: &Facts, hidden: usize) -> Vec<MenuItem> {
         // The vendor's per-server submenu, in its own order: what you do to
         // people, then what an administrator does to the server.
         MenuItem::new("Broadcast\u{2026}", act::BROADCAST).icon(MenuIcon::Chat),
-        later(&ACCOUNTS, MenuIcon::User),
+        MenuItem::new("Accounts\u{2026}", act::ACCOUNTS).icon(MenuIcon::User),
         MenuItem::new("Folder Access\u{2026}", act::FOLDER_ACCESS).icon(MenuIcon::File),
         later(&SERVER_SETTINGS, MenuIcon::Gear),
         MenuItem::new("Connection Monitor\u{2026}", act::CONN_MONITOR).icon(MenuIcon::Info),
         MenuItem::new("Process Monitor\u{2026}", act::PROC_MONITOR).icon(MenuIcon::Gear),
-        later(&CHANGE_PASSWORD, MenuIcon::Gear),
+        MenuItem::new("Change Password\u{2026}", act::CHANGE_PASSWORD).icon(MenuIcon::Gear),
         MenuItem::new("Empty Trash\u{2026}", act::EMPTY_TRASH).icon(MenuIcon::Delete),
         MenuItem::separator(),
         // Last, because wanting another server is the usual reason for opening

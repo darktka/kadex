@@ -44,6 +44,7 @@ use kdx_net::news as wirenews;
 // wire. Two modules called `files` in one file is how a 400 comes to be built
 // by the thing that draws it.
 use kdx_net::files::{self as netfiles, SearchHit};
+use kdx_net::account as netacct;
 use kdx_net::folder as netfolder;
 use kdx_ui::app::{Next, Ui, Waker};
 use kdx_ui::list::{Cell, RowStyle};
@@ -58,9 +59,9 @@ use crate::state::{self, Change, Compose, ServerState};
 use crate::store::{self, LogKind};
 use crate::transfer::{self, Transfer, TransferId, XferMsg};
 use crate::{
-    admin, book, chatwin, connect, fileops, files, folderacl, icon, identity, ids, info, menu,
-    monitors, news, newsgroup, newspost, pm, roomedit, rooms, serverwin, session, text, xferwin,
-    Args,
+    accounts, admin, book, chatwin, connect, fileops, files, folderacl, icon, identity, ids, info,
+    menu, monitors, news, newsgroup, newspost, pm, roomedit, rooms, serverwin, session, text,
+    xferwin, Args,
 };
 
 use crate::session::{Inbound, LinkState, NetCmd, NetEvent, ServerId, SessionHandle};
@@ -587,6 +588,7 @@ impl Context {
 enum AdminForm {
     Broadcast,
     EmptyTrash,
+    Password,
 }
 
 /// Which of `fileops`'s four forms a browser menu pick opens.
@@ -843,6 +845,7 @@ impl Client {
                 self.apply_private_chat_frame(ui, msg.server, *msgtype, payload);
                 self.apply_roomedit_frame(ui, msg.server, *msgtype, payload);
                 self.apply_monitor_frame(ui, msg.server, *msgtype, payload);
+                self.apply_accounts_frame(ui, msg.server, *msgtype, payload);
             }
 
             // A 301 arrived. **Nothing is opened by it** — *"a window appearing
@@ -1265,6 +1268,10 @@ impl Client {
             // for `fileops::on_event`'s reason.
             (_, id) if fileops::owns(id) => {
                 self.on_fileops_event(ui, e);
+                true
+            }
+            (_, id) if accounts::owns(id) => {
+                self.on_accounts_event(ui, e);
                 true
             }
             (_, id) if monitors::owns(id) => {
@@ -1748,6 +1755,8 @@ impl Client {
             Command::RoomSettings => self.room_settings_from_context(ui),
             Command::ConnMonitor => self.open_monitor(ui, monitors::Which::Connections),
             Command::ProcMonitor => self.open_monitor(ui, monitors::Which::Processes),
+            Command::Accounts => self.open_accounts(ui),
+            Command::ChangePassword => self.open_admin_form(ui, AdminForm::Password),
             Command::TransferResume => self.transfer_from_context(ui, true),
             Command::TransferCancel => self.transfer_from_context(ui, false),
             Command::TransferClear => self.on_xfer_action(ui, xferwin::Action::Clear),
@@ -4275,6 +4284,7 @@ impl Client {
         match which {
             AdminForm::Broadcast => admin::open_broadcast(ui, server, &mut ev),
             AdminForm::EmptyTrash => admin::open_empty_trash(ui, server, &mut ev),
+            AdminForm::Password => admin::open_password(ui, server, &mut ev),
         };
         self.scratch.append(&mut ev);
     }
@@ -4799,6 +4809,126 @@ impl Client {
         let mut ev = Vec::new();
         rooms::open_delete(ui, server, chat_id, &name, &mut ev);
         self.scratch.append(&mut ev);
+    }
+
+    /// Open the Accounts editor, and fill it.
+    ///
+    /// Two requests, as the other two class-indexed editors make: a **512** for
+    /// the accounts and a **505** for the class names, because a privilege that
+    /// says *inherit* means nothing on screen without the class it inherits
+    /// from.
+    fn open_accounts(&mut self, ui: &mut Ui) {
+        let Some(server) = self.active else {
+            self.status(ui, "connect to a server first");
+            return;
+        };
+        let mut ev = Vec::new();
+        accounts::open(ui, server, &mut ev);
+        self.scratch.append(&mut ev);
+        self.send_raw(server, netacct::op::GET_LIST, Vec::new());
+        self.send_raw(server, netacct::op::GET_CLASS_LIST, Vec::new());
+    }
+
+    /// One event in the Accounts editor.
+    fn on_accounts_event(&mut self, ui: &mut Ui, e: &Event) {
+        let action = accounts::on_event(ui, e);
+        if action == accounts::Action::Close {
+            let mut ev = Vec::new();
+            ui.windows_mut().close_window(ids::ACCOUNTS_WIN, &mut ev);
+            self.scratch.append(&mut ev);
+            return;
+        }
+        let (Some(server), Some((msgtype, payload))) = (action.server(), action.request()) else {
+            return;
+        };
+        if !self.send_raw(server, msgtype, payload) {
+            accounts::set_status(ui, "not connected");
+        }
+    }
+
+    /// The frames the Accounts editor waits for.
+    fn apply_accounts_frame(&mut self, ui: &mut Ui, s: ServerId, msgtype: u32, payload: &[u8]) {
+        if accounts::server() != Some(s) || !accounts::is_open(ui) {
+            return;
+        }
+        match msgtype {
+            netacct::op::LIST => match netacct::parse_account_list(payload) {
+                Some((count, rows)) => {
+                    if count as usize != rows.len() {
+                        accounts::set_status(
+                            ui,
+                            &format!(
+                                "{} of the {count} accounts the reply claims — the walk \
+                                 stopped early",
+                                rows.len()
+                            ),
+                        );
+                    }
+                    accounts::set_accounts(ui, rows);
+                }
+                None => accounts::set_status(ui, "that 513 did not parse"),
+            },
+            netacct::op::CLASS_LIST => match netacct::parse_class_list(payload) {
+                Some((_, classes)) => accounts::set_classes(ui, classes),
+                None => accounts::set_status(ui, "that 506 did not parse"),
+            },
+            netacct::op::INFO => match netacct::parse_account(payload) {
+                Some(rec) => accounts::set_record(ui, rec),
+                None => accounts::set_status(ui, "that 510 did not parse"),
+            },
+            // §7.5: a successful 508 is answered by a **pushed 515 and no
+            // type-1 at all**, so this is the acknowledgement.
+            netacct::op::DELETED => {
+                let gone = netacct::parse_login_only(payload);
+                accounts::set_status(ui, &format!("deleted {gone:?}"));
+                self.send_raw(s, netacct::op::GET_LIST, Vec::new());
+            }
+            1 => {
+                let Some(err) = kdx_net::messages::parse_error(payload) else {
+                    return;
+                };
+                let what = match err.opcode {
+                    netacct::op::GET_LIST => "list the accounts",
+                    netacct::op::GET => "read that account",
+                    netacct::op::CREATE => "create it",
+                    netacct::op::SET => "save it",
+                    netacct::op::DELETE => "delete it",
+                    netacct::op::GET_CLASS_LIST => "read the class list",
+                    _ => return,
+                };
+                if err.ok() {
+                    if matches!(err.opcode, netacct::op::CREATE | netacct::op::SET) {
+                        accounts::set_status(ui, "saved");
+                        self.send_raw(s, netacct::op::GET_LIST, Vec::new());
+                    }
+                    return;
+                }
+                accounts::set_status(
+                    ui,
+                    &match (err.major, err.minor) {
+                        // §7.5 measured these two and they mean different
+                        // things: 1/12 is "no such account", and a 1/20 on a
+                        // DELETE is the TARGET holding Protected Account rather
+                        // than anything about the caller.
+                        (1, 12) => "there is no account by that login".to_string(),
+                        (1, 20) if err.opcode == netacct::op::DELETE => {
+                            "that account is protected (§7.5's byte 0 0x80) — clear \
+                             the bit with a 511 first"
+                                .to_string()
+                        }
+                        (1, 20) => format!(
+                            "your account may not {what}: §7.5's byte 6 is where the \
+                             account privileges live"
+                        ),
+                        (a, b) => format!(
+                            "the server would not let you {what}: {}",
+                            kdx_net::messages::error_name(a, b).unwrap_or("no reason given")
+                        ),
+                    },
+                );
+            }
+            _ => {}
+        }
     }
 
     /// Open a monitor and ask it to fill.

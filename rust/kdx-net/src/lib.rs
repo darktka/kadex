@@ -4,6 +4,7 @@
 //! `protocol.md` and ported from `impl/kdx/`; see `rust/README.md` for the
 //! rules the port follows.
 
+pub mod account;
 pub mod conn;
 pub mod files;
 pub mod folder;

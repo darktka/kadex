@@ -32,7 +32,7 @@ posting, newsgroup administration (below), user icons, the sidebar and its
 menus, markdown for chat lines, the settings file and the conversation logs.**
 
 What is left is a list rather than a paragraph, and it is in the binary rather
-than in a comment: `menu::DEFERRED` is fourteen commands, each carrying the
+than in a comment: `menu::DEFERRED` is twelve commands, each carrying the
 seam a later slice hangs it off, and each appears in its own menu **greyed under
 its own label** rather than being absent - because a menu that omits a command
 cannot be told from a server that refused it. Ten of them are the
@@ -138,6 +138,56 @@ commands that used to be grey, each form, and every string at the 255 bytes a
 peer can actually send. The long-name sheet was wrong the first time - it
 photographed row 1 where the listing sorts case-insensitively and the long name
 is row 2 - which is the whole argument for looking at the pictures.
+
+## Accounts, and the privilege with three states
+
+The biggest window left, and `kdxd` served every opcode already — so this is a
+codec and a window. The codecs moved into `kdx-net` (`account.rs`) and are
+pinned against **eleven committed captures**.
+
+**A privilege has three states, not two.** `+0x00` is the privilege *values* and
+`+0x10` is the *override mask*: a bit clear in the mask means **inherit from the
+class**. A grid of plain check boxes can only say on-or-off, and collapsing the
+two bitmaps is what turns every account a real client creates into one whose
+unticked privileges are revoked outright — which is how a Guest-class account
+loses chat, and a defect this project has already had once. Each row cycles
+`inherit → yes → no`, and what the account actually *gets* is drawn beside it,
+resolved against the class it is in.
+
+**A 511 identifies the account by string 4.** The record's own login at `+0x7a`
+is the NEW one, so one 511 both edits and renames — the same shape as §7.8's
+1105, handled the same way: the login it was loaded under is what goes in the
+identifier, never what is in the box.
+
+**A 508 is answered by a pushed 515 and no type-1 at all**, so a client waiting
+for an ack waits for ever. The 515 is the acknowledgement and triggers the
+re-list.
+
+### Three things the captures corrected
+
+* **A 506 record carries the class id at `+0x28`.** §7.5 recorded it as the
+  index, which agrees on every stock server because the twelve classes come back
+  in order — §1's recurring failure exactly. `acct-506-fresh.bin` carries 0
+  through 11 there.
+* **A 513's lengths are at `+0x24`/`+0x25` and its class at `+0x20`.** Read
+  wrongly, every row comes back with an empty login and nothing complains,
+  because zero is a legal length. That is what the first version did.
+* **The vendor pads records with whatever was in its buffer**, not zeros:
+  `acct-503-c0.bin` ends `40`, `acct-510-eve.bin` ends `c3 61 bb`. So the tests
+  compare the meaningful record and its **length** rather than demanding
+  byte-equality, which would be asserting that a port reproduces an artefact.
+  Every record type here keeps its fixed header verbatim and writes the known
+  fields into a copy, which is also what fetch-modify-send needs.
+
+And one the captures **cannot** settle, recorded rather than assumed: both
+committed 510s are accounts whose two bitmaps are entirely zero, so a parser
+that read the override mask from the wrong offset — or not at all — passes
+against them exactly as a correct one does. §7.5 now carries the experiment that
+would settle it.
+
+**Change Password** is beside it. §7.5's 550 carries a **32-byte master key**,
+not a password: §4.4 derives it in the client, which is why a running server
+never sees one and a compromised one cannot hand anybody a password back.
 
 ## The two monitors, and a residue nobody had right
 

@@ -222,6 +222,12 @@ pub const CONN_MONITOR_WIN: WidgetId = 0x001A_0000;
 /// The Process Monitor — 800 to open, 802 to refresh, 803 to fill (§7.9).
 pub const PROC_MONITOR_WIN: WidgetId = 0x001B_0000;
 
+/// Accounts — 512/513 for the list, 509/510 to read one, 507/511 to write.
+pub const ACCOUNTS_WIN: WidgetId = 0x001C_0000;
+
+/// Change Own Password — 550, a bare 32-byte master key.
+pub const PASSWORD_WIN: WidgetId = 0x001D_0000;
+
 // =============================================================================
 // The sidebar's buttons
 // =============================================================================
@@ -924,6 +930,10 @@ pub mod act {
     pub const CONN_MONITOR: u32 = APP_BASE + 0x6e;
     /// Open the Process Monitor (800).
     pub const PROC_MONITOR: u32 = APP_BASE + 0x6f;
+    /// Open the Accounts editor (512, and a 505 beside it).
+    pub const ACCOUNTS: u32 = APP_BASE + 0x70;
+    /// Open the Change Own Password box (550).
+    pub const CHANGE_PASSWORD: u32 = APP_BASE + 0x71;
 
     /// `PICK_SERVER + n` makes `servers[n]` the active one — an INDEX into the
     /// slice the menu was built from, not a [`crate::session::ServerId`].
@@ -1333,6 +1343,8 @@ mod tests {
             act::PRIVATE_CHAT,
             act::CONN_MONITOR,
             act::PROC_MONITOR,
+            act::ACCOUNTS,
+            act::CHANGE_PASSWORD,
             act::XFER_RESUME,
             act::XFER_CANCEL,
             act::XFER_CLEAR,
