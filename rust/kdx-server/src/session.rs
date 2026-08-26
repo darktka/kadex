@@ -716,6 +716,82 @@ pub trait FileService: Send + Sync {
         -> Result<Vec<FileItem>, FileFault>;
 
     fn info(&self, state: &State, user_id: UserId, path: &[String]) -> Result<FileItem, FileFault>;
+
+    // -- the writes (§7.3), and why they default to a refusal ---------------
+    //
+    // A service that does not override one of these refuses it, which is what
+    // [`NoShare`] wants and what a test double wants. The alternative — six
+    // more methods every implementer must write out — would make the compiler
+    // demand a body from the two doubles in this file's own tests, and the
+    // body it demanded would be this one. What matters is the DIRECTION of the
+    // default: refusing is safe when someone forgets, and permitting is not.
+
+    /// 402 Create Folder — `name` is a leaf of `parent`, never a path.
+    fn create_folder(
+        &self,
+        _state: &State,
+        _user_id: UserId,
+        _parent: &[String],
+        _name: &str,
+    ) -> Result<(), FileFault> {
+        Err(FileFault::NoShare)
+    }
+
+    /// 405 Move To Trash. Returns how many of `names` actually went.
+    ///
+    /// **Partial success is the honest answer**, and it is why this returns a
+    /// count rather than a `()`: one request may name several items, and one of
+    /// them vanishing between the listing and the click must not fail the
+    /// other four. The caller logs the count.
+    fn trash(
+        &self,
+        _state: &State,
+        _user_id: UserId,
+        _parent: &[String],
+        _names: &[String],
+    ) -> Result<usize, FileFault> {
+        Err(FileFault::NoShare)
+    }
+
+    /// 407 Move File/Folder, or 403 Create Alias when `link` is set — one body
+    /// and one privilege pair apart (§7.3). Returns how many moved.
+    fn move_items(
+        &self,
+        _state: &State,
+        _user_id: UserId,
+        _dest: &[String],
+        _parent: &[String],
+        _names: &[String],
+        _link: bool,
+    ) -> Result<usize, FileFault> {
+        Err(FileFault::NoShare)
+    }
+
+    /// 411 Set File/Folder Info — the rename. `path` is the item's own path.
+    fn rename(
+        &self,
+        _state: &State,
+        _user_id: UserId,
+        _path: &[String],
+        _new_name: &str,
+    ) -> Result<(), FileFault> {
+        Err(FileFault::NoShare)
+    }
+
+    /// 452 File Search — hits the caller may see, each with its full path.
+    ///
+    /// The §7.8 filtering happens **here**, not in the handler: a search that
+    /// returned everything and let the caller drop what it may not see would be
+    /// a way to enumerate a drop box, which is the leak `may_learn_of` exists
+    /// to close.
+    fn search(
+        &self,
+        _state: &State,
+        _user_id: UserId,
+        _term: &str,
+    ) -> Result<Vec<files::SearchHit>, FileFault> {
+        Err(FileFault::NoShare)
+    }
 }
 
 /// A server with no share configured. Both requests answer `1/20`, which is
@@ -1098,6 +1174,20 @@ pub struct Session {
     /// sweep had it starting open, because that probe scored any reply that was
     /// not `1/20` as success and never noticed the `1/3`.
     pub monitor_open: bool,
+    /// Has this session generated a catalog (450), which §7.9 says a 452 needs?
+    ///
+    /// **Per session, and that is a choice.** §7.9 is `CONFIRMED` that a real
+    /// server "refuses 452 unless a catalog has been generated", and records
+    /// nothing about the scope of that memory. A catalog is plainly a server
+    /// artifact — 451 counts the items on disk — so server-wide is the likelier
+    /// truth; per-session is the stricter reading, and strict is what a test
+    /// target is for. A client that sends 450 before 452, which is what the
+    /// spec tells a client to do, cannot tell the two apart.
+    ///
+    /// The connection monitor next door is per-session for a *measured* reason
+    /// (§7.9, `captures/accounts/p15-monitor.txt`). This one is not; if a
+    /// capture ever settles it, that is the line to change.
+    pub catalog_built: bool,
 }
 
 impl Session {
@@ -1468,6 +1558,7 @@ pub fn serve(
         budget: Budget::new(),
         fanout: Fanout::new(),
         monitor_open: false,
+        catalog_built: false,
     };
 
     pump(&mut conn, &mut sess)
@@ -1565,6 +1656,12 @@ fn dispatch(
         records::op::SEND_PM => on_300_send_private_message(sess, body, r),
         files::op::GET_FILE_LIST => on_400_get_file_list(sess, body, r),
         files::op::GET_FILE_INFO => on_409_get_file_info(sess, body, r),
+        files::op::CREATE_FOLDER => on_402_create_folder(sess, body, r),
+        files::op::CREATE_ALIAS => on_403_create_alias(sess, body, r),
+        files::op::MOVE_TO_TRASH => on_405_move_to_trash(sess, body, r),
+        files::op::MOVE => on_407_move(sess, body, r),
+        files::op::SET_FILE_INFO => on_411_set_file_info(sess, body, r),
+        files::op::FILE_SEARCH => on_452_file_search(sess, body, r),
         OPEN_CONNECTION_MONITOR => on_140_open_connection_monitor(sess, body, r),
         CLOSE_CONNECTION_MONITOR => on_141_close_connection_monitor(sess, body, r),
         GET_CONNECTION_MONITOR_INFO => on_142_get_connection_monitor_info(sess, body, r),
@@ -2775,6 +2872,313 @@ fn on_801_close_process_monitor(
     Ok(())
 }
 
+// ===========================================================================
+// §7.3 the file writes — 402, 403, 405, 407, 411, and §7.9's 452
+// ===========================================================================
+//
+// # What these answer, and which half of that is measured
+//
+// **Measured:** nothing. §7.3 verified every one of these bodies live — the
+// folder appears, the file moves, the rename takes — by looking at the SHARE
+// afterwards, and recorded no reply for any of them. So what a stock 1.620
+// server sends back is unrecorded, and this is the one place in this file
+// where the answer is a decision rather than a capture.
+//
+// **Chosen, and why:** the type-1 `0/0` every other write in this server
+// already sends, plus a refreshed 401 pushed to the caller. The ack is the
+// `Responder` default and matches §7.6's 600/604/601, which WERE measured as
+// "type-1 `0/0` and nothing else". The 401 is what `impl/kdxsrv` does — its
+// `_refresh_files` calls it "nudging" the client — and the vendor client is
+// driven against that server as a matter of routine, so a pushed listing after
+// a write is at least something the real client tolerates.
+//
+// If a capture ever settles it, this comment is where to look first.
+
+/// A refreshed listing of the folder this session last listed, pushed after a
+/// write so a client that does not re-list still sees the result.
+///
+/// **Every gate runs again.** This goes through `sess.files.list`, not through
+/// the tree, so the §7.8 checks are exactly the ones a 400 would get: a write
+/// must not become a way to read a folder whose permissions changed underneath
+/// it. A refusal here is silent — the write already succeeded and the client
+/// will re-list on its own — which is what makes it a nudge rather than part
+/// of the answer.
+fn nudge_listing(sess: &mut Session) {
+    let path = sess.last_listed.clone();
+    let Ok(items) = sess.files.list(&sess.state, sess.user_id, &path) else {
+        return;
+    };
+    let _ = sess
+        .peer
+        .push(files::op::FILE_LIST, &files::build_file_list_tagged(&items));
+}
+
+/// Did this request re-encode to the bytes it arrived as (§5.2)?
+///
+/// The same rule [`files_srv::request_path`] applies to a bare path, applied to
+/// a whole request body — which is the only practical place to apply it here,
+/// because the danger is per-component and the components have already become
+/// `String`s by the time a handler sees them. `messages::text` falls back to
+/// **latin-1 per byte** for invalid UTF-8 and never fails, so a component of
+/// `\xE9` decodes to "é" and would reach the syscall as `C3 A9` — a different
+/// filename from the one the client named. Re-encoding and comparing is what
+/// catches that, and it catches slack in the fixed headers for free.
+fn re_encodes(built: Result<Vec<u8>, files::PathError>, body: &[u8]) -> bool {
+    matches!(built, Ok(again) if again == body)
+}
+
+fn on_402_create_folder(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    // Metered with the rest of the work bucket: a 402 is a `mkdir` plus the
+    // pushed listing, and the listing is the expensive half.
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    // **`UPLOAD`, and it is a choice.** §7.5's measured table has *Can Upload
+    // Files/Folders* (byte 1 `0x20`... `0x10`) and *Can Create Aliases*, *Can
+    // Move*, *Can Rename* and *Can Delete* — but no row that names folder
+    // creation on its own, and no sweep has tried 402 one bit at a time. The
+    // editor label says "Files/Folders", the §7.8 folder table has a separate
+    // `create_folders` bit that IS checked below, and an account that may put
+    // a file somewhere may already make a folder there by uploading into one.
+    // So this is the narrowest existing bit that cannot grant more than the
+    // account already has.
+    if !sess.may(privileges::bit::UPLOAD) {
+        return r.denied();
+    }
+    let Some(req) = files::parse_create_folder(body) else {
+        return r.refuse(1, 10);
+    };
+    if !re_encodes(
+        files::build_create_folder(&req.parent, &req.name, &req.owner),
+        body,
+    ) {
+        return r.refuse(1, 10);
+    }
+    match sess
+        .files
+        .create_folder(&sess.state, sess.user_id, &req.parent, &req.name)
+    {
+        Ok(()) => {
+            sess.state.say(format!(
+                "{} created /{}/{}",
+                log_safe(&sess.login, 32),
+                log_safe(&req.parent.join("/"), 256),
+                log_safe(&req.name, 256),
+            ));
+            nudge_listing(sess);
+            Ok(())
+        }
+        Err(f) => refuse_file(r, f),
+    }
+}
+
+fn on_405_move_to_trash(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    if !sess.may(privileges::bit::DELETE) {
+        return r.denied();
+    }
+    let Some(req) = files::parse_fs_items(body) else {
+        return r.refuse(1, 10);
+    };
+    if !re_encodes(files::build_fs_items(&req.parent, &req.names), body) {
+        return r.refuse(1, 10);
+    }
+    match sess
+        .files
+        .trash(&sess.state, sess.user_id, &req.parent, &req.names)
+    {
+        Ok(gone) => {
+            // The count and the folder, never the names: a client that could
+            // make this server write arbitrary strings into its history has a
+            // log-injection primitive, and the names came from the client.
+            sess.state.say(format!(
+                "{} trashed {gone} of {} item(s) in /{}",
+                log_safe(&sess.login, 32),
+                req.names.len(),
+                log_safe(&req.parent.join("/"), 256),
+            ));
+            nudge_listing(sess);
+            Ok(())
+        }
+        Err(f) => refuse_file(r, f),
+    }
+}
+
+fn on_407_move(sess: &mut Session, body: &[u8], r: &mut Responder<'_>) -> Result<(), SessionError> {
+    move_or_alias(sess, body, r, false)
+}
+
+fn on_403_create_alias(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    move_or_alias(sess, body, r, true)
+}
+
+/// 407 and 403, which §7.3 gives one body and one set of checks.
+fn move_or_alias(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+    link: bool,
+) -> Result<(), SessionError> {
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    let bit = if link {
+        privileges::bit::CREATE_ALIAS
+    } else {
+        privileges::bit::MOVE
+    };
+    if !sess.may(bit) {
+        return r.denied();
+    }
+    let Some(req) = files::parse_fs_move(body) else {
+        return r.refuse(1, 10);
+    };
+    if !re_encodes(
+        files::build_fs_move(&req.dest, &req.parent, &req.names),
+        body,
+    ) {
+        return r.refuse(1, 10);
+    }
+    match sess.files.move_items(
+        &sess.state,
+        sess.user_id,
+        &req.dest,
+        &req.parent,
+        &req.names,
+        link,
+    ) {
+        Ok(moved) => {
+            sess.state.say(format!(
+                "{} {} {moved} of {} item(s) from /{} to /{}",
+                log_safe(&sess.login, 32),
+                if link { "aliased" } else { "moved" },
+                req.names.len(),
+                log_safe(&req.parent.join("/"), 256),
+                log_safe(&req.dest.join("/"), 256),
+            ));
+            nudge_listing(sess);
+            Ok(())
+        }
+        Err(f) => refuse_file(r, f),
+    }
+}
+
+fn on_411_set_file_info(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    if !sess.may(privileges::bit::RENAME) {
+        return r.denied();
+    }
+    let Some(req) = files::parse_set_file_info(body) else {
+        return r.refuse(1, 10);
+    };
+    if !re_encodes(files::build_set_file_info(&req.path, &req.new_name), body) {
+        return r.refuse(1, 10);
+    }
+    // **`+0x28` is a fields-present flag and 1 is the only value anyone has
+    // seen** (§7.3). A request setting some other field is asking for
+    // something nobody has decoded, and doing the rename anyway would be
+    // acting on half a message.
+    if req.fields != files::SET_FILE_INFO_RENAME {
+        return r.refuse(1, 10);
+    }
+    match sess
+        .files
+        .rename(&sess.state, sess.user_id, &req.path, &req.new_name)
+    {
+        Ok(()) => {
+            sess.state.say(format!(
+                "{} renamed /{}",
+                log_safe(&sess.login, 32),
+                log_safe(&req.path.join("/"), 256),
+            ));
+            nudge_listing(sess);
+            Ok(())
+        }
+        Err(f) => refuse_file(r, f),
+    }
+}
+
+fn on_452_file_search(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    // Metered hard, and this is the request in this file that most needs it: a
+    // 452 walks the WHOLE share. `SEARCH_HIT_LIMIT` bounds the answer and this
+    // bounds how often the walk happens.
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    // §7.9: 452 needs the same bit as 450 Generate Catalog, which a real server
+    // was measured to gate on byte 7 `0x04`. `impl/kdxsrv` checks no privilege
+    // at all here; protocol.md is the specification and wins (rust/README.md).
+    if !sess.may(privileges::bit::MODIFY_SERVER_SETTINGS) {
+        return r.denied();
+    }
+    // §7.9: "the server refuses 452 unless a catalog has been generated (450)".
+    // The code it refuses with is unrecorded, so this is `1/20` — the least
+    // informative true thing, which is what this file says elsewhere about
+    // refusals §7.10 gives no code for.
+    if !sess.catalog_built {
+        return r.denied();
+    }
+    let Some(term) = files::parse_file_search(body) else {
+        return r.refuse(1, 10);
+    };
+    match sess.files.search(&sess.state, sess.user_id, &term) {
+        Ok(hits) => {
+            // The term is not logged: it came from the client, and a search box
+            // is the easiest place on a server to type a fake log line into.
+            sess.state.say(format!(
+                "{} searched the share: {} hit(s)",
+                log_safe(&sess.login, 32),
+                hits.len(),
+            ));
+            match files::build_file_search_reply(&hits) {
+                Ok(payload) => r.reply(files::op::FILE_SEARCH_R, &payload),
+                // A hit whose path this server cannot encode is a name it
+                // should never have listed; refusing is better than a reply
+                // that claims a count it does not carry.
+                Err(_) => r.denied(),
+            }
+        }
+        Err(f) => refuse_file(r, f),
+    }
+}
+
+/// Turn a [`FileFault`] into the type-1 the client sees.
+///
+/// The same mapping the read handlers use, in one place so a write cannot
+/// answer a missing folder differently from a 400 (§7.10).
+fn refuse_file(r: &mut Responder<'_>, fault: FileFault) -> Result<(), SessionError> {
+    match fault {
+        FileFault::NotFound => r.refuse(3, 103),
+        FileFault::NotAFolder => r.refuse(3, 104),
+        FileFault::BadPath => r.refuse(1, 10),
+        FileFault::NoShare | FileFault::Denied => r.denied(),
+    }
+}
+
 /// 450 Generate Catalog (§7.3) → two **pushed** 451 progress frames.
 ///
 /// Not a reply: both frames carry the server's own reference with counter 0
@@ -2795,9 +3199,11 @@ fn on_801_close_process_monitor(
 /// exactly what this caller may see, and a catalogue cannot become a way to
 /// count what a 400 would refuse to show.
 ///
-/// Nothing is retained, because **452 File Search is not implemented**: there
-/// is nothing here to search yet. The count is honest about what is there; when
-/// search lands, this must stop discarding the walk.
+/// Nothing is retained. 452 File Search **is** implemented now and does not
+/// need it: this server walks the tree per query, as `impl/kdxsrv` does, so
+/// there is no index a catalog could fill. What the walk here is for is the
+/// count, which is honest about what is on disk — and setting
+/// [`Session::catalog_built`], which is the fact §7.9 says a 452 checks.
 fn on_450_generate_catalog(
     sess: &mut Session,
     _body: &[u8],
@@ -2810,6 +3216,12 @@ fn on_450_generate_catalog(
     sess.peer.push(GENERATE_CATALOG_PROGRESS, &catalog_frame(0, 0))?;
     let counted = catalog_count(sess);
     sess.peer.push(GENERATE_CATALOG_PROGRESS, &catalog_frame(1, counted))?;
+    // What 452 checks. The walk itself is still discarded — this server
+    // searches the tree on demand, as `impl/kdxsrv` does, so there is no index
+    // to keep — but "a catalog has been generated" is a fact §7.9 says the
+    // server remembers, and a 452 that did not check it would let a client skip
+    // a step the vendor enforces.
+    sess.catalog_built = true;
     // The pushes are the whole answer; without this the dispatcher would add a
     // `0/0` the vendor does not send.
     r.answered_by_push();
@@ -4950,6 +5362,7 @@ mod tests {
             budget: Budget::new(),
         fanout: Fanout::new(),
             monitor_open: false,
+            catalog_built: false,
         }
     }
 

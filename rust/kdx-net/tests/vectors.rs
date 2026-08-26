@@ -17,6 +17,7 @@
 //! is still listed. A whole section of `kdx-proto`'s file went missing once and
 //! that is what caught it.
 
+use kdx_net::files;
 use kdx_net::handshake as hs;
 use kdx_net::messages as msg;
 use kdx_net::news;
@@ -123,6 +124,9 @@ fn every_vector_is_covered() {
         "storylen", "storysha", "textdec", "token", "tokinput", "typename",
         "typename_none", "userlist", "userlistparse", "userparse", "userrec",
         "wire",
+        // §7.3 file management and §7.9 search.
+        "createfolder", "filesearch", "fsitems", "fsmove", "path",
+        "searchreply", "setfileinfo",
     ];
     for kind in seen.keys() {
         assert!(
@@ -928,4 +932,221 @@ fn newsgroup_records_match() {
         // that will need revisiting rather than quietly disagreeing.
         assert_eq!(&built[0x20..0x28], &[0u8; 8], "the open eight for {name:?}");
     }
+}
+
+// ===========================================================================
+// §7.3 file management, and §7.9's search — 402, 403, 405, 407, 411, 452, 453
+// ===========================================================================
+
+/// Text fields in these records are the hex of their UTF-8, so a name can hold
+/// a space without breaking `split_whitespace`.
+fn utf8(s: &str) -> String {
+    String::from_utf8(unhex(s)).expect("UTF-8")
+}
+
+/// A run of hex-encoded names starting at `i`, `count` of them. `-` is the
+/// empty list, which is how the generator writes a path with no components.
+fn names(rec: &[String], i: usize, count: usize) -> Vec<String> {
+    if count == 0 {
+        return Vec::new();
+    }
+    (0..count).map(|k| utf8(&field(rec, i + k))).collect()
+}
+
+/// The path encoding both ways, on the cases that discriminate: a single
+/// component cannot tell the per-component pad word from a per-block one, so
+/// the multi-component vectors are the ones that mean anything (§7.3).
+#[test]
+fn path_blocks_match_the_python() {
+    let recs = of("path");
+    assert!(recs.len() >= 5, "too few path vectors to discriminate");
+    let mut saw_multi = false;
+    for r in &recs {
+        let count: usize = num(r, 1);
+        let comps = if field(r, 2) == "-" {
+            Vec::new()
+        } else {
+            names(r, 2, count)
+        };
+        let want = unhex(&field(r, 2 + count.max(1)));
+        let got = files::build_path(&comps).expect("a path this short encodes");
+        assert_eq!(hex(&got), hex(&want), "build_path {comps:?}");
+        assert_eq!(
+            files::parse_path_strict(&want).as_deref(),
+            Some(comps.as_slice()),
+            "parse_path_strict {comps:?}"
+        );
+        saw_multi |= count > 1;
+    }
+    assert!(saw_multi, "no multi-component path vector: nothing discriminates");
+}
+
+/// 402 Create Folder. The `deep` vector is the one that matters: its path
+/// block is over 255 bytes, where the `u16be` at `+0x14` and a `u8` at `+0x15`
+/// stop agreeing.
+#[test]
+fn create_folder_matches_the_python() {
+    let recs = of("createfolder");
+    assert!(!recs.is_empty());
+    let mut saw_long_block = false;
+    for r in &recs {
+        let name = utf8(&field(r, 1));
+        let owner = if field(r, 2) == "-" {
+            String::new()
+        } else {
+            utf8(&field(r, 2))
+        };
+        let count: usize = num(r, 3);
+        let parent = if field(r, 4) == "-" {
+            Vec::new()
+        } else {
+            names(r, 4, count)
+        };
+        let want = unhex(&field(r, 4 + count.max(1)));
+        let got = files::build_create_folder(&parent, &name, &owner).expect("encodes");
+        assert_eq!(hex(&got), hex(&want), "402 for {name:?} in {parent:?}");
+
+        let back = files::parse_create_folder(&want).expect("parses");
+        assert_eq!(back.name, name);
+        assert_eq!(back.owner, owner);
+        assert_eq!(back.parent, parent);
+        saw_long_block |= files::path_block_len(&parent) > 0xFF;
+    }
+    assert!(
+        saw_long_block,
+        "no vector with a path block over 255 bytes: the u16 at +0x14 is untested"
+    );
+}
+
+/// 405 Move To Trash. Every vector's name list is walked, and at least one
+/// carries several names of different lengths — one name hides how records are
+/// separated, and equal lengths let a wrong stride walk correctly by accident.
+#[test]
+fn move_to_trash_matches_the_python() {
+    let recs = of("fsitems");
+    assert!(!recs.is_empty());
+    let mut saw_several = false;
+    for r in &recs {
+        let pcount: usize = num(r, 1);
+        let parent = if field(r, 2) == "-" {
+            Vec::new()
+        } else {
+            names(r, 2, pcount)
+        };
+        let i = 2 + pcount.max(1);
+        let ncount: usize = num(r, i);
+        let items = names(r, i + 1, ncount);
+        let want = unhex(&field(r, i + 1 + ncount));
+
+        let got = files::build_fs_items(&parent, &items).expect("encodes");
+        assert_eq!(hex(&got), hex(&want), "405 for {items:?} in {parent:?}");
+
+        let back = files::parse_fs_items(&want).expect("parses");
+        assert_eq!(back.parent, parent);
+        assert_eq!(back.names, items);
+        saw_several |= items.len() > 1;
+    }
+    assert!(saw_several, "no multi-item vector: the repeat step is untested");
+}
+
+/// 407 Move and 403 Create Alias — one body, and the destination is first.
+#[test]
+fn move_and_alias_match_the_python() {
+    let recs = of("fsmove");
+    assert!(!recs.is_empty());
+    for r in &recs {
+        let dcount: usize = num(r, 1);
+        let dest = if field(r, 2) == "-" {
+            Vec::new()
+        } else {
+            names(r, 2, dcount)
+        };
+        let i = 2 + dcount.max(1);
+        let pcount: usize = num(r, i);
+        let parent = if field(r, i + 1) == "-" {
+            Vec::new()
+        } else {
+            names(r, i + 1, pcount)
+        };
+        let j = i + 1 + pcount.max(1);
+        let ncount: usize = num(r, j);
+        let items = names(r, j + 1, ncount);
+        let want = unhex(&field(r, j + 1 + ncount));
+
+        let got = files::build_fs_move(&dest, &parent, &items).expect("encodes");
+        assert_eq!(hex(&got), hex(&want), "407 {items:?}: {parent:?} -> {dest:?}");
+
+        let back = files::parse_fs_move(&want).expect("parses");
+        assert_eq!(back.dest, dest, "the destination is FIRST (§7.3)");
+        assert_eq!(back.parent, parent);
+        assert_eq!(back.names, items);
+    }
+}
+
+/// 411 Set File/Folder Info — the rename.
+#[test]
+fn set_file_info_matches_the_python() {
+    let recs = of("setfileinfo");
+    assert!(!recs.is_empty());
+    for r in &recs {
+        let new_name = utf8(&field(r, 1));
+        let count: usize = num(r, 2);
+        let path = names(r, 3, count);
+        let want = unhex(&field(r, 3 + count));
+
+        let got = files::build_set_file_info(&path, &new_name).expect("encodes");
+        assert_eq!(hex(&got), hex(&want), "411 {path:?} -> {new_name:?}");
+
+        let back = files::parse_set_file_info(&want).expect("parses");
+        assert_eq!(back.path, path);
+        assert_eq!(back.new_name, new_name);
+        assert_eq!(back.fields, files::SET_FILE_INFO_RENAME);
+    }
+}
+
+/// 452 File Search.
+#[test]
+fn file_search_matches_the_python() {
+    let recs = of("filesearch");
+    assert!(!recs.is_empty());
+    for r in &recs {
+        let term = if field(r, 1) == "-" {
+            String::new()
+        } else {
+            utf8(&field(r, 1))
+        };
+        let want = unhex(&field(r, 2));
+        assert_eq!(hex(&files::build_file_search(&term)), hex(&want), "452 {term:?}");
+        assert_eq!(files::parse_file_search(&want).as_deref(), Some(term.as_str()));
+    }
+}
+
+/// 453 File Search (R), including the padding that `impl/kdxsrv` was missing.
+///
+/// The three-hit vector is the load-bearing one: with one hit there is no next
+/// record for a missing pad to desynchronise.
+#[test]
+fn file_search_reply_matches_the_python() {
+    let recs = of("searchreply");
+    assert!(!recs.is_empty());
+    let mut saw_several = false;
+    for r in &recs {
+        let count: u32 = num(r, 1);
+        let want = unhex(&field(r, 2));
+        assert_eq!(want.len() % 4, 0, "every 453 record is padded to 4 (§7.9)");
+
+        let (n, hits) = files::parse_file_search_reply(&want).expect("parses");
+        assert_eq!(n, count);
+        assert_eq!(hits.len() as u32, count, "the walk landed on every record");
+
+        // Round the other way too: what we parsed must rebuild the bytes we
+        // were given, which is what says the padding is ours as well as theirs.
+        let got = files::build_file_search_reply(&hits).expect("encodes");
+        assert_eq!(hex(&got), hex(&want), "453 with {count} hit(s)");
+        saw_several |= count > 1;
+    }
+    assert!(
+        saw_several,
+        "no multi-hit 453 vector: a missing pad cannot show with one record"
+    );
 }

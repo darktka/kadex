@@ -707,6 +707,246 @@ impl Tree {
         };
         Ok((file, item))
     }
+
+    // -- the writes (§7.3): 402, 403, 405, 407, 411 -------------------------
+    //
+    // Every one of them addresses its item with [`Tree::resolve_child`] and
+    // never with [`Tree::resolve`], and the difference is load-bearing:
+    // `resolve` canonicalises the whole path, which **follows a final
+    // symlink**. §7.3's 403 makes symlinks a feature a client can create, so
+    // deleting, renaming or moving an alias must act on the alias and not on
+    // whatever it points at — otherwise `Delete` on a link to somebody's file
+    // deletes the file. `resolve_child` canonicalises the parent, checks the
+    // leaf as a component, and joins it unfollowed, which is exactly that rule
+    // and is also what a name that does not exist yet needs.
+
+    /// 402 Create Folder.
+    ///
+    /// `create_dir`, not `create_dir_all`: the parent must already exist (a
+    /// client that has not been there cannot name it), and a folder that is
+    /// already there is an `AlreadyExists` the client is told about rather than
+    /// a silent success. `impl/kdxsrv` passes `exist_ok=True` and so cannot
+    /// tell the two apart.
+    pub fn create_folder(&self, parent: &[String], name: &str) -> Result<(), TreeError> {
+        let real = self.resolve_child(parent, name)?;
+        fs::create_dir(real)?;
+        Ok(())
+    }
+
+    /// 405 Move To Trash — the client's **Delete**, which is not an unlink.
+    ///
+    /// The item goes to `.trash` at the share root, where a listing cannot
+    /// reach it (dotfiles are skipped) and neither can a path (`check_component`
+    /// refuses a leading `.`, which is the rule that closed the read-back hole
+    /// §5.3 records). 421 Empty Trash is the separate act that really deletes,
+    /// and this server does not implement it yet — so a delete here is
+    /// recoverable by an operator with a shell and by nobody else.
+    ///
+    /// **The trash path is built from the root directly**, never through
+    /// `resolve`, exactly as [`check_component`]'s doc says it must be: the
+    /// resolver refuses `.trash` as a component, so a resolver-built trash path
+    /// could not be produced at all.
+    ///
+    /// A name already in the trash gets `.1`, `.2` … rather than overwriting:
+    /// two people deleting `notes.txt` from different folders must not silently
+    /// leave one copy.
+    pub fn trash(&self, parent: &[String], name: &str) -> Result<PathBuf, TreeError> {
+        let src = self.resolve_child(parent, name)?;
+        // Refuse before creating a trash directory for a delete that cannot
+        // happen: `symlink_metadata` and not `metadata`, since an alias must be
+        // deletable even when its target is gone.
+        fs::symlink_metadata(&src)?;
+        let trash = self.root.join(TRASH_DIR);
+        fs::create_dir_all(&trash)?;
+        let mut dest = trash.join(name);
+        let mut n = 1u32;
+        while dest.symlink_metadata().is_ok() {
+            dest = trash.join(format!("{name}.{n}"));
+            // A share whose trash already holds four billion copies of one name
+            // is not a case worth looping forever over.
+            n = n.checked_add(1).ok_or(TreeError::NotFound)?;
+        }
+        fs::rename(&src, &dest)?;
+        Ok(dest)
+    }
+
+    /// 407 Move File/Folder, and 403 Create Alias when `link` is set.
+    ///
+    /// One function because §7.3 gives the two one request body, and because
+    /// the two differ in a single syscall. What they share is every check.
+    ///
+    /// # Moving a folder into itself
+    ///
+    /// `fs::rename` answers `EINVAL` for `a -> a/b` on every platform this
+    /// builds for, so the OS is the backstop — but it is checked here as well,
+    /// because the failure it prevents is a share that eats a directory tree
+    /// and the cost of being sure is a prefix comparison on two paths that are
+    /// already canonical.
+    pub fn move_item(
+        &self,
+        dest: &[String],
+        parent: &[String],
+        name: &str,
+        link: bool,
+    ) -> Result<(), TreeError> {
+        let src = self.resolve_child(parent, name)?;
+        let target = self.resolve_child(dest, name)?;
+        if src == target {
+            // Renaming a thing onto itself is a no-op that `fs::rename` would
+            // report as success; a client that asked for it has a bug and is
+            // better told so.
+            return Err(TreeError::BadComponent {
+                index: parent.len(),
+                why: "already there",
+            });
+        }
+        if link {
+            symlink_to(&src, &target)?;
+            return Ok(());
+        }
+        // The destination canonicalises to somewhere under the source, so this
+        // move would put a directory inside itself.
+        if target.starts_with(&src) {
+            return Err(TreeError::BadComponent {
+                index: dest.len(),
+                why: "inside the item being moved",
+            });
+        }
+        fs::rename(&src, &target)?;
+        Ok(())
+    }
+
+    /// 411 Set File/Folder Info — the rename.
+    ///
+    /// `path` is the item's own full path, so the parent is everything but its
+    /// last component. The root has no last component and cannot be renamed.
+    pub fn rename(&self, path: &[String], new_name: &str) -> Result<(), TreeError> {
+        let Some((leaf, parent)) = path.split_last() else {
+            return Err(TreeError::BadComponent {
+                index: 0,
+                why: "the share root has no name to change",
+            });
+        };
+        let src = self.resolve_child(parent, leaf)?;
+        let target = self.resolve_child(parent, new_name)?;
+        if src == target {
+            return Ok(());
+        }
+        // `fs::rename` REPLACES an existing destination on Unix, silently, so a
+        // rename onto a name that is taken would destroy the other item. There
+        // is a TOCTOU window between this and the syscall that no portable API
+        // closes; what it costs is a race, where the alternative costs a file
+        // every time.
+        if target.symlink_metadata().is_ok() {
+            return Err(TreeError::BadComponent {
+                index: parent.len(),
+                why: "that name is taken",
+            });
+        }
+        fs::rename(&src, &target)?;
+        Ok(())
+    }
+
+    /// 452 File Search: every item whose name contains `term`, case-folded.
+    ///
+    /// Returns each hit with its **full path from the share root**, which is
+    /// what a 453 carries and what the client needs to act on a result.
+    ///
+    /// The walk is this file's own rather than a crate's, and it is bounded
+    /// three ways: `limit` hits, [`MAX_PATH_COMPONENTS`] of depth, and the
+    /// dotfile rule that keeps it out of `.trash`. An unbounded walk of a share
+    /// is a denial of service one 88-byte request long, which is why §7.9's
+    /// server refuses a 452 until a catalog exists and gates it on a privilege.
+    ///
+    /// Symlinks are **not** followed. A share with `ln -s .. loop` in it would
+    /// otherwise walk forever, and 403 lets a client create exactly that.
+    pub fn search(
+        &self,
+        term: &str,
+        limit: usize,
+    ) -> Result<Vec<(FileItem, Vec<String>)>, TreeError> {
+        let needle = term.to_lowercase();
+        let mut out = Vec::new();
+        if needle.is_empty() {
+            return Ok(out);
+        }
+        self.walk_search(&self.root, &mut Vec::new(), &needle, limit, &mut out)?;
+        Ok(out)
+    }
+
+    /// One directory of [`Tree::search`], depth-first and name-ordered so that
+    /// two runs over an unchanged share answer identically.
+    fn walk_search(
+        &self,
+        dir: &Path,
+        at: &mut Vec<String>,
+        needle: &str,
+        limit: usize,
+        out: &mut Vec<(FileItem, Vec<String>)>,
+    ) -> Result<(), TreeError> {
+        if out.len() >= limit || at.len() >= MAX_PATH_COMPONENTS {
+            return Ok(());
+        }
+        let mut entries: Vec<(String, PathBuf)> = Vec::new();
+        // A directory that cannot be read is skipped rather than failing the
+        // whole search: one unreadable folder must not turn every query into an
+        // error for everybody.
+        let Ok(reader) = fs::read_dir(dir) else {
+            return Ok(());
+        };
+        for entry in reader.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name.starts_with('.') || name.len() > PATH_COMPONENT_MAX {
+                continue;
+            }
+            entries.push((name, entry.path()));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in entries {
+            if out.len() >= limit {
+                return Ok(());
+            }
+            // `symlink_metadata`, so an alias is described as what it is and is
+            // never descended into.
+            let Ok(md) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            at.push(name.clone());
+            if name.to_lowercase().contains(needle) {
+                if let Ok(item) = self.describe(&path, &name, at.len(), RecordForm::Listing) {
+                    out.push((item, at.clone()));
+                }
+            }
+            if md.is_dir() {
+                self.walk_search(&path, at, needle, limit, out)?;
+            }
+            at.pop();
+        }
+        Ok(())
+    }
+}
+
+/// Make `target` an alias for `src` (§7.3's 403).
+///
+/// Split by platform because the two families spell it differently and Windows
+/// needs to know whether it is linking a directory. On Windows an unprivileged
+/// account cannot create a symlink at all unless Developer Mode is on, so this
+/// is the one file operation that can fail for a reason the client cannot fix;
+/// the refusal it produces says the same `1/20` any other failure does.
+#[cfg(unix)]
+fn symlink_to(src: &Path, target: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(src, target)
+}
+
+#[cfg(windows)]
+fn symlink_to(src: &Path, target: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(src)?.is_dir() {
+        std::os::windows::fs::symlink_dir(src, target)
+    } else {
+        std::os::windows::fs::symlink_file(src, target)
+    }
 }
 
 // ===========================================================================

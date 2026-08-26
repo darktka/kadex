@@ -61,9 +61,35 @@ pub mod op {
     pub const GET_FILE_LIST: u32 = 400;
     /// 401 File List — `u32be` count then §6.3 records.
     pub const FILE_LIST: u32 = 401;
-    /// 402 Create Folder. §7.3 marks its body a `GUESS`; nothing here builds
-    /// one, and the code is named so a dispatcher can answer it.
+    /// 402 Create Folder — a `0x18` header, then the name, the parent path and
+    /// an optional owner login ([`super::build_create_folder`]).
+    ///
+    /// §7.3 marked this body a `GUESS` and this comment said so long after the
+    /// capture that settled it; the entry is `CONFIRMED` there now, under a
+    /// `SUPERSEDED` note that exists precisely because the stale reading had
+    /// already sent one reader hunting for evidence that was in hand.
     pub const CREATE_FOLDER: u32 = 402;
+    /// 403 Create Alias — a 407 body exactly ([`super::build_fs_move`]).
+    pub const CREATE_ALIAS: u32 = 403;
+    /// 405 Move To Trash — the client's **Delete** ([`super::build_fs_items`]).
+    ///
+    /// 404, 406 and 408 are in the §1 catalog and are **not dispatched** by the
+    /// 1.620 server; they fall through to the unknown-opcode path (§7.3).
+    pub const MOVE_TO_TRASH: u32 = 405;
+    /// 407 Move File/Folder — destination path **first** ([`super::build_fs_move`]).
+    pub const MOVE: u32 = 407;
+    /// 411 Set File/Folder Info — how the client renames
+    /// ([`super::build_set_file_info`]).
+    pub const SET_FILE_INFO: u32 = 411;
+    /// 450 Generate Catalog — empty; answered by 451 pushes (§7.9).
+    pub const GENERATE_CATALOG: u32 = 450;
+    /// 451 Generate Catalog (S) — a `u32be` state and a `u32be` count. A
+    /// **push**, not a reply (§7.9).
+    pub const GENERATE_CATALOG_PROGRESS: u32 = 451;
+    /// 452 File Search — needs a catalog first ([`super::build_file_search`]).
+    pub const FILE_SEARCH: u32 = 452;
+    /// 453 File Search (R) ([`super::build_file_search_reply`]).
+    pub const FILE_SEARCH_R: u32 = 453;
     /// 409 Get File/Folder Info — a §7.3 path.
     pub const GET_FILE_INFO: u32 = 409;
     /// 410 File/Folder Info — one §6.3 record, with the type tag a listing
@@ -624,6 +650,430 @@ pub fn parse_path_strict(payload: &[u8]) -> Option<Vec<String>> {
         None => Some(parsed.components),
         Some(_) => None,
     }
+}
+
+// --- §7.3 file management: 402, 403, 405, 407, 411, and §7.9's 452/453 -----
+//
+// Every request here is [`build_path`] underneath, and three of them are
+// nothing else. What differs is how many blocks there are and what each one
+// means, which is why they are parsed by one walker rather than three.
+
+/// Decode one §7.3 path block starting at `off`, and say where the next begins.
+///
+/// [`parse_path`] reads a payload that is exactly one block; these requests put
+/// two or three back to back, and a walker that cannot report where it stopped
+/// cannot find the second. Returns `None` for a block that runs off the end or
+/// declares more components than the buffer holds — never a partial path, since
+/// a truncated path is how a resolver ends up somewhere the client did not name.
+pub fn parse_path_at(payload: &[u8], off: usize) -> Option<(Vec<String>, usize)> {
+    let count = be16(payload, off)? as usize;
+    let mut components = Vec::with_capacity(count.min(PATH_WALK_GUESS));
+    // `+2` for the count, then `3 + len` per component.
+    let mut p = off.checked_add(2)?;
+    for _ in 0..count {
+        // The pad word and the length byte must all be present before the
+        // length byte is believed.
+        let len = *payload.get(p.checked_add(2)?)? as usize;
+        let start = p.checked_add(3)?;
+        let end = start.checked_add(len)?;
+        components.push(text(payload.get(start..end)?));
+        p = end;
+    }
+    Some((components, p))
+}
+
+/// How many components to reserve for before the buffer has been read.
+///
+/// The declared count is a `u16be` off the network and reserving on it is a
+/// 64 KB allocation per frame for free; this is a guess that a real path beats
+/// almost never, and `Vec` grows when it does.
+const PATH_WALK_GUESS: usize = 8;
+
+/// Every §7.3 path block in a payload, in order.
+///
+/// The shape the file-management requests share: a run of blocks, each meaning
+/// something different by its position. Returns `None` unless the walk lands
+/// exactly on the end — a trailing byte is a client this server does not
+/// understand, and §5.2's rule is to refuse rather than to guess.
+pub fn parse_path_run(payload: &[u8]) -> Option<Vec<Vec<String>>> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off < payload.len() {
+        let (comps, next) = parse_path_at(payload, off)?;
+        // A zero-length step cannot happen — a block is at least its two count
+        // bytes — but a walker that can loop forever on hostile input is worth
+        // one comparison to rule out.
+        if next <= off {
+            return None;
+        }
+        out.push(comps);
+        off = next;
+    }
+    (off == payload.len()).then_some(out)
+}
+
+/// 405 Move To Trash — a parent folder path, then the item names.
+///
+/// The names are **one block whose components are the names**, not one block
+/// per name (§7.3's own example, where both blocks happen to hold one entry):
+///
+/// ```text
+/// 0001 0000 0c "Uploads [UL]"      <- the parent folder
+/// 0001 0000 09 "alpha.txt"         <- the items in it
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FsItems {
+    /// The folder the items are in.
+    pub parent: Vec<String>,
+    /// The item names, which are **not** paths: a name here is a leaf of
+    /// `parent` and a server must join rather than resolve it.
+    pub names: Vec<String>,
+}
+
+/// 407 Move File/Folder and 403 Create Alias — [`FsItems`] with a destination
+/// in front of it.
+///
+/// **Destination first.** §7.3 records that destination-last is rejected, so
+/// the order is not a convention this port may tidy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FsMove {
+    /// The folder the items are going to.
+    pub dest: Vec<String>,
+    /// The folder they are in now.
+    pub parent: Vec<String>,
+    /// Their names.
+    pub names: Vec<String>,
+}
+
+/// Build a 405 body.
+pub fn build_fs_items<S: AsRef<str>, T: AsRef<str>>(
+    parent: &[S],
+    names: &[T],
+) -> Result<Vec<u8>, PathError> {
+    let mut out = build_path(parent)?;
+    out.extend_from_slice(&build_path(names)?);
+    Ok(out)
+}
+
+/// Read a 405 body — **exactly two blocks**.
+///
+/// `impl/kdxsrv/fileops.py` folds any further blocks into the name list, on the
+/// grounds that a client sending one block per item means the same thing. This
+/// refuses instead, for the reason §5.2 gives: a body that is not the shape
+/// §7.3 documents is a client this server does not understand, and two blocks
+/// is what the vendor client sends. Refusing also lets a caller check the whole
+/// request by re-encoding it, which is the only practical way to catch a
+/// component whose bytes are not valid UTF-8 — `text` falls back to latin-1 per
+/// byte and never fails, so `\xE9` decodes to "é" and would reach a syscall as
+/// `C3 A9`, a different filename from the one that was asked for.
+pub fn parse_fs_items(payload: &[u8]) -> Option<FsItems> {
+    let blocks = parse_path_run(payload)?;
+    let [parent, names] = <[Vec<String>; 2]>::try_from(blocks).ok()?;
+    Some(FsItems { parent, names })
+}
+
+/// Build a 407 or 403 body — the destination folder first.
+pub fn build_fs_move<S: AsRef<str>, T: AsRef<str>, U: AsRef<str>>(
+    dest: &[S],
+    parent: &[T],
+    names: &[U],
+) -> Result<Vec<u8>, PathError> {
+    let mut out = build_path(dest)?;
+    out.extend_from_slice(&build_fs_items(parent, names)?);
+    Ok(out)
+}
+
+/// Read a 407 or 403 body — **exactly three blocks**, destination first.
+///
+/// Strict for [`parse_fs_items`]'s reasons.
+pub fn parse_fs_move(payload: &[u8]) -> Option<FsMove> {
+    let blocks = parse_path_run(payload)?;
+    let [dest, parent, names] = <[Vec<String>; 3]>::try_from(blocks).ok()?;
+    Some(FsMove {
+        dest,
+        parent,
+        names,
+    })
+}
+
+/// The fixed part of a 402 Create Folder request (§7.3).
+pub const CREATE_FOLDER_HEAD: usize = 0x18;
+
+/// 402 Create Folder, decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateFolder {
+    /// The folder to create it in.
+    pub parent: Vec<String>,
+    /// The new folder's name — a single component, never a path.
+    pub name: String,
+    /// The owner login, or empty. Stored by a real server; this port carries it
+    /// so a request can be re-encoded exactly, and does nothing else with it.
+    pub owner: String,
+}
+
+/// Build a 402 body: a `0x18` header, then the name, the parent path and the
+/// owner login **in that order**.
+///
+/// | `+0x14` | `u16be` | the path block's length |
+/// | `+0x16` | `u8` | the new name's length |
+/// | `+0x17` | `u8` | the owner login's length |
+///
+/// The name comes before the path it goes in, which reads backwards and is
+/// what the capture shows.
+pub fn build_create_folder<S: AsRef<str>>(
+    parent: &[S],
+    name: &str,
+    owner: &str,
+) -> Result<Vec<u8>, PathError> {
+    let path = build_path(parent)?;
+    if path.len() > u16::MAX as usize {
+        return Err(PathError::PathBlockTooLong(path.len()));
+    }
+    let nm = wire(name);
+    if nm.len() > PATH_COMPONENT_MAX {
+        return Err(PathError::StringTooLong {
+            what: "folder name",
+            len: nm.len(),
+        });
+    }
+    let ow = wire(owner);
+    if ow.len() > PATH_COMPONENT_MAX {
+        return Err(PathError::StringTooLong {
+            what: "owner login",
+            len: ow.len(),
+        });
+    }
+    let mut out = vec![0u8; CREATE_FOLDER_HEAD];
+    out[0x14..0x16].copy_from_slice(&(path.len() as u16).to_be_bytes());
+    out[0x16] = nm.len() as u8;
+    out[0x17] = ow.len() as u8;
+    out.extend_from_slice(&nm);
+    out.extend_from_slice(&path);
+    out.extend_from_slice(&ow);
+    Ok(out)
+}
+
+/// Read a 402 body.
+///
+/// The path block is located by the **`u16be` at `+0x14`**, not by walking to
+/// the end: the owner login follows it and a walk would swallow it. The two
+/// readings agree on every request under 256 bytes of path, which is every
+/// request anyone is likely to send by hand — see the `deep` vector, which is
+/// there to disagree.
+pub fn parse_create_folder(payload: &[u8]) -> Option<CreateFolder> {
+    if payload.len() < CREATE_FOLDER_HEAD {
+        return None;
+    }
+    let path_len = be16(payload, 0x14)? as usize;
+    let name_len = *payload.get(0x16)? as usize;
+    let owner_len = *payload.get(0x17)? as usize;
+    let name_end = CREATE_FOLDER_HEAD.checked_add(name_len)?;
+    let name = text(payload.get(CREATE_FOLDER_HEAD..name_end)?);
+    let path_end = name_end.checked_add(path_len)?;
+    let block = payload.get(name_end..path_end)?;
+    // The declared length has to bound a whole block and nothing more, so this
+    // is `parse_path` over exactly that slice rather than a walk from `+0x18`.
+    let parent = parse_path_strict(block)?;
+    let owner_end = path_end.checked_add(owner_len)?;
+    let owner = text(payload.get(path_end..owner_end)?);
+    Some(CreateFolder {
+        parent,
+        name,
+        owner,
+    })
+}
+
+/// The fixed part of a 411 Set File/Folder Info request (§7.3).
+pub const SET_FILE_INFO_HEAD: usize = 0x34;
+
+/// What `+0x28` carries: which fields the request is setting.
+///
+/// Only ever 1 in a capture, which is the rename. A server that acts on any
+/// other value is acting on a field nobody has decoded.
+pub const SET_FILE_INFO_RENAME: u32 = 1;
+
+/// 411 Set File/Folder Info, decoded — the client's **Rename**.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetFileInfo {
+    /// The item's full path, not its parent.
+    pub path: Vec<String>,
+    /// What to call it now — a single component.
+    pub new_name: String,
+    /// `+0x28`, the fields-present flag. [`SET_FILE_INFO_RENAME`] is the only
+    /// value observed; it is carried rather than asserted so a handler can
+    /// refuse what it does not understand instead of a parser hiding it.
+    pub fields: u32,
+}
+
+/// Build a 411 body.
+///
+/// | `+0x28` | `u32be` | 1, the fields-present flag |
+/// | `+0x2e` | `u16be` | the path block's length |
+/// | `+0x31` | `u8` | the new name's length |
+/// | `+0x34` | | the path, then the new name |
+///
+/// There is **no Rename opcode** (§7.3): the vendor client renames by editing
+/// the name in the item's Get-Info window, which sends this.
+pub fn build_set_file_info<S: AsRef<str>>(
+    path: &[S],
+    new_name: &str,
+) -> Result<Vec<u8>, PathError> {
+    let block = build_path(path)?;
+    if block.len() > u16::MAX as usize {
+        return Err(PathError::PathBlockTooLong(block.len()));
+    }
+    let nm = wire(new_name);
+    if nm.len() > PATH_COMPONENT_MAX {
+        return Err(PathError::StringTooLong {
+            what: "new name",
+            len: nm.len(),
+        });
+    }
+    let mut out = vec![0u8; SET_FILE_INFO_HEAD];
+    out[0x28..0x2c].copy_from_slice(&SET_FILE_INFO_RENAME.to_be_bytes());
+    out[0x2e..0x30].copy_from_slice(&(block.len() as u16).to_be_bytes());
+    out[0x31] = nm.len() as u8;
+    out.extend_from_slice(&block);
+    out.extend_from_slice(&nm);
+    Ok(out)
+}
+
+/// Read a 411 body.
+pub fn parse_set_file_info(payload: &[u8]) -> Option<SetFileInfo> {
+    if payload.len() < SET_FILE_INFO_HEAD {
+        return None;
+    }
+    let fields = be32(payload, 0x28)?;
+    let block_len = be16(payload, 0x2e)? as usize;
+    let name_len = *payload.get(0x31)? as usize;
+    let block_end = SET_FILE_INFO_HEAD.checked_add(block_len)?;
+    let path = parse_path_strict(payload.get(SET_FILE_INFO_HEAD..block_end)?)?;
+    let name_end = block_end.checked_add(name_len)?;
+    let new_name = text(payload.get(block_end..name_end)?);
+    Some(SetFileInfo {
+        path,
+        new_name,
+        fields,
+    })
+}
+
+/// The fixed part of a 452 File Search request (§7.9).
+pub const FILE_SEARCH_HEAD: usize = 0x58;
+
+/// Build a 452 body: a `0x58` header with the term's length at `+0x54`.
+///
+/// The server refuses this unless a catalog has been generated (450) and the
+/// account holds the search privilege (§7.9).
+pub fn build_file_search(term: &str) -> Vec<u8> {
+    let t = wire_capped(term, PATH_COMPONENT_MAX);
+    let mut out = vec![0u8; FILE_SEARCH_HEAD];
+    // `wire_capped` bounds this to 0xFF, so the cast cannot truncate.
+    out[0x54] = t.len() as u8;
+    out.extend_from_slice(&t);
+    out
+}
+
+/// Read a 452 body — the search term.
+pub fn parse_file_search(payload: &[u8]) -> Option<String> {
+    if payload.len() < FILE_SEARCH_HEAD {
+        return None;
+    }
+    let len = *payload.get(0x54)? as usize;
+    let end = FILE_SEARCH_HEAD.checked_add(len)?;
+    Some(text(payload.get(FILE_SEARCH_HEAD..end)?))
+}
+
+/// The fixed part of one 453 hit (§7.9).
+pub const SEARCH_HIT_HEAD: usize = 0x38;
+
+/// One hit in a 453 File Search (R).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHit {
+    /// `u32be` at `+0x04` — and a `u32be`, so a file over 4 GiB is reported
+    /// truncated by the vendor's own field. [`build_file_search_reply`] clamps
+    /// rather than wrapping, so a huge file reads as huge and not as tiny.
+    pub size: u64,
+    /// `u64be` at `+0x08` (§6.3 time).
+    pub created: u64,
+    /// `u64be` at `+0x10`.
+    pub modified: u64,
+    /// The hit's **full path from the share root**, not a name.
+    pub path: Vec<String>,
+}
+
+/// Build a 453: a `u32be` count, then each hit's header and full path, **each
+/// record padded to a 4-byte boundary**.
+///
+/// # The padding is the whole correctness of this function
+///
+/// §7.9 marks it `CONFIRMED` against a vendor 453 that carried two hits, and
+/// `impl/kdx/messages.py::parse_file_search` aligns. `impl/kdxsrv`'s own
+/// builder did **not** pad until this port was written, and the two halves of
+/// that project therefore disagreed for any hit whose path block was not
+/// already a multiple of four: the parser read the next record one to three
+/// bytes early and, with two hits, off the end of the payload into an
+/// `IndexError`. A one-hit search cannot show it, which is why it survived —
+/// the evidence standard's rule 3 exactly.
+pub fn build_file_search_reply(hits: &[SearchHit]) -> Result<Vec<u8>, PathError> {
+    let mut out = Vec::with_capacity(4 + hits.len() * (SEARCH_HIT_HEAD + 8));
+    // A count that cannot describe the list is a caller bug, not a wire fact;
+    // truncating it would announce fewer hits than follow and desynchronise
+    // every reader.
+    if hits.len() > u32::MAX as usize {
+        return Err(PathError::TooManyComponents(hits.len()));
+    }
+    out.extend_from_slice(&(hits.len() as u32).to_be_bytes());
+    for hit in hits {
+        let block = build_path(&hit.path)?;
+        let mut rec = vec![0u8; SEARCH_HIT_HEAD];
+        let size = u32::try_from(hit.size).unwrap_or(u32::MAX);
+        rec[0x04..0x08].copy_from_slice(&size.to_be_bytes());
+        rec[0x08..0x10].copy_from_slice(&hit.created.to_be_bytes());
+        rec[0x10..0x18].copy_from_slice(&hit.modified.to_be_bytes());
+        rec.extend_from_slice(&block);
+        let pad = round4(rec.len()) - rec.len();
+        rec.resize(rec.len() + pad, 0);
+        out.extend_from_slice(&rec);
+    }
+    Ok(out)
+}
+
+/// Read a 453.
+///
+/// Stops at the first record that does not add up rather than returning a
+/// half-read list, and returns what came before it: a truncated reply is worth
+/// its complete prefix, and the count is reported separately so a caller can
+/// see that it was cut short.
+pub fn parse_file_search_reply(payload: &[u8]) -> Option<(u32, Vec<SearchHit>)> {
+    let count = be32(payload, 0)?;
+    let mut out = Vec::with_capacity((count as usize).min(PATH_WALK_GUESS));
+    let mut off = 4usize;
+    for _ in 0..count {
+        let head_end = off.checked_add(SEARCH_HIT_HEAD)?;
+        if head_end > payload.len() {
+            break;
+        }
+        let size = match be32(payload, off + 0x04) {
+            Some(s) => u64::from(s),
+            None => break,
+        };
+        let (created, modified) = match (be64(payload, off + 0x08), be64(payload, off + 0x10)) {
+            (Some(c), Some(m)) => (c, m),
+            _ => break,
+        };
+        let (path, next) = match parse_path_at(payload, head_end) {
+            Some(p) => p,
+            None => break,
+        };
+        out.push(SearchHit {
+            size,
+            created,
+            modified,
+            path,
+        });
+        off = round4(next);
+    }
+    Some((count, out))
 }
 
 // --- §6.3 the item record, 400 / 401 / 409 / 410 ---------------------------

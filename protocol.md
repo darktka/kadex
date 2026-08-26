@@ -4048,6 +4048,41 @@ The one residual assumption is the ordering *within* the pair {19, 18}; a single
 capture ticking only "Can Rename Items" would settle it, though it would have to
 contradict the ordering rule the other thirteen bits follow.
 
+`CONFIRMED` — **the three stock items in full**, read off a fresh 1.620 server
+with a 1106 → 1107 and then a 1103 → 1104 per item (`captures/rust21/`, with the
+four frames saved beside the log):
+
+| item | id | folder id | classes 1–31 | class 0 | `[Owner]` |
+|---|---|---|---|---|---|
+| `[Default]` | 1 | 0 | `0xe0a00000` | `0xfffe0000` | 0 |
+| `UL` | **0** | 43 (`0x2b`) | `0xfde00000` | `0xfffe0000` | 0 |
+| `DB` | 2 | 44 (`0x2c`) | `0x9d400000` | `0xfffe0000` | `0xfffe0000` |
+
+The two masks in the bit-table evidence above are the classes-1–31 column of the
+last two rows; this adds `[Default]`, the item ids, the owner column and the
+fact that **class 0 holds every privilege in all three items**, which the class
+indexing note below already implied.
+
+Three consequences worth stating because an implementation will get them wrong
+otherwise:
+
+* **`[Default]` grants `alias_out` and `duplicate_out` but neither `_in`.** An
+  ordinary account may take a copy or an alias *out* of the shared folder and
+  may not put one back — the destination it can put one in is `UL`, which holds
+  both. That the two ends are separate privileges is visible on a stock share
+  without configuring anything.
+* **No ordinary class holds `delete_items`, `rename_items` or `move_out` in any
+  stock item.** Granting §7.5's *Can Delete Files/Folders* to a class therefore
+  does nothing on its own: the folder table is the binding constraint and has to
+  be changed as well.
+* **`DB`'s owner mask is the only non-zero one.** The owner of a drop box can
+  read back what has been put in it; nothing else on a stock server uses the
+  `[Owner]` entry at all.
+
+`[Default]`'s description is *"If a folder and its parents do not specify an
+access item, this item is used by default."*, `UL`'s is *"Uploads folder."* and
+`DB`'s is *"Dropbox."*
+
 **Class indexing.** In the 1104 Folder Access Info reply the per-class masks start
 at **+0x0c** (class 0 = Administrator, then User, Guest, Custom Class 1…), which
 is why the built-in items show `0xfffe0000` there — administrators hold every

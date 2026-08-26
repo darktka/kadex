@@ -74,7 +74,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use accept::{AcceptError, Credentials, Identity, KeyLookup, Opener, OpenerShape, Role, Slot};
-use kdx_net::files::FileItem;
+use kdx_net::files::{self, FileItem};
 use state::{privileges, Account, AccountError, ClassId, ServerConfig, State, UserId};
 
 /// The version this binary reports. `Cargo.toml` is the one place it lives.
@@ -477,10 +477,116 @@ struct Args {
     greeting: String,
     /// `--admin LOGIN --admin-password PASSWORD`, both or neither.
     admin: Option<(String, String)>,
+    /// `--account LOGIN:PASSWORD:CLASS`, repeatable — the ordinary accounts.
+    ///
+    /// **For testing what a limited account may do**, which is the one thing
+    /// `--admin` cannot help with: the owner is subject to neither the §7.5
+    /// account bitmap nor the §7.8 folder ACL, so a server that can only seed
+    /// an owner can only ever be tested from the one account every gate lets
+    /// through. Six file-write handlers landed with their privilege checks
+    /// unexercised for exactly that reason.
+    accounts: Vec<SeedAccount>,
     /// [`state::ServerConfig::max_sessions_per_ip`]. `None` keeps the default.
     max_sessions_per_ip: Option<usize>,
     /// [`state::ServerConfig::max_sessions_per_account`].
     max_sessions_per_account: Option<usize>,
+}
+
+/// One `--account LOGIN:PASSWORD:CLASS`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SeedAccount {
+    login: String,
+    password: String,
+    /// The class whose bitmap this account gets, as a **template**: the account
+    /// carries a snapshot of the class's bits, which is the shape every locally
+    /// created account has (`Account::with_class_template`).
+    class_id: ClassId,
+    /// Extra §7.5 bits set on top of the class, by the names in
+    /// `privileges::BITS`.
+    ///
+    /// **This is what makes a privilege test able to discriminate.** The three
+    /// stock classes give only two distinct file-privilege masks between them —
+    /// Administrator's everything, and User's and Guest's identical nothing —
+    /// so a test built on classes alone can show that five opcodes are gated
+    /// but not that each is gated on a *different* bit. Any one of them wired
+    /// to any other bit User lacks would pass just the same. One named grant
+    /// per account turns that into an exact question: give an account `delete`
+    /// and nothing else, and exactly one of the six must open.
+    ///
+    /// `true` sets the bit, `false` clears it — see [`parse_account`] for why
+    /// clearing has to be possible as well.
+    grants: Vec<(&'static str, bool)>,
+}
+
+/// Read `LOGIN:PASSWORD:CLASS`.
+///
+/// # Which colon is which
+///
+/// The login is taken from the **left** and the class from the **right**, so a
+/// password may contain colons and the other two may not. That is not a
+/// compromise: §7.5's `validate_login` already forbids `:` in a login, and a
+/// class is a bare word or a number, so the only field that could ever want one
+/// is the password — and a rule that silently mangles a password produces a
+/// server nobody can log in to and no message saying why.
+///
+/// The class is a stock name or a number. The nine "Custom Class N" a real
+/// server ships are reachable only by number (§7.5), which is what they are
+/// called on the wire anyway.
+fn parse_account(spec: &str) -> Result<SeedAccount, String> {
+    let bad = |why: &str| {
+        Err(format!(
+            "--account {spec:?}: {why}. The form is LOGIN:PASSWORD:CLASS, where \
+             CLASS is admin, user, guest or a class number 0–{max}; a password \
+             may contain colons, a login and a class may not",
+            max = privileges::STOCK_CLASS_COUNT - 1
+        ))
+    };
+    let Some((login, rest)) = spec.split_once(':') else {
+        return bad("no colon");
+    };
+    let Some((password, class)) = rest.rsplit_once(':') else {
+        return bad("only one colon");
+    };
+    state::validate_login(login)
+        .map_err(|e: AccountError| format!("--account {spec:?}: {e} (3–31 bytes, no NUL, no ':')"))?;
+    // An optional `+name,name` after the class: bits to set on top of it.
+    let (class, grant_list) = match class.split_once('+') {
+        Some((c, g)) => (c, g),
+        None => (class, ""),
+    };
+    let mut grants = Vec::new();
+    for want in grant_list.split(',').filter(|g| !g.trim().is_empty()) {
+        let want = want.trim().to_ascii_lowercase();
+        // A leading `-` clears instead of setting. The stock classes give only
+        // two distinct file-privilege masks, and both of the non-administrator
+        // ones carry upload and download — so without a way to take a bit AWAY
+        // there is no such thing as an account with exactly one file privilege,
+        // and "exactly one" is the only shape that can prove two opcodes do not
+        // share a gate.
+        let (name, set) = match want.strip_prefix('-') {
+            Some(rest) => (rest.trim().to_string(), false),
+            None => (want, true),
+        };
+        match privileges::BITS.iter().find(|(n, _, _)| *n == name) {
+            Some((n, _, _)) => grants.push((*n, set)),
+            None => return bad("unknown privilege after '+'"),
+        }
+    }
+    let class_id = match class.trim().to_ascii_lowercase().as_str() {
+        "admin" | "administrator" => privileges::ADMIN_CLASS,
+        "user" => privileges::USER_CLASS,
+        "guest" => privileges::GUEST_CLASS,
+        other => match other.parse::<u8>() {
+            Ok(n) if (n as usize) < privileges::STOCK_CLASS_COUNT => n,
+            _ => return bad("unknown class"),
+        },
+    };
+    Ok(SeedAccount {
+        login: login.to_string(),
+        password: password.to_string(),
+        class_id,
+        grants,
+    })
 }
 
 /// The three things a command line can ask for.
@@ -553,6 +659,17 @@ Options:
   --admin-password PASS   its password. Required with --admin; pass an empty
                           string to mean an empty password, and read the
                           warning that comes back.
+  --account L:P:CLASS     seed an ordinary account: login, password, and a
+                          class (admin, user, guest, or a number 0-11). May be
+                          given more than once. The password may contain
+                          colons; the login and class may not. This is a class
+                          TEMPLATE and never the owner flag, so even
+                          ':admin' stays subject to folder access.
+                          Add '+priv,priv' after the class to set individual
+                          privilege bits on top of it, by the names in §7.5,
+                          and '-priv' to clear one -- e.g.
+                          --account bob:pw:guest+delete,-upload. For testing
+                          exactly which bit gates what.
   --max-sessions-per-ip N    how many live sessions one address may hold
                           (default 32; 0 means no limit). Raise it for a site
                           whose users all arrive from one NAT.
@@ -587,6 +704,7 @@ fn parse(args: &[String]) -> Result<Action, String> {
     let mut greeting_file: Option<String> = None;
     let mut admin: Option<String> = None;
     let mut admin_password: Option<String> = None;
+    let mut accounts: Vec<SeedAccount> = Vec::new();
     let mut max_sessions_per_ip: Option<usize> = None;
     let mut max_sessions_per_account: Option<usize> = None;
 
@@ -630,6 +748,7 @@ fn parse(args: &[String]) -> Result<Action, String> {
             "--greeting-file" => greeting_file = Some(value("--greeting-file")?),
             "--admin" => admin = Some(value("--admin")?),
             "--admin-password" => admin_password = Some(value("--admin-password")?),
+            "--account" => accounts.push(parse_account(&value("--account")?)?),
             "--max-sessions-per-ip" => {
                 max_sessions_per_ip = Some(count("--max-sessions-per-ip", &value("--max-sessions-per-ip")?)?)
             }
@@ -706,6 +825,7 @@ fn parse(args: &[String]) -> Result<Action, String> {
         name,
         greeting,
         admin,
+        accounts,
         max_sessions_per_ip,
         max_sessions_per_account,
     })))
@@ -797,6 +917,10 @@ fn run(a: Args) -> Result<(), String> {
     // persistent store lands this becomes `State::new(cfg, store)?` and the
     // janitor's `autosave` starts doing something.
     let state = Arc::new(State::in_memory(cfg));
+
+    for acct in &a.accounts {
+        seed_account(&state, acct)?;
+    }
 
     if let Some((login, password)) = a.admin {
         seed_admin(&state, &login, &password)?;
@@ -912,6 +1036,66 @@ fn seed_admin(state: &State, login: &str, password: &str) -> Result<(), String> 
         .create_account(Account::owner(login, password.as_bytes(), login))
         .map_err(|e| format!("cannot create the admin account {login:?}: {e}"))?;
     note(&format!("seeded owner account {login:?}"));
+    Ok(())
+}
+
+/// Create one `--account`.
+///
+/// **A class template, not the owner flag.** An account seeded as `:admin` gets
+/// the Administrator class's *bitmap* and is still an ordinary account: it is
+/// subject to the §7.8 folder ACL, which only `is_owner` bypasses
+/// (`Share::who` says why that flag and no other). So `--account
+/// root2:pw:admin` is the right way to test what the account bitmap alone
+/// permits, and `--admin` remains the only way to make an owner.
+fn seed_account(state: &State, a: &SeedAccount) -> Result<(), String> {
+    if a.password.is_empty() {
+        warn(&format!(
+            "--account {:?} has an EMPTY password: anyone who can reach this port can be it",
+            a.login
+        ));
+    }
+    let perms = match a.class_id {
+        privileges::ADMIN_CLASS => privileges::STOCK_ADMINISTRATOR,
+        privileges::USER_CLASS => privileges::STOCK_USER,
+        // The nine custom classes a stock server ships all carry Guest's mask
+        // (§7.5), so this is faithful rather than a fallback.
+        _ => privileges::STOCK_GUEST,
+    };
+    let mut perms = perms;
+    for (name, set) in &a.grants {
+        // Looked up again rather than carried as a `Bit`, so `SeedAccount`
+        // stays a plain description of what the flag said.
+        if let Some((_, index, mask)) = privileges::BITS.iter().find(|(n, _, _)| n == name) {
+            if *set {
+                perms[*index] |= *mask;
+            } else {
+                perms[*index] &= !*mask;
+            }
+        }
+    }
+    state
+        .create_account(
+            Account::from_password(&a.login, a.password.as_bytes(), &a.login)
+                .with_class_template(a.class_id, perms),
+        )
+        .map_err(|e| format!("cannot create the account {:?}: {e}", a.login))?;
+    note(&format!(
+        "seeded account {:?} in class {}{}",
+        a.login,
+        a.class_id,
+        if a.grants.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " with {}",
+                a.grants
+                    .iter()
+                    .map(|(n, set)| format!("{}{n}", if *set { '+' } else { '-' }))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        }
+    ));
     Ok(())
 }
 
@@ -1330,6 +1514,17 @@ impl KeyLookup for AccountKeys<'_> {
 /// handlers with them — and what is left asks `Tree::may_in` and
 /// `Tree::visible_in`, which resolve the path before they judge it. That is the
 /// same rule the transfer link's 412 gate asks, through `Tree::folder_mask_at`.
+/// The most hits one 453 will carry.
+///
+/// **Ours**, and it bounds work rather than politeness: a search walks the
+/// whole share, so the cap is what stops one 88-byte request from reading every
+/// directory on the server and framing a reply out of it. `impl/kdxsrv` uses
+/// 200 and this matches it, because a person scanning a result list does not
+/// read past the first screen and a client that wanted more would refine the
+/// term. A truncated result is not marked as truncated on the wire — §7.9 gives
+/// no field for it — so the server says so in its own log instead.
+const SEARCH_HIT_LIMIT: usize = 200;
+
 struct Share {
     tree: Arc<files_srv::Tree>,
 }
@@ -1534,6 +1729,166 @@ impl session::FileService for Share {
         }
         Ok(item)
     }
+
+    // -- the writes (§7.3) --------------------------------------------------
+    //
+    // Every one of them asks two questions before it touches the disk, and in
+    // this order:
+    //
+    //   1. `may_learn_of` on the folder being written to, because a write is
+    //      also a *probe*: "create a folder called X" answers "is X taken?"
+    //      for an account that may not list the folder, and "move Y here"
+    //      answers it too. That is the drop-box enumeration hole again, dug
+    //      from the other side, and it is the reason these are not gated on
+    //      the write privilege alone.
+    //   2. the §7.8 privilege for the operation itself, through `Share::may`
+    //      so it is judged by where the path LANDS and not by how the client
+    //      spelled it.
+    //
+    // The account-class bitmap (§7.5) is checked by the handler in
+    // `session.rs` before either, because it does not depend on the path.
+
+    fn create_folder(
+        &self,
+        state: &State,
+        user_id: UserId,
+        parent: &[String],
+        name: &str,
+    ) -> Result<(), session::FileFault> {
+        let (admin, class_id) = Share::who(state, user_id)?;
+        let acl = state.folder_access();
+        if !self.may_learn_of(&acl, admin, class_id, parent)? {
+            return Err(session::FileFault::Denied);
+        }
+        if !self.may(&acl, admin, class_id, parent, "create_folders")? {
+            return Err(session::FileFault::Denied);
+        }
+        self.tree.create_folder(parent, name).map_err(fault)
+    }
+
+    fn trash(
+        &self,
+        state: &State,
+        user_id: UserId,
+        parent: &[String],
+        names: &[String],
+    ) -> Result<usize, session::FileFault> {
+        let (admin, class_id) = Share::who(state, user_id)?;
+        let acl = state.folder_access();
+        if !self.may_learn_of(&acl, admin, class_id, parent)? {
+            return Err(session::FileFault::Denied);
+        }
+        if !self.may(&acl, admin, class_id, parent, "delete_items")? {
+            return Err(session::FileFault::Denied);
+        }
+        let mut gone = 0usize;
+        for name in names {
+            // One failure does not fail the request: see `FileService::trash`.
+            // The name is *not* logged per item here — the handler logs the
+            // count and the folder, and a per-item line is how a client makes
+            // this server write its history for it.
+            if self.tree.trash(parent, name).is_ok() {
+                gone += 1;
+            }
+        }
+        Ok(gone)
+    }
+
+    fn move_items(
+        &self,
+        state: &State,
+        user_id: UserId,
+        dest: &[String],
+        parent: &[String],
+        names: &[String],
+        link: bool,
+    ) -> Result<usize, session::FileFault> {
+        let (admin, class_id) = Share::who(state, user_id)?;
+        let acl = state.folder_access();
+        // **Both ends, and both gates on each.** §7.8 splits every one of these
+        // into an `_out` on the source and an `_in` on the destination, which
+        // is what lets a drop box be a folder you may move things INTO and not
+        // out of. Asking only one end is how that distinction is lost.
+        if !self.may_learn_of(&acl, admin, class_id, parent)?
+            || !self.may_learn_of(&acl, admin, class_id, dest)?
+        {
+            return Err(session::FileFault::Denied);
+        }
+        let (out, into) = if link {
+            ("alias_out", "alias_in")
+        } else {
+            ("move_out", "move_in")
+        };
+        if !self.may(&acl, admin, class_id, parent, out)?
+            || !self.may(&acl, admin, class_id, dest, into)?
+        {
+            return Err(session::FileFault::Denied);
+        }
+        let mut moved = 0usize;
+        for name in names {
+            if self.tree.move_item(dest, parent, name, link).is_ok() {
+                moved += 1;
+            }
+        }
+        Ok(moved)
+    }
+
+    fn rename(
+        &self,
+        state: &State,
+        user_id: UserId,
+        path: &[String],
+        new_name: &str,
+    ) -> Result<(), session::FileFault> {
+        let (admin, class_id) = Share::who(state, user_id)?;
+        let acl = state.folder_access();
+        // The gate is the PARENT's `rename_items`, because that is the folder
+        // whose listing changes. `path` is the item's own path, so the parent
+        // is everything but its last component; a request to rename the root
+        // has no parent and is refused by the tree.
+        let Some((_, parent)) = path.split_last() else {
+            return Err(session::FileFault::BadPath);
+        };
+        if !self.may_learn_of(&acl, admin, class_id, path)? {
+            return Err(session::FileFault::Denied);
+        }
+        if !self.may(&acl, admin, class_id, parent, "rename_items")? {
+            return Err(session::FileFault::Denied);
+        }
+        self.tree.rename(path, new_name).map_err(fault)
+    }
+
+    fn search(
+        &self,
+        state: &State,
+        user_id: UserId,
+        term: &str,
+    ) -> Result<Vec<files::SearchHit>, session::FileFault> {
+        let (admin, class_id) = Share::who(state, user_id)?;
+        let acl = state.folder_access();
+        let hits = self.tree.search(term, SEARCH_HIT_LIMIT).map_err(fault)?;
+        let mut out = Vec::with_capacity(hits.len());
+        for (item, path) in hits {
+            // **Every hit is filtered as if it had been asked for by name**,
+            // which is `may_learn_of` — the same rule a 409 answers. A search
+            // that skipped this would hand an ordinary account the complete
+            // contents of every drop box on the server in one reply, which is
+            // precisely the enumeration `may_learn_of` was written to stop,
+            // and it would do it in one request rather than one guess at a
+            // time.
+            if !self.may_learn_of(&acl, admin, class_id, &path)? {
+                continue;
+            }
+            out.push(files::SearchHit {
+                size: item.size,
+                created: item.created,
+                modified: item.modified,
+                path,
+            });
+        }
+        Ok(out)
+    }
+
 }
 
 /// A file-system refusal as the session loop's error codes (§7.10).
@@ -2265,6 +2620,117 @@ mod tests {
         let (server, _) = l.accept().expect("accept");
         drop(gone);
         assert!(wait_for_first_byte(&server, budget).is_err());
+    }
+
+    /// `LOGIN:PASSWORD:CLASS`, and which colon belongs to which field.
+    #[test]
+    fn an_account_spec_splits_login_left_and_class_right() {
+        let a = parse_account("bob:hunter2:user").expect("a plain spec");
+        assert_eq!(a.login, "bob");
+        assert_eq!(a.password, "hunter2");
+        assert_eq!(a.class_id, privileges::USER_CLASS);
+
+        // The whole reason for splitting from both ends: a password may hold
+        // colons, and a rule that took the SECOND colon would silently give
+        // this account the password "a" and refuse the class "b:c".
+        let a = parse_account("bob:a:b:c:guest").expect("colons in the password");
+        assert_eq!((a.login.as_str(), a.password.as_str()), ("bob", "a:b:c"));
+        assert_eq!(a.class_id, privileges::GUEST_CLASS);
+
+        // An empty password is legal and warned about at seed time, as
+        // `--admin-password ''` is.
+        assert_eq!(parse_account("bob::user").expect("empty").password, "");
+
+        // Class by name, in any case, and by number for the nine customs.
+        for (spec, want) in [
+            ("bob:p:admin", privileges::ADMIN_CLASS),
+            ("bob:p:Administrator", privileges::ADMIN_CLASS),
+            ("bob:p:GUEST", privileges::GUEST_CLASS),
+            ("bob:p:0", privileges::ADMIN_CLASS),
+            ("bob:p:11", 11),
+        ] {
+            assert_eq!(parse_account(spec).expect(spec).class_id, want, "{spec}");
+        }
+
+        // The grant suffix, which is what lets a test ask an exact question.
+        let a = parse_account("bob:pw:guest+delete").expect("one grant");
+        assert_eq!(a.grants, vec![("delete", true)]);
+        let a = parse_account("bob:pw:guest+delete,RENAME , move").expect("three");
+        assert_eq!(
+            a.grants,
+            vec![("delete", true), ("rename", true), ("move", true)]
+        );
+        // A `-` takes one away, which is how an account ends up with exactly
+        // one file privilege.
+        let a = parse_account("bob:pw:guest+delete,-upload,-download").expect("mixed");
+        assert_eq!(
+            a.grants,
+            vec![("delete", true), ("upload", false), ("download", false)]
+        );
+        assert!(parse_account("bob:pw:guest+").expect("an empty list").grants.is_empty());
+
+        for bad in [
+            "bob",                  // no colon at all
+            "bob:pw",               // only one
+            "bob:pw:wheel",         // a class nobody has
+            "bob:pw:guest+fly",     // a privilege nobody has
+            "bob:pw:12",            // past the twelve a stock server ships
+            "bob:pw:-1",
+            "b:pw:user",            // a login under the 3-byte floor (§4.1a)
+            ":pw:user",
+        ] {
+            assert!(parse_account(bad).is_err(), "{bad:?} should be refused");
+        }
+    }
+
+    /// A seeded `:admin` gets the class's bits and is **not** the owner.
+    ///
+    /// The distinction the §7.8 gate turns on: `Share::who` reads `is_owner`,
+    /// and only that flag bypasses the folder ACL. An account seeded into the
+    /// Administrator class has every account-bitmap privilege and is still
+    /// subject to folder access, which is what makes it useful for testing.
+    #[test]
+    fn a_seeded_account_takes_its_class_but_never_the_owner_flag() {
+        let state = State::in_memory(ServerConfig::default());
+        seed_account(
+            &state,
+            &SeedAccount {
+                login: "boss".to_string(),
+                password: "pw".to_string(),
+                class_id: privileges::ADMIN_CLASS,
+                grants: Vec::new(),
+            },
+        )
+        .expect("seeded");
+        let a = state.account("boss").expect("it is there");
+        assert_eq!(a.class_id, privileges::ADMIN_CLASS);
+        assert_eq!(a.perms, privileges::STOCK_ADMINISTRATOR, "the class template");
+        assert!(!a.is_owner, "a class is not the owner flag");
+
+        // And a User-class account gets User's bitmap, which is the fixture
+        // every privilege test on this server depends on: it may upload and it
+        // may not move, rename or delete (§7.5).
+        seed_account(
+            &state,
+            &SeedAccount {
+                login: "plain".to_string(),
+                password: "pw".to_string(),
+                class_id: privileges::USER_CLASS,
+                grants: Vec::new(),
+            },
+        )
+        .expect("seeded");
+        let u = state.account("plain").expect("it is there");
+        assert!(privileges::has_bit(&u.perms, privileges::bit::UPLOAD));
+        for denied in [
+            privileges::bit::MOVE,
+            privileges::bit::RENAME,
+            privileges::bit::DELETE,
+            privileges::bit::CREATE_ALIAS,
+            privileges::bit::MODIFY_SERVER_SETTINGS,
+        ] {
+            assert!(!privileges::has_bit(&u.perms, denied), "User must not hold {denied:?}");
+        }
     }
 
     #[test]

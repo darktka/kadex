@@ -3545,13 +3545,34 @@ pub const VENDOR_DB_FOLDER_ID: u32 = 0x2c;
 
 /// The three Folder Access items a fresh server carries.
 ///
-/// **The masks are ours, not a captured server's.** `[Default]` lets everyone
-/// see the folder, see its contents and read files; `UL` adds create_files,
-/// create_folders and move_in; `DB` is see_folder + create_files + move_in
-/// only — files may go in and the contents cannot be read back, which is what
-/// makes a drop box a drop box. That is what the `[UL]`/`[DB]` folder types
-/// mean in the 1.520 manual, expressed in the §7.8 bits. An operator may
-/// reasonably expect the vendor's exact numbers; these are a reconstruction.
+/// **`CONFIRMED` — every number here is the vendor's own**, read off a fresh
+/// 1.620 server with a 1106 Get Folder Access List and then a 1103 per item
+/// (`captures/rust21/`, and the four `.bin` files are the frames). This entry
+/// used to say the masks were a reconstruction from what the `[UL]`/`[DB]`
+/// types mean in the 1.520 manual; they were, and **they were wrong in four
+/// ways**, each of which changed what a real account could do:
+///
+/// * **The Administrator class got the same mask as everybody else.** The
+///   vendor gives class 0 the whole `0xfffe0000` in all three items. Ours gave
+///   `[Default]` read-only to all 32 classes, so an account in the
+///   Administrator class that was not the *owner* could not delete or rename
+///   anything — on a real server it can. This is the one that mattered.
+/// * `[Default]` was missing `alias_out` and `duplicate_out`, so an ordinary
+///   account could not alias a file out of the shared folder.
+/// * `UL` was missing `alias_in`, `alias_out`, `duplicate_in` and
+///   `duplicate_out`.
+/// * `DB` was missing `create_folders`, `alias_in` and `duplicate_in`.
+///
+/// What the reconstruction got **right** is the shape that matters most: `DB`
+/// has `see_folder` without `see_folder_content`, which is what makes a drop
+/// box a drop box, and no stock item grants `delete_items`, `rename_items` or
+/// `move_out` to any class **but Administrator**. So an operator who grants
+/// *Can Delete Files/Folders* to the User class still gets no deletion
+/// anywhere on a stock share, and that is the vendor's behaviour and not ours.
+///
+/// The owner mask is `0xfffe0000` on `DB` and **zero** on the other two: the
+/// owner of a drop box may read back what has been put in it, which is the
+/// only thing an `[Owner]` entry is doing on a stock server.
 ///
 /// **The folder ids, by contrast, are not ours and must not be.** `folder_id`
 /// is §7.8's *linked folder id*, and §6.3 is `CONFIRMED` that the 401 File
@@ -3572,38 +3593,59 @@ pub const VENDOR_DB_FOLDER_ID: u32 = 0x2c;
 /// — so no 401 record ever carries its id, and §6.3's 0 already means "this
 /// folder has no §7.8 item".
 ///
-/// The item `id` field (1, 2, 3) is a different number and is left alone: it
-/// is the item handle at `+0x00` of a 1107 record, no capture pins the
-/// vendor's values, and no finding says it is drawn.
+/// The item `id` field is the item handle at `+0x00` of a 1107 record, and the
+/// same capture pins it: the vendor ships `[Default]` **1**, `DB` **2** and
+/// `UL` **0**. Ours were 1, 3 and 2 — invented, because they were the first,
+/// second and third item. Nothing is known to be drawn from this number, so
+/// the cost of having had it wrong was nil; it is corrected because a captured
+/// value has no reason to stay a guess.
 pub fn stock_folder_access() -> Vec<FolderAccessItem> {
-    use privileges::folder_privilege_mask as mask;
-    let read = mask(&["see_folder", "see_folder_content", "read_files"]);
-    let upload = read | mask(&["create_files", "create_folders", "move_in"]);
-    let dropbox = mask(&["see_folder", "create_files", "move_in"]);
+    /// Every §7.8 bit — what the Administrator class holds in all three items.
+    const ALL: u32 = privileges::FOLDER_ALL;
+    /// `[Default]` for classes 1–31: read, plus taking a copy or an alias out.
+    const DEFAULT_OTHERS: u32 = 0xe0a0_0000;
+    /// `UL` for classes 1–31: everything but `move_out`, `delete_items`,
+    /// `rename_items`, `set_item_attributes` and `modify_file_contents`.
+    const UL_OTHERS: u32 = 0xfde0_0000;
+    /// `DB` for classes 1–31: things may go **in** and the folder cannot be
+    /// read back — `see_folder` without `see_folder_content`.
+    const DB_OTHERS: u32 = 0x9d40_0000;
+
+    /// Class 0 is the Administrator class and is not the other 31.
+    fn per_class(others: u32) -> [u32; 32] {
+        let mut m = [others; 32];
+        m[privileges::ADMIN_CLASS as usize] = ALL;
+        m
+    }
+
     vec![
         FolderAccessItem {
             id: 1,
             folder_id: 0,
             name: "[Default]".to_string(),
-            description: "the shared folder".to_string(),
-            class_privileges: [read; 32],
-            owner_privileges: upload,
+            description: "If a folder and its parents do not specify an access \
+                          item, this item is used by default."
+                .to_string(),
+            class_privileges: per_class(DEFAULT_OTHERS),
+            owner_privileges: 0,
+        },
+        FolderAccessItem {
+            id: 0,
+            folder_id: VENDOR_UL_FOLDER_ID,
+            name: "UL".to_string(),
+            description: "Uploads folder.".to_string(),
+            class_privileges: per_class(UL_OTHERS),
+            owner_privileges: 0,
         },
         FolderAccessItem {
             id: 2,
-            folder_id: VENDOR_UL_FOLDER_ID,
-            name: "UL".to_string(),
-            description: "Uploads [UL]".to_string(),
-            class_privileges: [upload; 32],
-            owner_privileges: upload,
-        },
-        FolderAccessItem {
-            id: 3,
             folder_id: VENDOR_DB_FOLDER_ID,
             name: "DB".to_string(),
-            description: "Admin Dropbox [DB]".to_string(),
-            class_privileges: [dropbox; 32],
-            owner_privileges: upload,
+            description: "Dropbox.".to_string(),
+            class_privileges: per_class(DB_OTHERS),
+            // The owner of a drop box may read back what is in it. The other
+            // two items carry no owner privileges at all.
+            owner_privileges: ALL,
         },
     ]
 }
@@ -6654,10 +6696,98 @@ mod tests {
         let blob = records::build_folder_access_info(db);
         let back = records::parse_folder_access_record(&blob).expect("round trip");
         assert_eq!(back.name, "DB");
-        assert_eq!(back.description, "Admin Dropbox [DB]");
+        assert_eq!(back.description, "Dropbox.");
         assert_eq!(back.class_privileges[0], db.class_privileges[0]);
-        assert!(!privileges::folder_allows(back.mask_for_class(0), "see_folder_content"));
+        // **What makes a drop box a drop box is a fact about the ORDINARY
+        // classes.** This asked class 0 and passed while every class shared one
+        // mask; the vendor gives class 0 — the Administrator class — the whole
+        // `0xfffe0000` in all three items, so asking it about a drop box now
+        // answers "yes, it can read the contents", which is correct and is not
+        // the property being tested. `captures/rust21/vendor-1104-DB.bin`.
+        assert!(privileges::folder_allows(
+            back.mask_for_class(privileges::ADMIN_CLASS),
+            "see_folder_content"
+        ));
+        for class in [privileges::USER_CLASS, privileges::GUEST_CLASS, 11] {
+            assert!(
+                privileges::folder_allows(back.mask_for_class(class), "see_folder"),
+                "a drop box is visible to class {class}"
+            );
+            assert!(
+                !privileges::folder_allows(back.mask_for_class(class), "see_folder_content"),
+                "and class {class} cannot read it back"
+            );
+        }
         assert!(records::parse_folder_access_record(&[0u8; 0xb7]).is_none());
+    }
+
+    /// The stock masks, checked against **the vendor's own 1104 frames**.
+    ///
+    /// `stock_folder_access` used to hold a reconstruction, and a reconstruction
+    /// is exactly what the evidence standard says a test must not be asserted
+    /// against: our builder and our reader agree on any shape at all, including
+    /// a wrong one, and these were wrong in four ways for months. So this reads
+    /// the bytes a fresh 1.620 server sent (`captures/rust21/`, captured with a
+    /// 1103 per item) and requires our table to match them.
+    ///
+    /// `captures/` is gitignored and these four files are committed with
+    /// `git add -f`; a missing one **skips** rather than failing, as
+    /// `kdx-proto`'s capture test does, so a tree without them still builds.
+    #[test]
+    fn the_stock_masks_are_the_vendors_own_bytes() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../captures/rust21");
+        let items = stock_folder_access();
+        let mut checked = 0;
+        for item in &items {
+            let path = dir.join(format!("vendor-1104-{}.bin", item.name));
+            let Ok(raw) = std::fs::read(&path) else {
+                println!("SKIP {}: no capture at {}", item.name, path.display());
+                continue;
+            };
+            let got = records::parse_folder_access_record(&raw)
+                .unwrap_or_else(|| panic!("{} is a 1104 record", item.name));
+            assert_eq!(got.folder_id, item.folder_id, "{}: linked folder id", item.name);
+            assert_eq!(got.description, item.description, "{}: description", item.name);
+            for class in 0..32u8 {
+                assert_eq!(
+                    got.mask_for_class(class),
+                    item.mask_for_class(class),
+                    "{}: class {class} mask — ours 0x{:08x}, the vendor's 0x{:08x}",
+                    item.name,
+                    item.mask_for_class(class),
+                    got.mask_for_class(class),
+                );
+            }
+            checked += 1;
+        }
+        if checked > 0 {
+            assert_eq!(checked, 3, "all three stock items, or none of them");
+            // The three facts the table is FOR, restated as assertions so that
+            // a future edit cannot quietly lose them.
+            let by = |n: &str| items.iter().find(|i| i.name == n).expect(n).clone();
+            assert_eq!(
+                by("[Default]").mask_for_class(privileges::ADMIN_CLASS),
+                privileges::FOLDER_ALL,
+                "class 0 holds every privilege — the bit this port had wrong"
+            );
+            for name in ["[Default]", "UL", "DB"] {
+                for denied in ["delete_items", "rename_items", "move_out"] {
+                    assert!(
+                        !privileges::folder_allows(by(name).mask_for_class(privileges::USER_CLASS), denied),
+                        "{name} must not grant {denied} to an ordinary class"
+                    );
+                }
+            }
+            assert!(privileges::folder_allows(
+                by("[Default]").mask_for_class(privileges::USER_CLASS),
+                "alias_out"
+            ));
+            assert!(!privileges::folder_allows(
+                by("[Default]").mask_for_class(privileges::USER_CLASS),
+                "alias_in"
+            ));
+        }
     }
 
     #[test]

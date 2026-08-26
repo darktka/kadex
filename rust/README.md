@@ -11,7 +11,7 @@ rust/
   kdx-proto/   cipher, key schedule, framing        <- done
   kdx-net/     handshake, connections, messages     <- done (client path)
   kdx-cli/     a scriptable client                  <- done
-  kdx-server/  the daemon                           <- done
+  kdx-server/  the daemon                           <- done, writes included
   kdx-ui/      the widget toolkit, a port of kdxui  <- done
   kdx-gui/     the client itself, a port of kdx_gui.py  <- chat, files, news
 ```
@@ -88,6 +88,133 @@ Python would never have picked.
 One weakness worth stating because a green test run hides it: the client
 checks the accept **one byte deep**. A peer holding no key at all completes
 our handshake and fails only on the first real frame.
+
+## The file writes, server side — 402, 403, 405, 407, 411 and 452
+
+`kdxd` could list a share and serve a download; it could not change anything in
+it. It can now: **New Folder, Rename, Delete, Move, Make Alias and Search** are
+dispatched, and the client half of those is the next slice. The order is
+deliberate - these are all *writes*, the read-only rule puts public servers out
+of bounds for testing them, and a client with nothing to write to could only
+have been tested against the vendor under emulation.
+
+The bodies are `kdx-net`'s (`files.rs`), pinned against the Python in
+`kdx-net/tests/vectors.rs` - 28 new vectors from `gen_net_vectors.py`, with
+name lengths of 2, 5, 9 and 3 in every list, at least two items in every list,
+and path blocks pushed past 255 bytes where 402's `u16be` at `+0x14` and a `u8`
+at `+0x15` stop agreeing.
+
+**Delete is Move To Trash and not an unlink** (§7.3): 405 moves the item to
+`.trash` at the share root, where the listing cannot see it (dotfiles are
+skipped) *and* no path can name it (`check_component` refuses a leading dot).
+One rule, two places it holds.
+
+### The three things that would have been bugs
+
+**An alias must be deletable without deleting what it points at.** Every write
+addresses its item with `Tree::resolve_child` and never with `Tree::resolve`,
+because `resolve` canonicalises the whole path and so **follows a final
+symlink** - and §7.3's 403 makes symlinks a feature a client can create
+wherever it may write. `resolve_child` canonicalises the *parent* and joins the
+leaf unfollowed. The live test deletes an alias and then asserts the original
+is still there.
+
+**`fs::rename` replaces an existing destination silently on Unix**, so a rename
+onto a name that is taken would destroy the other item. There is a race between
+the check and the syscall that no portable API closes; what it costs is a race,
+where the alternative costs a file every time.
+
+**A body that does not re-encode is refused.** `messages::text` falls back to
+latin-1 per byte for invalid UTF-8 and never fails, so a component of `\xE9`
+decodes to `"é"` and would reach the syscall as `C3 A9` - a *different filename*
+from the one the client named. `request_path` already applied that rule to a
+bare path; each of these handlers applies it to its whole body by rebuilding the
+request and comparing. That is also why `parse_fs_items` and `parse_fs_move`
+insist on exactly the two and three blocks §7.3 documents, where the Python
+folds any extras into the name list.
+
+### What the answer is, and which half of it is measured
+
+**Measured: nothing.** §7.3 confirmed all six bodies by looking at the *share*
+afterwards and recorded no reply for any of them. So the type-1 `0/0` plus a
+pushed, refreshed 401 is a **decision**: the ack is what §7.6's 600/604/601 were
+measured to send and what every other write here already sends, and the 401 is
+`impl/kdxsrv`'s "nudge", which the vendor client is driven against as a matter
+of routine. `session.rs` says so at the handlers, and that is the comment to
+find if a capture ever settles it.
+
+452 is gated on a catalog having been generated, which §7.9 *does* confirm a
+real server requires; whether that memory is per-session or server-wide is
+unrecorded, and this takes the stricter reading.
+
+    cargo test -p kdx-server --test fileops_live -- --nocapture
+
+Three tests, and every assertion that matters is made **against the
+filesystem** rather than against the reply, because a server can answer `0/0`
+to anything: the folder is on disk, the moved file is gone from the source and
+present at the destination, the trashed alias left its target alone, and after
+every refusal the share is byte-identical. `captures/rust20/fileops-live.txt`
+is the run.
+
+### Testing what a limited account may do
+
+    kdxd --account bob:hunter2:user
+    kdxd --account bob:pw:guest+delete,-upload      # one bit on, one off
+
+`--admin` seeds the **owner**, who is subject to neither the §7.5 account
+bitmap nor the §7.8 folder table - so a server that could only seed an owner
+could only ever be tested from the one account every gate lets through, and
+six privilege checks landed unexercised for exactly that reason. `--account`
+is the fix: login, password, and a class as a **template** (so even
+`:admin` is an ordinary account, not the owner). The password may contain
+colons and the login may not, which is not a compromise - §7.5 already forbids
+`:` in a login.
+
+The `+priv` / `-priv` suffix is what makes a test able to *discriminate*. The
+three stock classes give only two distinct file-privilege masks between them -
+Administrator's everything, and User's and Guest's identical nothing - so a
+test built on classes alone can show that an opcode is shut and never that it
+is shut for the **right reason**. Both directions are needed: Guest already
+carries `upload`, so without `-priv` there is no Guest-class account that lacks
+it and nothing to compare against.
+
+### What that then showed: §7.8 binds before §7.5, and per folder
+
+The tests are layered because the server is. An account seeded `:admin` holds
+every §7.5 file bit and is not the owner, and it **can create a folder in
+`Uploads [UL]` and cannot create one at the root** - the same request, the same
+account, two answers, because `[Default]` does not grant `create_folders` and
+`UL` does. That is the folder gate proving itself. Then, inside `Uploads [UL]`
+where the ACL permits creation, two Guest accounts differing by one bit get
+different answers, which is the account gate proving itself.
+
+It also showed something an operator would want to know: **no ordinary class
+can delete, rename or move anything out of anywhere on a stock share, however
+its account bitmap is set**, because no stock folder item grants
+`delete_items`, `rename_items` or `move_out` to a class below Administrator.
+Granting *Can Delete Files/Folders* to a class does nothing on its own; the
+folder table has to change too.
+
+That consequence started as a suspicion about **our** numbers, since
+`state::stock_folder_access` said in as many words that its masks were a
+reconstruction. So they were measured: a 1106 → 1107 and a 1103 → 1104 per item
+against the vendor's own 1.620 server, saved in `captures/rust21/` and now
+written into protocol.md §7.8 as a table.
+
+**The reconstruction was wrong in four ways, and one of them mattered.** It
+gave every class the same mask, where the vendor gives **class 0 the whole
+`0xfffe0000` in all three items** — so an account in the Administrator class
+that was not the *owner* could not delete or rename anything here, and on a
+real server it can. `[Default]` was also missing `alias_out`/`duplicate_out`,
+`UL` four bits, and `DB` three.
+
+The sharpest part is that two of the three masks were **already in
+protocol.md**: §7.8 quotes `UL`'s `0xfde00000` and `DB`'s `0x9d400000` as
+evidence for its bit table, and says administrators hold every privilege on the
+built-in items. The reconstruction contradicted the specification it was
+implementing, and the porting rules below say which of those wins. What the
+capture genuinely added is `[Default]`'s mask, the item ids and the owner
+column.
 
 ## Newsgroups, and the two words that lock you out
 

@@ -830,6 +830,136 @@ for gid, mid, ts, who, login, title, body in NEWS_RECORDS:
          txt(body), hexs(rec))
 
 
+
+
+# --- §7.3 file management: 402, 403, 405, 407, 411 and §7.9's 452 ----------
+#
+# The bodies the client sends to create, delete, move, alias, rename and
+# search. Every one of them is `build_path` underneath, so the path encoding
+# gets vectors of its own first: §7.3 says in as many words that a
+# single-component path and a per-message one look identical, and only
+# multi-part paths tell the two readings apart.
+#
+# Lengths are varied on purpose. Item names in a list have DIFFERENT lengths
+# (2, 5, 9, 3), because equal lengths let a wrong stride walk a list correctly
+# by coincidence; every name list has at least TWO entries, because one hides
+# the whole question of how records are separated; and the `deep` cases push a
+# path block past 255 bytes, where 402's u16be length at +0x14 and a u8 at
+# +0x15 stop agreeing. Rules 5, 3 and 2 of the evidence standard, each bought
+# with a real defect.
+
+
+def path_comps(blk):
+    """Decode a path block back to components, so a vector pins bytes the
+    Python itself agrees about rather than bytes it merely emitted."""
+    n = struct.unpack_from(">H", blk, 0)[0]
+    out, p = [], 2
+    for _ in range(n):
+        ln = blk[p + 2]
+        out.append(blk[p + 3:p + 3 + ln].decode("utf-8"))
+        p += 3 + ln
+    assert p == len(blk), (p, len(blk))
+    return out
+
+
+PATHS = [
+    [],                                        # the root: an empty payload
+    ["Uploads [UL]"],                          # one component
+    ["Uploads [UL]", "hello.txt"],             # two - the discriminating case
+    ["a", "bb", "ccc", "dddd"],                # four, every length different
+    ["caf\u00e9", "sm\u00f8rrebr\u00f8d", "\u65e5\u672c\u8a9e"],   # multi-byte UTF-8 (\u00a72)
+    ["x" * 255],                               # a component at the u8 cap
+    ["y" * 100, "z" * 100, "w" * 100],         # a path block over 255 bytes
+]
+for comps in PATHS:
+    blk = messages.build_path(comps)
+    assert path_comps(blk) == comps, (path_comps(blk), comps)
+    emit("path", len(comps), " ".join(txt(c) for c in comps) or "-", hexs(blk))
+
+# 402 Create Folder - a 0x18 header, then the name, the parent path and an
+# optional owner login.
+for parent, name, owner in [
+    ([], "New Folder", ""),
+    (["Uploads [UL]"], "sub", ""),
+    (["a", "bb", "ccc"], "caf\u00e9", "admin"),
+    (["y" * 100, "z" * 100, "w" * 100], "deep", ""),    # path block > 255
+    ([], "n" * 255, "o" * 255),                          # both u8 caps at once
+]:
+    body = messages.build_create_folder(parent, name, owner)
+    assert struct.unpack_from(">H", body, 0x14)[0] == len(messages.build_path(parent))
+    emit("createfolder", txt(name), txt(owner) if owner else "-", len(parent),
+         " ".join(txt(c) for c in parent) or "-", hexs(body))
+
+# 405 Move To Trash - the parent path, then the item-name list.
+for parent, names in [
+    (["Uploads [UL]"], ["alpha.txt"]),
+    ([], ["ab", "cdefg", "hijklmnop", "qrs"]),           # lengths 2/5/9/3
+    (["a", "bb"], ["caf\u00e9", "sm\u00f8rrebr\u00f8d"]),
+]:
+    emit("fsitems", len(parent), " ".join(txt(c) for c in parent) or "-",
+         len(names), " ".join(txt(n) for n in names),
+         hexs(messages.build_fs_items(parent, names)))
+
+# 407 Move / 403 Create Alias - the DESTINATION first, then the same pair.
+for dest, parent, names in [
+    (["Uploads [UL]"], [], ["ab", "cdefg"]),
+    ([], ["a", "bb", "ccc"], ["hijklmnop", "qrs"]),
+    (["caf\u00e9"], ["sm\u00f8rrebr\u00f8d"], ["\u65e5\u672c\u8a9e", "x"]),
+]:
+    emit("fsmove", len(dest), " ".join(txt(c) for c in dest) or "-",
+         len(parent), " ".join(txt(c) for c in parent) or "-",
+         len(names), " ".join(txt(n) for n in names),
+         hexs(messages.build_fs_move(dest, parent, names)))
+
+# 411 Set File/Folder Info - which is how the client renames.
+for path, new in [
+    (["Uploads [UL]", "old.txt"], "new.txt"),
+    (["a"], "b" * 255),                                  # the u8 cap
+    (["y" * 100, "z" * 100, "w" * 100], "caf\u00e9"),      # path block > 255
+]:
+    body = messages.build_set_file_info(path, new)
+    assert struct.unpack_from(">I", body, 0x28)[0] == 1
+    assert struct.unpack_from(">H", body, 0x2e)[0] == len(messages.build_path(path))
+    emit("setfileinfo", txt(new), len(path),
+         " ".join(txt(c) for c in path), hexs(body))
+
+# 452 File Search - a 0x58 header with the term length at +0x54.
+for term in ["txt", "", "caf\u00e9", "s" * 255]:
+    emit("filesearch", txt(term) if term else "-",
+         hexs(messages.build_file_search(term)))
+
+# 453 File Search (R) - what the server answers. Built by the Python SERVER,
+# which is the side that sends it, and parsed back by the Python CLIENT before
+# it is written out; the vector pins the two halves of impl/ agreeing.
+#
+# They did not agree until this session: records.file_search did not pad its
+# records to 4 and parse_file_search aligns, so any hit whose path block was
+# not already a multiple of four left the parser reading the next record early
+# - with two hits, off the end of the payload and into an IndexError. A
+# one-hit search cannot show it. \u00a77.9 says "4-byte aligned" and marks it
+# CONFIRMED against a vendor 453 carrying two hits, so the builder was alone
+# and is what changed.
+SEARCH_HITS = [
+    ("ab.txt", 2, 0x000003a27c208b3a, 0x000003a27c208b3b, ["ab.txt"]),
+    ("cdefg.txt", 5000, 0x000003a27c208b3c, 0x000003a27c208b3d,
+     ["Uploads [UL]", "cdefg.txt"]),
+    ("caf\u00e9", 0, 0x000003a27c208b3e, 0x000003a27c208b3f,
+     ["a", "bb", "caf\u00e9"]),
+]
+for count in (0, 1, 3):
+    hits = [({"name": nm, "size": sz, "created": cr, "modified": md,
+              "is_folder": False}, comps)
+            for nm, sz, cr, md, comps in SEARCH_HITS[:count]]
+    body = records.file_search(hits)
+    got = messages.parse_file_search(body)
+    assert got["count"] == count and len(got["hits"]) == count, got
+    for (nm, sz, cr, md, comps), h in zip(SEARCH_HITS[:count], got["hits"]):
+        assert h["path"] == comps, (h["path"], comps)
+        assert h["size"] == min(sz, 0xFFFFFFFF), h
+    assert len(body) % 4 == 0, len(body)
+    emit("searchreply", count, hexs(body))
+
+
 with open(os.path.join(OUT, "vectors.txt"), "w") as fh:
     fh.write("\n".join(lines) + "\n")
 sys.stderr.write("wrote %d lines to %s\n" % (len(lines), OUT))
