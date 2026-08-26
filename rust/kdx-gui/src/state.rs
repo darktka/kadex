@@ -428,6 +428,18 @@ pub struct ServerState {
     /// and the disagreement is the diagnostic, not the length.
     pub listing_note: Option<String>,
 
+    /// What the last §7.3 write said, for the browser's status line.
+    ///
+    /// **Its own field and not [`listing_note`](Self::listing_note)**, which
+    /// means one specific thing — a 401 whose walk desynchronised — and is
+    /// drawn with a `"listing incomplete:"` prefix that would be a lie in front
+    /// of a refused Delete. Two different facts, two fields, and `files::refresh`
+    /// decides which one the line shows.
+    ///
+    /// Cleared when a new listing arrives, because a note about the folder you
+    /// were in is not about the folder you are in.
+    pub fileop_note: Option<String>,
+
     /// What this server's transfers are opened with, once its 105 has arrived.
     ///
     /// **`None` disables Download and Upload**, and the browser says
@@ -468,6 +480,7 @@ impl ServerState {
             path: Vec::new(),
             listing: Vec::new(),
             listing_note: None,
+            fileop_note: None,
             transfer: None,
         }
     }
@@ -1248,6 +1261,9 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
             let (items, desync) = files::listing_from_401(payload);
             st.listing = items;
             st.listing_note = desync;
+            // A fresh listing answers whatever the last write did, so the note
+            // about it has served its purpose.
+            st.fileop_note = None;
             Change {
                 status: true,
                 ..Change::default()

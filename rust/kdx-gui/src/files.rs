@@ -45,11 +45,17 @@
 //!
 //! # What is deliberately not here
 //!
-//! New Folder (402), Rename, Delete, Move, Alias, Launch and Search. They are
-//! writes we have not measured, and the read-only rule for public servers makes
-//! them untestable against anything but `kdxd` from this tree. Download and
-//! Upload are `transfer.rs`'s work; this window only raises the request
-//! ([`Action`]) and shows what comes back.
+//! New Folder, Rename, Delete, Move, Alias and Search **are built now** and
+//! they live in [`crate::fileops`] — four forms this window raises through
+//! [`Action::Context`] and never opens itself, for the reason every other
+//! command here goes out the same way: the shell owns the window set. What is
+//! still absent is **Launch (420)**, which runs a program on the server's host
+//! and which `impl/kdxsrv` refuses on purpose — *"a server that executes what a
+//! client names is a remote shell with extra steps"* — and **Get Info (409)**,
+//! a read nobody has needed yet.
+//!
+//! Download and Upload are `transfer.rs`'s work; this window only raises the
+//! request ([`Action`]) and shows what comes back.
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
@@ -67,7 +73,7 @@ use kdx_ui::{Color, IndexedImage, Point, Rect, Widget, WidgetId};
 use crate::ids;
 use crate::session::{LinkState, ServerId};
 use crate::state::ServerState;
-use crate::text::{self, CLIP_CELL};
+use crate::text::{self, CLIP_CELL, CLIP_PROSE};
 
 // =============================================================================
 // The ids
@@ -869,12 +875,16 @@ pub fn refresh(ui: &mut Ui, window: WidgetId, st: &ServerState) {
     // socket; here the two buttons that would need the key are simply off.
     let can_transfer = live && st.transfer.is_some();
 
-    let note = match (&st.listing_note, live, st.transfer.is_some()) {
-        (Some(n), _, _) => format!("listing incomplete: {}", text::clip(n, CLIP_CELL)),
-        (None, false, _) => "not connected".to_string(),
-        (None, true, false) => "waiting for the server's 105".to_string(),
-        (None, true, true) if st.listing.is_empty() => "empty folder".to_string(),
-        (None, true, true) => format!("{} items", st.listing.len()),
+    // A write's own answer wins the line while it is there: somebody who just
+    // pressed Delete is waiting to be told what happened to it, and "14 items"
+    // is not that. `state::apply` clears it when the next listing lands.
+    let note = match (&st.fileop_note, &st.listing_note, live, st.transfer.is_some()) {
+        (Some(n), _, _, _) => text::clip(n, CLIP_PROSE),
+        (None, Some(n), _, _) => format!("listing incomplete: {}", text::clip(n, CLIP_CELL)),
+        (None, None, false, _) => "not connected".to_string(),
+        (None, None, true, false) => "waiting for the server's 105".to_string(),
+        (None, None, true, true) if st.listing.is_empty() => "empty folder".to_string(),
+        (None, None, true, true) => format!("{} items", st.listing.len()),
     };
 
     let Some(w) = ui.windows_mut().window_mut(window) else {

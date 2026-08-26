@@ -141,6 +141,49 @@ pub const NEWSGROUP_WIN: WidgetId = 0x000D_0000;
 /// editor's window would throw away whatever was typed in it.
 pub const NEWSGROUP_DELETE_WIN: WidgetId = 0x000E_0000;
 
+// -----------------------------------------------------------------------------
+// Slice 10's four: the file browser's writes (§7.3)
+// -----------------------------------------------------------------------------
+//
+// Global, for the same reason the chat dialogs above are: each is a form with
+// one verb on it and **there is exactly one draft**. Two rename boxes with one
+// OK button between them is a way to rename the wrong file, and the browser a
+// form was opened from is remembered in `shell::Client` rather than carried in
+// the window's identity — exactly as `Context` remembers which file a menu was
+// opened over.
+//
+// Which file, in particular, is a NAME resolved when the form opens and never
+// a row: `files::Hit` says why, and a form outlives a listing by much longer
+// than a menu does.
+
+/// New Folder and Rename — **one window, two verbs** (402 / 411).
+///
+/// One id for both because the vendor's own arrangement is the same control
+/// either way — a box with a name in it — and because two of them open at once
+/// is two forms with one OK button between them. `newsgroup`'s New/Edit is the
+/// same argument.
+pub const FILE_NAME_WIN: WidgetId = 0x000F_0000;
+
+/// Move and Make Alias — one window, two verbs (407 / 403).
+///
+/// §7.3 gives the two ONE request body, so a port that built two windows for
+/// them would be inventing a difference the protocol does not have.
+pub const FILE_DEST_WIN: WidgetId = 0x0010_0000;
+
+/// "Move X to the Trash?" — the confirmation in front of a 405.
+///
+/// Its own window and not a mode of [`FILE_NAME_WIN`], for
+/// [`NEWSGROUP_DELETE_WIN`]'s reason: a confirmation that borrowed the name
+/// box would throw away whatever was typed in it.
+pub const FILE_DELETE_WIN: WidgetId = 0x0011_0000;
+
+/// File Search — a term, a results list, and the catalog the server needs
+/// before it will answer (452 / 450, §7.9).
+///
+/// Not a form: it holds results and is meant to stay open beside the browser,
+/// which is why it is the one window here that is resizable.
+pub const FILE_SEARCH_WIN: WidgetId = 0x0012_0000;
+
 // =============================================================================
 // The sidebar's buttons
 // =============================================================================
@@ -796,6 +839,28 @@ pub mod act {
     /// Open the confirmation in front of a 601.
     pub const NEWSGROUP_DELETE: u32 = APP_BASE + 0x52;
 
+    // -- slice 10: the file browser's writes (§7.3) --------------------------
+    //
+    // At `APP_BASE + 0x60`, still below the picker's `0x100`. All six were
+    // `DEFERRED` entries until this slice, so each one's number CHANGED — from
+    // a `LATER_BASE + n` to one of these. That is safe here for the reason
+    // `menu::DEFERRED` is a list of `static`s rather than an array with
+    // indices: nothing computes these from a position, and `decode` finds a
+    // deferred command by searching for its action rather than by arithmetic.
+
+    /// Create a folder in the folder the browser is standing in (402).
+    pub const FILE_NEW_FOLDER: u32 = APP_BASE + 0x60;
+    /// Rename the item the menu was opened on (411).
+    pub const FILE_RENAME: u32 = APP_BASE + 0x61;
+    /// Move it somewhere else (407).
+    pub const FILE_MOVE: u32 = APP_BASE + 0x62;
+    /// Leave an alias to it somewhere else (403).
+    pub const FILE_ALIAS: u32 = APP_BASE + 0x63;
+    /// Move it to the trash (405), after a confirmation.
+    pub const FILE_DELETE: u32 = APP_BASE + 0x64;
+    /// Open the search window (452).
+    pub const FILE_SEARCH: u32 = APP_BASE + 0x65;
+
     /// `PICK_SERVER + n` makes `servers[n]` the active one — an INDEX into the
     /// slice the menu was built from, not a [`crate::session::ServerId`].
     pub const PICK_SERVER: u32 = APP_BASE + 0x100;
@@ -1188,6 +1253,12 @@ mod tests {
             act::FILE_REFRESH,
             act::FILE_UP,
             act::FILE_UPLOAD,
+            act::FILE_NEW_FOLDER,
+            act::FILE_RENAME,
+            act::FILE_MOVE,
+            act::FILE_ALIAS,
+            act::FILE_DELETE,
+            act::FILE_SEARCH,
             act::XFER_RESUME,
             act::XFER_CANCEL,
             act::XFER_CLEAR,

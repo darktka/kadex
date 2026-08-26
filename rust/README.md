@@ -25,27 +25,25 @@ so neither can quietly absorb the other, and the dependency runs one way only.
 `kdx-gui` is most of the client and not yet all of it. Live: **connect and the
 address book, the session on a worker thread, one top-level window per KDX
 window, the user list and the public chat both ways, the chat rooms with their
-list and topics, private messages, the file browser with uploads and with
-downloads that are byte-exact by md5, the transfer list, the news board with
+list and topics, private messages, the file browser with uploads, with
+downloads that are byte-exact by md5, and with **New Folder, Rename, Move, Make
+Alias, Delete and Search** (below), the transfer list, the news board with
 posting, newsgroup administration (below), user icons, the sidebar and its
 menus, markdown for chat lines, the settings file and the conversation logs.**
 
 What is left is a list rather than a paragraph, and it is in the binary rather
-than in a comment: `menu::DEFERRED` is thirty-one commands, each carrying the
+than in a comment: `menu::DEFERRED` is twenty-five commands, each carrying the
 seam a later slice hangs it off, and each appears in its own menu **greyed under
 its own label** rather than being absent - because a menu that omits a command
-cannot be told from a server that refused it. Nine of them sit on the file
-browser and the transfer and message lists (Rename, Move, Make Alias, Delete,
-New Folder, Search Files, Pause, Delete Message, Copy Name). Ten are the
+cannot be told from a server that refused it. Ten of them are the
 administration windows (Accounts, Folder Access, Server Settings, the two
 monitors, Change Password, Empty Trash, Broadcast, Kick / Ban, Refresh User
-List). Seventeen of those nineteen are deferred together for one reason: each is
-a **write** against a server, and the read-only rule for public servers makes a
-write untestable against anything but `kdxd`. The other two - Copy Name and
-Refresh User List - are simply not built yet. The remaining twelve are History,
-Appearance and All Servers; Copy All, Copy Description, Open URL and Get Info on
-the server and user menus; Delete Room, Room Settings and Invite To New Chat on
-the rooms; and **voice**, which is not in this crate at all.
+List), and all but one of those is a **write** against a server - which is why
+they are deferred together, since the read-only rule makes a write untestable
+against anything but `kdxd`. The rest are History, Appearance and All Servers;
+Copy All, Copy Name, Copy Description, Open URL and Get Info; Pause and Delete
+Message; Delete Room, Room Settings and Invite To New Chat; and **voice**, which
+is not in this crate at all.
 
 More than one server at a time, which the Python defers, because per-server
 state and per-server windows make it nearly free - and because it deletes a
@@ -88,6 +86,58 @@ Python would never have picked.
 One weakness worth stating because a green test run hides it: the client
 checks the accept **one byte deep**. A peer holding no key at all completes
 our handshake and fails only on the first real frame.
+
+## The file writes, client side — the six that were grey
+
+`kdx-gui/src/fileops.rs` is four windows over the five §7.3 writes and §7.9's
+search: a **name box** that serves New Folder and Rename, a **destination box**
+that serves Move and Make Alias, a **confirmation** in front of Delete, and a
+**search window**. Two verbs per form where the protocol has one request: §7.3
+gives Move and Create Alias one body, so a port that built two windows for them
+would be inventing a difference the protocol does not have.
+
+The browser raises them and never opens them — `files::Action::Context` hands
+the shell a folder and a `Hit`, and the shell owns the window set. Six entries
+left `menu::DEFERRED`, which is twenty-five commands now; the two that stayed
+grey on that menu are the two that are not file writes at all.
+
+**A form remembers a name, never a row.** `files::Hit` already made that
+argument for a context menu, which lives for the moment between a second-click
+and a pick. A form lives much longer — somebody opens Rename, is interrupted,
+and comes back a minute later, by which time a 401 answering somebody else's
+Refresh has replaced the whole listing. A row number would then rename whatever
+moved into that row. `fileops_window.rs` has that exact test: it replaces the
+listing under an open form, reorders it, adds a file at the top, and requires
+the 411 to still name the file that was clicked.
+
+**The ack is what re-lists the folder.** §7.3 records no reply for any of the
+five, so a client cannot know the work is done until the server says something,
+and re-listing at the moment of sending would race the write. §7.10 puts the
+answered opcode at `+0x04`, which is what tells one write's ack from another's -
+and from the ack of the 100 every session sends at login. That last one is a
+real trap and it is tested: it caught `fileops_live`'s own harness first.
+
+**A refusal names both tables and blames neither.** A `1/20` can come from
+§7.5's account bitmap or §7.8's folder table and the wire does not say which -
+and `captures/rust21` measured that on a stock share the folder table is
+usually the one refusing, since no ordinary class holds `delete_items`,
+`rename_items` or `move_out` in any stock item. A client that said *"your
+account may not do that"* would send somebody to change the wrong setting.
+
+That line goes into `ServerState::fileop_note` and not into the label, which is
+the port's own rule - widgets are written only from state - and the first
+wiring of it got that wrong in a way worth recording: the browser's status label
+is rebuilt from state every redraw, so a line poked straight in survived one
+frame and then reverted to *"waiting for the server's 105"*, a true sentence
+about something else entirely.
+
+    cargo run -p kdx-gui --example shot_fileops   # captures/rust22/
+
+Eight sheets, and the hard cases rather than the happy ones: the menu with six
+commands that used to be grey, each form, and every string at the 255 bytes a
+peer can actually send. The long-name sheet was wrong the first time - it
+photographed row 1 where the listing sorts case-insensitively and the long name
+is row 2 - which is the whole argument for looking at the pictures.
 
 ## The file writes, server side — 402, 403, 405, 407, 411 and 452
 

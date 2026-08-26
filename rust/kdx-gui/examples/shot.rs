@@ -316,6 +316,7 @@ fn sample(th: &Theme, width: i32) -> ServerState {
         path: Vec::new(),
         listing: Vec::new(),
         listing_note: None,
+        fileop_note: None,
         transfer: None,
     }
 }

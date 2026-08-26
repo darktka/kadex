@@ -566,8 +566,11 @@ fn a_deferred_item_in_the_browsers_menu_does_nothing_at_all() {
     let before = label_text(&ui, win, ids::files_status(1));
     let _ = sent(&rx);
 
+    // **Two, where this list used to be six.** Rename, Move, Make Alias and
+    // Delete are `fileops`'s now; what is left grey on this menu is the 409
+    // nobody has built and the one command that waits on a clipboard.
     let items = menu::files_context_menu(Some(menu::FileTarget::File));
-    for grey in ["Get Info", "Copy Name", "Rename…", "Move…", "Make Alias…", "Delete…"] {
+    for grey in ["Get Info", "Copy Name"] {
         let it = items
             .iter()
             .find(|i| i.label == grey)

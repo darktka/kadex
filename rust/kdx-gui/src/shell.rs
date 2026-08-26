@@ -43,7 +43,7 @@ use kdx_net::news as wirenews;
 // `netfiles`, because `crate::files` is the window and `kdx_net::files` is the
 // wire. Two modules called `files` in one file is how a 400 comes to be built
 // by the thing that draws it.
-use kdx_net::files as netfiles;
+use kdx_net::files::{self as netfiles, SearchHit};
 use kdx_ui::app::{Next, Ui, Waker};
 use kdx_ui::list::{Cell, RowStyle};
 use kdx_ui::theme::Theme;
@@ -57,8 +57,8 @@ use crate::state::{self, Change, Compose, ServerState};
 use crate::store::{self, LogKind};
 use crate::transfer::{self, Transfer, TransferId, XferMsg};
 use crate::{
-    book, chatwin, connect, files, icon, identity, ids, menu, news, newsgroup, newspost, pm, rooms,
-    serverwin, session, text, xferwin, Args,
+    book, chatwin, connect, fileops, files, icon, identity, ids, menu, news, newsgroup, newspost,
+    pm, rooms, serverwin, session, text, xferwin, Args,
 };
 
 use crate::session::{Inbound, LinkState, NetCmd, NetEvent, ServerId, SessionHandle};
@@ -461,6 +461,15 @@ pub struct Client {
     /// somebody else.
     context: Option<Context>,
 
+    /// The hits the last 453 carried, for the search window's own list.
+    ///
+    /// **Held here rather than in a `ServerState`** because the search window
+    /// is global — one window, whichever connection it is pointed at — and a
+    /// per-server copy would be a second place for "what is on screen" to live.
+    /// `fileops::searching()` says which server it belongs to, and a 453 from
+    /// any other one is dropped rather than shown.
+    search_hits: Vec<SearchHit>,
+
     /// Where every window was when the client last looked, and where each of
     /// them was the run before. `~/.kdx/windows.tsv`; see [`store::Geometry`].
     geometry: store::Geometry,
@@ -559,6 +568,25 @@ impl Context {
     }
 }
 
+/// Which of `fileops`'s four forms a browser menu pick opens.
+///
+/// A plain enum rather than five near-identical handlers: the check that the
+/// listing still holds the item under the menu is one check, and writing it
+/// four times over is how three of the four come to disagree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileForm {
+    /// 402 — acts on the folder, needs no item.
+    NewFolder,
+    /// 411.
+    Rename,
+    /// 407.
+    Move,
+    /// 403.
+    Alias,
+    /// 405, behind a confirmation.
+    Delete,
+}
+
 impl Client {
     /// Build the client and put its first windows on the window set.
     ///
@@ -605,6 +633,7 @@ impl Client {
             xfer_rx,
             xfer_shown: Vec::new(),
             context: None,
+            search_hits: Vec::new(),
             geometry: store::Geometry::load(),
             geom_pending: false,
             placed: HashSet::new(),
@@ -786,6 +815,7 @@ impl Client {
                 // rather than into a `ServerState`, and that function is a fold
                 // with no `Ui` in it on purpose.
                 self.apply_newsgroup_frame(ui, msg.server, *msgtype, payload);
+                self.apply_fileops_frame(ui, msg.server, *msgtype, payload);
             }
 
             // A 301 arrived. **Nothing is opened by it** — *"a window appearing
@@ -1201,6 +1231,13 @@ impl Client {
             (_, id) if newsgroup::owns(id) => {
                 let act = newsgroup::on_event(ui, e);
                 self.on_newsgroup_action(ui, act);
+                true
+            }
+            // The browser's four write forms, one guard for all of them
+            // because all four answer one function — the arrangement above,
+            // for `fileops::on_event`'s reason.
+            (_, id) if fileops::owns(id) => {
+                self.on_fileops_event(ui, e);
                 true
             }
             (_, id) if pm::owns(id) => {
@@ -1636,6 +1673,19 @@ impl Client {
             Command::FileRefresh => self.file_browse_from_context(ui, false),
             Command::FileUp => self.file_browse_from_context(ui, true),
             Command::FileUpload => self.file_upload_from_context(ui),
+
+            // --- slice 10: the browser's writes (§7.3) ----------------------
+            //
+            // Each opens a form and none of them sends anything: what goes on
+            // the wire is `fileops::Action`, raised when the form's OK is
+            // pressed. A command that wrote straight from a menu pick would be
+            // a Delete with no confirmation.
+            Command::FileNewFolder => self.file_form_from_context(ui, FileForm::NewFolder),
+            Command::FileRename => self.file_form_from_context(ui, FileForm::Rename),
+            Command::FileMove => self.file_form_from_context(ui, FileForm::Move),
+            Command::FileAlias => self.file_form_from_context(ui, FileForm::Alias),
+            Command::FileDelete => self.file_form_from_context(ui, FileForm::Delete),
+            Command::FileSearch => self.file_search_from_context(ui),
             Command::TransferResume => self.transfer_from_context(ui, true),
             Command::TransferCancel => self.transfer_from_context(ui, false),
             Command::TransferClear => self.on_xfer_action(ui, xferwin::Action::Clear),
@@ -3912,6 +3962,247 @@ impl Client {
             return;
         };
         self.browse(ui, server, files::child(&path, &hit.name));
+    }
+
+    /// The frames `fileops`'s windows wait for: 453, 451, and the type-1 that
+    /// answers a write.
+    ///
+    /// # Why a write's ACK is what re-lists the browser
+    ///
+    /// §7.3 records **no reply** for 402, 403, 405, 407 or 411 — it confirmed
+    /// all five by looking at the share afterwards — so a client cannot know
+    /// the work is done until the server says something, and re-listing at the
+    /// moment of sending would race the write. The type-1 is the first thing
+    /// that can be true, and §7.10 puts the opcode it answers at `+0x04`, so
+    /// this can tell one write's ack from another's — and from the ack of the
+    /// 100 every session sends at login, which is the trap `fileops_live`'s
+    /// own harness fell into.
+    ///
+    /// `kdxd` also PUSHES a fresh 401 after a write, which arrives on its own
+    /// and updates the listing through `state::apply` like any other. That
+    /// makes this re-list redundant against our own server and not against a
+    /// vendor one, where §7.3 says nothing about a push either.
+    fn apply_fileops_frame(&mut self, ui: &mut Ui, s: ServerId, msgtype: u32, payload: &[u8]) {
+        match msgtype {
+            netfiles::op::FILE_SEARCH_R => {
+                // A 453 for a connection the window is not pointed at is
+                // dropped: two servers can both be searched, and the results of
+                // one must not appear under the other's name.
+                if fileops::searching() != Some(s) {
+                    return;
+                }
+                let Some((count, hits)) = netfiles::parse_file_search_reply(payload) else {
+                    fileops::set_message(ui, ids::FILE_SEARCH_WIN, "that 453 did not parse");
+                    return;
+                };
+                self.search_hits = hits;
+                fileops::show_results(ui, &self.search_hits);
+                let shown = self.search_hits.len();
+                fileops::set_message(
+                    ui,
+                    ids::FILE_SEARCH_WIN,
+                    &if shown as u32 == count {
+                        format!(
+                            "{shown} hit{}",
+                            if shown == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        // The count and the walk disagreeing is the shape a
+                        // missing 4-byte pad makes (§7.9), and it is worth
+                        // saying out loud rather than showing a short list as
+                        // if it were the whole answer.
+                        format!("{shown} of the {count} hits the reply claims — the walk stopped early")
+                    },
+                );
+            }
+            netfiles::op::GENERATE_CATALOG_PROGRESS => {
+                if fileops::searching() != Some(s) {
+                    return;
+                }
+                // §7.9: a `u32be` state and a `u32be` COUNT of items, not a
+                // percentage — there is no total to divide by, so this reports
+                // the count and whether it has finished and draws no bar.
+                let (state, items) = (
+                    kdx_net::messages::be32(payload, 0).unwrap_or(0),
+                    kdx_net::messages::be32(payload, 4).unwrap_or(0),
+                );
+                fileops::set_message(
+                    ui,
+                    ids::FILE_SEARCH_WIN,
+                    &if state == 0 {
+                        format!("building the catalog — {items} so far")
+                    } else {
+                        format!("catalog ready: {items} item{}", if items == 1 { "" } else { "s" })
+                    },
+                );
+            }
+            1 => {
+                let Some(err) = kdx_net::messages::parse_error(payload) else {
+                    return;
+                };
+                let verb = match err.opcode {
+                    netfiles::op::CREATE_FOLDER => "create that folder",
+                    netfiles::op::SET_FILE_INFO => "rename it",
+                    netfiles::op::MOVE => "move it",
+                    netfiles::op::CREATE_ALIAS => "alias it",
+                    netfiles::op::MOVE_TO_TRASH => "delete it",
+                    netfiles::op::FILE_SEARCH => "search",
+                    netfiles::op::GENERATE_CATALOG => "build a catalog",
+                    _ => return,
+                };
+                if err.ok() {
+                    if err.opcode != netfiles::op::FILE_SEARCH
+                        && err.opcode != netfiles::op::GENERATE_CATALOG
+                    {
+                        let path = self.server(s).map(|st| st.path.clone()).unwrap_or_default();
+                        self.browse(ui, s, path);
+                    }
+                    return;
+                }
+                // §7.10's `1/20` is the two privilege tables and says nothing
+                // about which — `fileops::denied_note` is that sentence, and
+                // `captures/rust21` is why it does not blame the account.
+                let line = if (err.major, err.minor) == (1, 20) {
+                    fileops::denied_note(verb)
+                } else {
+                    format!(
+                        "the server would not {verb}: {}",
+                        kdx_net::messages::error_name(err.major, err.minor)
+                            .unwrap_or("no reason given")
+                    )
+                };
+                if err.opcode == netfiles::op::FILE_SEARCH
+                    || err.opcode == netfiles::op::GENERATE_CATALOG
+                {
+                    fileops::set_message(ui, ids::FILE_SEARCH_WIN, &line);
+                } else {
+                    // **Into STATE, not into the widget.** The browser's
+                    // status label is rewritten from `ServerState` on every
+                    // redraw — `state.rs`'s rule that widgets are written only
+                    // from state — so a line poked straight into it lived until
+                    // the next frame and then became "waiting for the server's
+                    // 105" again, which is a true sentence about something else
+                    // entirely. That is what the first wiring of this did.
+                    if let Some(st) = self.servers.iter_mut().find(|x| x.id == s) {
+                        st.fileop_note = Some(line.clone());
+                    }
+                    self.status(ui, &line);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Which of `fileops`'s forms a menu pick opens.
+    ///
+    /// One function serves all five because they differ only in which form and
+    /// which of `Context::File`'s two halves they need — and the check that
+    /// there IS an item under the menu is the same check four times over.
+    fn file_form_from_context(&mut self, ui: &mut Ui, which: FileForm) {
+        let Some(Context::File { server, path, item }) = self.context.clone() else {
+            return;
+        };
+        // New Folder acts on the FOLDER and needs no item; the other four act
+        // on an item and are not offered without one (`files_context_menu`
+        // only adds them when the click landed on a row), so a missing one
+        // here is a listing that changed and is said rather than swallowed.
+        if which != FileForm::NewFolder && item.is_none() {
+            self.status(ui, "that item is no longer in the listing");
+            return;
+        }
+        let mut ev = Vec::new();
+        match (which, item) {
+            (FileForm::NewFolder, _) => {
+                fileops::open_name(ui, server, &path, None, &mut ev);
+            }
+            (FileForm::Rename, Some(hit)) => {
+                fileops::open_name(ui, server, &path, Some(&hit.name), &mut ev);
+            }
+            (FileForm::Move, Some(hit)) => {
+                fileops::open_dest(ui, server, &path, &hit.name, false, &mut ev);
+            }
+            (FileForm::Alias, Some(hit)) => {
+                fileops::open_dest(ui, server, &path, &hit.name, true, &mut ev);
+            }
+            (FileForm::Delete, Some(hit)) => {
+                fileops::open_delete(ui, server, &path, &hit.name, hit.is_folder, &mut ev);
+            }
+            _ => return,
+        }
+        self.scratch.append(&mut ev);
+    }
+
+    /// `Search Files…` from the browser's menu, or from anywhere with a
+    /// connection.
+    fn file_search_from_context(&mut self, ui: &mut Ui) {
+        let server = match self.context.clone() {
+            Some(Context::File { server, .. }) => Some(server),
+            _ => self.active,
+        };
+        let Some(server) = server else {
+            self.status(ui, "connect to a server first");
+            return;
+        };
+        let mut ev = Vec::new();
+        fileops::open_search(ui, server, &mut ev);
+        self.scratch.append(&mut ev);
+    }
+
+    /// One event in one of `fileops`'s four windows.
+    ///
+    /// **The write goes out and the browser is re-listed when the ACK comes
+    /// back**, not here: §7.3 records no reply for any of these five, so this
+    /// client cannot know the work is done until the server says something, and
+    /// re-listing immediately would race the write it just sent. `on_frame`'s
+    /// type-1 arm is where the refresh lives, keyed on the opcode the reply
+    /// names (§7.10 puts it at `+0x04`).
+    fn on_fileops_event(&mut self, ui: &mut Ui, e: &Event) {
+        let action = fileops::on_event(ui, e);
+        if let fileops::Action::Close(win) = action {
+            let mut ev = Vec::new();
+            ui.windows_mut().close_window(win, &mut ev);
+            self.scratch.append(&mut ev);
+            return;
+        }
+        if let fileops::Action::Reveal { server, row } = action {
+            // Browse to the folder the hit is IN, which is its path minus its
+            // own last component — the file itself is not a folder to enter.
+            let hits = self.search_hits.clone();
+            if let Some(path) = hits.get(row).map(|h: &SearchHit| h.path.clone()) {
+                let folder = path.split_last().map(|(_, p)| p.to_vec()).unwrap_or_default();
+                self.browse(ui, server, folder);
+            }
+            return;
+        }
+        let Some(server) = action.server() else {
+            return;
+        };
+        let Some((msgtype, payload)) = action.request() else {
+            return;
+        };
+        if !self.send_raw(server, msgtype, payload) {
+            self.status(ui, "not connected");
+            return;
+        }
+        // The forms shut on send; the search window stays, because its answer
+        // is what it exists to show.
+        let mut ev = Vec::new();
+        match msgtype {
+            netfiles::op::CREATE_FOLDER | netfiles::op::SET_FILE_INFO => {
+                ui.windows_mut().close_window(ids::FILE_NAME_WIN, &mut ev)
+            }
+            netfiles::op::MOVE | netfiles::op::CREATE_ALIAS => {
+                ui.windows_mut().close_window(ids::FILE_DEST_WIN, &mut ev)
+            }
+            netfiles::op::MOVE_TO_TRASH => {
+                ui.windows_mut().close_window(ids::FILE_DELETE_WIN, &mut ev)
+            }
+            _ => {}
+        }
+        self.scratch.append(&mut ev);
+        if msgtype == netfiles::op::GENERATE_CATALOG {
+            fileops::set_message(ui, ids::FILE_SEARCH_WIN, "building the catalog…");
+        }
     }
 
     /// `Download` from the browser's menu.

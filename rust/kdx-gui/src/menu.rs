@@ -152,7 +152,7 @@ pub struct Deferred {
 ///
 /// `static`, not `const`: [`decode`] hands out `&'static Deferred`, and a
 /// `const` has no address to borrow.
-pub static DEFERRED: [&Deferred; 31] = [
+pub static DEFERRED: [&Deferred; 25] = [
     &HISTORY,
     &APPEARANCE,
     &VOICE,
@@ -178,17 +178,17 @@ pub static DEFERRED: [&Deferred; 31] = [
     // posting could only be exercised against a group somebody else had
     // created.
     //
-    // The nine that remain are all still WRITES against a server, which is
-    // exactly why they are here rather than half-built: the read-only rule
-    // makes them untestable against anything but `kdxd`, and a menu item that
-    // looks live and does nothing is worse than no menu at all.
+    // Slice 10 takes SIX more, and they are the six that comment named: New
+    // Folder, Rename, Move, Make Alias, Delete and Search Files are
+    // `fileops.rs` now. The argument for leaving them grey was that a write is
+    // untestable against anything but `kdxd` — so `kdxd` grew the handlers
+    // first, and the order was the point rather than an accident.
+    //
+    // **Three are left, and none of them is a file write.** `Copy Name` wants
+    // a clipboard this workspace has taken no dependency for, `Pause` wants a
+    // second flag in `transfer.rs`'s run loop, and `Delete Message` is 612 in
+    // the news window rather than the browser.
     &COPY_NAME,
-    &RENAME,
-    &MOVE_ITEM,
-    &MAKE_ALIAS,
-    &DELETE_ITEM,
-    &NEW_FOLDER,
-    &SEARCH_FILES,
     &PAUSE_TRANSFER,
     &DELETE_MESSAGE,
     // Slice 9: the four parts of §6.8/§7.6 the chat-room UI still cannot do.
@@ -350,62 +350,11 @@ static COPY_NAME: Deferred = Deferred {
            name into, so this one waits for a real clipboard in kdx-ui",
 };
 
-static RENAME: Deferred = Deferred {
-    action: LATER_BASE + 20,
-    label: "Rename\u{2026}",
-    name: "Rename",
-    seam: "411 Set File/Folder Info over NetCmd::Raw. \u{a7}7.3 is worth reading \
-           first: there IS no Rename opcode, and the vendor client renames by \
-           editing the name in an item's Get Info window",
-};
 
-static MOVE_ITEM: Deferred = Deferred {
-    action: LATER_BASE + 21,
-    label: "Move\u{2026}",
-    name: "Move",
-    seam: "407 Move File/Folder over NetCmd::Raw; \u{a7}7.3 gives the body and \
-           warns that the order matters — destination folder path FIRST, then \
-           the source parent path and the name list",
-};
 
-static MAKE_ALIAS: Deferred = Deferred {
-    action: LATER_BASE + 22,
-    label: "Make Alias\u{2026}",
-    name: "Make Alias",
-    seam: "403 Create Alias, which shares 407's body exactly (\u{a7}7.3) — one \
-           builder answers both, and the destination picker is the same window",
-};
 
-static DELETE_ITEM: Deferred = Deferred {
-    action: LATER_BASE + 23,
-    label: "Delete\u{2026}",
-    name: "Delete",
-    seam: "405 Move To Trash over NetCmd::Raw, a parent path and a name list so \
-           several go at once; 404/406/408 are in the catalog and the 1.620 \
-           server does NOT dispatch them (\u{a7}7.3)",
-};
 
-static NEW_FOLDER: Deferred = Deferred {
-    action: LATER_BASE + 24,
-    label: "New Folder\u{2026}",
-    name: "New Folder",
-    seam: "402 Create Folder \u{2014} \u{a7}7.3 has the body CONFIRMED, captured \
-           from the real client: a 0x18-byte header with the path-block length \
-           at +0x14, the new-name length at +0x16 and an owner-login length at \
-           +0x17, then the name, the parent path and an optional owner. This \
-           needs only the window. (It said \"the body is a GUESS, so this needs \
-           a capture\" \u{2014} true of a stale duplicate entry further down \
-           \u{a7}7.3, not of the confirmed one above it.)",
-};
 
-static SEARCH_FILES: Deferred = Deferred {
-    action: LATER_BASE + 25,
-    label: "Search Files\u{2026}",
-    name: "Search Files",
-    seam: "452 File Search -> 453 (\u{a7}7.9): a 0x58 header with the term \
-           length at +0x54 and the term at +0x58. The results are a listing, so \
-           `files::rows` draws them unchanged",
-};
 
 static PAUSE_TRANSFER: Deferred = Deferred {
     action: LATER_BASE + 26,
@@ -662,6 +611,25 @@ pub enum Command {
     NewsgroupEdit,
     /// Ask, then 601 Delete Newsgroup.
     NewsgroupDelete,
+
+    // -- slice 10: the file browser's writes (§7.3) --------------------------
+    //
+    // Each carries **nothing**, for the reason the file commands above carry
+    // nothing: what a command acts on is `files::Hit`, resolved when the menu
+    // opened and held by the shell, because a listing changes under an open
+    // menu and a form outlives a listing by longer still.
+    /// Open the name box with no item in it (402 Create Folder).
+    FileNewFolder,
+    /// Open it on the item the menu was opened on (411 Set File Info).
+    FileRename,
+    /// Open the destination box on that item (407 Move).
+    FileMove,
+    /// The same box, for 403 Create Alias.
+    FileAlias,
+    /// Ask, then 405 Move To Trash.
+    FileDelete,
+    /// Open the search window (452, and the 450 it needs first).
+    FileSearch,
     /// A command that is in the menu to say it is not built. Unreachable by
     /// clicking — [`kdx_ui::widgets::Menu`] does not emit a pick for a disabled
     /// item — and decodable anyway, so a sidebar button can share the table and
@@ -720,6 +688,12 @@ pub fn decode(action: u32) -> Option<Command> {
         act::NEWSGROUP_NEW => Some(Command::NewsgroupNew),
         act::NEWSGROUP_EDIT => Some(Command::NewsgroupEdit),
         act::NEWSGROUP_DELETE => Some(Command::NewsgroupDelete),
+        act::FILE_NEW_FOLDER => Some(Command::FileNewFolder),
+        act::FILE_RENAME => Some(Command::FileRename),
+        act::FILE_MOVE => Some(Command::FileMove),
+        act::FILE_ALIAS => Some(Command::FileAlias),
+        act::FILE_DELETE => Some(Command::FileDelete),
+        act::FILE_SEARCH => Some(Command::FileSearch),
         NOTICE => Some(Command::Notice),
         a if (act::SCALE..SCALE_END).contains(&a) => {
             Some(Command::Scale(act::SCALES[(a - act::SCALE) as usize]))
@@ -1218,21 +1192,26 @@ pub fn files_context_menu(on: Option<FileTarget>) -> Vec<MenuItem> {
     items.push(MenuItem::new("Refresh", act::FILE_REFRESH).icon(MenuIcon::Gear));
     items.push(MenuItem::new("Up One Level", act::FILE_UP).icon(MenuIcon::Up));
     if on.is_some() {
+        // **Five of these six are live now** and one is not. Rename, Move,
+        // Make Alias and Delete are `fileops`'s (§7.3), and `Get Info` and
+        // `Copy Name` are the two that stayed: 409 is a read this slice did
+        // not build, and `Copy Name` waits on a clipboard this workspace has
+        // no dependency for (see [`COPY_ALL`]).
         items.extend([
             MenuItem::separator(),
             later(&GET_INFO, MenuIcon::Info),
             later(&COPY_NAME, MenuIcon::File),
-            later(&RENAME, MenuIcon::File),
-            later(&MOVE_ITEM, MenuIcon::File),
-            later(&MAKE_ALIAS, MenuIcon::File),
-            later(&DELETE_ITEM, MenuIcon::Delete),
+            MenuItem::new("Rename\u{2026}", act::FILE_RENAME).icon(MenuIcon::File),
+            MenuItem::new("Move\u{2026}", act::FILE_MOVE).icon(MenuIcon::File),
+            MenuItem::new("Make Alias\u{2026}", act::FILE_ALIAS).icon(MenuIcon::File),
+            MenuItem::new("Delete\u{2026}", act::FILE_DELETE).icon(MenuIcon::Delete),
         ]);
     }
     items.extend([
         MenuItem::separator(),
         MenuItem::new("Upload\u{2026}", act::FILE_UPLOAD).icon(MenuIcon::Up),
-        later(&NEW_FOLDER, MenuIcon::File),
-        later(&SEARCH_FILES, MenuIcon::Info),
+        MenuItem::new("New Folder\u{2026}", act::FILE_NEW_FOLDER).icon(MenuIcon::File),
+        MenuItem::new("Search Files\u{2026}", act::FILE_SEARCH).icon(MenuIcon::Info),
     ]);
     items
 }
@@ -1878,11 +1857,24 @@ mod tests {
                 "Search Files…",
             ]
         );
-        // Four live commands, and every one of them is something this client
-        // does today from a button.
+        // **Ten live commands now**, where slice 8 had four. The six that
+        // joined are `fileops`'s, and the two that stayed grey are the two
+        // that are not file writes at all: `Get Info` is a 409 nobody has
+        // built, and `Copy Name` waits on a clipboard.
         assert_eq!(
             live(&on_file),
-            vec!["Download", "Refresh", "Up One Level", "Upload…"]
+            vec![
+                "Download",
+                "Refresh",
+                "Up One Level",
+                "Rename…",
+                "Move…",
+                "Make Alias…",
+                "Delete…",
+                "Upload…",
+                "New Folder…",
+                "Search Files…",
+            ]
         );
         assert_eq!(live(&on_folder)[0], "Open");
     }
@@ -2018,14 +2010,11 @@ mod tests {
             assert!(!d.seam.is_empty(), "{} has no seam", d.name);
             assert!(!d.label.is_empty(), "{} has no label", d.name);
         }
+        // Six of the nine this list used to name are live now and their
+        // `static`s are gone; three are left and none of them opens a window.
+        // The rule they are checked against is unchanged.
         for (d, opens) in [
             (&COPY_NAME, false),
-            (&RENAME, true),
-            (&MOVE_ITEM, true),
-            (&MAKE_ALIAS, true),
-            (&DELETE_ITEM, true),
-            (&NEW_FOLDER, true),
-            (&SEARCH_FILES, true),
             (&PAUSE_TRANSFER, false),
             (&DELETE_MESSAGE, false),
         ] {
