@@ -47,6 +47,7 @@ const V_PEERS: WidgetId = WIN + 0x02;
 const V_ADDR: WidgetId = WIN + 0x03;
 const V_DIAL: WidgetId = WIN + 0x04;
 const V_CALL: WidgetId = WIN + 0x05;
+const V_CONF: WidgetId = WIN + 0x0D;
 const V_ANSWER: WidgetId = WIN + 0x06;
 const V_HANGUP: WidgetId = WIN + 0x07;
 const V_CLOSE: WidgetId = WIN + 0x08;
@@ -56,7 +57,7 @@ const V_RECV_METER: WidgetId = WIN + 0x0B;
 const V_STATUS: WidgetId = WIN + 0x0C;
 const V_LABEL: WidgetId = WIN + 0x40;
 
-const W: i32 = 460;
+const W: i32 = 500;
 const H: i32 = 320;
 
 pub fn owns(id: WidgetId) -> bool {
@@ -91,9 +92,13 @@ pub fn open(ui: &mut Ui, ev: &mut Vec<Event>) -> WidgetId {
             V_PEERS,
             Rect::new(8, 46, W - 16, 110),
             vec![
-                Column::new("Peer", 150),
-                Column::new("Call on", 130),
-                Column::new("State", 130),
+                Column::new("Peer", 130),
+                Column::new("Call on", 120),
+                Column::new("State", 90),
+                // **Who is talking.** In a mesh this is the column somebody
+                // actually looks at: everyone is mixed into one speaker, so a
+                // level per lane is the only way to tell four people apart.
+                Column::new("Level", 90),
             ],
             &th,
         );
@@ -136,14 +141,21 @@ pub fn open(ui: &mut Ui, ev: &mut Vec<Event>) -> WidgetId {
                 .font(th.font_small)
                 .max_w(W - 20),
         ));
-        for (i, (id, t)) in [(V_CALL, "Call"), (V_ANSWER, "Answer"), (V_HANGUP, "Hang Up")]
-            .into_iter()
-            .enumerate()
+        for (i, (id, t)) in [
+            (V_CALL, "Call"),
+            (V_CONF, "Conference"),
+            (V_ANSWER, "Answer"),
+            (V_HANGUP, "Hang Up"),
+        ]
+        .into_iter()
+        .enumerate()
         {
+            // 88 wide and 94 apart: `Conference` is the longest label this
+            // window has, and at 80 it was drawn `Confere…`.
             c.base_mut().add(Box::new(Button::new(
                 id,
-                Point::new(10 + i as i32 * 96, H - 40),
-                90,
+                Point::new(10 + i as i32 * 94, H - 40),
+                88,
                 t,
                 &th,
             )));
@@ -181,21 +193,48 @@ pub fn refresh(ui: &mut Ui, voice: &Voice) {
                 }),
                 Cell::Text(if p.in_call {
                     "in a call".to_string()
+                } else if p.maybe_in_call {
+                    // **A different claim, and drawn as one.** A call is up
+                    // from this address and more than one peer is at it, so
+                    // which of them is on it is not something a voice link
+                    // says (§9.2). "in a call" here would be a guess.
+                    "maybe on it".to_string()
                 } else if voice.is_ringing() == Some(p.id) {
                     "ringing".to_string()
                 } else {
                     "linked".to_string()
+                }),
+                Cell::Text(if p.in_call {
+                    bar(voice.peer_level(p.id), 8)
+                } else {
+                    String::new()
                 }),
             ]
         })
         .collect();
     let styles = vec![RowStyle::default(); rows.len()];
 
-    let state = match (voice.port(), voice.in_call(), voice.is_ringing()) {
-        (None, _, _) => "not listening — no DCC port".to_string(),
-        (Some(p), Some(_), _) => format!("in a call · answering on port {p}"),
-        (Some(p), None, Some(_)) => format!("a call is ringing · answering on port {p}"),
-        (Some(p), None, None) => format!("answering on port {p}"),
+    let n = voice.call_count();
+    let state = match voice.port() {
+        None => "not listening — no DCC port".to_string(),
+        Some(port) => {
+            // **Ringing is said whatever else is true.** It used to be a third
+            // arm of one match, so a call arriving while a call was already up
+            // said "in a call" and nothing else — invisible, in the one state
+            // where a mesh makes it commonest: somebody joining a conference
+            // that has started. Three clients found it; two never could.
+            let mut said = match n {
+                0 => "answering".to_string(),
+                // A conference says how many, because "in a call" with four
+                // people in it is what a mesh has to make visible.
+                1 => "in a call".to_string(),
+                n => format!("in a conference of {n}"),
+            };
+            if voice.is_ringing().is_some() {
+                said.push_str(" · a call is ringing");
+            }
+            format!("{said} · answering on port {port}")
+        }
     };
     let devices = format!(
         "speaker: {} · microphone: {}",
@@ -227,29 +266,54 @@ pub fn refresh(ui: &mut Ui, voice: &Voice) {
         th.font_mono,
         W - 20,
     );
+    // "Them" in a call, "Mix" in a conference: what comes out of the speaker
+    // is everybody summed (§9 has no server-side mixing), and calling that one
+    // person's level would be a lie the moment a third joins.
     gtext::relabel(
         c,
         V_RECV_METER,
-        &meter("Them", voice.meters.recv_level()),
+        &meter(if n > 1 { "Mix " } else { "Them" }, voice.meters.recv_level()),
         th.text_dim,
         th.font_mono,
         W - 20,
     );
     // A control that cannot do anything says so by being grey, which is this
     // whole file's rule and the client's.
-    let can_call = voice.in_call().is_none()
-        && voice.is_ringing().is_none()
-        && voice.peers.iter().any(|p| p.voice_addr.is_some());
+    // **Callable, not "no call up"**: in a mesh, another peer can always be
+    // added. What cannot be added is a peer that is already on it, or one that
+    // has sent no SKPK, or a ninth.
+    let spare = voice.call_count() < crate::call::MAX_MESH;
+    let can_call = spare
+        && voice
+            .peers
+            .iter()
+            .any(|p| p.voice_addr.is_some() && !p.in_call && !p.maybe_in_call);
     for (id, on) in [
         (V_CALL, can_call),
-        (V_ANSWER, voice.is_ringing().is_some()),
-        (V_HANGUP, voice.in_call().is_some() || voice.is_ringing().is_some()),
+        // Conference is Call for everybody at once, so it needs two people
+        // to be worth offering.
+        // Live whenever anybody can be called, not only when two can: adding
+        // the ONE peer who is missing from a conference is the commonest press
+        // of it, and requiring two made that press impossible.
+        (V_CONF, can_call),
+        (V_ANSWER, voice.is_ringing().is_some() && spare),
+        (V_HANGUP, voice.call_count() > 0 || voice.is_ringing().is_some()),
     ] {
         if let Some(b) = kdx_ui::widgets::find_mut(c, id) {
             b.base_mut().enabled = on;
         }
     }
     ui.windows_mut().mark_dirty();
+}
+
+/// A level as a bar of `cells` cells, for a list column.
+fn bar(level: f32, cells: usize) -> String {
+    let filled = ((level.clamp(0.0, 1.0).sqrt()) * cells as f32).round() as usize;
+    format!(
+        "{}{}",
+        "#".repeat(filled.min(cells)),
+        "-".repeat(cells - filled.min(cells))
+    )
 }
 
 /// A level, as a bar of twenty cells.
@@ -295,8 +359,13 @@ pub enum Action {
     Dial(String),
     /// Call the selected peer.
     Call(PeerId),
+    /// Call everybody who can be called — the mesh (§9).
+    Conference,
     Answer,
+    /// Hang up on everybody.
     HangUp,
+    /// Hang up on one peer, leaving the rest of the mesh alone.
+    Drop(PeerId),
     Close,
 }
 
@@ -308,15 +377,24 @@ pub fn on_event(ui: &Ui, voice: &Voice, e: &Event) -> Action {
         (EventKind::Clicked, V_DIAL) | (EventKind::Submitted, V_ADDR) => {
             Action::Dial(typed(ui).unwrap_or_default())
         }
+        (EventKind::Clicked, V_CONF) => Action::Conference,
         (EventKind::Clicked, V_CALL) => selected(ui, voice)
             .map(Action::Call)
             .unwrap_or(Action::None),
-        // Double-clicking a peer calls it, which is what a list of people to
-        // call should do.
+        // Double-clicking a peer calls it — or hangs up on it, if it is
+        // already on the call. One row, one conversation, and the same gesture
+        // both ways: a mesh needs a way to drop one person without ending the
+        // conference, and the row is where that person is.
         (EventKind::Activated(row), V_PEERS) => voice
             .peers
             .get(*row)
-            .map(|p| Action::Call(p.id))
+            .map(|p| {
+                if p.in_call {
+                    Action::Drop(p.id)
+                } else {
+                    Action::Call(p.id)
+                }
+            })
             .unwrap_or(Action::None),
         _ => Action::None,
     }

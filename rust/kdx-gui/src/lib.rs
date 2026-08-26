@@ -73,6 +73,7 @@ pub mod ids;
 pub mod local;
 pub mod markdown;
 pub mod menu;
+pub mod mixer;
 pub mod monitors;
 pub mod news;
 pub mod newsgroup;

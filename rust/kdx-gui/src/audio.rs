@@ -98,8 +98,33 @@ pub trait Source: Send + Sync {
     fn name(&self) -> &'static str;
 }
 
+/// Set `KDX_NO_AUDIO` to anything and this client opens no sound device at all.
+///
+/// Three uses, and the first is the one it was written for:
+///
+/// * **A test that asserts on audio.** With no device there is no speaker
+///   thread draining the mixer and no microphone pushing the room into it, so
+///   what a test puts in is what it gets out. `tests/voice_mesh.rs` cannot
+///   measure a conference without it — the real microphones filled the mixer's
+///   lanes before the test had spoken a word, and the test's own condition was
+///   satisfied by the room.
+/// * A machine where somebody would rather this program never touched the
+///   microphone, and would like to be sure rather than trusting it.
+/// * A build server, where opening a device either fails slowly or waits for a
+///   dialog nobody will answer.
+///
+/// A call still connects, negotiates and carries: §9's precondition is a
+/// *window*, not a device, and being unable to hear somebody is not being
+/// unable to call them. The window says "not opened" for both devices.
+pub fn silenced() -> bool {
+    std::env::var_os("KDX_NO_AUDIO").is_some()
+}
+
 /// Open the best playback device this host has.
 pub fn open_sink() -> Result<Box<dyn Sink>, String> {
+    if silenced() {
+        return Err("KDX_NO_AUDIO is set".to_string());
+    }
     #[cfg(target_os = "macos")]
     {
         crate::audio_mac::open_sink()
@@ -112,6 +137,9 @@ pub fn open_sink() -> Result<Box<dyn Sink>, String> {
 
 /// Open the best capture device this host has.
 pub fn open_source() -> Result<Box<dyn Source>, String> {
+    if silenced() {
+        return Err("KDX_NO_AUDIO is set".to_string());
+    }
     #[cfg(target_os = "macos")]
     {
         crate::audio_mac::open_source()
@@ -486,6 +514,23 @@ mod tests {
         let why = PipeSource::open_with(&none).err().expect("no recorder");
         assert!(why.contains("kdx-no-such-player"));
         assert!(PipeSink::open_with(&[]).is_err());
+    }
+
+    /// The switch turns both devices off, and says why rather than failing
+    /// silently.
+    #[test]
+    fn kdx_no_audio_opens_nothing() {
+        // Set and removed inside one test: `std::env` is process-wide, and a
+        // test that left it set would silence every test that ran after it.
+        assert!(!silenced(), "KDX_NO_AUDIO was already set");
+        unsafe { std::env::set_var("KDX_NO_AUDIO", "1") };
+        assert!(silenced());
+        let why = open_sink().err().expect("no sink");
+        assert!(why.contains("KDX_NO_AUDIO"), "{why}");
+        let why = open_source().err().expect("no source");
+        assert!(why.contains("KDX_NO_AUDIO"), "{why}");
+        unsafe { std::env::remove_var("KDX_NO_AUDIO") };
+        assert!(!silenced());
     }
 
     #[test]

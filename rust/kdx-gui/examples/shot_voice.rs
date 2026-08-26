@@ -10,10 +10,17 @@
 //! cargo run -p kdx-gui --example shot_voice
 //! ```
 //!
-//! **The hard case, not the happy one** (app contract §7): the second picture is
-//! a client whose devices could not be opened, because that is the state most
-//! people will meet — a machine with no microphone permission — and a window
-//! that said nothing about it would send silence and look fine.
+//! **The hard case, not the happy one** (app contract §7): the ringing picture
+//! is a client whose devices could not be opened, because that is the state
+//! most people will meet — a machine with no microphone permission — and a
+//! window that said nothing about it would send silence and look fine.
+//!
+//! # The meters in the conference shot are feedback, and that is honest
+//!
+//! Three clients on one machine share one speaker and one microphone, so what
+//! each of them plays the other two hear and send back. The Mic and Mix meters
+//! sit high for that reason and not because anybody is talking — it is a real
+//! loop, and it is what running a conference on one machine sounds like.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -29,6 +36,7 @@ const V_STATE: WidgetId = WIN + 0x01;
 const V_ADDR: WidgetId = WIN + 0x03;
 const V_DIAL: WidgetId = WIN + 0x04;
 const V_CALL: WidgetId = WIN + 0x05;
+const V_CONF: WidgetId = WIN + 0x0D;
 const V_ANSWER: WidgetId = WIN + 0x06;
 
 fn out(name: &str) -> PathBuf {
@@ -185,9 +193,61 @@ fn main() {
     }
     ua.render_sheet(Some(&out("gui-voice-call")));
 
+    // --- and a conference: a third client, called at the same time ---------
+    //
+    // The picture the mesh is for. A holds two voice links, one microphone
+    // fanned out to both and one mixer summing what comes back — §9's "in
+    // order for everyone in the conversation to hear everyone else, they must
+    // connect to everyone else", from the middle of it.
+    let (mut uc, mut c) = client("c");
+    let portc = open_voice(&mut c, &mut uc);
+    {
+        let w = ua.windows_mut().window_mut(WIN).expect("window");
+        widget_mut::<TextField>(w.content_mut(), V_ADDR)
+            .expect("the address field")
+            .set_value(format!("127.0.0.1:{portc}"));
+    }
+    click(&mut a, &mut ua, V_DIAL);
+    // Three clients now, so the pump has to tick all three.
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until {
+        a.on_frame(&mut ua, &[]);
+        b.on_frame(&mut ub, &[]);
+        c.on_frame(&mut uc, &[]);
+        if find(&ua.windows().window(WIN).unwrap().content, V_CONF)
+            .map(|w| w.base().enabled)
+            .unwrap_or(false)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    click(&mut a, &mut ua, V_CONF);
+    let until = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < until {
+        for (cl, u) in [(&mut a, &mut ua), (&mut b, &mut ub), (&mut c, &mut uc)] {
+            cl.on_frame(u, &[]);
+            if state(u).contains("ringing") {
+                let r = {
+                    let w = u.windows().window(WIN).expect("window");
+                    find(&w.content, V_ANSWER).expect("Answer").base().rect
+                };
+                let p = Point::new(r.x + r.w / 2, r.y + r.h / 2);
+                let mut ev: Vec<Event> = Vec::new();
+                u.mouse_move(WIN, p, &mut ev);
+                u.mouse_down(WIN, p, MouseButton::Primary, &mut ev);
+                u.mouse_up(WIN, p, MouseButton::Primary, &mut ev);
+                cl.on_frame(u, &ev);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    ua.render_sheet(Some(&out("gui-voice-conference")));
+
     println!("A: {}", state(&ua));
     println!("B: {}", state(&ub));
-    for n in ["gui-voice-ringing", "gui-voice-call"] {
+    println!("C: {}", state(&uc));
+    for n in ["gui-voice-ringing", "gui-voice-call", "gui-voice-conference"] {
         if out(n).exists() {
             println!("wrote {}", out(n).display());
         }

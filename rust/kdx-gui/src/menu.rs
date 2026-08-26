@@ -153,16 +153,21 @@ pub struct Deferred {
 /// `static`, not `const`: [`decode`] hands out `&'static Deferred`, and a
 /// `const` has no address to borrow.
 pub static DEFERRED: [&Deferred; 1] = [
-    // **One left.** Slice 22 takes `Voice Controls`: §9 turned out to be
-    // recovered end to end, and what its seam called "not in this crate at all"
-    // was the audio device, which `kdx-gui::audio` now is.
+    // **One left, and it is no longer waiting for code.** Slice 22 built voice
+    // and slice 23 built the mesh: `call::Voice` holds N calls at once, one
+    // microphone fanned out to all of them, `mixer::Mixer` summing what comes
+    // back, and a `Conference` button in Voice Controls that calls everybody.
     //
-    // A CONFERENCE is a different thing and not a bigger one. §9: "in order for
-    // everyone in the conversation to hear everyone else, they must connect to
-    // everyone else" — a full DCC mesh, one link and one call per member, and a
-    // room flagged CHAT_FLAG_VOICE automates it. `call::Voice` holds one call,
-    // because that is what one pair of ears is; a mesh is N of them mixed
-    // together, and mixing is the part that is not written.
+    // What this row waits for is a **capture**. Driving that mesh from a chat
+    // room means learning the room members' addresses, and §9 says the server
+    // hands those out through 222/223 — the one message in §8's "still
+    // unresolved" list that is still worth work, and one a server answers with
+    // error 0x14 because DCC is peer to peer. Nobody has captured two clients
+    // exchanging it.
+    //
+    // So it stays greyed, and the seam says what would lift it. Meanwhile the
+    // same conference is a few clicks away in Voice Controls, which is where
+    // §8.2 says the vendor puts outbound DCC anyway.
     &VOICE_CONFERENCE,
 ];
 // `APPEARANCE` used to be here, holding `LATER_BASE + 1`. Its seam read
@@ -211,11 +216,28 @@ static VOICE_CONFERENCE: Deferred = Deferred {
     action: LATER_BASE + 34,
     label: "Voice Conference With This Room",
     name: "Voice Conference",
-    seam: "§8.3's DCC mesh — a peer connection per member, not a session. Not \
-           in this crate at all, and impl/kdxui/sounds.py must never enter \
-           kdx-ui. The protocol half is already visible: a room created with \
-           CHAT_FLAG_VOICE lists as a voice room and `rooms::rows` says so, \
-           which is the honest part of this deferral",
+    // **The mesh is built.** `call::Voice` holds N calls at once, one
+    // microphone fanned out to all of them and `mixer::Mixer` summing what
+    // comes back, and Voice Controls has a `Conference` button that calls
+    // everybody at once. What is NOT built is this command, which is the same
+    // thing driven from a chat room — and the blocker is a specific message.
+    //
+    // §9: joining a room flagged CHAT_FLAG_VOICE "makes the client DCC-connect
+    // to everyone else in the room", and "the server's only role is handing out
+    // peers' DCC addresses via 222/223". **222/223 is not recovered.** A server
+    // answers a 222 with error 0x14 because DCC is peer to peer, so 222/223 are
+    // a client-to-client exchange nobody has captured; §8 lists it as the one
+    // unresolved message worth work, and says the harness for it now exists.
+    //
+    // So the room half needs a capture, not code. Until there is one, a room's
+    // members can be conferenced by dialling them in Voice Controls, which is
+    // where §8.2 says the vendor puts outbound DCC anyway.
+    seam: "the MESH is built - call::Voice holds N calls, mixer::Mixer sums \
+           them, and Voice Controls conferences everybody at once. What is \
+           missing is 222/223 Get Chat DCC Addresses, which is how a ROOM \
+           hands out its members' addresses (§9) and which is not recovered: a \
+           server answers 222 with error 0x14 because DCC is peer to peer. \
+           This needs a two-client capture, not code",
 };
 
 

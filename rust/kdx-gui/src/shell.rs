@@ -5257,17 +5257,49 @@ impl Client {
                 Ok(()) => "calling…".to_string(),
                 Err(why) => why,
             },
+            // **The mesh in one press.** §9: everyone must connect to everyone
+            // else, so this is one voice link per peer, all at once.
+            voicewin::Action::Conference => {
+                let (joined, failed) = self.voice.conference();
+                match (joined, failed.len()) {
+                    (0, 0) => "nobody to conference with".to_string(),
+                    (n, 0) => format!("calling {n}"),
+                    // The ones that could not be reached are NAMED. A
+                    // conference of two where four were asked for is a
+                    // conference, but only if somebody is told who is missing.
+                    (n, _) => format!("calling {n}; {}", failed.join("; ")),
+                }
+            }
             voicewin::Action::Answer => match self.voice.answer() {
                 Ok(()) => "answered".to_string(),
                 Err(why) => why,
             },
             voicewin::Action::HangUp => {
-                self.voice.end_call("you hung up");
+                // Hangs up on everybody, because the button is one button. One
+                // peer at a time is a double-click on their row.
+                self.voice.end_all("you hung up");
                 "hung up".to_string()
+            }
+            voicewin::Action::Drop(peer) => {
+                self.voice.hang_up(peer, "you hung up on them");
+                "hung up on that peer".to_string()
             }
         };
         voicewin::refresh(ui, &self.voice);
         voicewin::set_status(ui, &said);
+    }
+
+    /// The voice machinery, for a test that has to speak into a mesh or listen
+    /// to one.
+    ///
+    /// `tests/voice_mesh.rs` is why: what has to be proved about a conference
+    /// is that one frame reaches every peer and that two arriving at once are
+    /// summed, and a real microphone needs hardware and a permission dialog. It
+    /// hands out `&Voice`, so nothing can be done through it that the window
+    /// could not do.
+    #[doc(hidden)]
+    pub fn voice_for_test(&self) -> &call::Voice {
+        &self.voice
     }
 
     /// Everything voice has to say this tick. Called from `on_frame`.
@@ -5298,7 +5330,7 @@ impl Client {
         }
         // The meters move whether or not anything was said, so the window is
         // rewritten on every tick a call is up rather than on every event.
-        let live = self.voice.in_call().is_some();
+        let live = self.voice.call_count() > 0;
         if open && (!events.is_empty() || live) {
             voicewin::refresh(ui, &self.voice);
             if let Some(line) = &note {

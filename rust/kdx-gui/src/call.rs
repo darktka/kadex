@@ -43,12 +43,30 @@ use kdx_net::dcc::{self, Incoming, Listener};
 use kdx_net::voice::{self, op, Format};
 
 use crate::audio::{self, level};
+use crate::mixer::Mixer;
 
 /// How often a pump thread looks for work when there is none.
 ///
 /// A frame is 500 ms, so 20 ms is forty looks per frame — idle enough to cost
 /// nothing and fine-grained enough that a frame is never held.
 const TICK: Duration = Duration::from_millis(20);
+
+/// How many calls one client will hold at once.
+///
+/// Policy, not a recovered constant: §9 puts no number on a conference and the
+/// vendor's client has none visible. What there is instead is arithmetic — each
+/// peer is a TCP connection, a thread, an ADPCM decode every 500 ms and a
+/// lane in the mixer, and the microphone frame is sent once per peer. Eight is
+/// far past any conversation anybody would hold and far short of anything this
+/// costs real work.
+pub const MAX_MESH: usize = 8;
+
+/// How many samples the mixer hands the speaker at a time.
+///
+/// About 46 ms at 11025 Hz — a tenth of a voice frame, so the speaker is fed in
+/// small steady pieces rather than in 500 ms lumps that would make a
+/// conference sound like a series of announcements.
+const MIX_BLOCK: usize = 512;
 
 /// What the machinery tells the window.
 #[derive(Clone, Debug)]
@@ -117,8 +135,15 @@ pub struct Peer {
     /// The peer's SKPK key, if it has sent one. A call TO them is keyed with
     /// it; a call FROM them is keyed with ours.
     pub key: Option<[u8; 32]>,
-    /// Set while a call with this peer is up.
+    /// Set while a call with this peer is up — and known to be *this* peer.
     pub in_call: bool,
+    /// Set when a call is up from this peer's **address** and more than one
+    /// peer is at it, so which of them is on the call cannot be known.
+    ///
+    /// See [`Voice::attribute`]. It is not the same as `in_call` and must not
+    /// be folded into it: a row that said "in a call" would be a claim, and
+    /// this is the absence of one.
+    pub maybe_in_call: bool,
 }
 
 /// Everything voice: the listener, the peers, and at most one call.
@@ -136,9 +161,17 @@ pub struct Voice {
     /// Controls window open?** A 1000 that arrives while this is false is
     /// answered with a refusal, which is what the vendor's client does.
     answerable: Arc<AtomicBool>,
-    /// A voice link that has arrived and not yet been answered.
-    ringing: Option<(PeerId, Conn)>,
-    call: Option<Call>,
+    /// Voice links that have arrived and not yet been answered. A list,
+    /// because in a mesh two people can call you at once.
+    ringing: Vec<(PeerId, String, Conn)>,
+    /// **The mesh.** §9: "in order for everyone in the conversation to hear
+    /// everyone else, they must connect to everyone else" — there is no
+    /// server-side mixing in KDX, so a conference is N of these at once and the
+    /// summing happens here.
+    calls: Vec<Call>,
+    /// The microphone, the speaker, the mixer and the two threads that serve
+    /// **all** the calls. `None` when nothing is up.
+    audio: Option<Audio>,
     pub meters: Arc<Meters>,
     /// What the devices said when they were last opened. Kept so a window can
     /// say "no microphone" rather than nothing.
@@ -147,9 +180,33 @@ pub struct Voice {
 }
 
 struct Call {
+    /// Who, when that can be known. `None` for a call whose caller cannot be
+    /// told from another peer at the same address.
+    peer: Option<PeerId>,
+    /// The address it came from or went to, which is the only identity a voice
+    /// link has (§9.2).
+    at: String,
+    stop: Arc<AtomicBool>,
+    reader: Option<thread::JoinHandle<()>>,
+    /// How loud this peer is, on its own — which is what a conference window
+    /// needs to show who is talking. The mixed level is in [`Meters::recv`].
+    level: Arc<AtomicU32>,
+}
+
+/// One peer's outbound half, for the shared microphone thread to write into.
+struct Wire {
     peer: PeerId,
+    conn: Arc<Mutex<Conn>>,
+}
+
+type Outbound = Arc<Mutex<Vec<Wire>>>;
+
+/// The devices and the two threads that serve every call at once.
+struct Audio {
     stop: Arc<AtomicBool>,
     threads: Vec<thread::JoinHandle<()>>,
+    mixer: Arc<Mixer>,
+    outbound: Outbound,
 }
 
 impl Default for Voice {
@@ -169,8 +226,9 @@ impl Voice {
             peers: Vec::new(),
             next_id: 1,
             answerable: Arc::new(AtomicBool::new(false)),
-            ringing: None,
-            call: None,
+            ringing: Vec::new(),
+            calls: Vec::new(),
+            audio: None,
             meters: Arc::new(Meters::default()),
             sink_name: Err("not opened".to_string()),
             source_name: Err("not opened".to_string()),
@@ -215,11 +273,11 @@ impl Voice {
 
     /// Stop answering. Any call in progress ends with it.
     pub fn stop(&mut self) {
-        self.end_call("the Voice Controls window was closed");
+        self.end_all("the Voice Controls window was closed");
         self.listener = None;
         self.incoming = None;
         self.peers.clear();
-        self.ringing = None;
+        self.ringing.clear();
     }
 
     /// Dial another client's DCC port and hold the control link (§8.1).
@@ -255,6 +313,7 @@ impl Voice {
             voice_addr: None,
             key: None,
             in_call: false,
+            maybe_in_call: false,
         });
         self.pump_control(id, conn, host.to_string());
         Ok(id)
@@ -262,8 +321,8 @@ impl Voice {
 
     /// Call a peer we already hold a control link with (§9.2).
     pub fn call(&mut self, peer: PeerId) -> Result<(), String> {
-        if self.call.is_some() {
-            return Err("a call is already up".to_string());
+        if self.calls.iter().any(|c| c.peer == Some(peer)) {
+            return Err("you are already in a call with that peer".to_string());
         }
         let Some(p) = self.peers.iter().find(|p| p.id == peer) else {
             return Err("no such peer".to_string());
@@ -281,49 +340,211 @@ impl Voice {
             Conn::connect_voice(&host, vport, &key).map_err(|e| format!("{host}:{vport}: {e}"))?;
         conn.send_message(op::START, &[])
             .map_err(|e| format!("1000: {e}"))?;
-        self.start_call(peer, conn, true);
+        // **We dialled, so we know who.** The ambiguity in `attribute` is only
+        // ever about a call that arrives.
+        self.start_call(Some(peer), host, conn, true);
         Ok(())
     }
 
-    /// Answer the call that is ringing.
-    pub fn answer(&mut self) -> Result<(), String> {
-        let Some((peer, conn)) = self.ringing.take() else {
-            return Err("nothing is ringing".to_string());
-        };
-        if self.call.is_some() {
-            return Err("a call is already up".to_string());
+    /// **The mesh, in one command**: call everybody who can be called.
+    ///
+    /// §9 — "in order for everyone in the conversation to hear everyone else,
+    /// they must connect to everyone else". This is the client end of that:
+    /// one voice link per peer, all of them at once, summed by
+    /// [`crate::mixer`]. Whoever is already in a call is left alone rather than
+    /// called twice.
+    ///
+    /// It returns how many it added and what went wrong with the rest, because
+    /// a conference where two of four people could be reached is a conference
+    /// and not a failure — and the two who could not be reached have to be
+    /// named or nobody will know they are missing.
+    pub fn conference(&mut self) -> (usize, Vec<String>) {
+        let want: Vec<PeerId> = self
+            .peers
+            .iter()
+            .filter(|p| p.voice_addr.is_some() && !p.in_call && !p.maybe_in_call)
+            .map(|p| p.id)
+            .collect();
+        let mut joined = 0;
+        let mut why = Vec::new();
+        // Named rather than skipped in silence: a peer we cannot tell from
+        // another at the same address is a peer somebody has to be told about,
+        // or a conference that quietly leaves two people out looks complete.
+        for p in self.peers.iter().filter(|p| p.maybe_in_call && !p.in_call) {
+            why.push(format!(
+                "{}: a call is up from that address and there is more than one \
+                 peer at it, so this client cannot tell whether it is already on",
+                p.who
+            ));
         }
-        self.start_call(peer, conn, false);
-        Ok(())
-    }
-
-    /// Refuse whatever is ringing, or hang up whatever is up.
-    pub fn end_call(&mut self, why: &str) {
-        self.ringing = None;
-        let Some(call) = self.call.take() else { return };
-        call.stop.store(true, Ordering::Relaxed);
-        for t in call.threads {
-            let _ = t.join();
-        }
-        for p in &mut self.peers {
-            if p.id == call.peer {
-                p.in_call = false;
+        for peer in want {
+            let who = self
+                .peers
+                .iter()
+                .find(|p| p.id == peer)
+                .map(|p| p.who.clone())
+                .unwrap_or_default();
+            match self.call(peer) {
+                Ok(()) => joined += 1,
+                Err(e) => why.push(format!("{who}: {e}")),
             }
         }
-        self.meters.send.store(0, Ordering::Relaxed);
-        self.meters.recv.store(0, Ordering::Relaxed);
+        (joined, why)
+    }
+
+    /// Answer the oldest call that is ringing.
+    ///
+    /// **Not "instead of the one that is up"**: a mesh means somebody can join
+    /// a conversation that has already started, so this adds a call rather than
+    /// replacing one.
+    pub fn answer(&mut self) -> Result<(), String> {
+        if self.ringing.is_empty() {
+            return Err("nothing is ringing".to_string());
+        }
+        let (peer, at, conn) = self.ringing.remove(0);
+        self.start_call(if peer == 0 { None } else { Some(peer) }, at, conn, false);
+        Ok(())
+    }
+
+    /// End one call. The rest of the mesh carries on.
+    pub fn hang_up(&mut self, peer: PeerId, why: &str) {
+        // Ringing but not answered: refusing is dropping the socket, and the
+        // caller's own reader reports it.
+        self.ringing.retain(|(id, _, _)| *id != peer);
+        let Some(at) = self
+            .calls
+            .iter()
+            .position(|c| c.peer == Some(peer) || (peer == 0 && c.peer.is_none()))
+        else {
+            return;
+        };
+        let call = self.calls.remove(at);
+        let addr = call.at.clone();
+        call.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = call.reader {
+            let _ = t.join();
+        }
+        if let Some(audio) = &self.audio {
+            audio.mixer.drop_lane(peer);
+            if let Ok(mut wires) = audio.outbound.lock() {
+                wires.retain(|w| w.peer != peer);
+            }
+        }
+        // The "maybe" goes when the call it was about goes, for every peer at
+        // that address — otherwise a client that could not tell who was on a
+        // finished call could never conference again.
+        let still = self.calls.iter().any(|c| c.at == addr && c.peer.is_none());
+        for p in &mut self.peers {
+            if p.id == peer {
+                p.in_call = false;
+            }
+            if !still && (p.who == addr || p.addr.starts_with(&addr)) {
+                p.maybe_in_call = false;
+            }
+        }
+        // The devices go when the last call does, and not before: hanging up on
+        // one person in a conference must not take the microphone away from the
+        // conversation with everybody else.
+        self.release_audio();
         let _ = self.events_tx.send(Event::CallEnded {
-            id: call.peer,
+            id: peer,
             why: why.to_string(),
         });
     }
 
-    pub fn in_call(&self) -> Option<PeerId> {
-        self.call.as_ref().map(|c| c.peer)
+    /// End every call, and refuse everything ringing.
+    pub fn end_all(&mut self, why: &str) {
+        self.ringing.clear();
+        let peers: Vec<PeerId> = self.calls.iter().map(|c| c.peer.unwrap_or(0)).collect();
+        for p in peers {
+            self.hang_up(p, why);
+        }
+        self.release_audio();
     }
 
+    /// Everybody in the mesh.
+    pub fn in_calls(&self) -> Vec<PeerId> {
+        self.calls.iter().filter_map(|c| c.peer).collect()
+    }
+
+    /// Whether this peer might be on a call without our being able to say so.
+    pub fn peer_maybe_in_call(&self, peer: PeerId) -> bool {
+        self.peers
+            .iter()
+            .any(|p| p.id == peer && p.maybe_in_call)
+    }
+
+    /// How many calls are up. Zero, one, or a conference.
+    pub fn call_count(&self) -> usize {
+        self.calls.len()
+    }
+
+    /// How loud one peer is right now, 0.0 to 1.0 — for a window that shows
+    /// who is talking.
+    pub fn peer_level(&self, peer: PeerId) -> f32 {
+        self.calls
+            .iter()
+            .find(|c| c.peer == Some(peer))
+            .map(|c| c.level.load(Ordering::Relaxed) as f32 / 10_000.0)
+            .unwrap_or(0.0)
+    }
+
+    /// Send one frame of audio as though the microphone had produced it.
+    ///
+    /// **A test hook**, and it exists because the thing worth proving about a
+    /// mesh cannot otherwise be proved: that one frame reaches every peer. A
+    /// real microphone needs hardware and, on macOS, a permission dialog, so a
+    /// test that depended on one would pass on this machine and skip on a build
+    /// server — which is the same as not having it. This drives
+    /// [`fan_out`], the identical function the capture thread calls.
+    ///
+    /// Nothing in the client calls it. `session::fake_link` and
+    /// `desktop::set_helpers_for_test` are the same shape.
+    #[doc(hidden)]
+    pub fn speak_for_test(&self, pcm: &[i16]) {
+        if let Some(audio) = &self.audio {
+            fan_out(&audio.outbound, &self.meters, pcm);
+        }
+    }
+
+    /// Take a block off the mixer, as the speaker thread does.
+    ///
+    /// The other half of the same hook: it is how a test hears what a
+    /// conference sounds like without a sound card. It **consumes** the
+    /// samples, exactly as playback does, so a test that calls it is competing
+    /// with the speaker for them — which is why a test that means to read the
+    /// mix should have no device open, or should read enough to be sure.
+    #[doc(hidden)]
+    pub fn take_mixed_for_test(&self, n: usize) -> Vec<i16> {
+        self.audio
+            .as_ref()
+            .map(|a| a.mixer.take(n))
+            .unwrap_or_else(|| vec![0; n])
+    }
+
+    /// How many peers the mixer is summing.
+    pub fn mixer_lanes(&self) -> usize {
+        self.audio.as_ref().map(|a| a.mixer.lanes()).unwrap_or(0)
+    }
+
+    /// How many samples the mixer has had to clamp, and out of how many. A
+    /// window says so when it starts happening, because a busy conference that
+    /// sounds harsh has a reason.
+    pub fn clipping(&self) -> (u64, u64) {
+        self.audio
+            .as_ref()
+            .map(|a| a.mixer.clipping())
+            .unwrap_or((0, 0))
+    }
+
+    /// The first peer with a call ringing.
     pub fn is_ringing(&self) -> Option<PeerId> {
-        self.ringing.as_ref().map(|(id, _)| *id)
+        self.ringing.first().map(|(id, _, _)| *id)
+    }
+
+    /// Whether this peer is in a call with us.
+    pub fn is_in_call(&self, peer: PeerId) -> bool {
+        self.calls.iter().any(|c| c.peer == Some(peer))
     }
 
     /// Everything that has happened since the last tick. Called from
@@ -342,6 +563,7 @@ impl Voice {
                         voice_addr: None,
                         key: None,
                         in_call: false,
+                        maybe_in_call: false,
                     });
                     out.push(Event::PeerUp {
                         id,
@@ -364,8 +586,17 @@ impl Voice {
                 Event::PeerGone { id, .. } => {
                     let id = *id;
                     self.peers.retain(|p| p.id != id);
-                    if self.in_call() == Some(id) {
-                        self.end_call("the peer's link went away");
+                    if self.is_in_call(id) {
+                        self.hang_up(id, "the peer's link went away");
+                    }
+                }
+                // A call that died on its own — refused with a 1001, or its
+                // socket closed — has to leave `calls`, or the window goes on
+                // saying "in a conference of 2" with one live link in it.
+                Event::CallEnded { id, .. } => {
+                    let id = *id;
+                    if self.is_in_call(id) {
+                        self.hang_up(id, "it ended");
                     }
                 }
                 Event::PeerVoice {
@@ -396,32 +627,93 @@ impl Voice {
     /// precondition, and the refusal is a 1001 — **not a closed socket**,
     /// because the vendor's client tells the caller *why*.
     fn on_voice_link(&mut self, mut conn: Conn, addr: SocketAddr, out: &mut Vec<Event>) {
-        let peer = self
-            .peers
-            .iter()
-            .find(|p| p.who == addr.ip().to_string())
-            .map(|p| p.id)
-            .unwrap_or(0);
-        if !self.answerable() || self.call.is_some() || self.ringing.is_some() {
-            // The refusal the capture carries, and the same one for both
-            // reasons: §9.3 records `(100, 7)` for a closed window, and a
-            // client that is already in a call has nothing better to say.
+        let (peer, candidates) = self.attribute(addr);
+        // **A call already being up is no longer a reason to refuse.** §9's
+        // mesh is exactly people joining a conversation that has started, so
+        // the only refusal left is the protocol's own: §9.3's closed window.
+        // What IS refused is a peer calling twice, which would put two lanes
+        // and two microphones' worth of traffic on one conversation.
+        let already = peer.is_some_and(|id| self.is_in_call(id) || self.is_ringing() == Some(id));
+        // Every peer at that address already on a call means this one is a
+        // second link to somebody we are already talking to — which is what a
+        // client re-running its own conference does. Refusing it is what stops
+        // a mesh growing a duplicate edge, and it is the only thing that can:
+        // the link itself does not say who it is.
+        let all_busy = !candidates.is_empty()
+            && candidates
+                .iter()
+                .all(|id| self.is_in_call(*id) || self.peer_maybe_in_call(*id));
+        if !self.answerable() || already || all_busy || self.calls.len() >= MAX_MESH {
             let _ = conn.send_message(op::START_REPLY, &voice::REPLY_REFUSE);
             out.push(Event::Note(format!(
                 "refused a call from {addr}: {}",
-                if self.answerable() {
-                    "already in one"
-                } else {
+                if !self.answerable() {
                     "the Voice Controls window is not open"
+                } else if already || all_busy {
+                    "that peer is already on the call"
+                } else {
+                    "the conference is full"
                 }
             )));
             return;
         }
-        self.ringing = Some((peer, conn));
+        // Ambiguous: nobody's row may claim the call, but every candidate is
+        // marked "maybe", which is what stops `conference` calling one of them
+        // again and what the window draws differently.
+        if peer.is_none() {
+            for id in &candidates {
+                if let Some(p) = self.peers.iter_mut().find(|p| p.id == *id) {
+                    p.maybe_in_call = true;
+                }
+            }
+        }
+        self.ringing.push((peer.unwrap_or(0), addr.ip().to_string(), conn));
         out.push(Event::Ringing {
-            id: peer,
+            id: peer.unwrap_or(0),
             addr: addr.to_string(),
         });
+    }
+
+    /// Which control-link peer an inbound **voice** link belongs to, if that
+    /// can be known at all.
+    ///
+    /// # The protocol gives nothing to match on
+    ///
+    /// A voice link's opener (§9.2) carries no user id, no name and no
+    /// reference to the control link that preceded it — it is 44 bytes at
+    /// version `0x01100005` with **eight zero bytes** where a transfer link
+    /// puts its owner's id (§7.4). And it is keyed with *our* SKPK, which is
+    /// one per listener and identical for every peer we have handed it to. So
+    /// nothing in the link says who is calling.
+    ///
+    /// What is left is the address. That is exact in the case that matters —
+    /// two people on two machines have two addresses — and ambiguous behind one
+    /// address: loopback, or two people behind one NAT.
+    ///
+    /// # So it does not guess
+    ///
+    /// One candidate: that peer. Several: **`None`**, and every one of them is
+    /// marked [`Peer::maybe_in_call`], which is a different claim from
+    /// `in_call` and is drawn differently. None at all: `None` too, and the
+    /// call is answered anyway — §9.3's precondition is an open *window*, not
+    /// an acquaintance.
+    ///
+    /// The first version of this took the first free candidate. Three clients
+    /// on one machine then attributed A's call to C, so the window showed the
+    /// wrong row in a call, and `conference` — which skips whoever is already
+    /// on — called A a second time. Guessing was worse than not knowing.
+    fn attribute(&self, addr: SocketAddr) -> (Option<PeerId>, Vec<PeerId>) {
+        let ip = addr.ip().to_string();
+        let candidates: Vec<PeerId> = self
+            .peers
+            .iter()
+            .filter(|p| p.who == ip || p.addr.starts_with(&ip))
+            .map(|p| p.id)
+            .collect();
+        match candidates.len() {
+            1 => (Some(candidates[0]), candidates),
+            _ => (None, candidates),
+        }
     }
 
     /// Read a control link until it dies, learning the peer's SKPK from it.
@@ -430,6 +722,19 @@ impl Voice {
         let _ = thread::Builder::new()
             .name(format!("kdx-dcc-{id}"))
             .spawn(move || {
+                // **A quiet link is not a dead link.** A DCC control link says
+                // its SKPK and its identity and then may say nothing for hours;
+                // the conversation moves to the voice connection. Treating a
+                // read timeout as an error tore the link down after one, took
+                // the call with it through `PeerGone`, and looked from the
+                // window like the other person had hung up.
+                //
+                // The voice reader beside this one has guarded against exactly
+                // this since it was written, and this one did not: found by
+                // three clients holding a conference for longer than the
+                // handshake's timeout, which is the first test here that ran
+                // for more than a few seconds.
+                let _ = conn.set_read_timeout(Some(TICK));
                 loop {
                     match conn.read_frame() {
                         Ok((h, payload)) if h.msgtype == op::SKPK => {
@@ -465,6 +770,7 @@ impl Voice {
                             }
                         }
                         Ok(_) => continue,
+                        Err(e) if is_timeout(&e) => continue,
                         Err(e) => {
                             let _ = tx.send(Event::PeerGone {
                                 id,
@@ -477,15 +783,27 @@ impl Voice {
             });
     }
 
-    /// Start the two pumps that make a call.
-    fn start_call(&mut self, peer: PeerId, conn: Conn, we_called: bool) {
-        let stop = Arc::new(AtomicBool::new(false));
-        let meters = Arc::clone(&self.meters);
-        let tx = self.events_tx.clone();
 
-        // The devices, opened per call: a client that held the microphone open
-        // between calls would show up in the OS's "app is using your
-        // microphone" indicator for as long as it ran.
+    // -------------------------------------------------------------------------
+    // The mesh
+    // -------------------------------------------------------------------------
+
+    /// Open the devices and start the two threads that serve **every** call.
+    ///
+    /// One microphone and one speaker for the whole mesh, not one pair per
+    /// call. Two AudioQueue inputs on one device is at best a second copy of
+    /// the same audio and at worst a refusal, and a frame encoded once and sent
+    /// N times is the same bytes N times — ADPCM has no per-peer state, because
+    /// §9.3's coder resets every frame.
+    ///
+    /// Started when the first call comes up and stopped when the last one ends,
+    /// so the operating system's "an app is using your microphone" indicator is
+    /// on exactly while somebody could hear you.
+    fn ensure_audio(&mut self) {
+        if self.audio.is_some() {
+            return;
+        }
+        let tx = self.events_tx.clone();
         let sink = audio::open_sink();
         let source = audio::open_source();
         self.sink_name = sink.as_ref().map(|s| s.name()).map_err(|e| e.clone());
@@ -497,108 +815,21 @@ impl Voice {
             let _ = tx.send(Event::Note(format!("no microphone: {why}")));
         }
 
-        let reader = match conn.try_clone_stream() {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = tx.send(Event::Note(format!("the call could not be split: {e}")));
-                return;
-            }
-        };
-        let mut rx_conn = Conn::from_parts(reader, conn.key().clone(), *conn.master(), conn.seq());
-        let tx_conn = Arc::new(Mutex::new(conn));
-
+        let stop = Arc::new(AtomicBool::new(false));
+        let mixer = Arc::new(Mixer::new());
+        let outbound: Outbound = Arc::new(Mutex::new(Vec::new()));
         let mut threads = Vec::new();
-        // --- inbound: frames -> the speaker ---------------------------------
-        {
-            let stop = Arc::clone(&stop);
-            let meters = Arc::clone(&meters);
-            let tx = tx.clone();
-            let out_tx = Arc::clone(&tx_conn);
-            let answerable = Arc::clone(&self.answerable);
-            let sink = sink.ok();
-            if let Ok(t) = thread::Builder::new()
-                .name(format!("kdx-voice-in-{peer}"))
-                .spawn(move || {
-                    let _ = rx_conn.set_read_timeout(Some(TICK));
-                    while !stop.load(Ordering::Relaxed) {
-                        match rx_conn.read_frame() {
-                            Ok((h, payload)) => match h.msgtype {
-                                op::DATA => {
-                                    let pcm = adpcm::decode_frame(&payload);
-                                    Meters::set(&meters.recv, &pcm);
-                                    meters.frames_recv.fetch_add(1, Ordering::Relaxed);
-                                    if let Some(s) = &sink {
-                                        s.write(&pcm);
-                                    }
-                                }
-                                op::START => {
-                                    // They pressed the button too. Answer with
-                                    // whatever §9.3's precondition says.
-                                    let reply = if answerable.load(Ordering::Relaxed) {
-                                        voice::REPLY_ACCEPT
-                                    } else {
-                                        voice::REPLY_REFUSE
-                                    };
-                                    if let Ok(mut c) = out_tx.lock() {
-                                        let _ = c.send_message(op::START_REPLY, &reply);
-                                    }
-                                }
-                                op::START_REPLY => match voice::parse_start_reply(&payload) {
-                                    Some(r) if r.accepted => {
-                                        let _ = tx.send(Event::CallUp {
-                                            id: peer,
-                                            format: Format::default(),
-                                        });
-                                    }
-                                    Some(r) => {
-                                        let _ = tx.send(Event::CallEnded {
-                                            id: peer,
-                                            why: voice::Refusal::Refused(r.code).to_string(),
-                                        });
-                                        return;
-                                    }
-                                    None => {}
-                                },
-                                op::SET_FORMAT => {
-                                    if let Some(f) = voice::parse_format(&payload) {
-                                        let _ = tx.send(Event::CallUp { id: peer, format: f });
-                                    }
-                                }
-                                _ => {}
-                            },
-                            Err(e) if is_timeout(&e) => continue,
-                            Err(e) => {
-                                let _ = tx.send(Event::CallEnded {
-                                    id: peer,
-                                    why: format!("{e}"),
-                                });
-                                return;
-                            }
-                        }
-                    }
-                })
-            {
-                threads.push(t);
-            }
-        }
 
-        // --- outbound: the microphone -> frames ------------------------------
+        // --- the microphone: one frame, encoded once, sent to everybody ------
         {
             let stop = Arc::clone(&stop);
-            let meters = Arc::clone(&meters);
-            let out_tx = Arc::clone(&tx_conn);
+            let meters = Arc::clone(&self.meters);
+            let outbound = Arc::clone(&outbound);
             let source = source.ok();
             let fmt = Format::default();
             if let Ok(t) = thread::Builder::new()
-                .name(format!("kdx-voice-out-{peer}"))
+                .name("kdx-voice-mic".to_string())
                 .spawn(move || {
-                    if we_called {
-                        // The initiator announces the format right after the
-                        // 1000 (§9.3). The responder never sends one.
-                        if let Ok(mut c) = out_tx.lock() {
-                            let _ = c.send_message(op::SET_FORMAT, &voice::build_format(&fmt));
-                        }
-                    }
                     let want = fmt.frame_samples();
                     let mut held: Vec<i16> = Vec::with_capacity(want);
                     while !stop.load(Ordering::Relaxed) {
@@ -611,14 +842,8 @@ impl Voice {
                             thread::sleep(TICK);
                             continue;
                         }
-                        Meters::set(&meters.send, &held);
-                        let coded = adpcm::encode_frame(&held);
+                        fan_out(&outbound, &meters, &held);
                         held.clear();
-                        let Ok(mut c) = out_tx.lock() else { return };
-                        if c.send_message(op::DATA, &coded).is_err() {
-                            return;
-                        }
-                        meters.frames_sent.fetch_add(1, Ordering::Relaxed);
                     }
                 })
             {
@@ -626,23 +851,217 @@ impl Voice {
             }
         }
 
+        // --- the speaker: everybody, summed ---------------------------------
+        {
+            let stop = Arc::clone(&stop);
+            let meters = Arc::clone(&self.meters);
+            let mixer = Arc::clone(&mixer);
+            let sink = sink.ok();
+            if let Ok(t) = thread::Builder::new()
+                .name("kdx-voice-mix".to_string())
+                .spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        thread::sleep(TICK);
+                        let Some(s) = &sink else { continue };
+                        // **Paced by the device and not by the clock.** The
+                        // queue is kept a few blocks deep and no deeper: a
+                        // wall-clock pump drifts against the sound card and
+                        // either starves it or runs a growing backlog, and this
+                        // asks the card how full it is instead. A backend that
+                        // cannot say (a pipe) gets the block anyway, and its
+                        // own buffer absorbs the difference.
+                        if let Some(queued) = s.pending() {
+                            if queued > MIX_BLOCK * 3 {
+                                continue;
+                            }
+                        }
+                        let block = mixer.take(MIX_BLOCK);
+                        Meters::set(&meters.recv, &block);
+                        s.write(&block);
+                    }
+                })
+            {
+                threads.push(t);
+            }
+        }
+
+        self.audio = Some(Audio {
+            stop,
+            threads,
+            mixer,
+            outbound,
+        });
+    }
+
+    /// Stop the shared devices, once nothing is using them.
+    fn release_audio(&mut self) {
+        if !self.calls.is_empty() {
+            return;
+        }
+        let Some(audio) = self.audio.take() else { return };
+        audio.stop.store(true, Ordering::Relaxed);
+        for t in audio.threads {
+            let _ = t.join();
+        }
+        self.meters.send.store(0, Ordering::Relaxed);
+        self.meters.recv.store(0, Ordering::Relaxed);
+        self.sink_name = Err("not opened".to_string());
+        self.source_name = Err("not opened".to_string());
+    }
+
+    /// Add one call to the mesh.
+    fn start_call(&mut self, peer: Option<PeerId>, at: String, conn: Conn, we_called: bool) {
+        let tx = self.events_tx.clone();
+        // Split before anything else: a call that cannot be read from is not a
+        // call, and finding that out after the devices are open is a device
+        // opened for nothing.
+        let reader = match conn.try_clone_stream() {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = tx.send(Event::Note(format!("the call could not be split: {e}")));
+                return;
+            }
+        };
+        let mut rx_conn = Conn::from_parts(reader, conn.key().clone(), *conn.master(), conn.seq());
+        let tx_conn = Arc::new(Mutex::new(conn));
+
+        // The lane the mixer keeps for this call, and the wire the microphone
+        // writes into. A call with no peer still needs both, so `0` stands for
+        // "the one nobody could name" — there is at most one of those per
+        // address, because a second is refused.
+        let lane = peer.unwrap_or(0);
+        self.ensure_audio();
+        let Some(audio) = &self.audio else { return };
+        let mixer = Arc::clone(&audio.mixer);
+        if let Ok(mut wires) = audio.outbound.lock() {
+            wires.push(Wire {
+                peer: lane,
+                conn: Arc::clone(&tx_conn),
+            });
+        }
+
+        if we_called {
+            // The initiator announces the format right after its 1000 (§9.3).
+            // The side that was called never sends one.
+            if let Ok(mut c) = tx_conn.lock() {
+                let _ = c.send_message(op::SET_FORMAT, &voice::build_format(&Format::default()));
+            }
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let level = Arc::new(AtomicU32::new(0));
+        let reader_thread = {
+            let stop = Arc::clone(&stop);
+            let level = Arc::clone(&level);
+            let meters = Arc::clone(&self.meters);
+            let out_tx = Arc::clone(&tx_conn);
+            let answerable = Arc::clone(&self.answerable);
+            let tx = tx.clone();
+            thread::Builder::new()
+                .name(format!("kdx-voice-in-{lane}"))
+                .spawn(move || {
+                    let _ = rx_conn.set_read_timeout(Some(TICK));
+                    while !stop.load(Ordering::Relaxed) {
+                        match rx_conn.read_frame() {
+                            Ok((h, payload)) => match h.msgtype {
+                                op::DATA => {
+                                    let pcm = adpcm::decode_frame(&payload);
+                                    // **Into this peer's lane**, never straight
+                                    // to the speaker: in a mesh the speaker
+                                    // belongs to everybody at once.
+                                    Meters::set(&level, &pcm);
+                                    meters.frames_recv.fetch_add(1, Ordering::Relaxed);
+                                    mixer.push(lane, &pcm);
+                                }
+                                op::START => {
+                                    let reply = if answerable.load(Ordering::Relaxed) {
+                                        voice::REPLY_ACCEPT
+                                    } else {
+                                        voice::REPLY_REFUSE
+                                    };
+                                    if let Ok(mut c) = out_tx.lock() {
+                                        let _ = c.send_message(op::START_REPLY, &reply);
+                                    }
+                                }
+                                op::START_REPLY => match voice::parse_start_reply(&payload) {
+                                    Some(r) if r.accepted => {
+                                        let _ = tx.send(Event::CallUp {
+                                            id: lane,
+                                            format: Format::default(),
+                                        });
+                                    }
+                                    Some(r) => {
+                                        let _ = tx.send(Event::CallEnded {
+                                            id: lane,
+                                            why: voice::Refusal::Refused(r.code).to_string(),
+                                        });
+                                        return;
+                                    }
+                                    None => {}
+                                },
+                                op::SET_FORMAT => {
+                                    if let Some(f) = voice::parse_format(&payload) {
+                                        let _ = tx.send(Event::CallUp { id: lane, format: f });
+                                    }
+                                }
+                                _ => {}
+                            },
+                            Err(e) if is_timeout(&e) => continue,
+                            Err(e) => {
+                                let _ = tx.send(Event::CallEnded {
+                                    id: lane,
+                                    why: format!("{e}"),
+                                });
+                                return;
+                            }
+                        }
+                    }
+                })
+                .ok()
+        };
+
         for p in &mut self.peers {
-            if p.id == peer {
+            if Some(p.id) == peer {
                 p.in_call = true;
             }
         }
-        self.call = Some(Call {
+        self.calls.push(Call {
             peer,
+            at,
             stop,
-            threads,
+            reader: reader_thread,
+            level,
         });
     }
 }
 
 impl Drop for Voice {
     fn drop(&mut self) {
-        self.end_call("the client is closing");
+        self.end_all("the client is closing");
     }
+}
+
+/// One frame of microphone, to **everybody at once**.
+///
+/// The defining act of a mesh, and the reason it is a function rather than four
+/// lines inside the capture thread: `speak_for_test` drives the same code, so
+/// what a test proves about fan-out is what the microphone does.
+///
+/// **Encoded once.** The bytes are identical for every peer — §9.3's coder
+/// resets every frame and carries no per-peer state — so encoding per peer
+/// would cost N times the work to produce N copies of one buffer.
+fn fan_out(outbound: &Outbound, meters: &Meters, pcm: &[i16]) {
+    Meters::set(&meters.send, pcm);
+    let coded = adpcm::encode_frame(pcm);
+    let Ok(wires) = outbound.lock() else { return };
+    for w in wires.iter() {
+        // A peer whose socket has died is left to its own reader thread to
+        // report; failing to write to one must not stop the others hearing you.
+        if let Ok(mut c) = w.conn.lock() {
+            let _ = c.send_message(op::DATA, &coded);
+        }
+    }
+    meters.frames_sent.fetch_add(1, Ordering::Relaxed);
 }
 
 /// A read that ran out of time rather than a link that died.

@@ -299,3 +299,136 @@ fn dropping_the_listener_stops_it_but_not_the_calls() {
         voice::SKPK_LEN
     );
 }
+
+/// **A full mesh**: three nodes, three voice links, and audio every way.
+///
+/// §9 on what a KDX conference is: *"in order for everyone in the conversation
+/// to hear everyone else, they must connect to everyone else"*. There is no
+/// server-side mixing anywhere in this protocol, so a three-way call is three
+/// links and each node holds two of them.
+///
+/// It is here and not in `kdx-gui` because this layer has no bookkeeping to get
+/// wrong: each node dials whom it means to dial and holds the `Conn` it got
+/// back, so what is being tested is the **wire** — that three simultaneous
+/// voice links on three listeners each carry their own audio and do not get
+/// crossed. Whether a client can tell *which* peer an arriving link belongs to
+/// is a different question with a worse answer (`kdx-gui`'s
+/// `two_peers_at_one_address_are_not_guessed_between`), and it is not this
+/// one's.
+#[test]
+fn three_nodes_hold_a_full_mesh() {
+    // Three listeners.
+    let mut nodes = Vec::new();
+    for who in ["A", "B", "C"] {
+        let (l, rx) = Listener::bind(
+            0,
+            Identity {
+                name: who.to_string(),
+                port: 0,
+            },
+        )
+        .expect("bind");
+        nodes.push((who, l, rx));
+    }
+    let ports: Vec<u16> = nodes.iter().map(|(_, l, _)| l.port()).collect();
+
+    // Every pair: a control link, an SKPK each way, then a voice link. Dialled
+    // in one direction per pair — three edges, not six, which is what "connect
+    // to everyone else" means once everybody has done it.
+    // **In two phases, and that is not tidiness.** A listener's channel hands
+    // links over in the order they arrived, so doing control-then-voice per
+    // pair leaves node C's queue reading control, voice, control, voice — and a
+    // reader that wants the second control gets the first voice. All the
+    // controls, then all the voices, keeps each drain of one kind.
+    const EDGES: [(usize, usize); 3] = [(0, 1), (0, 2), (1, 2)];
+    let mut controls: Vec<Conn> = Vec::new();
+    for (from, to) in EDGES {
+        let mut control =
+            Conn::connect_dcc("127.0.0.1", ports[to]).expect("the DCC handshake");
+        control
+            .send_message(op::SKPK, &voice::build_skpk(ports[from]))
+            .expect("our SKPK");
+        let Incoming::Control { .. } = next_link(&nodes[to].2, "a control link") else {
+            panic!("not a control link");
+        };
+        controls.push(control);
+    }
+
+    let mut calls: Vec<(usize, usize, Conn)> = Vec::new();
+    for (i, (from, to)) in EDGES.into_iter().enumerate() {
+        let payload = read_until(&mut controls[i], op::SKPK, "the callee's SKPK");
+        let skpk = voice::parse_skpk(&payload).expect("48 bytes");
+        assert_eq!(skpk.port, ports[to], "{} advertised the wrong port", nodes[to].0);
+        let call = Conn::connect_voice("127.0.0.1", skpk.port, &skpk.key)
+            .expect("the voice handshake");
+        calls.push((from, to, call));
+    }
+
+    // The callee side of each, in the order they were made.
+    let mut answered: Vec<Conn> = Vec::new();
+    for (_, to, _) in &calls {
+        let Incoming::Voice { conn, .. } = next_link(&nodes[*to].2, "a voice link") else {
+            panic!("not a voice link");
+        };
+        answered.push(conn);
+    }
+    // The control links are held for the life of the calls, as a client holds
+    // them: §9.2 is explicit that the control link stays up alongside.
+    assert_eq!(controls.len(), 3);
+    assert_eq!(calls.len(), 3, "three edges");
+    assert_eq!(answered.len(), 3);
+
+    // Each caller starts its call; each callee accepts. Every node is now in
+    // two of the three.
+    for (i, (_, _, call)) in calls.iter_mut().enumerate() {
+        call.send_message(op::START, &[]).expect("1000");
+        let started = read_until(&mut answered[i], op::START, "1000 at the callee");
+        assert!(started.is_empty());
+        answered[i]
+            .send_message(op::START_REPLY, &voice::REPLY_ACCEPT)
+            .expect("1001");
+        let reply = read_until(call, op::START_REPLY, "1001 at the caller");
+        assert!(voice::parse_start_reply(&reply).expect("four bytes").accepted);
+        call.send_message(op::SET_FORMAT, &voice::build_format(&Format::default()))
+            .expect("1002");
+        let got = read_until(&mut answered[i], op::SET_FORMAT, "1002 at the callee");
+        assert_eq!(voice::parse_format(&got).expect("24 bytes"), Format::default());
+    }
+
+    // **Audio down every edge, at its own pitch**, so a crossed link shows up
+    // as the wrong tone rather than as no tone at all.
+    let fmt = Format::default();
+    let pitches = [300.0, 600.0, 900.0];
+    for (i, (_, _, call)) in calls.iter_mut().enumerate() {
+        let pcm = tone(pitches[i], fmt.frame_samples());
+        call.send_message(op::DATA, &adpcm::encode_frame(&pcm))
+            .expect("1003");
+    }
+    for (i, conn) in answered.iter_mut().enumerate() {
+        let payload = read_until(conn, op::DATA, "1003 at the callee");
+        assert_eq!(payload.len(), fmt.frame_bytes());
+        let hz = crossing_hz(&adpcm::decode_frame(&payload));
+        assert!(
+            (hz - pitches[i]).abs() < pitches[i] * 0.10,
+            "edge {i} carried {hz:.0} Hz, not {} — the links are crossed",
+            pitches[i]
+        );
+    }
+
+    // And back the other way, because a voice link is two-way: the callee
+    // speaks and the caller hears.
+    for (i, conn) in answered.iter_mut().enumerate() {
+        let pcm = tone(pitches[i], fmt.frame_samples());
+        conn.send_message(op::DATA, &adpcm::encode_frame(&pcm))
+            .expect("1003 back");
+    }
+    for (i, (_, _, call)) in calls.iter_mut().enumerate() {
+        let payload = read_until(call, op::DATA, "1003 at the caller");
+        let hz = crossing_hz(&adpcm::decode_frame(&payload));
+        assert!(
+            (hz - pitches[i]).abs() < pitches[i] * 0.10,
+            "edge {i} carried {hz:.0} Hz backwards, not {}",
+            pitches[i]
+        );
+    }
+}

@@ -40,12 +40,13 @@ slice hangs it off, and it appears in its own menu **greyed under its own label*
 rather than being absent - because a menu that omits a command cannot be told
 from a server that refused it.
 
-**One is left**, and it is `Voice Conference With This Room`. Voice itself is
-built, wire and window and microphone (below): two clients can call each other
-and hear each other. A conference is a full DCC mesh - "in order for everyone in
-the conversation to hear everyone else, they must connect to everyone else" -
-which is N calls mixed together, and the mixing is what is not written.
-Everything else that was ever in that table is live.
+**One is left**, and it is no longer waiting for code. Voice is built - wire,
+window, microphone and **mesh** (below): clients can call each other, hear each
+other, and hold a conference of several at once. `Voice Conference With This
+Room` is that same mesh driven from a chat room, and what it needs is a capture
+of **222/223**, the message a server would hand out the room's addresses with
+and which nobody has recorded. Everything else that was ever in that table is
+live.
 
 More than one server at a time, which the Python defers, because per-server
 state and per-server windows make it nearly free - and because it deletes a
@@ -897,14 +898,85 @@ Answer - and checks it comes up at both ends and dies at both ends when one hang
 up. It also checks the refusal, because the refusal is the part of §9.3 that
 cost a day.
 
-### What is still missing
+## The mesh
 
-A **conference**. §9: "in order for everyone in the conversation to hear
-everyone else, they must connect to everyone else" - a full DCC mesh, one link
-and one call per member, which a room flagged `CHAT_FLAG_VOICE` automates.
-`call::Voice` holds one call, because that is what one pair of ears is; a mesh
-is N of them mixed together, and the mixing is the part that is not written.
-`Voice Conference With This Room` is the one row left in `menu::DEFERRED`.
+§9 on what a KDX conference is: *"in order for everyone in the conversation to
+hear everyone else, they must connect to everyone else"*. **There is no
+server-side mixing anywhere in this protocol** - the server's only part is
+handing out addresses - so a three-way call is three voice links, each client
+holding two of them and summing what arrives.
+
+    cargo test -p kdx-net --test voice_call   # three nodes, three links, both ways
+    cargo test -p kdx-gui --test voice_mesh   # and the client end of it
+
+`call::Voice` holds N calls. **One microphone and one speaker for all of them**,
+not a pair per call: two AudioQueue inputs on one device is at best a second
+copy of the same audio, and a frame encoded once is the same bytes for
+everybody, because §9.3's coder resets every frame and carries no per-peer
+state. `mixer::Mixer` is the other end - a lane per peer, summed and **clamped**
+rather than averaged, because dividing by the number of speakers makes everyone
+quieter each time somebody joins and the last to arrive has made the rest
+inaudible.
+
+The lanes are never aligned and never will be: 1003 carries no timestamp and no
+sequence number, so there is no way to know which of Bob's frames goes with
+which of Carol's. Each lane contributes what it has and silence for the rest,
+which is what a conference sounds like - somebody who has said nothing for a
+second is silent, not absent.
+
+### The limit, and it is the protocol's
+
+**An inbound voice link says nothing about who is calling.** Its opener (§9.2)
+is 44 bytes at version `0x01100005` with eight zero bytes where a transfer link
+puts its owner's id (§7.4), and it is keyed with *our* SKPK, which is one per
+listener and identical for every peer we handed it to. The only signal is the
+source address.
+
+That is exact where it matters - two people on two machines have two addresses -
+and ambiguous behind one: loopback, or two people behind one NAT. So the client
+**does not guess**. One candidate at that address: attributed. Several: the call
+belongs to no row, every candidate is marked *"maybe on it"*, and `Conference`
+will not call any of them, saying why. A second link from an address where every
+peer is already on the call is refused, which is what stops a mesh growing a
+duplicate edge.
+
+The first version did guess - first free candidate - and three clients on one
+machine attributed A's call to C, showed the wrong row in a call, and then
+called A a second time. `two_peers_at_one_address_are_not_guessed_between` is
+what that cost. The full three-edge mesh is proved a layer down, in
+`kdx-net`'s `three_nodes_hold_a_full_mesh`, where each node dials whom it means
+to and there is no attribution to get wrong: three links, three pitches, both
+directions, nothing crossed.
+
+### Two bugs the third client found
+
+Neither was reachable with two.
+
+**A quiet DCC link tore itself down.** `pump_control` treated a read timeout as
+a dead link, so a control link - which says its SKPK and its identity and then
+may say nothing for hours, because the conversation has moved to the voice
+connection - ended after one timeout, took the call with it through `PeerGone`,
+and looked from the window exactly like the other person hanging up. The voice
+reader beside it had guarded against this since it was written. Found by three
+clients holding a conference for longer than the handshake's timeout, which is
+the first test here that ran for more than a few seconds.
+
+**A call arriving during a conference was invisible.** The state line was one
+match over `(port, calls, ringing)`, so with a call already up the ringing arm
+was unreachable and the window said "in a call" and nothing else - in exactly
+the state a mesh makes commonest, somebody joining a conversation that has
+started.
+
+### What is still missing, and it is not code
+
+`Voice Conference With This Room` is the one row left in `menu::DEFERRED`, and
+what it waits for is a **capture**. Driving the mesh from a chat room means
+learning the room members' addresses, and §9 says the server hands those out
+through **222/223 Get Chat DCC Addresses** - the one message in §8's
+"still unresolved" list that is still worth work, and one a server answers with
+error `0x14` because DCC is peer to peer. Nobody has captured two clients
+exchanging it. Meanwhile the same conference is a few clicks away in Voice
+Controls, which is where §8.2 says the vendor puts outbound DCC anyway.
 
 ## Building the client on macOS
 
