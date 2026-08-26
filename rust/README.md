@@ -64,6 +64,11 @@ are written only from state. `kdx-gui/src/state.rs` says so at the top and
 
 **On macOS, build it with `./build-macos-app.sh`** and not with `cargo build` -
 see *Building the client on macOS* below for the one thing cargo cannot do.
+**On Linux, `./install-linux.sh`** does the same job through the freedesktop
+mechanisms instead, and `./install-linux.sh --check` reports what the machine is
+missing: voice, the clipboard and Open URL are all helper programs there, where
+macOS links a framework. `MOVING-TO-LINUX.md` at the repository root is the rest
+of it.
 
 It keeps `~/.kdx`: `settings.conf` (`key = value` lines, not JSON),
 `addressbook.tsv` (**passwords in the clear, and `book.rs` says why**), and

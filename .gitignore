@@ -15,8 +15,19 @@ analysis/strings-*.txt
 __pycache__/
 *.pyc
 
-# Persistent state for the real client run under docker/client-mac.sh
-run/
+# Persistent state and share directories for the real client and the real
+# server, run under docker/. Megabytes of somebody else's file trees and a
+# client profile; none of it is this project's code.
+#
+# `run/exp/` is the exception and is COMMITTED: it is 85 probe scripts this
+# project wrote, and protocol.md cites three of them by name as the evidence
+# for CONFIRMED entries (`loginsweep.py` at §4, `bitprobe.py` at §7.5,
+# `serve.py` at §7.7a), as does impl/tests/test_privileges.py. A clone that
+# could not open them could not check those claims, and the house rule is that
+# evidence is something anybody can go and look at. Nothing in there is a
+# vendor byte, so the redistribution rule has never applied to it.
+run/*
+!run/exp/
 
 # editor swap files
 *.swp
