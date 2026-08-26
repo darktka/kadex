@@ -594,6 +594,59 @@ fn new_with_no_selection_says_what_to_do() {
     );
 }
 
+/// **Double-clicking a name in the user list writes to them.**
+///
+/// `kdx_gui.py::user_list_window` binds `on_activate` to `pm_compose_window`,
+/// and this said *"private messages are a later slice"* for several slices
+/// after they stopped being one — a sentence on screen that had gone false,
+/// and the kind nobody catches because nobody double-clicks a name twice.
+#[test]
+fn double_clicking_a_user_opens_a_conversation_with_them() {
+    home("double_clicking_a_user_opens_a_conversation_with_them");
+    let mut ui = ui();
+    let mut c = Client::new_headless(&mut ui, Args::default());
+    let _rx = attach(&mut c, &mut ui, 1, "127.0.0.1", 10600);
+    push(&c, 1, NetEvent::Users(vec![user(41, "wren")]));
+    c.on_frame(&mut ui, &[]);
+    assert!(ui.windows().window(ids::pm_win(1, 0)).is_none());
+
+    double_click_row(&mut c, &mut ui, ids::server_win(1), ids::user_list(1), 0);
+    let w = ui
+        .windows()
+        .window(ids::pm_win(1, 0))
+        .expect("double-clicking a user opened nothing");
+    assert!(w.title.contains("wren"), "{}", w.title);
+}
+
+/// …but not on your own row. A server will deliver a 300 addressed to your own
+/// id and the reply then arrives from you, which is a conversation with a
+/// ghost — the same refusal `Send Message…` makes at the other door.
+#[test]
+fn double_clicking_yourself_says_so_rather_than_opening_a_window() {
+    home("double_clicking_yourself_says_so_rather_than_opening_a_window");
+    let mut ui = ui();
+    let mut c = Client::new_headless(&mut ui, Args::default());
+    let _rx = attach(&mut c, &mut ui, 1, "127.0.0.1", 10600);
+    push(&c, 1, NetEvent::Users(vec![user(41, "wren")]));
+    // **Our own id arrives with the transfer key**, which is the only place
+    // this client is told what it is: §7.4's 105 carries both.
+    push(
+        &c,
+        1,
+        NetEvent::TransferReady {
+            master: kdx_gui::session::Secret32::new([7u8; 32]),
+            user_id: 41,
+        },
+    );
+    c.on_frame(&mut ui, &[]);
+
+    double_click_row(&mut c, &mut ui, ids::server_win(1), ids::user_list(1), 0);
+    assert!(
+        ui.windows().window(ids::pm_win(1, 0)).is_none(),
+        "it opened a conversation with the user themselves"
+    );
+}
+
 /// The transcript survives a 65,535-byte nickname — the largest §6.1 permits —
 /// without the row being handed to `fit_text` at its wire length.
 #[test]

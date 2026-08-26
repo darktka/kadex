@@ -635,6 +635,9 @@ enum FileForm {
     Alias,
     /// 405, behind a confirmation.
     Delete,
+    /// 420, behind a confirmation — and the only one of these that does not
+    /// change a file but **runs** one, on the server's host (§7.11).
+    Launch,
 }
 
 /// The push-to-talk key, and why it is a modifier.
@@ -1558,6 +1561,17 @@ impl Client {
                 self.open_invite(ui, s, rooms::InviteWhat::Room(PUBLIC_CHAT));
                 true
             }
+            Some(serverwin::Action::Message(uid)) => {
+                // The same two refusals `Send Message…` makes, because it is
+                // the same door: a server will deliver a 300 addressed to your
+                // own id and the reply then arrives from you.
+                if self.me(s) == Some(uid) {
+                    serverwin::set_status(ui, s, "that row is you — double-click somebody else");
+                } else {
+                    self.open_pm(ui, s, uid);
+                }
+                true
+            }
             Some(serverwin::Action::UserContext { at, row, .. }) => {
                 // WHO, not which row: rows move as people come and go, and
                 // `Send Message…` is picked a moment after the menu opened.
@@ -1889,6 +1903,7 @@ impl Client {
             Command::FileMove => self.file_form_from_context(ui, FileForm::Move),
             Command::FileAlias => self.file_form_from_context(ui, FileForm::Alias),
             Command::FileDelete => self.file_form_from_context(ui, FileForm::Delete),
+            Command::FileLaunch => self.file_form_from_context(ui, FileForm::Launch),
             Command::FileSearch => self.file_search_from_context(ui),
             Command::GetInfo => self.get_info_from_context(ui),
             Command::FolderAccess => self.open_folder_access(ui),
@@ -4575,6 +4590,25 @@ impl Client {
             (FileForm::Delete, Some(hit)) => {
                 fileops::open_delete(ui, server, &path, &hit.name, hit.is_folder, &mut ev);
             }
+            // **A folder is not a program.** The menu does not offer this on
+            // one, and this refuses it anyway: the two checks are a menu and a
+            // handler apart, and a listing can change between them.
+            (FileForm::Launch, Some(hit)) if hit.is_folder => {
+                self.status(ui, "a folder cannot be run");
+                return;
+            }
+            (FileForm::Launch, Some(hit)) => {
+                // A 420 carries the item's OWN full path (§7.11), so it is
+                // built here from the folder plus the name rather than being
+                // handed a parent the way the other four are.
+                let mut full = path.clone();
+                full.push(hit.name.clone());
+                let where_from = match self.server(server) {
+                    Some(st) => format!("on {}:{}", st.host, st.port),
+                    None => "on the server".to_string(),
+                };
+                fileops::open_launch(ui, server, &full, &where_from, &mut ev);
+            }
             _ => return,
         }
         self.scratch.append(&mut ev);
@@ -4998,9 +5032,21 @@ impl Client {
             netfiles::op::MOVE_TO_TRASH => {
                 ui.windows_mut().close_window(ids::FILE_DELETE_WIN, &mut ev)
             }
+            netfiles::op::LAUNCH_FILE => {
+                ui.windows_mut().close_window(ids::FILE_LAUNCH_WIN, &mut ev)
+            }
             _ => {}
         }
         self.scratch.append(&mut ev);
+        if let fileops::Action::Launch { shown, .. } = &action {
+            // **"requested", not "launched".** §7.11: the server accepts the
+            // request with a kind-0 reply, and *"whether the process actually
+            // spawns was not verified"*. A client that said "launched" would be
+            // claiming more than anybody has seen.
+            let said = format!("launch requested on the server: {shown}");
+            files::set_status(ui, ids::files_win(server), &said);
+            self.status(ui, &said);
+        }
         if msgtype == netfiles::op::GENERATE_CATALOG {
             fileops::set_message(ui, ids::FILE_SEARCH_WIN, "building the catalog…");
         }

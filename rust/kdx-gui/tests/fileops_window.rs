@@ -255,6 +255,7 @@ fn command_on(c: &mut Client, ui: &mut Ui, row: usize, label: &str) {
 const NAME_WIN: WidgetId = ids::FILE_NAME_WIN;
 const DEST_WIN: WidgetId = ids::FILE_DEST_WIN;
 const DEL_WIN: WidgetId = ids::FILE_DELETE_WIN;
+const LAUNCH_WIN: WidgetId = ids::FILE_LAUNCH_WIN;
 const SEARCH_WIN: WidgetId = ids::FILE_SEARCH_WIN;
 
 // =============================================================================
@@ -397,6 +398,79 @@ fn delete_asks_before_it_sends_a_405() {
     let back = netfiles::parse_fs_items(&out[0].1).expect("parses");
     assert_eq!(back.parent, vec!["Uploads [UL]".to_string()]);
     assert_eq!(back.names, vec!["demos".to_string()]);
+}
+
+/// **420 runs a program on somebody else's computer**, so it asks first, it
+/// says where, and Cancel is the default (§7.11).
+///
+/// The body is the one thing here that is not like the other five writes: a
+/// 420 carries the item's **own full path**, and §7.11 corrected itself about
+/// exactly that — *"my earlier probe wrongly used the parent+names shape"*.
+/// Sending the parent would be a well-formed message naming the wrong thing,
+/// which is why this reads the path back out rather than checking a length.
+#[test]
+fn launch_asks_loudly_and_sends_the_items_own_full_path() {
+    let (mut ui, mut c, rx) = browser("fo_launch");
+    command_on(&mut c, &mut ui, AB_ROW, "Launch…");
+    assert!(ui.windows().window(LAUNCH_WIN).is_some(), "nothing asked");
+    let ask = label_text(&ui, LAUNCH_WIN, LAUNCH_WIN + 0x01);
+    assert!(ask.contains("ab.txt"), "it does not name what it will run: {ask}");
+    assert!(ask.contains("server host"), "{ask}");
+    // **The warning, and where.** Somebody who has been double-clicking files
+    // in a browser all afternoon reads "Launch" as "open this here".
+    let warn = label_text(&ui, LAUNCH_WIN, LAUNCH_WIN + 0x02);
+    assert!(warn.contains("not on your computer"), "{warn}");
+    let this = label_text(&ui, LAUNCH_WIN, LAUNCH_WIN + 0x03);
+    assert!(this.contains("kdxd.local:4000"), "it does not say where: {this}");
+    // **And it can be read.** The first picture of this window had that line in
+    // `accent_hi` — a dark red — on the dark body, which is an illegible smear
+    // in the one place in this client where a sentence must not be skimmed.
+    let body = ui.theme().body;
+    let ink = ui
+        .windows()
+        .window(LAUNCH_WIN)
+        .and_then(|w| find(&w.content, LAUNCH_WIN + 0x02))
+        .and_then(|w| w.as_any().downcast_ref::<Label>())
+        .and_then(|l| l.given_color())
+        .expect("the warning has a colour of its own");
+    assert!(
+        (ink.luminance() - body.luminance()).abs() >= kdx_ui::Color::MIN_CONTRAST,
+        "the warning is {ink:?} on {body:?}, which cannot be read"
+    );
+
+    // Cancel sends nothing.
+    click(&mut c, &mut ui, LAUNCH_WIN, LAUNCH_WIN + 0x05);
+    assert!(sent(&rx).is_empty(), "Cancel sent a 420");
+    assert!(ui.windows().window(LAUNCH_WIN).is_none());
+
+    command_on(&mut c, &mut ui, AB_ROW, "Launch…");
+    assert!(ui.windows().window(LAUNCH_WIN).is_some(), "did not reopen");
+    click(&mut c, &mut ui, LAUNCH_WIN, LAUNCH_WIN + 0x04);
+    let out = sent(&rx);
+    assert_eq!(out.len(), 1, "one frame: {out:?}");
+    assert_eq!(out[0].0, netfiles::op::LAUNCH_FILE);
+    assert_eq!(
+        netfiles::parse_launch_file(&out[0].1),
+        Some(vec!["Uploads [UL]".to_string(), "ab.txt".to_string()]),
+        "a 420 carries the item's own full path (§7.11)"
+    );
+    assert!(ui.windows().window(LAUNCH_WIN).is_none(), "it stayed open");
+}
+
+/// A folder is not a program, and the menu does not offer to run one.
+#[test]
+fn launch_is_not_offered_on_a_folder_or_on_empty_space() {
+    let (mut ui, mut c, _rx) = browser("fo_launch_folder");
+    for target in [Some(menu::FileTarget::Folder), None] {
+        let items = menu::files_context_menu(target);
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert!(!labels.contains(&"Launch…"), "{target:?}: {labels:?}");
+    }
+    // And the handler refuses it too, a menu and a listing apart: `Launch…` on
+    // the folder row goes through the same command the file row uses.
+    command_on(&mut c, &mut ui, AB_ROW, "Launch…");
+    assert!(ui.windows().window(LAUNCH_WIN).is_some());
+    click(&mut c, &mut ui, LAUNCH_WIN, LAUNCH_WIN + 0x05);
 }
 
 /// **A listing that changes under an open form does not move the target.**

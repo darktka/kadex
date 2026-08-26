@@ -32,8 +32,8 @@ posting, newsgroup administration (below), the administration windows -
 Accounts, Folder Access, Server Settings, the two monitors, Change Password,
 Empty Trash, Broadcast - user icons, **the community's `.hap` appearances**
 (below), the sidebar and its menus, markdown for chat lines, **asking the
-router to forward the DCC port** (below), the settings file
-and the conversation logs.**
+router to forward the DCC port** and **Launch (420)** (both below), the
+settings file and the conversation logs.**
 
 What is left is a list rather than a paragraph, and it is in the binary rather
 than in a comment: `menu::DEFERRED` is **one** command, carrying the seam a later
@@ -1211,6 +1211,64 @@ clauses joined now. And the journal read *"Received good discover reply."*
 twice for one router, because two M-SEARCHes go out (one per service) and a
 gateway that offers both answers both. Deduplicating the location was never the
 problem; saying it twice was.
+
+## Launch (420) — the one command that acts outside this client
+
+Every other write in the file browser changes a file on somebody's server. 420
+asks that server to **run** one, on its own host. §7.11 is `CONFIRMED` about the
+message — an 8-byte zero header then the **full item path**, under its own
+correction that an earlier probe used the parent-plus-name shape every other
+item command takes — and explicit about what it is.
+
+    cargo test -p kdx-net    --lib files::tests::a_420
+    cargo test -p kdx-gui    --test fileops_window launch
+    cargo test -p kdx-server --test fileops_live  launch
+
+**It is on the menu and not on the button row.** `kdx_gui.py` puts a `Launch`
+button in the browser at `(6, 380)`; here it is one item in a group of its own,
+separated on both sides so a slipped pointer coming off `Delete…` lands on a
+separator. It is offered on a file and never on a folder or on empty space, and
+the handler refuses a folder again a menu and a listing later, because a listing
+can change between the two.
+
+**The box says where.** Somebody who has spent an afternoon double-clicking
+files in a browser reads "Launch" as "open this on my computer", and it is the
+opposite — so the confirmation names the item, says *"This executes on the
+server, not on your computer"*, names the host and port, and makes **Cancel**
+the default. It reports *"launch requested"* and not *"launched"*: §7.11 says
+the server accepts with a kind-0 reply and that whether the process actually
+spawns was never verified.
+
+**`kdxd` refuses every 420 it is sent**, whoever sends it — `impl/kdxsrv`'s
+decision and its wording, *"a server that executes what a client names is a
+remote shell with extra steps, and nothing in this project needs one."* The
+refusal is the same `1/20` an unprivileged account would get, so a client
+behaves exactly as it does against a stock server that has said no; a new error
+code would be inventing protocol to describe a policy. The body is parsed
+anyway, and only so the log can name the item somebody tried to run.
+
+The live test grants `launch_programs` explicitly — `--account
+boss:bosspw:admin+launch_programs`. It did not, at first, and a mutation putting
+a privilege check back in place of the refusal **did not fail it**: the stock
+Administrator class does not carry that bit (byte 10 of `STOCK_ADMINISTRATOR`
+is `0x80`, the bit is `0x20`), so an administrator alone would be refused by a
+privilege check as readily as by a policy, and the test proved nothing.
+
+### Two things this slice found by looking rather than by running
+
+**`fileops::Action::server()` ended in `_ => None`.** The new variant therefore
+compiled clean and returned `None`, so the shell dropped the frame: the window
+opened, the button clicked, the form closed, and nothing went on the wire. Both
+that function and `Action::request()` now spell out the variants that carry no
+server and no request, so the next one added has to fail to compile instead.
+
+**The warning line could not be read.** It was drawn in `accent_hi` — the
+Python's choice — which in the shipped theme is a dark red on a dark grey body.
+`Color::readable_on` is `caption_on`'s arithmetic moved into `kdx-ui` and made
+public: a colour is returned untouched wherever it works, and replaced by black
+or white only where it cannot be read. That matters more with a hundred `.hap`
+themes than it did with one, and this is the second time the picture found it —
+the first was an inactive window's caption in `captures/rust23`.
 
 ## Building the client on macOS
 

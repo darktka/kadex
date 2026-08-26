@@ -2282,7 +2282,14 @@ mod tests {
         let mut ui = Ui::new(200, 150);
         ui.set_clock(Some(0.0));
         one_window(&mut ui, 1);
-        let dir = std::env::temp_dir().join("kdx-ui-tests");
+        // **Per process**, not a fixed name. Two `cargo test` runs at once —
+        // which is what a `$(cargo test ...)` inside a line that also runs
+        // `cargo test` produces — both removed and rewrote the same
+        // `kdx-ui-tests/window.png`, and this read it in the window between
+        // one of them truncating it and finishing the write. It failed twice
+        // with two different symptoms: once "window.png appeared" (gone) and
+        // once "range end index 8 out of range for slice of length 0" (empty).
+        let dir = std::env::temp_dir().join(format!("kdx-ui-tests-{}", std::process::id()));
         for (name, buf) in [
             ("window.png", {
                 let p = dir.join("window.png");
@@ -2301,6 +2308,7 @@ mod tests {
             assert!(b.px.iter().any(|&p| p != 0), "{name} drew nothing");
             let _ = std::fs::remove_file(&path);
         }
+        let _ = std::fs::remove_dir_all(&dir);
         // The window's own picture is the window's own FRAME size; the sheet
         // is the screen's.
         let (px, _) = crate::window::Window::chrome_pad(ui.theme());

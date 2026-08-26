@@ -259,7 +259,7 @@ fn main() {
     const FOLDER_ROW: usize = 1;
     const FILE_ROW: usize = 2;
 
-    // --- the menu, with six commands that used to be grey -------------------
+    // --- the menu, with nothing grey on it any more -------------------------
     let (mut ui, mut c, _rx) = browser(listing.clone());
     second_click_row(&mut c, &mut ui, FILE_ROW);
     ui.render_sheet(Some(&out("gui-files-menu")));
@@ -286,6 +286,11 @@ fn main() {
     command_on(&mut c, &mut ui, FOLDER_ROW, "Delete\u{2026}", true);
     ui.render_sheet(Some(&out("gui-files-delete")));
     close(&mut c, &mut ui, ids::FILE_DELETE_WIN);
+
+    // --- Launch, the one command that acts outside this client --------------
+    command_on(&mut c, &mut ui, FILE_ROW, "Launch\u{2026}", false);
+    ui.render_sheet(Some(&out("gui-files-launch")));
+    close(&mut c, &mut ui, ids::FILE_LAUNCH_WIN);
 
     // --- Search, with three hits and a deep one -----------------------------
     command_on(&mut c, &mut ui, FILE_ROW, "Search Files\u{2026}", false);

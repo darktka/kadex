@@ -451,6 +451,10 @@ pub enum Command {
     FileAlias,
     /// Ask, then 405 Move To Trash.
     FileDelete,
+    /// Ask — loudly — then 420 Launch File. **This runs a program on the
+    /// SERVER's host** (§7.11), which is the only command in this client that
+    /// does anything outside it.
+    FileLaunch,
     /// Open the search window (452, and the 450 it needs first).
     FileSearch,
     /// Ask about whatever the menu was opened on — a 409 for an item, a 152
@@ -543,6 +547,7 @@ pub fn decode(action: u32) -> Option<Command> {
         act::IDENTITY => Some(Command::Identity),
         act::SEND_MESSAGE => Some(Command::SendMessage),
         act::FILE_OPEN => Some(Command::FileOpen),
+        act::FILE_LAUNCH => Some(Command::FileLaunch),
         act::FILE_DOWNLOAD => Some(Command::FileDownload),
         act::FILE_REFRESH => Some(Command::FileRefresh),
         act::FILE_UP => Some(Command::FileUp),
@@ -1059,10 +1064,9 @@ pub fn chat_context_menu(row: Option<usize>, line: Option<&str>) -> Vec<MenuItem
 
 /// A second-click on the user list.
 ///
-/// `kdx_gui.py::users_context`, and the same five commands the vendor's User
-/// List window offers. Every one of them is a later slice, so every one of them
-/// is here and grey: this menu is currently a statement about what the client
-/// will do, which is exactly what it is for.
+/// `kdx_gui.py::users_context`, and the same commands the vendor's User List
+/// window offers. Every one of them is live: this menu was a statement about
+/// what the client would do for several slices, and is now a menu.
 ///
 /// `row` is `None` for a click off the end of the list, which leaves only the
 /// command that is not about one person.
@@ -1114,11 +1118,13 @@ pub enum FileTarget {
 /// answers `None` for it): that row is not a file, so the commands about a file
 /// have nothing to act on.
 ///
-/// Everything in the middle group is a WRITE we have not measured against a
-/// vendor server, so all of it is deferred; each entry in [`DEFERRED`] carries
-/// the opcode §7.3 settled. `Get Info` is deferred too and is the one that
-/// would pay for itself twice — 410 is also what fills in the browser's Kind
-/// column properly.
+/// Everything on it is live now. The middle group was deferred for three
+/// slices because every one of it is a WRITE and the read-only rule for public
+/// servers makes a write untestable against anything but this tree's own
+/// `kdxd`; `fileops.rs` says so at its head.
+///
+/// **`Launch…` is on a file and never on a folder**, and it is in a group of
+/// its own — see the comment where it is added.
 pub fn files_context_menu(on: Option<FileTarget>) -> Vec<MenuItem> {
     let mut items = Vec::new();
     match on {
@@ -1133,11 +1139,11 @@ pub fn files_context_menu(on: Option<FileTarget>) -> Vec<MenuItem> {
     items.push(MenuItem::new("Refresh", act::FILE_REFRESH).icon(MenuIcon::Gear));
     items.push(MenuItem::new("Up One Level", act::FILE_UP).icon(MenuIcon::Up));
     if on.is_some() {
-        // **Five of these six are live now** and one is not. Rename, Move,
-        // Make Alias and Delete are `fileops`'s (§7.3), and `Get Info` and
-        // `Copy Name` are the two that stayed: 409 is a read this slice did
-        // not build, and `Copy Name` waits on a clipboard this workspace has
-        // no dependency for (see [`COPY_ALL`]).
+        // **All six are live.** Rename, Move, Make Alias and Delete are
+        // `fileops`'s (§7.3); `Get Info` is 409/410, which also fills in the
+        // browser's Kind column properly; and `Copy Name` reaches the
+        // clipboard through `crate::desktop`, which is a process spawn and
+        // says at its head why that is not a dependency.
         items.extend([
             MenuItem::separator(),
             MenuItem::new("Get Info", act::GET_INFO).icon(MenuIcon::Info),
@@ -1147,6 +1153,15 @@ pub fn files_context_menu(on: Option<FileTarget>) -> Vec<MenuItem> {
             MenuItem::new("Make Alias\u{2026}", act::FILE_ALIAS).icon(MenuIcon::File),
             MenuItem::new("Delete\u{2026}", act::FILE_DELETE).icon(MenuIcon::Delete),
         ]);
+    }
+    // **Its own group, and only on a file.** 420 runs a program on the
+    // server's host (§7.11) — the one command here that acts outside this
+    // client — so it does not sit in the row with Rename and Move where a
+    // slipped pointer lands on it. A folder is not a program, and there is no
+    // reading of "Launch" on one that is worth offering.
+    if on == Some(FileTarget::File) {
+        items.push(MenuItem::separator());
+        items.push(MenuItem::new("Launch\u{2026}", act::FILE_LAUNCH).icon(MenuIcon::Gear));
     }
     items.extend([
         MenuItem::separator(),
@@ -1785,11 +1800,28 @@ mod tests {
                 "Search Files…",
             ]
         );
-        // A file differs in exactly one row, and it is the first one.
+        // A file differs from a folder at **both ends**: `Download` where a
+        // folder has `Open`, and `Launch…` in a group of its own, which a
+        // folder does not get at all. 420 runs a program on the server's host
+        // (§7.11) and a folder is not a program.
         let on_file = files_context_menu(Some(FileTarget::File));
         let on_folder = files_context_menu(Some(FileTarget::Folder));
         assert_eq!(labels(&on_file)[0], "Download");
-        assert_eq!(labels(&on_file)[1..], labels(&on_folder)[1..]);
+        assert_eq!(labels(&on_folder)[0], "Open");
+        assert!(labels(&on_file).contains(&"Launch…"));
+        assert!(!labels(&on_folder).contains(&"Launch…"));
+        assert!(!labels(&files_context_menu(None)).contains(&"Launch…"));
+        // The `Launch…` group is separated on BOTH sides, so a slipped pointer
+        // coming off `Delete…` lands on a separator and not on it.
+        let f = labels(&on_file);
+        let at = f.iter().position(|l| *l == "Launch…").expect("Launch");
+        assert_eq!(f[at - 1], "-");
+        assert_eq!(f[at + 1], "-");
+        // With the `Launch…` group taken out, the rest is the folder's menu:
+        // the two differ in that group and in the first row, and nowhere else.
+        let mut without = f.clone();
+        without.drain(at - 1..=at);
+        assert_eq!(without[1..], labels(&on_folder)[1..]);
 
         // Empty space: the folder is still a folder, so the two commands about
         // it and the three about its contents stay. Nothing about an item does.
@@ -1804,10 +1836,11 @@ mod tests {
                 "Search Files…",
             ]
         );
-        // **Twelve live commands, and nothing on this menu is grey any more.**
-        // Slice 8 had four, slice 10 added the six writes, `Get Info` is slice
-        // 11's, and `Copy Name` is slice 20's — it was the last one here, and
-        // what it waited for was a clipboard rather than an opcode.
+        // **Thirteen live commands, and nothing on this menu is grey any
+        // more.** Slice 8 had four, slice 10 added the six writes, `Get Info`
+        // is slice 11's, `Copy Name` is slice 20's — what that one waited for
+        // was a clipboard rather than an opcode — and `Launch…` is the last of
+        // them, which waited for §7.11 to correct its own body shape.
         assert_eq!(
             live(&on_file),
             vec![
@@ -1820,6 +1853,7 @@ mod tests {
                 "Move…",
                 "Make Alias…",
                 "Delete…",
+                "Launch…",
                 "Upload…",
                 "New Folder…",
                 "Search Files…",
@@ -2277,10 +2311,10 @@ mod tests {
     ///
     /// The Commands menu and the server picker have a height budget and trim
     /// themselves; a context menu has neither, because its length is fixed by
-    /// the vendor's own list. The file browser's fourteen rows are the tallest
+    /// the vendor's own list. The file browser's sixteen rows are the tallest
     /// menu this client builds, and this is the assertion that says so before a
-    /// fifteenth quietly loses `Search Files…` off the bottom of a 200 % screen
-    /// with no way to scroll to it.
+    /// seventeenth quietly loses `Search Files…` off the bottom of a 200 %
+    /// screen with no way to scroll to it.
     #[test]
     fn no_context_menu_is_taller_than_the_smallest_screen() {
         for m in every_menu() {
@@ -2291,9 +2325,10 @@ mod tests {
                 labels(&m)
             );
         }
-        // And the tallest of them is the one this test is really about.
+        // And the tallest of them is the one this test is really about:
+        // thirteen commands and the three separators between their four groups.
         let files = menu_height(&files_context_menu(Some(FileTarget::File)), ROW_H);
-        assert_eq!(files, 4 + 12 * ROW_H + 2 * 5 + 4);
+        assert_eq!(files, 4 + 13 * ROW_H + 3 * 5 + 4);
     }
 
     // --- the artifact -------------------------------------------------------

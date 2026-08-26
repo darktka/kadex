@@ -109,6 +109,17 @@ pub mod op {
     pub const UPLOAD_D: u32 = 417;
     /// 418 Upload File (C) — a length-0 confirmation.
     pub const UPLOAD_C: u32 = 418;
+    /// 420 Launch File — **runs a program on the SERVER's host**
+    /// ([`super::build_launch_file`]).
+    ///
+    /// `CONFIRMED` (§7.11): an 8-byte zero header then the full item path.
+    /// It needs the launch privilege, and the vendor's client shows a warning
+    /// and greys the command out for anything that is not executable. The
+    /// server accepts the request with a kind-0 reply; whether the process
+    /// actually spawns was not verified in the headless container, so a client
+    /// that reports "launched" rather than "launch requested" would be
+    /// claiming more than anyone has seen.
+    pub const LAUNCH_FILE: u32 = 420;
 }
 
 /// The fixed part of a §6.3 item record, before the three string bodies.
@@ -318,6 +329,13 @@ pub enum PathError {
     PathBlockTooLong(usize),
     /// A string longer than its `u8` length byte in a 415 header (§7.4).
     StringTooLong { what: &'static str, len: usize },
+    /// A path where a command needs one and an empty path means something
+    /// else — 420 Launch File, whose empty path names the server root (§7.11).
+    ///
+    /// Not a field that cannot hold its value, which is what the rest of this
+    /// enum is, but a request that would go out well-formed and mean the wrong
+    /// thing. That is worse than a truncation and belongs in the same place.
+    EmptyPath { what: &'static str },
     /// A file larger than the 415 header's size field can describe (§7.4).
     ///
     /// Unreachable as this module encodes that field — see
@@ -350,6 +368,10 @@ impl fmt::Display for PathError {
             Self::StringTooLong { what, len } => write!(
                 f,
                 "the {what} is {len} bytes and a 415 gives it a u8 length byte (§7.4)"
+            ),
+            Self::EmptyPath { what } => write!(
+                f,
+                "{what} needs a path and was given none; an empty §7.3 path means the server root"
             ),
             Self::SizeTooLarge(n) => {
                 write!(f, "{n} bytes does not fit the 415 header's size field (§7.4)")
@@ -955,6 +977,43 @@ pub fn parse_set_file_info(payload: &[u8]) -> Option<SetFileInfo> {
         new_name,
         fields,
     })
+}
+
+/// The zero header a 420 Launch File body opens with (§7.11).
+pub const LAUNCH_FILE_HEAD: usize = 8;
+
+/// Build a 420 body: eight zero bytes, then the **full item path** (§7.3).
+///
+/// The full path and not parent-plus-name. §7.11 says so under its own
+/// correction — *"my earlier probe wrongly used the parent+names shape"* — and
+/// that is the whole difference between this and [`build_fs_items`], which is
+/// the shape every other item command takes. A caller that passed the parent
+/// here would send a well-formed message that names the wrong thing.
+///
+/// **This is remote execution on somebody else's machine.** Nothing in this
+/// function can make that safe and it does not try; what it does is refuse to
+/// build a body for an empty path, because a 420 with no path names the server
+/// root and there is no useful reading of "run the root".
+pub fn build_launch_file<S: AsRef<str>>(path: &[S]) -> Result<Vec<u8>, PathError> {
+    if path.is_empty() {
+        return Err(PathError::EmptyPath {
+            what: "420 Launch File",
+        });
+    }
+    let block = build_path(path)?;
+    let mut out = vec![0u8; LAUNCH_FILE_HEAD];
+    out.extend_from_slice(&block);
+    Ok(out)
+}
+
+/// Read a 420 body — the path it names, or `None`.
+///
+/// Here so a server can refuse it *knowingly*. `impl/kdxsrv` refuses 420 on
+/// purpose — *"a server that executes what a client names is a remote shell
+/// with extra steps"* — and a refusal that says which item was asked for is
+/// worth more in a log than one that says a number.
+pub fn parse_launch_file(payload: &[u8]) -> Option<Vec<String>> {
+    parse_path_strict(payload.get(LAUNCH_FILE_HEAD..)?)
 }
 
 /// The fixed part of a 452 File Search request (§7.9).
@@ -2874,6 +2933,49 @@ mod tests {
 
     fn hexs(b: &[u8]) -> String {
         b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// 420 Launch File, byte for byte against `impl/kdx/messages.py`.
+    ///
+    /// The three vectors were printed by `build_launch_file` in the Python, so
+    /// agreeing with them is agreeing with the implementation that has been
+    /// checked in both directions against the vendor's binaries — not with
+    /// ourselves.
+    #[test]
+    fn a_420_is_eight_zeroes_and_the_full_path() {
+        for (path, want) in [
+            (vec!["a"], "0000000000000000000100000161"),
+            (
+                vec!["Public", "tools", "run.sh"],
+                "000000000000000000030000065075626c6963000005746f6f6c7300000672756e2e7368",
+            ),
+            // UTF-8, where the length counts BYTES and not characters: `ünï` is
+            // three characters and five bytes.
+            (vec!["ünï"], "00000000000000000001000005c3bc6ec3af"),
+        ] {
+            let body = build_launch_file(&path).expect("a path");
+            assert_eq!(hexs(&body), want, "{path:?}");
+            // The header is zero and the path starts right after it — the
+            // **full** path, which is what §7.11 corrected itself about.
+            assert_eq!(&body[..LAUNCH_FILE_HEAD], &[0u8; LAUNCH_FILE_HEAD]);
+            let read: Vec<String> = path.iter().map(|s| s.to_string()).collect();
+            assert_eq!(parse_launch_file(&body), Some(read));
+        }
+    }
+
+    /// An empty path is refused rather than sent as "the server root".
+    #[test]
+    fn a_420_with_nothing_to_run_is_refused() {
+        let empty: [&str; 0] = [];
+        let err = build_launch_file(&empty).expect_err("nothing to run");
+        assert!(matches!(err, PathError::EmptyPath { .. }), "{err:?}");
+        // And the message says which command and why, since this one reaches a
+        // status line.
+        let said = err.to_string();
+        assert!(said.contains("420"), "{said}");
+        assert!(said.contains("server root"), "{said}");
+        // A body too short to hold even the header reads as nothing.
+        assert_eq!(parse_launch_file(&[0u8; 4]), None);
     }
 
     fn capture(rel: &str) -> Option<Vec<u8>> {

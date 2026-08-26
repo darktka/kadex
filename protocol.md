@@ -4959,6 +4959,16 @@ harness for it now exists.
   before sending, greys the command out for non-executables, and it needs the
   launch privilege. The server accepts the request (kind-0 reply); whether the
   process actually spawns was not verified in the headless container.
+
+  Both clients build it (`impl/kdx/messages.py::build_launch_file`,
+  `kdx-net`'s `files::build_launch_file`) behind a warning dialog, and **both
+  servers refuse every 420 they are sent**, deliberately and with the same
+  `1/20` an unprivileged account would get: a server that executes what a
+  client names is a remote shell with extra steps. Neither implementation greys
+  the command out for non-executables — §6.3 gives a listing a kind word, a
+  subtype and a derived type tag, and none of the three is a confirmed "this is
+  executable" for a server whose operating system the client is never told.
+  A folder is refused; everything past that is the launch privilege.
 - **422 Volume Info** — silent on empty, a path, and a base id.
 - **222 Get Chat DCC Addresses** — returns error `0x14` against a server, and
   that is expected: **DCC (Direct Client Connection) is a peer-to-peer feature**.

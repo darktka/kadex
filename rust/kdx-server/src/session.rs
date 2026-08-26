@@ -1677,6 +1677,7 @@ fn dispatch(
         files::op::MOVE => on_407_move(sess, body, r),
         files::op::SET_FILE_INFO => on_411_set_file_info(sess, body, r),
         files::op::FILE_SEARCH => on_452_file_search(sess, body, r),
+        files::op::LAUNCH_FILE => on_420_launch_file(sess, body, r),
         records::op::GET_USER_INFO => on_152_get_user_info(sess, body, r),
         records::op::DISCONNECT_USER => on_150_disconnect_user(sess, body, r),
         records::op::SEND_BROADCAST => on_154_send_broadcast(sess, body, r),
@@ -3492,6 +3493,43 @@ fn on_154_send_broadcast(
 /// `files_srv::TRASH_DIR` is a dotfile inside the share, so it is unreachable
 /// through a listing and through a path both — which is why this cannot go
 /// through the [`FileService`] path seam and takes its own method.
+/// 420 Launch File — **refused, always, and on purpose** (§7.11).
+///
+/// The vendor's server runs the named program on its own host behind the
+/// launch privilege, and the vendor's client shows a warning before asking.
+/// This server refuses every 420 whoever sends it, which is `impl/kdxsrv`'s
+/// decision and its wording: *"a server that executes what a client names is a
+/// remote shell with extra steps, and nothing in this project needs one."*
+///
+/// **The refusal is `1/20`**, the same *Access Denied* an account without the
+/// privilege would get, so a client behaves exactly as it does against a stock
+/// server that has said no — which is the point. A new error code here would
+/// be this server inventing protocol to describe a policy.
+///
+/// The body is parsed anyway, and only so the log can say **which item** was
+/// asked for. A line saying somebody tried to run something is worth having;
+/// one saying "420" is not. It is the reason [`files::parse_launch_file`]
+/// exists at all.
+fn on_420_launch_file(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    let what = match files::parse_launch_file(body) {
+        Some(path) => path.join("/"),
+        None => "an unreadable path".to_string(),
+    };
+    sess.state.say(format!(
+        "refused Launch File from {}: {} — not implemented, deliberately",
+        log_safe(&sess.login, 32),
+        log_safe(&what, 128),
+    ));
+    r.denied()
+}
+
 fn on_421_empty_trash(
     sess: &mut Session,
     _body: &[u8],

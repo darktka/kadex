@@ -104,6 +104,39 @@ impl Color {
         (0.299 * self.r() as f64 + 0.587 * self.g() as f64 + 0.114 * self.b() as f64) / 255.0
     }
 
+    /// The smallest luminance gap at which text of one colour can be read on a
+    /// ground of another.
+    ///
+    /// Perceptual luminance and not a WCAG contrast ratio: that wants a gamma
+    /// curve this toolkit has nowhere else, and the question here is only
+    /// whether eleven pixels of text can be read. A difference answers it.
+    pub const MIN_CONTRAST: f32 = 0.22;
+
+    /// `want`, or black or white when `want` cannot be read on `ground`.
+    ///
+    /// **A hundred `.hap` themes make this a recurring problem rather than a
+    /// one-off.** A theme's author chose every colour in it against the grounds
+    /// *they* pair it with; a widget that puts one of those colours on a ground
+    /// its author never intended gets whatever falls out. It has now happened
+    /// twice, and both times the picture is what found it: an inactive title
+    /// bar whose caption vanished (`captures/rust23`), and the Launch box's
+    /// warning line — dark red `accent_hi` on the dark body — which is the one
+    /// line in this client that must not be skimmed (`captures/rust22`).
+    ///
+    /// This is deliberately a **last resort**, not a colouring scheme: the
+    /// theme's own colour is returned untouched wherever it works, so a design
+    /// keeps its look and only the unreadable cases move.
+    pub fn readable_on(want: Color, ground: Color) -> Color {
+        if (ground.luminance() - want.luminance()).abs() >= Color::MIN_CONTRAST {
+            return want;
+        }
+        if ground.luminance() < 0.5 {
+            Color::WHITE
+        } else {
+            Color::BLACK
+        }
+    }
+
     /// `(max - min) / max`, and 0 when max is 0 — `hap.py::saturation`.
     pub fn saturation(self) -> f32 {
         self.sat64() as f32
@@ -545,6 +578,35 @@ fn visit(node: &mut dyn Widget, f: &dyn Fn(Color) -> Color) {
 
 #[cfg(test)]
 mod tests {
+
+    /// A colour that can be read on a ground is returned untouched; one that
+    /// cannot is replaced by black or white, whichever the ground carries.
+    ///
+    /// **Untouched is the important half.** This is a last resort and not a
+    /// colouring scheme: a theme whose author paired its colours deliberately
+    /// must keep its look, and only the pairings nobody chose should move.
+    #[test]
+    fn a_colour_is_only_replaced_when_it_cannot_be_read() {
+        let dark = Color(0x0022_2222);
+        let light = Color(0x00EE_EEEE);
+        // White on dark and black on light already work.
+        assert_eq!(Color::readable_on(Color::WHITE, dark), Color::WHITE);
+        assert_eq!(Color::readable_on(Color::BLACK, light), Color::BLACK);
+        // The two that found this. KDX red on the shipped body is the Launch
+        // box's warning line; it is too close and becomes white.
+        let body = Color(0x0033_3333);
+        let accent_hi = Color(0x00AA_0000);
+        assert!(
+            (body.luminance() - accent_hi.luminance()).abs() < Color::MIN_CONTRAST,
+            "the case this exists for must actually be a close pair"
+        );
+        assert_eq!(Color::readable_on(accent_hi, body), Color::WHITE);
+        // And on a light ground the same pair goes the other way.
+        assert_eq!(Color::readable_on(Color(0x00CC_CCCC), light), Color::BLACK);
+        // A colour that is different enough survives even if it is odd.
+        let odd = Color(0x0000_FF00);
+        assert_eq!(Color::readable_on(odd, dark), odd);
+    }
     use super::*;
 
     #[test]

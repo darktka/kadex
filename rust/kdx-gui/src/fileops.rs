@@ -83,6 +83,13 @@ const X_NOTE: WidgetId = DEL_WIN + 0x02;
 const X_OK: WidgetId = DEL_WIN + 0x03;
 const X_CANCEL: WidgetId = DEL_WIN + 0x04;
 
+const LAUNCH_WIN: WidgetId = ids::FILE_LAUNCH_WIN;
+const L_ASK: WidgetId = LAUNCH_WIN + 0x01;
+const L_WARN: WidgetId = LAUNCH_WIN + 0x02;
+const L_WHERE: WidgetId = LAUNCH_WIN + 0x03;
+const L_OK: WidgetId = LAUNCH_WIN + 0x04;
+const L_CANCEL: WidgetId = LAUNCH_WIN + 0x05;
+
 const SEARCH_WIN: WidgetId = ids::FILE_SEARCH_WIN;
 const S_LABEL: WidgetId = SEARCH_WIN + 0x01;
 const S_FIELD: WidgetId = SEARCH_WIN + 0x02;
@@ -98,7 +105,11 @@ const S_CLOSE: WidgetId = SEARCH_WIN + 0x07;
 /// is inside one of the four `0x0001_0000`-aligned blocks `ids.rs` reserves.
 pub fn owns(id: WidgetId) -> bool {
     let base = id & !0xFFFF;
-    base == NAME_WIN || base == DEST_WIN || base == DEL_WIN || base == SEARCH_WIN
+    base == NAME_WIN
+        || base == DEST_WIN
+        || base == DEL_WIN
+        || base == LAUNCH_WIN
+        || base == SEARCH_WIN
 }
 
 const FORM_W: i32 = 380;
@@ -106,6 +117,8 @@ const FORM_H: i32 = 132;
 const DEST_H: i32 = 158;
 const DEL_W: i32 = 380;
 const DEL_H: i32 = 128;
+const LAUNCH_W: i32 = 420;
+const LAUNCH_H: i32 = 156;
 const SEARCH_W: i32 = 520;
 const SEARCH_H: i32 = 340;
 const BUTTON_W: i32 = 90;
@@ -144,10 +157,23 @@ struct DeleteTarget {
     name: String,
 }
 
+/// What the Launch box is pointed at.
+///
+/// The item's **own** full path and not a parent and a name, because that is
+/// what §7.11 corrected itself about: a 420 carries the full item path, and
+/// the parent-plus-name shape every other item command takes is the one thing
+/// that would make this send a well-formed message naming the wrong file.
+struct LaunchTarget {
+    server: ServerId,
+    path: Vec<String>,
+    shown: String,
+}
+
 thread_local! {
     static NAMING: RefCell<Option<NameTarget>> = const { RefCell::new(None) };
     static MOVING: RefCell<Option<DestTarget>> = const { RefCell::new(None) };
     static DELETING: RefCell<Option<DeleteTarget>> = const { RefCell::new(None) };
+    static LAUNCHING: RefCell<Option<LaunchTarget>> = const { RefCell::new(None) };
     /// Which connection the search window is asking. A search is not *in* a
     /// folder, so this is the only thing it has to remember.
     static SEARCHING: RefCell<Option<ServerId>> = const { RefCell::new(None) };
@@ -167,6 +193,7 @@ pub fn forget() {
     NAMING.with(|t| *t.borrow_mut() = None);
     MOVING.with(|t| *t.borrow_mut() = None);
     DELETING.with(|t| *t.borrow_mut() = None);
+    LAUNCHING.with(|t| *t.borrow_mut() = None);
     SEARCHING.with(|t| *t.borrow_mut() = None);
 }
 
@@ -459,6 +486,113 @@ pub fn open_delete(
     id
 }
 
+/// "Run X on the server host?" — 420 (§7.11).
+///
+/// **The one command in this client that acts outside it.** Every other write
+/// here changes a file on somebody's server; this asks that server to *run* a
+/// program. §7.11 is `CONFIRMED` about the message and explicit about what it
+/// is: *"This is remote execution on the server host — the client shows an
+/// explicit warning before sending."* So does this, in the accent colour, and
+/// **Cancel is the default button** for `open_delete`'s reason at higher
+/// stakes: everywhere else Return means "do the thing".
+///
+/// The window also says **where** it will run, because that is the whole
+/// misunderstanding this box exists to prevent: somebody who has been
+/// double-clicking files in a browser all afternoon has every reason to read
+/// "Launch" as "open this on my computer", and it is the opposite.
+///
+/// # What this client cannot tell you
+///
+/// The vendor's client greys the command out for non-executables. This one
+/// does not, and says so rather than pretending: §6.3 gives a listing a `kind`
+/// word, a subtype and a derived type tag, and none of the three is a
+/// `CONFIRMED` "this is executable" — nor could it be, for a server whose
+/// operating system this client is never told. Folders are refused, because a
+/// folder is not a program under any reading. Everything past that is the
+/// server's launch privilege, which is the real gate and is on the far side.
+pub fn open_launch(
+    ui: &mut Ui,
+    server: ServerId,
+    path: &[String],
+    where_from: &str,
+    ev: &mut Vec<Event>,
+) -> WidgetId {
+    ui.windows_mut().close_window(LAUNCH_WIN, ev);
+    let th = ui.theme().clone();
+    let shown = gtext::clip(path.last().map(String::as_str).unwrap_or(""), gtext::CLIP_CELL);
+    LAUNCHING.with(|t| {
+        *t.borrow_mut() = Some(LaunchTarget {
+            server,
+            path: path.to_vec(),
+            shown: shown.clone(),
+        })
+    });
+
+    let mut win = Window::new(
+        LAUNCH_WIN,
+        Rect::new(340, 210, LAUNCH_W, LAUNCH_H),
+        "KDX Launch On Server",
+    );
+    win.resizable = false;
+    win.maximizable = false;
+    {
+        let c = win.content_mut().base_mut();
+        c.add(Box::new(
+            Label::new(L_ASK, Point::new(16, 16), format!("Run {shown:?} on the server host?"))
+                .color(th.text)
+                .font(th.font)
+                .max_w(LAUNCH_W - 32),
+        ));
+        c.add(Box::new(
+            Label::new(
+                L_WARN,
+                Point::new(16, 42),
+                "This executes on the server, not on your computer.",
+            )
+            // The accent — what the Python uses here, and the only line in
+            // this file that is not `text_dim` — **but only where it can be
+            // read**. `accent_hi` in the shipped theme is a dark red, the body
+            // behind it is a dark grey, and the first picture of this window
+            // had the one line that must not be skimmed as an illegible smear.
+            // A hundred `.hap` themes make that a recurring problem and not a
+            // one-off, which is why the rule lives in `kdx-ui`.
+            .color(kdx_ui::Color::readable_on(th.accent_hi, th.body))
+            .font(th.font_small)
+            .max_w(LAUNCH_W - 32),
+        ));
+        c.add(Box::new(
+            Label::new(
+                L_WHERE,
+                Point::new(16, 62),
+                gtext::clip(where_from, gtext::CLIP_PROSE),
+            )
+            .color(th.text_dim)
+            .font(th.font_small)
+            .max_w(LAUNCH_W - 32),
+        ));
+        c.add(Box::new(Button::new(
+            L_OK,
+            Point::new(LAUNCH_W - 2 * BUTTON_W - 22, LAUNCH_H - 40),
+            BUTTON_W,
+            "Launch",
+            &th,
+        )));
+        c.add(Box::new(
+            Button::new(
+                L_CANCEL,
+                Point::new(LAUNCH_W - BUTTON_W - 16, LAUNCH_H - 40),
+                BUTTON_W,
+                "Cancel",
+                &th,
+            )
+            .default(true),
+        ));
+    }
+    let id = ui.windows_mut().add_window(win);
+    ui.windows_mut().set_focus(Some(L_CANCEL));
+    id
+}
+
 /// The search window: a term, a results list, and the catalog button.
 ///
 /// The one window here that is **resizable**, because it holds results rather
@@ -673,6 +807,16 @@ pub enum Action {
         parent: Vec<String>,
         name: String,
     },
+    /// 420 Launch File — **remote execution on the server's host** (§7.11).
+    ///
+    /// The item's own full path, which is what a 420 carries.
+    Launch {
+        server: ServerId,
+        path: Vec<String>,
+        /// What to say afterwards, kept here so the shell does not have to
+        /// reach back into a `thread_local` that the close has already emptied.
+        shown: String,
+    },
     /// 452 File Search.
     Search { server: ServerId, term: String },
     /// 450 Generate Catalog.
@@ -715,6 +859,10 @@ impl Action {
                 },
                 netfiles::build_fs_move(dest, parent, std::slice::from_ref(name)).ok()?,
             )),
+            Action::Launch { path, .. } => Some((
+                netfiles::op::LAUNCH_FILE,
+                netfiles::build_launch_file(path).ok()?,
+            )),
             Action::Trash { parent, name, .. } => Some((
                 netfiles::op::MOVE_TO_TRASH,
                 netfiles::build_fs_items(parent, std::slice::from_ref(name)).ok()?,
@@ -724,21 +872,30 @@ impl Action {
                 netfiles::build_file_search(term),
             )),
             Action::Catalog { .. } => Some((netfiles::op::GENERATE_CATALOG, Vec::new())),
-            _ => None,
+            // Spelled out for [`Action::server`]'s reason, which is the same
+            // reason and was found the same way: the three that put nothing on
+            // the wire are named, so a fourth cannot join them by accident.
+            Action::None | Action::Close(_) | Action::Reveal { .. } => None,
         }
     }
 
     /// Which connection this is for, when it is for one.
     pub fn server(&self) -> Option<ServerId> {
+        // **`Close` spelled out and no wildcard.** This was `_ => None`, and a
+        // variant added afterwards therefore compiled clean, returned `None`,
+        // and made the shell drop the frame on the floor: the window opened,
+        // the button clicked, the form closed, and nothing went on the wire.
+        // The next variant added here has to fail to compile instead.
         match self {
             Action::CreateFolder { server, .. }
             | Action::Rename { server, .. }
             | Action::MoveTo { server, .. }
             | Action::Trash { server, .. }
+            | Action::Launch { server, .. }
             | Action::Search { server, .. }
             | Action::Catalog { server, .. }
             | Action::Reveal { server, .. } => Some(*server),
-            _ => None,
+            Action::None | Action::Close(_) => None,
         }
     }
 }
@@ -759,6 +916,15 @@ pub fn on_event(ui: &mut Ui, e: &Event) -> Action {
             None => Action::Close(DEL_WIN),
         }),
         (EventKind::Clicked, X_CANCEL) => Action::Close(DEL_WIN),
+        (EventKind::Clicked, L_OK) => LAUNCHING.with(|t| match t.borrow().as_ref() {
+            Some(l) => Action::Launch {
+                server: l.server,
+                path: l.path.clone(),
+                shown: l.shown.clone(),
+            },
+            None => Action::Close(LAUNCH_WIN),
+        }),
+        (EventKind::Clicked, L_CANCEL) => Action::Close(LAUNCH_WIN),
         (EventKind::Clicked, S_GO) => search_go(ui),
         (EventKind::Clicked, S_CATALOG) => match searching() {
             Some(server) => Action::Catalog { server },

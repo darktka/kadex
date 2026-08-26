@@ -917,19 +917,10 @@ impl Window {
 /// nobody could read on every window that was not in front, which is why this
 /// exists.
 fn caption_on(bar: Color, title_text: Color) -> Color {
-    // Perceptual luminance, the same measure `hap::to_theme` decides light from
-    // dark with. A WCAG contrast ratio would be more principled and wants a
-    // gamma curve this toolkit has nowhere else; the question here is only
-    // whether eleven pixels of text can be read, and a difference answers it.
-    const MIN: f32 = 0.22;
-    if (bar.luminance() - title_text.luminance()).abs() >= MIN {
-        return title_text;
-    }
-    if bar.luminance() < 0.5 {
-        Color::WHITE
-    } else {
-        Color::BLACK
-    }
+    // One rule, in one place: [`Color::readable_on`] is this function's own
+    // arithmetic, moved there when the Launch box hit the same problem on a
+    // panel instead of a title bar.
+    Color::readable_on(title_text, bar)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

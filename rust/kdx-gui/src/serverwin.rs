@@ -823,8 +823,8 @@ pub enum Action {
     ///
     /// `user` is the `UserRecord::user_id` under the pointer, already resolved
     /// through the same index convention `ListView` documents — an index into
-    /// the rows as they were given, never the display order. Every command in
-    /// that menu is a later slice (§9), and this is what each one will need.
+    /// the rows as they were given, never the display order. Every command on
+    /// that menu is live now; this is what each of them needs.
     UserContext {
         at: Point,
         row: Option<usize>,
@@ -838,6 +838,11 @@ pub enum Action {
     /// `Invite…` — open the invite box on the public room, which lists the
     /// people on the server who are not in it.
     Invite,
+    /// A double-click on the user list: write to that person (§6.5's 300).
+    ///
+    /// Carries the `user_id` rather than the row for [`UserContext`]'s reason —
+    /// the list is sorted for display and people come and go.
+    Message(u32),
 }
 
 /// One widget event that belongs to this server's window.
@@ -869,18 +874,17 @@ pub fn handle(ui: &mut Ui, st: &ServerState, e: &Event) -> Option<Action> {
             }
             None
         }
-        // Double-click. Private messages are a later slice (§9); saying so is
-        // what the sidebar's deferred buttons do, and is better than a
-        // double-click that does nothing at all.
+        // **Double-click writes to them**, which is `kdx_gui.py`'s
+        // `user_list_window`: `on_activate=lambda i: self.pm_compose_window()`.
+        // It said "private messages are a later slice" for several slices after
+        // they stopped being one — a sentence on screen that had become false,
+        // and the kind that nobody reads carefully because nobody double-clicks
+        // a name twice.
+        //
+        // The id and not the row: rows move as people join and leave, and the
+        // shell is where a user id turns into a window.
         (EventKind::Activated(i), id) if id == ids::user_list(s) => {
-            if let Some(u) = st.users.get(*i) {
-                set_status(
-                    ui,
-                    s,
-                    &format!("{}: private messages are a later slice", display_name(u)),
-                );
-            }
-            None
+            st.users.get(*i).map(|u| Action::Message(u.user_id))
         }
         // The button row `_make_chat_window` draws under the entry. `Leave` is
         // built disabled — the public room cannot be left — and a disabled

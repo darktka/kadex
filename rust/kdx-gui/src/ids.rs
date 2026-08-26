@@ -256,6 +256,16 @@ pub const APPEARANCE_WIN: WidgetId = 0x0021_0000;
 /// [`VOICE_WIN`]'s DCC port is unreachable behind a NAT without it.
 pub const UPNP_WIN: WidgetId = 0x0024_0000;
 
+/// The Launch confirmation — 420, which runs a program **on the server's
+/// host** (§7.11).
+///
+/// Its own window and not a mode of [`FILE_DELETE_WIN`], for that window's own
+/// reason at higher stakes: a confirmation that borrowed another's ids would
+/// answer the wrong question if both were somehow open, and the two questions
+/// here are "move this to the trash" and "run this on somebody else's
+/// computer".
+pub const FILE_LAUNCH_WIN: WidgetId = 0x0025_0000;
+
 // =============================================================================
 // The sidebar's buttons
 // =============================================================================
@@ -977,6 +987,15 @@ pub mod act {
     /// Open Voice Controls (§9). **Local**: a call is peer-to-peer, and this
     /// window opening is what a peer's 1001 is answering.
     pub const VOICE: u32 = APP_BASE + 0x7B;
+    /// Ask, then 420 Launch File — **remote execution on the server's host**
+    /// (§7.11).
+    ///
+    /// `0x81` and not the next number after [`VOICE`]: `OPEN_URL` is a BASE
+    /// that runs `0x7C..0x7C + MAX_URLS`, so `0x7D` and `0x7E` are already
+    /// spoken for by the second and third URL in a line. The assertion at the
+    /// foot of this file says so at compile time rather than leaving the next
+    /// number to be guessed at again.
+    pub const FILE_LAUNCH: u32 = APP_BASE + 0x81;
 
     // -------------------------------------------------------------------------
     // The four commands that talk to the DESKTOP rather than to a server
@@ -1069,6 +1088,11 @@ const _: () = assert!(act::FILE_OPEN > act::SEND_MESSAGE);
 const _: () = assert!(act::NEWS_REPLY < act::PICK_SERVER);
 const _: () = assert!(act::CONNECT >= menu_action::APP_BASE);
 const _: () = assert!(act::SCALE + SCALES_LEN <= act::PICK_SERVER);
+// `OPEN_URL` is a base and not a single action, so the next number after it is
+// not free. The action that follows it says so here rather than in a comment
+// somebody has to find.
+const _: () = assert!(act::FILE_LAUNCH > act::OPEN_URL + act::MAX_URLS as u32);
+const _: () = assert!(act::FILE_LAUNCH < act::PICK_SERVER);
 const SCALES_LEN: u32 = act::SCALES.len() as u32;
 
 // =============================================================================

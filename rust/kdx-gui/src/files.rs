@@ -43,16 +43,22 @@
 //! shipped a cubic wrapper that any peer could freeze the client with, and a
 //! folder of 20 000 entries is a cheaper way to try it than a chat line.
 //!
-//! # What is deliberately not here
+//! # What is here, and what is deliberately somewhere else
 //!
-//! New Folder, Rename, Delete, Move, Alias and Search **are built now** and
-//! they live in [`crate::fileops`] — four forms this window raises through
-//! [`Action::Context`] and never opens itself, for the reason every other
-//! command here goes out the same way: the shell owns the window set. What is
-//! still absent is **Launch (420)**, which runs a program on the server's host
-//! and which `impl/kdxsrv` refuses on purpose — *"a server that executes what a
-//! client names is a remote shell with extra steps"* — and **Get Info (409)**,
-//! a read nobody has needed yet.
+//! New Folder, Rename, Delete, Move, Alias, Search, Get Info and **Launch
+//! (420)** are all built, and they live in [`crate::fileops`] and
+//! [`crate::info`] — forms this window raises through [`Action::Context`] and
+//! never opens itself, for the reason every other command here goes out the
+//! same way: the shell owns the window set.
+//!
+//! **Launch is on the menu and not on the button row**, which is a decision and
+//! not an oversight. `kdx_gui.py` puts a `Launch` button in this window at
+//! `(6, 380)`; 420 runs a program on the *server's* host (§7.11), and a button
+//! for that sits one stray click from `Download`. The vendor's own client keeps
+//! it behind a menu and a warning dialog, and so does this. `kdxd` refuses
+//! every 420 it is sent, on purpose — *"a server that executes what a client
+//! names is a remote shell with extra steps"* — so the round trip a person sees
+//! against this tree's own server is a refusal.
 //!
 //! Download and Upload are `transfer.rs`'s work; this window only raises the
 //! request ([`Action`]) and shows what comes back.

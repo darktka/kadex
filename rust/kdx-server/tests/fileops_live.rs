@@ -431,6 +431,55 @@ fn a_malformed_request_is_refused_and_changes_nothing() {
     println!("  the share is byte-identical after every refusal");
 }
 
+/// **420 Launch File is refused, always, and nothing runs.**
+///
+/// The vendor's server executes the named program on its own host behind the
+/// launch privilege. This one never does, whoever asks: `impl/kdxsrv` decided
+/// that and this is the port of the decision — *"a server that executes what a
+/// client names is a remote shell with extra steps, and nothing in this project
+/// needs one."*
+///
+/// The refusal is `1/20`, the same *Access Denied* an account without the
+/// privilege gets, so a client behaves exactly as it does against a stock
+/// server that has said no. A new code here would be inventing protocol to
+/// describe a policy.
+///
+/// **Including for an account that holds the launch privilege**, which is the
+/// case worth writing down and the only one that can prove anything: the stock
+/// Administrator class does *not* carry `launch_programs` — byte 10 of
+/// `STOCK_ADMINISTRATOR` is `0x80` and the bit is `0x20` — so an administrator
+/// alone would be refused by a privilege check as readily as by this policy,
+/// and the test would pass against a server that had no policy at all.
+///
+/// It was written that way first, and a mutation that put the privilege check
+/// back in place of the refusal did not fail it. `+launch_programs` is what
+/// makes the two distinguishable.
+#[test]
+fn launch_file_is_refused_even_for_an_account_that_holds_the_privilege() {
+    let Some(server) = start_with("launch", &["boss:bosspw:admin+launch_programs"]) else {
+        return;
+    };
+    let root = server.root.clone();
+    let before = listing(&root);
+    let mut c = login_as(&server.addr, "boss", "bosspw");
+
+    // A well-formed 420 for a file that really is there.
+    let body = files::build_launch_file(&comps(&["ab.txt"])).expect("encodes");
+    let (t, p) = ask(&mut c, files::op::LAUNCH_FILE, &body, 1);
+    assert_eq!(t, 1, "a 420 is answered with a type-1");
+    assert_eq!(code(&p), (1, 20), "and the code is Access Denied");
+    println!("  420 for ab.txt, holding launch_programs -> {:?}", code(&p));
+
+    // An unreadable body is refused the same way, and does not crash the
+    // parse: the handler reads the path only so the LOG can name the item.
+    let (_, p) = ask(&mut c, files::op::LAUNCH_FILE, &[0u8; 3], 1);
+    assert_eq!(code(&p), (1, 20), "a short 420 is refused, not decoded");
+    println!("  420 with a three-byte body -> {:?}", code(&p));
+
+    assert_eq!(before, listing(&root), "nothing on the share moved");
+    println!("  the share is byte-identical, and nothing was run");
+}
+
 /// Every name in the share, sorted — enough to say "nothing changed".
 fn listing(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
