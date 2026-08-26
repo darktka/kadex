@@ -3519,7 +3519,7 @@ fn on_172_set_server_settings(
         log_safe(&edited.name, 64),
         if edited.port != old.port {
             format!(
-                ", and asked for port {} — which needs a restart and this server                  does not have one, so it is not applied",
+                ", and asked for port {} — which needs a restart and this server does not have one, so it is not applied",
                 edited.port
             )
         } else {

@@ -51,9 +51,13 @@
 //! comfort read as isolation in production.
 
 mod accept;
+mod aead;
 mod files_srv;
+mod scrypt;
 mod session;
+mod sha256;
 mod state;
+mod store;
 
 /// End-to-end tests for the chat relay: a line this server accepts is a line
 /// every member of the room receives. Test-only, and it lives beside `main`
@@ -486,11 +490,35 @@ struct Args {
     /// through. Six file-write handlers landed with their privilege checks
     /// unexercised for exactly that reason.
     accounts: Vec<SeedAccount>,
+    /// `--store PATH`, and the passphrase that unlocks it.
+    ///
+    /// `None` is [`state::MemoryStore`]: the server forgets accounts, classes,
+    /// newsgroups, chats and folder-access items when it stops, which is what
+    /// it did before there was a store at all.
+    ///
+    /// **The passphrase is never an argument.** `ps` shows another user's
+    /// command line on every Unix, so it comes from the environment
+    /// ([`STORE_PASSPHRASE_ENV`]) or from a file, and `--store` without either
+    /// is an error rather than an unencrypted store — there is no such thing
+    /// here, and inventing one would be the quiet default everybody ends up
+    /// running.
+    store: Option<(PathBuf, String)>,
     /// [`state::ServerConfig::max_sessions_per_ip`]. `None` keeps the default.
     max_sessions_per_ip: Option<usize>,
     /// [`state::ServerConfig::max_sessions_per_account`].
     max_sessions_per_account: Option<usize>,
 }
+
+/// Where `--store`'s passphrase comes from when `--store-passphrase-file` is
+/// not given.
+///
+/// An environment variable and not an argument: `/proc/<pid>/cmdline` is world
+/// readable on Linux and `ps -ef` prints another user's command line on every
+/// Unix, so a passphrase on the command line is a passphrase every account on
+/// the machine has. The environment is not perfect either — `/proc/<pid>/environ`
+/// is readable by the same user and by root — which is why the file form exists
+/// beside it and is what a service manager should use.
+pub const STORE_PASSPHRASE_ENV: &str = "KDX_STORE_PASSPHRASE";
 
 /// One `--account LOGIN:PASSWORD:CLASS`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -670,6 +698,17 @@ Options:
                           and '-priv' to clear one -- e.g.
                           --account bob:pw:guest+delete,-upload. For testing
                           exactly which bit gates what.
+  --store PATH            keep accounts, classes, newsgroups, chats and
+                          folder access in an encrypted file, so a restart
+                          finds them where they were left. Without it the
+                          server forgets everything when it stops.
+  --store-passphrase-file PATH
+                          the passphrase that unlocks it, from a file; one
+                          trailing newline is dropped. Or set
+                          $KDX_STORE_PASSPHRASE. NEVER an argument: `ps` shows
+                          another user's command line. There is no
+                          unencrypted store -- the file holds every account's
+                          master key.
   --max-sessions-per-ip N    how many live sessions one address may hold
                           (default 32; 0 means no limit). Raise it for a site
                           whose users all arrive from one NAT.
@@ -707,6 +746,8 @@ fn parse(args: &[String]) -> Result<Action, String> {
     let mut accounts: Vec<SeedAccount> = Vec::new();
     let mut max_sessions_per_ip: Option<usize> = None;
     let mut max_sessions_per_account: Option<usize> = None;
+    let mut store: Option<String> = None;
+    let mut store_passphrase_file: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -749,6 +790,10 @@ fn parse(args: &[String]) -> Result<Action, String> {
             "--admin" => admin = Some(value("--admin")?),
             "--admin-password" => admin_password = Some(value("--admin-password")?),
             "--account" => accounts.push(parse_account(&value("--account")?)?),
+            "--store" => store = Some(value("--store")?),
+            "--store-passphrase-file" => {
+                store_passphrase_file = Some(value("--store-passphrase-file")?)
+            }
             "--max-sessions-per-ip" => {
                 max_sessions_per_ip = Some(count("--max-sessions-per-ip", &value("--max-sessions-per-ip")?)?)
             }
@@ -819,6 +864,16 @@ fn parse(args: &[String]) -> Result<Action, String> {
         ));
     }
 
+    // The environment is read **here** and passed in, so that `resolve_store`
+    // is a function of its arguments: a test that set the variable would
+    // otherwise race every other test in the process, since the environment is
+    // shared and `cargo test` runs threads.
+    let store = resolve_store(
+        store,
+        store_passphrase_file,
+        std::env::var(STORE_PASSPHRASE_ENV).ok(),
+    )?;
+
     Ok(Action::Run(Box::new(Args {
         listen: parse_listen(&listen)?,
         root: root.map(PathBuf::from),
@@ -826,9 +881,59 @@ fn parse(args: &[String]) -> Result<Action, String> {
         greeting,
         admin,
         accounts,
+        store,
         max_sessions_per_ip,
         max_sessions_per_account,
     })))
+}
+
+/// `--store` and where its passphrase comes from.
+///
+/// Three ways this can be wrong and all three are errors rather than defaults:
+/// a store with no passphrase (there is no unencrypted form), a passphrase with
+/// no store (silently discarded otherwise, and the operator would believe the
+/// server was persistent), and both sources at once (one of them would win and
+/// the other would look as though it had not been read).
+///
+/// The passphrase is **not trimmed of anything but one trailing newline**. A
+/// file written with `printf '%s\n' "$PW"` and one written with `printf '%s'`
+/// have to mean the same passphrase, and anything more — stripping spaces, say
+/// — would make a passphrase that ends in a space unusable and un-diagnosable.
+fn resolve_store(
+    path: Option<String>,
+    passphrase_file: Option<String>,
+    from_env: Option<String>,
+) -> Result<Option<(PathBuf, String)>, String> {
+    let from_file = match passphrase_file {
+        Some(p) => {
+            let text = std::fs::read_to_string(&p)
+                .map_err(|e| format!("--store-passphrase-file {p:?}: {e}"))?;
+            Some(text.strip_suffix('\n').unwrap_or(&text).to_string())
+        }
+        None => None,
+    };
+
+    let passphrase = match (from_env, from_file) {
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "both ${STORE_PASSPHRASE_ENV} and --store-passphrase-file are set; pass one"
+            ))
+        }
+        (Some(v), None) | (None, Some(v)) => Some(v),
+        (None, None) => None,
+    };
+
+    match (path, passphrase) {
+        (Some(p), Some(pw)) => Ok(Some((PathBuf::from(p), pw))),
+        (Some(_), None) => Err(format!(
+            "--store needs a passphrase: set ${STORE_PASSPHRASE_ENV} or pass --store-passphrase-file PATH. There is no unencrypted store — the file holds every account's master key (§4.4)"
+        )),
+        (None, Some(_)) => Err(
+            "a store passphrase was given without --store, so nothing would be saved; pass --store PATH"
+                .to_string(),
+        ),
+        (None, None) => Ok(None),
+    }
 }
 
 /// Read a greeting out of a file.
@@ -912,11 +1017,34 @@ fn run(a: Args) -> Result<(), String> {
         ..ServerConfig::default()
     };
 
-    // `in_memory` and not `State::new`: the only [`state::Store`] that exists
-    // today is [`state::MemoryStore`], and it has no error path. When a
-    // persistent store lands this becomes `State::new(cfg, store)?` and the
-    // janitor's `autosave` starts doing something.
-    let state = Arc::new(State::in_memory(cfg));
+    // With `--store`, the janitor's `autosave` starts doing something and a
+    // restart finds the accounts, classes, newsgroups, chats and folder-access
+    // items where they were left. Without it, `MemoryStore`, which is what
+    // this daemon did for its whole life until now.
+    //
+    // **Opened before the socket is bound**, so a wrong passphrase or an
+    // unreadable file is a start that failed rather than a server that came up
+    // and then could not save. `FileStore::open` does the trial decrypt for
+    // exactly that.
+    let state = Arc::new(match &a.store {
+        Some((path, passphrase)) => {
+            let store = store::FileStore::open(path, passphrase.as_bytes())
+                .map_err(|e| format!("--store {}: {e}", path.display()))?;
+            let fresh = !path.exists();
+            let state = State::new(cfg, Box::new(store))
+                .map_err(|e| format!("--store {}: {e}", path.display()))?;
+            note(&format!(
+                "store {} ({})",
+                path.display(),
+                if fresh { "new" } else { "loaded" }
+            ));
+            state
+        }
+        None => {
+            warn("no --store: accounts, classes, news and chats are forgotten on exit");
+            State::in_memory(cfg)
+        }
+    });
 
     for acct in &a.accounts {
         seed_account(&state, acct)?;
@@ -2307,6 +2435,124 @@ mod tests {
         match parse(&args(s)) {
             Ok(Action::Run(a)) => *a,
             other => panic!("expected a run, got {other:?}"),
+        }
+    }
+
+    // --- --store, and where its passphrase may come from -------------------
+
+    /// A temporary file holding `body`, removed on drop.
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn new(tag: &str, body: &str) -> TempFile {
+            let mut p = std::env::temp_dir();
+            p.push(format!(
+                "kdxd-arg-{tag}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            std::fs::write(&p, body).expect("a temp file");
+            TempFile(p)
+        }
+        fn path(&self) -> String {
+            self.0.display().to_string()
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// The three ways `--store` can be wrong, each an error rather than a
+    /// default.
+    #[test]
+    fn a_store_without_a_passphrase_is_an_error_and_never_an_unencrypted_file() {
+        // No passphrase anywhere.
+        let e = resolve_store(Some("/tmp/s".into()), None, None).expect_err("no passphrase");
+        assert!(e.contains(STORE_PASSPHRASE_ENV), "{e}");
+        assert!(e.contains("no unencrypted store"), "{e}");
+
+        // A passphrase and no store: silently discarded otherwise, and the
+        // operator would believe the server was persistent.
+        let e = resolve_store(None, None, Some("pw".into())).expect_err("no --store");
+        assert!(e.contains("--store"), "{e}");
+
+        // Both sources at once: one would win and the other would look as
+        // though it had not been read.
+        let f = TempFile::new("both", "from-the-file");
+        let e = resolve_store(Some("/tmp/s".into()), Some(f.path()), Some("from-the-env".into()))
+            .expect_err("two sources");
+        assert!(e.contains("pass one"), "{e}");
+
+        // Neither: no store, no error. This is what every existing invocation
+        // does and it must go on meaning `MemoryStore`.
+        assert_eq!(resolve_store(None, None, None).expect("no store"), None);
+    }
+
+    /// Both sources work, and the file's trailing newline handling is the
+    /// thing to get right.
+    #[test]
+    fn a_passphrase_comes_from_the_environment_or_from_a_file() {
+        let got = resolve_store(Some("/tmp/s".into()), None, Some("from-the-env".into()))
+            .expect("the env")
+            .expect("a store");
+        assert_eq!(got, (PathBuf::from("/tmp/s"), "from-the-env".to_string()));
+
+        // `printf '%s\n' "$PW"` and `printf '%s' "$PW"` have to mean the same
+        // passphrase, so exactly one trailing newline is dropped.
+        for (body, want) in [
+            ("secret\n", "secret"),
+            ("secret", "secret"),
+            // Two newlines means the passphrase ends in one. Dropping both
+            // would make a file written by `echo` twice unusable.
+            ("secret\n\n", "secret\n"),
+            // And nothing else is trimmed: a passphrase that ends in a space
+            // is a passphrase, and one that had been silently trimmed would
+            // be un-diagnosable — the file opens for nobody and says only
+            // that the passphrase is wrong.
+            ("secret \n", "secret "),
+            ("  padded  ", "  padded  "),
+            // An empty file is an empty passphrase, which is a passphrase.
+            ("", ""),
+        ] {
+            let f = TempFile::new("pw", body);
+            let got = resolve_store(Some("/tmp/s".into()), Some(f.path()), None)
+                .unwrap_or_else(|e| panic!("{body:?}: {e}"))
+                .expect("a store");
+            assert_eq!(got.1, want, "from a file holding {body:?}");
+        }
+
+        // A file that is not there names itself.
+        let e = resolve_store(Some("/tmp/s".into()), Some("/nonexistent/pw".into()), None)
+            .expect_err("no such file");
+        assert!(e.contains("--store-passphrase-file"), "{e}");
+        assert!(e.contains("/nonexistent/pw"), "{e}");
+    }
+
+    /// The flags reach the parser, in both spellings.
+    #[test]
+    fn the_store_flags_parse() {
+        let f = TempFile::new("parse", "from-the-file\n");
+        let a = parsed(&["--store", "/tmp/state.kdx", "--store-passphrase-file", &f.path()]);
+        assert_eq!(
+            a.store,
+            Some((PathBuf::from("/tmp/state.kdx"), "from-the-file".to_string()))
+        );
+        let a = parsed(&[
+            "--store=/tmp/state.kdx",
+            &format!("--store-passphrase-file={}", f.path()),
+        ]);
+        assert_eq!(a.store.expect("a store").0, PathBuf::from("/tmp/state.kdx"));
+
+        // Nothing given, nothing set — the default every existing invocation
+        // gets.
+        assert_eq!(parsed(&[]).store, None);
+
+        // And each needs a value.
+        for flag in ["--store", "--store-passphrase-file"] {
+            assert!(parse(&args(&[flag])).is_err(), "{flag} took no value");
         }
     }
 

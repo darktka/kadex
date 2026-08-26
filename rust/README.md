@@ -11,7 +11,7 @@ rust/
   kdx-proto/   cipher, key schedule, framing        <- done
   kdx-net/     handshake, connections, messages     <- done (client path)
   kdx-cli/     a scriptable client                  <- done
-  kdx-server/  the daemon                           <- done, transfers both ways
+  kdx-server/  the daemon                           <- done, and it remembers
   kdx-ui/      the widget toolkit, a port of kdxui  <- done
   kdx-gui/     the client itself, a port of kdx_gui.py  <- chat, files, news
 ```
@@ -512,6 +512,130 @@ would leave it subscribed. A test takes the bit away between the 180 and the
 182 for exactly that reason. And 182 answers with silence rather than `0/0`,
 which is what §7.10's table gives it and what 141 Close Connection Monitor
 already did.
+
+## kdxd remembers — the sealed store, and the six primitives it took
+
+`kdxd` forgot everything on exit. `state.rs`'s `Store` trait had said for
+several slices that it was *"the seam that lets a sealed on-disk store arrive
+later"*, and named the price:
+
+> Reproducing that under this port's no-dependency rule means hand-writing
+> **SHA-256, HMAC-SHA-256, PBKDF2, Salsa20/8, scrypt, ChaCha20 and Poly1305** —
+> `kdx-proto` carries only SHA-1. That is a separate work item.
+
+This is that work item, and the estimate was right. `--store PATH` now keeps
+accounts, classes, newsgroups, chats and folder-access items across a restart,
+and `otool`'s Linux equivalent still prints libc and nothing else.
+
+    $ kdxd --store state.kdx --admin root --admin-password hunter2   # then quit
+    $ kdxd --store state.kdx                                          # no --admin
+    $ kdx --login root --password hunter2 info
+    name    Persisted Server
+
+The second line has neither `--admin` nor `--name`, and the third logs in.
+
+### Why any of it is encrypted, when no password is in there
+
+The store holds **master keys, never passwords** — that is forced, not chosen.
+KDX proves a login with a symmetric token, so a server has to hold
+`SHA1(pw) ‖ SHA1(pw)[0..4] ‖ SHA1(pw)[4..8] ‖ BE(FNV1(pw))` (§4.4) to check
+one; 550 Change Own Password conveniently arrives carrying the **new master
+key** rather than a password, so a running server never sees one at all.
+
+And the file is encrypted anyway, because that derivation is *unsalted* SHA-1:
+whoever holds the file can grind weak passwords offline at enormous speed. The
+protocol fixes the derivation on the wire, so it can only be strengthened at
+rest. scrypt makes grinding the operator's passphrase memory-hard;
+ChaCha20-Poly1305 seals the contents with the 40-byte header as associated
+data, so the KDF parameters cannot be turned down by an editor.
+
+### Four layers, four sets of vectors, and one that caught a mistake
+
+`sha256.rs`, `scrypt.rs` and `aead.rs` are transcriptions of published
+standards for the reason everything else here is written out rather than pulled
+in. That makes the vectors load-bearing:
+
+* **SHA-256** — FIPS 180-4's three examples plus its million-`a` case, the last
+  fed in 1-, 63-, 64-, 65- and 1000-byte pieces, because a streaming hash that
+  is right for whole blocks and wrong at a boundary passes every one-shot test
+  there is.
+* **HMAC-SHA-256** — RFC 4231 cases 1–7. Case 6's 131-byte key is the one that
+  matters: a key longer than the block has to be hashed before it is padded,
+  and an implementation that skips that passes cases 1 to 5.
+* **PBKDF2-HMAC-SHA-256** — checked against OpenSSL's answer through Python.
+* **scrypt** — RFC 7914 §§8, 9, 10 and 11: the Salsa20/8 core, `BlockMix`,
+  `ROMix` and three end-to-end examples, one layer each so that a failure says
+  *which* layer.
+* **ChaCha20-Poly1305** — RFC 8439 §§2.3.2, 2.4.2, 2.5.2 and 2.8.2, plus every
+  length where the two padding rules bite.
+
+The layered scrypt vectors earned their place immediately, though not the way
+they were meant to. The §9 and §10 tests failed while §11's three end-to-end
+vectors passed beside them — which is not possible if the implementation is
+wrong, and the *inputs* had been hand-copied and mistyped. The 128-byte `B`
+those two sections work from is now **derived** rather than transcribed: it is
+`PBKDF2-HMAC-SHA-256("", "", c=1, 128)`, and the test checks both that it is
+what PBKDF2 produces *and* that its two halves XOR to §8's worked input. A typo
+in it would have to survive both.
+
+### The envelope is the Python's, byte for byte, in both directions at once
+
+```text
+"KDXSTORE" ‖ u8 version ‖ u8 log2(N) ‖ u8 r ‖ u8 p ‖ salt[16] ‖ nonce[12]
+           ‖ ChaCha20-Poly1305(scrypt(passphrase), payload) ‖ tag[16]
+```
+
+`gen_store_vectors.py` calls `impl/kdxsrv/store.seal` **itself**, with the
+`secrets` module swapped for a prepared sequence so the salt and the nonce are
+fixed. With those fixed the seal is a pure function, so one byte-for-byte
+comparison says both *"this opens what the Python wrote"* and *"the Python
+opens what this writes"* — there is no second run to get out of step with the
+first. The rows vary `log2(N)`, `r` and `p`, which is what proves the read path
+takes them out of the file rather than from the constants.
+
+### Three decisions that are not the Python's
+
+**The payload is not JSON, and the version byte says so.** The Python writes
+version 1 with `json.dumps`; this writes version 2 with a small explicit binary
+codec. A JSON parser is not a small thing to hand-write for a file an attacker
+may have edited — escapes, surrogate pairs, number syntax — and the porting
+rules already took this decision once, when `kdx-proto`'s constant tables
+became `.bin` so the crate would need no JSON parser. So the two servers do not
+share a state file, and **both say so plainly**: the Python already refuses an
+unknown version, and offering `kdxd` a real Python store gets
+
+    error: --store …/python.kdx: this is impl/kdxsrv's store (version 1, a
+    JSON payload) and kdxd reads version 2; the two servers do not share a
+    state file
+
+**The randomness is `/dev/urandom` or nothing.** `kdx_net::conn::random_u32`
+exists and its own documentation says it is not a cryptographic source. Here
+that would be a real break rather than a shortcut: ChaCha20-Poly1305 under a
+repeated `(key, nonce)` leaks the XOR of the two plaintexts and hands over the
+material to forge tags, and the janitor rewrites this file every few seconds.
+So a fresh nonce comes from the OS pool per save, and a build with no
+`/dev/urandom` **refuses to open a store** rather than falling back to
+something weaker. The key is derived once and held, because scrypt at these
+parameters is 32 MiB a call and the salt does not change; a test seals eight
+times and asserts eight distinct nonces and one unchanged salt.
+
+**The passphrase is never an argument.** `ps -ef` shows another user's command
+line on every Unix, so it comes from `$KDX_STORE_PASSPHRASE` or from
+`--store-passphrase-file`; `--store` without either is an error, because there
+is no unencrypted form and inventing one would be the quiet default everybody
+ends up running. A file's single trailing newline is dropped and nothing else
+is — a passphrase ending in a space is a passphrase, and one silently trimmed
+would be un-diagnosable, since a wrong passphrase says only that it is wrong.
+
+### And the parameters come out of the file, which is why they are bounded
+
+`scrypt::MAX_MEMORY` is 1 GiB. `log2(N)` is one byte of a header that anybody
+who can reach the file can edit, and the allocation happens **before** the
+passphrase is ever checked — so `log2(N) = 40` with `r = 8` is 128 TiB and a
+free crash. `impl/kdxsrv/store.py` passes `maxmem` to `hashlib.scrypt` for the
+same reason but computes it *from the header's own numbers*, which grants
+whatever the file asks for; this is a fixed ceiling instead, and a test edits a
+real store's cost byte to check.
 
 ## Get Info — one command, two frames
 
