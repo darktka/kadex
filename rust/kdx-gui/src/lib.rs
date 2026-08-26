@@ -65,6 +65,7 @@ pub mod icon;
 pub mod info;
 pub mod identity;
 pub mod ids;
+pub mod local;
 pub mod markdown;
 pub mod menu;
 pub mod monitors;

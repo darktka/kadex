@@ -423,6 +423,7 @@ fn downloads_at_every_size_arrive_byte_for_byte() {
             false,
             t.counter(),
             t.cancel_flag(),
+            t.pause_flag(),
             xtx.clone(),
             Waker::new(),
         )
@@ -495,6 +496,7 @@ fn a_cancelled_download_stops_quickly_and_leaves_a_part_file() {
         false,
         t.counter(),
         t.cancel_flag(),
+            t.pause_flag(),
         xtx,
         Waker::new(),
     )
@@ -592,6 +594,7 @@ fn a_download_that_fails_is_reported_and_not_swallowed() {
         false,
         t.counter(),
         t.cancel_flag(),
+            t.pause_flag(),
         xtx,
         Waker::new(),
     )
@@ -733,6 +736,7 @@ fn upload_against_a_vendor_server() {
             false,
             d2.counter(),
             d2.cancel_flag(),
+            d2.pause_flag(),
             xtx.clone(),
             Waker::new(),
         )

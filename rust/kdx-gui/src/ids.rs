@@ -228,6 +228,12 @@ pub const ACCOUNTS_WIN: WidgetId = 0x001C_0000;
 /// Change Own Password — 550, a bare 32-byte master key.
 pub const PASSWORD_WIN: WidgetId = 0x001D_0000;
 
+/// History — the conversation logs `~/.kdx/history` already holds. No opcode.
+pub const HISTORY_WIN: WidgetId = 0x001E_0000;
+
+/// All Servers — one window over the connections this client holds. No opcode.
+pub const ALL_SERVERS_WIN: WidgetId = 0x001F_0000;
+
 // =============================================================================
 // The sidebar's buttons
 // =============================================================================
@@ -934,6 +940,14 @@ pub mod act {
     pub const ACCOUNTS: u32 = APP_BASE + 0x70;
     /// Open the Change Own Password box (550).
     pub const CHANGE_PASSWORD: u32 = APP_BASE + 0x71;
+    /// Open the History window. **Nothing goes on the wire**: the logs are on
+    /// this disk, written as the conversation happened.
+    pub const HISTORY: u32 = APP_BASE + 0x72;
+    /// Open the All Servers window. Also local.
+    pub const ALL_SERVERS: u32 = APP_BASE + 0x73;
+    /// Park or resume the transfer the menu was opened on. **Local**: §7.4 has
+    /// no pause on the wire, so this is the reader declining the next block.
+    pub const XFER_PAUSE: u32 = APP_BASE + 0x74;
 
     /// `PICK_SERVER + n` makes `servers[n]` the active one — an INDEX into the
     /// slice the menu was built from, not a [`crate::session::ServerId`].
@@ -1345,6 +1359,9 @@ mod tests {
             act::PROC_MONITOR,
             act::ACCOUNTS,
             act::CHANGE_PASSWORD,
+            act::HISTORY,
+            act::ALL_SERVERS,
+            act::XFER_PAUSE,
             act::XFER_RESUME,
             act::XFER_CANCEL,
             act::XFER_CLEAR,

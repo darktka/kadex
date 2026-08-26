@@ -270,6 +270,8 @@ pub struct Transfer {
     /// ordering. A `SeqCst` here would buy nothing and cost a fence per block.
     pub done: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
+    /// Set while the transfer is parked. See [`Transfer::pause_flag`].
+    pause: Arc<AtomicBool>,
     /// A `dup(2)` of the transfer socket, sent up in [`TransferEvent::Started`]
     /// so the UI thread can shut a blocked read down. `None` until then.
     sock: Option<TcpStream>,
@@ -318,6 +320,7 @@ impl Transfer {
             phase: Phase::Opening,
             done: Arc::new(AtomicU64::new(0)),
             cancel: Arc::new(AtomicBool::new(false)),
+            pause: Arc::new(AtomicBool::new(false)),
             sock: None,
         }
     }
@@ -330,6 +333,29 @@ impl Transfer {
     /// The flag to hand [`spawn_download`] / [`spawn_upload`].
     pub fn cancel_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancel)
+    }
+
+    /// The **pause** flag, which is a second one and not a state of the first.
+    ///
+    /// Cancel is terminal and pause is not, so one flag with three values would
+    /// need every reader to know which transitions are legal. Two booleans
+    /// where cancel always wins is the smaller rule.
+    pub fn pause_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.pause)
+    }
+
+    pub fn paused(&self) -> bool {
+        self.pause.load(Ordering::Relaxed)
+    }
+
+    /// Pause or resume. **A finished or cancelled transfer cannot be paused**:
+    /// the flag would be set on a thread that has already gone, and the window
+    /// would show `paused` for something that is over.
+    pub fn set_paused(&mut self, on: bool) {
+        if matches!(self.phase, Phase::Done | Phase::Cancelled | Phase::Failed(_)) {
+            return;
+        }
+        self.pause.store(on, Ordering::Relaxed);
     }
 
     pub fn done_now(&self) -> u64 {
@@ -599,6 +625,9 @@ pub fn spawn_download(
     double_encrypt: bool,
     done: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
+    // `pause` parks the block loop and is never terminal — see
+    // `Transfer::pause_flag`.
+    pause: Arc<AtomicBool>,
     out: Sender<XferMsg>,
     waker: Waker,
 ) -> io::Result<()> {
@@ -616,6 +645,7 @@ pub fn spawn_download(
                 id,
                 &done,
                 &cancel,
+                &pause,
                 &out,
                 &waker,
             );
@@ -773,8 +803,16 @@ struct Sink<W: Write> {
     inner: W,
     done: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
     n: u64,
 }
+
+/// How long the block loop sleeps between checks while parked.
+///
+/// Short enough that Cancel feels immediate and long enough that a paused
+/// transfer is not a spin: a paused thread wakes eight times a second and does
+/// two atomic loads.
+const PAUSE_TICK: std::time::Duration = std::time::Duration::from_millis(125);
 
 impl<W: Write> Write for Sink<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -786,6 +824,26 @@ impl<W: Write> Write for Sink<W> {
         // an unkillable spin.
         if self.cancel.load(Ordering::Relaxed) {
             return Err(io::Error::other("the transfer was cancelled"));
+        }
+        // **A pause parks here**, in the one place the loop already stops to
+        // ask a question. §7.4 has no pause on the wire — nothing is sent and
+        // the link stays open — so what a pause actually is, is this thread
+        // declining to read the next block.
+        //
+        // Cancel is re-checked every tick, so a paused transfer can still be
+        // cancelled; without that, pausing would make Cancel do nothing and the
+        // only way out would be closing the client.
+        //
+        // **The hazard, stated where it is created**: a pause holds the §7.4
+        // socket open and a server is free to time it out. A resumed transfer
+        // that finds the link gone reports it as any other failure would, and
+        // there is nothing this client can do about it — the protocol offers no
+        // keep-alive on a transfer link.
+        while self.pause.load(Ordering::Relaxed) {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::other("the transfer was cancelled"));
+            }
+            std::thread::sleep(PAUSE_TICK);
         }
         let n = self.inner.write(buf)?;
         self.n += n as u64;
@@ -810,6 +868,7 @@ fn run_download(
     id: TransferId,
     done: &Arc<AtomicU64>,
     cancel: &Arc<AtomicBool>,
+    pause: &Arc<AtomicBool>,
     out: &Sender<XferMsg>,
     waker: &Waker,
 ) -> Result<(), String> {
@@ -855,6 +914,7 @@ fn run_download(
         inner: BufWriter::new(file),
         done: Arc::clone(done),
         cancel: Arc::clone(cancel),
+        pause: Arc::clone(pause),
         n: 0,
     };
     // `stream_to`, never `next_chunk`: see the module doc. One 64 KiB buffer,
@@ -1208,6 +1268,7 @@ mod tests {
                 inner: Vec::new(),
                 done: Arc::new(AtomicU64::new(0)),
                 cancel: flag,
+                pause: Arc::new(AtomicBool::new(false)),
                 n: 0,
             };
             let _ = tx.send(sink.write_all(&[0u8; 100]).map_err(|e| e.kind()));
@@ -1229,6 +1290,7 @@ mod tests {
             inner: Vec::new(),
             done: Arc::clone(&done),
             cancel: Arc::clone(&cancel),
+            pause: Arc::new(AtomicBool::new(false)),
             n: 0,
         };
         sink.write_all(&[0u8; 100]).expect("a plain write");

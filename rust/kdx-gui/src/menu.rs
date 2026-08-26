@@ -152,11 +152,9 @@ pub struct Deferred {
 ///
 /// `static`, not `const`: [`decode`] hands out `&'static Deferred`, and a
 /// `const` has no address to borrow.
-pub static DEFERRED: [&Deferred; 12] = [
-    &HISTORY,
+pub static DEFERRED: [&Deferred; 9] = [
     &APPEARANCE,
     &VOICE,
-    &ALL_SERVERS,
     &SERVER_SETTINGS,
     &COPY_ALL,
     &OPEN_URL,
@@ -180,7 +178,6 @@ pub static DEFERRED: [&Deferred; 12] = [
     // second flag in `transfer.rs`'s run loop, and `Delete Message` is 612 in
     // the news window rather than the browser.
     &COPY_NAME,
-    &PAUSE_TRANSFER,
     // Slice 9: the four parts of §6.8/§7.6 the chat-room UI still cannot do.
     //
     // **This entry is the whole reason the slice exists.** Rooms were missing
@@ -191,13 +188,6 @@ pub static DEFERRED: [&Deferred; 12] = [
     &VOICE_CONFERENCE,
 ];
 
-static HISTORY: Deferred = Deferred {
-    action: LATER_BASE,
-    label: "History…",
-    name: "History",
-    seam: "store::Log::tail and ::all are written and tested; the window only \
-           has to read them",
-};
 
 static APPEARANCE: Deferred = Deferred {
     action: LATER_BASE + 1,
@@ -215,13 +205,6 @@ static VOICE: Deferred = Deferred {
            at all, and impl/kdxui/sounds.py must never enter kdx-ui",
 };
 
-static ALL_SERVERS: Deferred = Deferred {
-    action: LATER_BASE + 3,
-    label: "All Servers…",
-    name: "All Servers",
-    seam: "one window over the servers vector; the picker above already does \
-           the switching",
-};
 
 
 
@@ -319,14 +302,6 @@ static COPY_NAME: Deferred = Deferred {
 
 
 
-static PAUSE_TRANSFER: Deferred = Deferred {
-    action: LATER_BASE + 26,
-    label: "Pause",
-    name: "Pause",
-    seam: "transfer.rs's run loop already tests a cancel flag once a block; a \
-           pause is a second AtomicBool beside it and a Phase the loop parks \
-           in, plus a word for `xferwin::status_of` to draw",
-};
 
 
 
@@ -354,6 +329,9 @@ fn later(d: &Deferred, icon: MenuIcon) -> MenuItem {
 /// `kdx_gui.py` whose tuples are `(label, action)` and never `(label, action,
 /// icon)`, so both of those menus are iconless top to bottom. An icon on the
 /// one greyed row of an otherwise plain menu would be the only picture in it.
+/// Unused since the last deferred row without an icon became a command.
+/// Kept for [`later_as`]'s reason: `DEFERRED` still has nine entries.
+#[allow(dead_code)]
 fn later_plain(d: &Deferred) -> MenuItem {
     MenuItem::new(d.label, d.action).disabled()
 }
@@ -378,6 +356,12 @@ fn live_if(on: bool, item: MenuItem) -> MenuItem {
 /// The vendor client calls one feature `File Browser` on the button bar and
 /// `Show Files` on a chat window's menu; both open the same window, so both
 /// carry the same action and only the wording differs.
+/// **Unused since the last deferred row that needed a custom label became a
+/// command.** Kept rather than deleted: `DEFERRED` still has ten entries and
+/// the next one to grow a count in its label — as `All Servers…` had — needs
+/// exactly this, and rewriting it from memory is how the greyed-row styling
+/// comes back subtly different.
+#[allow(dead_code)]
 fn later_as(d: &Deferred, label: &str, icon: MenuIcon) -> MenuItem {
     MenuItem::new(label, d.action).icon(icon).disabled()
 }
@@ -575,6 +559,12 @@ pub enum Command {
     Accounts,
     /// Open the Change Own Password box (550).
     ChangePassword,
+    /// Open the History window. **Nothing goes on the wire.**
+    History,
+    /// Open the All Servers window. Also local.
+    AllServers,
+    /// Park or resume the transfer the menu was opened on. Local.
+    TransferPause,
     /// A command that is in the menu to say it is not built. Unreachable by
     /// clicking — [`kdx_ui::widgets::Menu`] does not emit a pick for a disabled
     /// item — and decodable anyway, so a sidebar button can share the table and
@@ -652,6 +642,9 @@ pub fn decode(action: u32) -> Option<Command> {
         act::PROC_MONITOR => Some(Command::ProcMonitor),
         act::ACCOUNTS => Some(Command::Accounts),
         act::CHANGE_PASSWORD => Some(Command::ChangePassword),
+        act::HISTORY => Some(Command::History),
+        act::ALL_SERVERS => Some(Command::AllServers),
+        act::XFER_PAUSE => Some(Command::TransferPause),
         NOTICE => Some(Command::Notice),
         a if (act::SCALE..SCALE_END).contains(&a) => {
             Some(Command::Scale(act::SCALES[(a - act::SCALE) as usize]))
@@ -817,7 +810,7 @@ pub fn commands_menu(f: &Facts) -> Vec<MenuItem> {
         rooms_item(f),
         MenuItem::new("File Transfers…", act::TRANSFERS).icon(MenuIcon::Down),
         MenuItem::new("News…", act::NEWS).icon(MenuIcon::News),
-        later(&HISTORY, MenuIcon::Info),
+        MenuItem::new("History\u{2026}", act::HISTORY).icon(MenuIcon::Info),
         MenuItem::separator(),
         // The vendor's own wording for the window that edits the identity —
         // name, colours, icon — which is what `Role::Identity` is.
@@ -981,15 +974,19 @@ pub fn server_menu(f: &Facts) -> Vec<MenuItem> {
 /// `hidden` is how many connections did not fit, which is said on the
 /// `All Servers…` row rather than dropped silently.
 fn server_tail(f: &Facts, hidden: usize) -> Vec<MenuItem> {
-    let all = if hidden == 0 {
-        later(&ALL_SERVERS, MenuIcon::Server)
-    } else {
-        later_as(
-            &ALL_SERVERS,
-            &format!("All Servers… ({hidden} not shown)"),
-            MenuIcon::Server,
-        )
-    };
+    // **Live either way now.** The label still says how many rows the picker
+    // above could not fit, because that is the reason somebody reaches for this
+    // window — but the command itself is no longer deferred, so the count is a
+    // fact about the menu rather than an apology for it.
+    let all = MenuItem::new(
+        if hidden == 0 {
+            "All Servers\u{2026}".to_string()
+        } else {
+            format!("All Servers\u{2026} ({hidden} not shown)")
+        },
+        act::ALL_SERVERS,
+    )
+    .icon(MenuIcon::Server);
     vec![
         MenuItem::separator(),
         all,
@@ -1193,7 +1190,7 @@ pub fn files_context_menu(on: Option<FileTarget>) -> Vec<MenuItem> {
 pub fn transfers_context_menu(row: Option<usize>) -> Vec<MenuItem> {
     let on = row.is_some();
     vec![
-        later_plain(&PAUSE_TRANSFER),
+        live_if(on, MenuItem::new("Pause", act::XFER_PAUSE)),
         live_if(on, MenuItem::new("Resume", act::XFER_RESUME)),
         live_if(on, MenuItem::new("Cancel", act::XFER_CANCEL)),
         MenuItem::separator(),
@@ -1844,25 +1841,30 @@ mod tests {
         assert_eq!(live(&on_folder)[0], "Open");
     }
 
-    /// `transfers_context` (kdx_gui.py:3532). `Pause` is grey because there is
-    /// no pause; `Resume` and `Cancel` are grey without a row, which is this
-    /// file's rule rather than the Python's.
+    /// `transfers_context` (kdx_gui.py:3532). All three per-row commands are
+    /// grey without a row, which is this file's rule rather than the Python's —
+    /// it answers *"select a transfer to cancel"* instead.
+    ///
+    /// **`Pause` used to be grey unconditionally** because there was no pause.
+    /// There is now: §7.4 has none on the wire, so it is the reader declining
+    /// the next block, and it is a command like the other two.
     #[test]
-    fn the_transfers_menu_greys_pause_always_and_the_rest_without_a_row() {
+    fn the_transfers_menu_greys_the_three_row_commands_without_a_row() {
         let on = transfers_context_menu(Some(0));
         assert_eq!(
             labels(&on),
             vec!["Pause", "Resume", "Cancel", "-", "Clear Finished"]
         );
-        assert_eq!(live(&on), vec!["Resume", "Cancel", "Clear Finished"]);
+        assert_eq!(live(&on), vec!["Pause", "Resume", "Cancel", "Clear Finished"]);
         // No row: only the command that is about the LIST survives as live.
         let off = transfers_context_menu(None);
         assert_eq!(labels(&off), labels(&on), "the shape must not change");
         assert_eq!(live(&off), vec!["Clear Finished"]);
-        assert_eq!(
-            decode(find(&on, "Pause").action),
-            Some(Command::Later(&PAUSE_TRANSFER))
-        );
+        // **Pause is a command now**, and live only over a row — like Resume
+        // and Cancel, and unlike `Clear Finished`, which is about the list.
+        assert_eq!(decode(find(&on, "Pause").action), Some(Command::TransferPause));
+        assert!(find(&on, "Pause").enabled);
+        assert!(!find(&off, "Pause").enabled);
     }
 
     /// `addrbook_context` (kdx_gui.py:3543), including the one place the
@@ -1986,7 +1988,10 @@ mod tests {
         // Two left of the nine this list once named, and neither opens a
         // window. Delete Message was the third and is `news::Action::Delete`
         // now — deliberately without an ellipsis, because it asks nothing.
-        for (d, opens) in [(&COPY_NAME, false), (&PAUSE_TRANSFER, false)] {
+        // **One left of the nine**, and it does not open a window. The rule is
+        // unchanged; what is left to apply it to is a single row.
+        {
+            let (d, opens) = (&COPY_NAME, false);
             assert_eq!(
                 d.label.ends_with('\u{2026}'),
                 opens,

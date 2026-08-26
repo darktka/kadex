@@ -60,8 +60,8 @@ use crate::store::{self, LogKind};
 use crate::transfer::{self, Transfer, TransferId, XferMsg};
 use crate::{
     accounts, admin, book, chatwin, connect, fileops, files, folderacl, icon, identity, ids, info,
-    menu, monitors, news, newsgroup, newspost, pm, roomedit, rooms, serverwin, session, text,
-    xferwin, Args,
+    local, menu, monitors, news, newsgroup, newspost, pm, roomedit, rooms, serverwin, session,
+    text, xferwin, Args,
 };
 
 use crate::session::{Inbound, LinkState, NetCmd, NetEvent, ServerId, SessionHandle};
@@ -1270,6 +1270,22 @@ impl Client {
                 self.on_fileops_event(ui, e);
                 true
             }
+            (_, id) if local::owns(id) => {
+                let view: Vec<ServerState> = self.servers.clone();
+                match local::on_event(ui, &view, e) {
+                    local::Action::Close(win) => self.close_window(ui, win),
+                    // Double-clicking a row in All Servers is the same command
+                    // the sidebar's picker is: make it the active one and raise
+                    // its window.
+                    local::Action::Pick(id) => {
+                        self.active = Some(id);
+                        self.raise_server(ui, id);
+                        self.refresh_sidebar(ui);
+                    }
+                    local::Action::None => {}
+                }
+                true
+            }
             (_, id) if accounts::owns(id) => {
                 self.on_accounts_event(ui, e);
                 true
@@ -1757,8 +1773,20 @@ impl Client {
             Command::ProcMonitor => self.open_monitor(ui, monitors::Which::Processes),
             Command::Accounts => self.open_accounts(ui),
             Command::ChangePassword => self.open_admin_form(ui, AdminForm::Password),
+            Command::History => {
+                let mut ev = Vec::new();
+                local::open_history(ui, &mut ev);
+                self.scratch.append(&mut ev);
+            }
+            Command::AllServers => {
+                let mut ev = Vec::new();
+                let view: Vec<ServerState> = self.servers.clone();
+                local::open_all_servers(ui, &view, &mut ev);
+                self.scratch.append(&mut ev);
+            }
             Command::TransferResume => self.transfer_from_context(ui, true),
             Command::TransferCancel => self.transfer_from_context(ui, false),
+            Command::TransferPause => self.transfer_pause_from_context(ui),
             Command::TransferClear => self.on_xfer_action(ui, xferwin::Action::Clear),
             Command::BookConnect => self.book_connect_from_context(ui),
             Command::BookEdit => self.book_edit_from_context(ui, true),
@@ -3308,6 +3336,7 @@ impl Client {
         let local = t.local.clone();
         let done = t.counter();
         let cancel = t.cancel_flag();
+        let pause = t.pause_flag();
         let Some(creds) = self.server(server).and_then(|st| st.transfer.clone()) else {
             return Err(NO_CREDS_YET.to_string());
         };
@@ -3319,7 +3348,7 @@ impl Client {
             // the frame encryption it already has, and nothing is gained by
             // paying for it.
             transfer::Dir::Down => transfer::spawn_download(
-                id, server, &creds, remote, local, false, done, cancel, out, waker,
+                id, server, &creds, remote, local, false, done, cancel, pause, out, waker,
             ),
             transfer::Dir::Up => {
                 transfer::spawn_upload(id, server, &creds, remote, local, done, cancel, out, waker)
@@ -4740,6 +4769,39 @@ impl Client {
             None => xferwin::Action::Status("that transfer is no longer in the list".to_string()),
         };
         self.on_xfer_action(ui, act);
+    }
+
+    /// `Pause` from the transfers menu — a **toggle**, though the vendor's own
+    /// label does not say so.
+    ///
+    /// Nothing goes on the wire: §7.4 has no pause, and what this does is stop
+    /// the reader taking the next block. The link stays open, which is the
+    /// hazard `transfer.rs` states where it creates it — a server is free to
+    /// time a parked transfer out.
+    fn transfer_pause_from_context(&mut self, ui: &mut Ui) {
+        let Some(Context::Transfer { id: Some(id) }) = self.context else {
+            self.status(ui, "that transfer is no longer in the list");
+            return;
+        };
+        let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) else {
+            self.status(ui, "that transfer is no longer in the list");
+            return;
+        };
+        let now = !t.paused();
+        t.set_paused(now);
+        // `set_paused` refuses on a finished transfer, so this reads the flag
+        // back rather than trusting what it asked for.
+        let note = if t.paused() {
+            format!("paused {}", text::clip(&t.name, text::CLIP_CELL))
+        } else if now {
+            "that transfer has already finished".to_string()
+        } else {
+            format!("resumed {}", text::clip(&t.name, text::CLIP_CELL))
+        };
+        self.status(ui, &note);
+        if let Some(w) = ui.windows().window(ids::TRANSFERS_WIN).map(|_| ids::TRANSFERS_WIN) {
+            xferwin::refresh(ui, w, &self.transfers);
+        }
     }
 
     /// `Connect` from the address book's menu.
