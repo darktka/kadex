@@ -989,12 +989,12 @@ fn golden_menu() {
     // Re-blessed for slice 9, having looked at the picture: `Chat Rooms…` is
     // drawn live between `File Browser…` and `File Transfers…`, which is the
     // one new line, and the chat window behind it carries its button row.
-    // Updated deliberately, having looked at the picture: `Appearance…` is live
-    // now where it was grey, and **`Voice Controls…` is the only greyed row
-    // left on this menu**. Exactly one label changed colour; the picture was
-    // read before the hash was written down, which is the only way this
-    // assertion means anything.
-    assert_golden("gui-menu", &buf, 0x8ea1aed537af5169);
+    // Updated deliberately, having looked at the picture: **nothing on this
+    // menu is greyed for being unbuilt any more.** `Voice Controls…` was the
+    // last one, and slice 22 built it. The one grey row left is `Show Greeting`,
+    // and that is a *state* rather than a deferral — this server sent no 107, so
+    // there is nothing to show.
+    assert_golden("gui-menu", &buf, 0x6647aa9cdbdd8d4b);
 }
 
 /// The whole client drawn twice as big: a doubled contact sheet at

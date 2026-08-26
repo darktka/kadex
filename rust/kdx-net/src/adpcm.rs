@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn full_scale_does_not_wrap() {
         let mut pcm = vec![i16::MAX; 64];
-        pcm.extend(std::iter::repeat_n(i16::MIN, 64));
+        pcm.extend(std::iter::repeat(i16::MIN).take(64));
         let back = decode_frame(&encode_frame(&pcm));
         assert_eq!(back.len(), 128);
         // The staircase cannot reach full scale in 64 steps from zero, but it

@@ -237,6 +237,11 @@ pub const ALL_SERVERS_WIN: WidgetId = 0x001F_0000;
 /// Server Settings — 170 to read the `%KDXSSTG` blob, 172 to write it back.
 pub const SETTINGS_WIN: WidgetId = 0x0020_0000;
 
+/// Voice Controls (§9). **Opening it is the protocol's precondition**: a peer
+/// refuses a call with `(100, 7)` unless its Voice Controls window is open, so
+/// this window is what makes this client answerable at all.
+pub const VOICE_WIN: WidgetId = 0x0022_0000;
+
 /// Appearance — `.hap` themes from `~/.kdx/appearances`. No opcode.
 pub const APPEARANCE_WIN: WidgetId = 0x0021_0000;
 
@@ -958,6 +963,9 @@ pub mod act {
     pub const SERVER_SETTINGS: u32 = APP_BASE + 0x75;
     /// Open the Appearance picker. **Local**: a `.hap` is a file on this disk.
     pub const APPEARANCE: u32 = APP_BASE + 0x76;
+    /// Open Voice Controls (§9). **Local**: a call is peer-to-peer, and this
+    /// window opening is what a peer's 1001 is answering.
+    pub const VOICE: u32 = APP_BASE + 0x7B;
 
     // -------------------------------------------------------------------------
     // The four commands that talk to the DESKTOP rather than to a server

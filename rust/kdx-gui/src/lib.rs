@@ -55,8 +55,11 @@ use std::path::PathBuf;
 pub mod accounts;
 pub mod admin;
 pub mod appearance;
+pub mod audio;
+pub mod audio_mac;
 pub mod banner;
 pub mod book;
+pub mod call;
 pub mod chatwin;
 pub mod connect;
 pub mod desktop;
@@ -84,6 +87,7 @@ pub mod state;
 pub mod store;
 pub mod text;
 pub mod transfer;
+pub mod voicewin;
 pub mod xferwin;
 
 // =============================================================================

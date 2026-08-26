@@ -1,0 +1,169 @@
+//! Does this machine's audio actually work? A port of `impl/audio_check.py`.
+//!
+//! ```text
+//! cargo run -p kdx-gui --example audio_check          # silent
+//! cargo run -p kdx-gui --example audio_check -- --tone   # ... and plays 440 Hz
+//! ```
+//!
+//! **The default makes no sound.** A device can be checked without anybody
+//! having to listen to it, and that is the whole point of
+//! [`kdx_gui::audio::Sink::pending`]: push a backlog of *silence*, watch it
+//! drain, and the rate it drains at is the rate the device is really running
+//! at. A queue that opens, accepts audio and never plays it is the failure that
+//! looks exactly like success, and the number below is what tells them apart.
+//!
+//! The Python's own run of this on an arm64 Mac (macOS 15) measured the output
+//! queue draining at 10988 frames a second against the 11025 it is configured
+//! for, capture arriving at the same rate carrying real signal, and a
+//! mic-to-ADPCM-to-speaker round trip correlating 0.998 with what went in. See
+//! `analysis/audio-macos.txt`.
+//!
+//! It is an example and not a test because it needs hardware, it takes seconds,
+//! and — for the capture half — it asks the operating system for a microphone,
+//! which on macOS means a permission dialog. None of those belong in
+//! `cargo test`.
+
+use std::time::{Duration, Instant};
+
+use kdx_gui::audio::{self, level, RATE};
+use kdx_net::adpcm;
+
+fn tone(hz: f64, n: usize, amplitude: f64) -> Vec<i16> {
+    (0..n)
+        .map(|i| {
+            let t = i as f64 / RATE as f64;
+            (amplitude * (2.0 * std::f64::consts::PI * hz * t).sin()) as i16
+        })
+        .collect()
+}
+
+fn main() {
+    let audible = std::env::args().any(|a| a == "--tone");
+    println!("backends this build would try: {:?}", audio::backends());
+
+    // --- playback ----------------------------------------------------------
+    match audio::open_sink() {
+        Err(why) => println!("no playback device: {why}"),
+        Ok(sink) => {
+            println!("playback: {}", sink.name());
+            // Two seconds of it, so there is a backlog to watch drain.
+            let block = if audible {
+                println!("  playing 440 Hz for about two seconds");
+                tone(440.0, RATE as usize * 2, 6000.0)
+            } else {
+                vec![0i16; RATE as usize * 2]
+            };
+            sink.write(&block);
+            match sink.pending() {
+                None => println!("  this backend cannot say what is queued"),
+                Some(start) => {
+                    println!("  queued {start} samples");
+                    let began = Instant::now();
+                    let mut last = start;
+                    // Wait for about a second of it to go.
+                    while began.elapsed() < Duration::from_millis(1200) {
+                        std::thread::sleep(Duration::from_millis(50));
+                        last = sink.pending().unwrap_or(last);
+                    }
+                    let gone = start.saturating_sub(last);
+                    let secs = began.elapsed().as_secs_f64();
+                    let rate = gone as f64 / secs;
+                    println!(
+                        "  drained {gone} samples in {secs:.2}s = {rate:.0} Hz \
+                         (configured for {RATE})"
+                    );
+                    // Within 10%: the queue hands out whole buffers, so the
+                    // measurement is quantised at about 93 ms.
+                    let ok = (rate - RATE as f64).abs() < RATE as f64 * 0.10;
+                    println!(
+                        "  {}",
+                        if ok {
+                            "the device is running at the rate it was told"
+                        } else if gone == 0 {
+                            "NOTHING DRAINED — the queue is not playing"
+                        } else {
+                            "the rate is off by more than 10%"
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    // --- capture -----------------------------------------------------------
+    match audio::open_source() {
+        Err(why) => println!("no capture device: {why}"),
+        Ok(src) => {
+            println!("capture: {}", src.name());
+            println!("  listening for two seconds — say something");
+            let began = Instant::now();
+            let mut heard: Vec<i16> = Vec::new();
+            while began.elapsed() < Duration::from_secs(2) {
+                heard.extend(src.take(4096));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let secs = began.elapsed().as_secs_f64();
+            println!(
+                "  {} samples in {secs:.2}s = {:.0} Hz",
+                heard.len(),
+                heard.len() as f64 / secs
+            );
+            let lvl = level(&heard);
+            println!("  level {:.4}", lvl);
+            if heard.is_empty() {
+                println!("  NOTHING ARRIVED — the microphone is not delivering");
+            } else if lvl < 0.0005 {
+                println!("  arriving, but silent: a muted or virtual microphone");
+            } else {
+                println!("  real signal");
+            }
+
+            // --- and the round trip that a call actually makes --------------
+            if !heard.is_empty() {
+                let frame: Vec<i16> = heard
+                    .iter()
+                    .copied()
+                    .take(adpcm::FRAME_SAMPLES)
+                    .chain(std::iter::repeat(0).take(adpcm::FRAME_SAMPLES))
+                    .take(adpcm::FRAME_SAMPLES)
+                    .collect();
+                let coded = adpcm::encode_frame(&frame);
+                let back = adpcm::decode_frame(&coded);
+                println!(
+                    "  through the codec: {} samples -> {} bytes -> {} samples",
+                    frame.len(),
+                    coded.len(),
+                    back.len()
+                );
+                // Correlation, which is what says the audio survived rather
+                // than that something the same length came back.
+                let corr = correlation(&frame[48..], &back[48..]);
+                println!("  correlation with what went in: {corr:.3}");
+            }
+        }
+    }
+}
+
+/// Pearson correlation, for two equal-length runs of samples.
+fn correlation(a: &[i16], b: &[i16]) -> f64 {
+    let n = a.len().min(b.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let (a, b) = (&a[..n], &b[..n]);
+    let ma = a.iter().map(|&x| x as f64).sum::<f64>() / n as f64;
+    let mb = b.iter().map(|&x| x as f64).sum::<f64>() / n as f64;
+    let mut num = 0.0;
+    let mut da = 0.0;
+    let mut db = 0.0;
+    for i in 0..n {
+        let (x, y) = (a[i] as f64 - ma, b[i] as f64 - mb);
+        num += x * y;
+        da += x * x;
+        db += y * y;
+    }
+    if da == 0.0 || db == 0.0 {
+        return 0.0;
+    }
+    num / (da * db).sqrt()
+}

@@ -59,10 +59,10 @@ use crate::state::{self, Change, Compose, ServerState};
 use crate::store::{self, LogKind};
 use crate::transfer::{self, Transfer, TransferId, XferMsg};
 use crate::{
-    accounts, admin, appearance, book, chatwin, connect, desktop, fileops, files, folderacl,
-    icon, identity, ids, info,
+    accounts, admin, appearance, book, call, chatwin, connect, desktop, fileops, files,
+    folderacl, icon, identity, ids, info,
     local, menu, monitors, news, newsgroup, newspost, pm, roomedit, rooms, serverwin, session,
-    text, xferwin, Args,
+    text, voicewin, xferwin, Args,
 };
 
 use crate::session::{Inbound, LinkState, NetCmd, NetEvent, ServerId, SessionHandle};
@@ -498,6 +498,12 @@ pub struct Client {
     /// of a drag, so the flush is debounced to [`GEOM_FLUSH_S`]; a write per
     /// pixel is a write per pixel.
     geom_flushed: f64,
+    /// Voice: the DCC listener, the peers, and at most one call (§9).
+    ///
+    /// Always present and almost always idle — it binds no port and opens no
+    /// device until the Voice Controls window is opened, because §9.3 makes
+    /// that window the precondition for being called at all.
+    voice: call::Voice,
 }
 
 /// What a context menu was opened on. See [`Client::context`].
@@ -685,6 +691,7 @@ impl Client {
             geom_pending: false,
             placed: HashSet::new(),
             geom_flushed: 0.0,
+            voice: call::Voice::new(),
         };
 
         c.build_sidebar(ui);
@@ -776,6 +783,7 @@ impl Client {
         // After everything else and before the dirty check, because it is the
         // only thing in the tick that reads a value no event announced.
         any |= self.poll_transfers(ui);
+        any |= self.poll_voice(ui);
 
         if any {
             ui.windows_mut().mark_dirty();
@@ -1337,6 +1345,10 @@ impl Client {
                 self.on_appearance_event(ui, e);
                 true
             }
+            (_, id) if voicewin::owns(id) => {
+                self.on_voice_event(ui, e);
+                true
+            }
             (_, id) if info::owns(id) => {
                 if info::on_event(ui, e) == info::Action::Close {
                     let mut ev = Vec::new();
@@ -1810,6 +1822,7 @@ impl Client {
             Command::Accounts => self.open_accounts(ui),
             Command::ChangePassword => self.open_admin_form(ui, AdminForm::Password),
             Command::Appearance => self.open_appearance(ui),
+            Command::Voice => self.open_voice(ui),
             Command::CopyAll => self.copy_all(ui),
             Command::CopyDescription => self.copy_description(ui),
             Command::CopyName => self.copy_name(ui),
@@ -5178,6 +5191,126 @@ impl Client {
         self.scratch.append(&mut ev);
         self.send_raw(server, netacct::op::GET_LIST, Vec::new());
         self.send_raw(server, netacct::op::GET_CLASS_LIST, Vec::new());
+    }
+
+    // -------------------------------------------------------------------------
+    // Voice (§9)
+    // -------------------------------------------------------------------------
+
+    /// Open Voice Controls, **and start answering**.
+    ///
+    /// The two are one action because §9.3 makes them one fact: a peer refuses
+    /// a call with `(100, 7)` unless the callee's Voice Controls window is
+    /// open, so a window that opened without starting the listener would be a
+    /// window that lies. The vendor's client does the same — its Voice Controls
+    /// window opening is what §9.1 spent a day discovering.
+    fn open_voice(&mut self, ui: &mut Ui) {
+        let mut ev = Vec::new();
+        voicewin::open(ui, &mut ev);
+        self.scratch.append(&mut ev);
+        self.voice.set_answerable(true);
+        let name = self.settings.name.clone();
+        // The vendor's default port, and **the kernel's if it is taken**: two
+        // clients on one machine is exactly the case somebody trying this out
+        // will hit, and refusing the second is worse than answering on a port
+        // its own SKPK advertises correctly (§9.2).
+        let said = match self.voice.listen(kdx_net::voice::DCC_PORT, &name) {
+            Ok(p) => format!("answering DCC on port {p}"),
+            Err(first) => match self.voice.listen(0, &name) {
+                Ok(p) => format!("port {} was taken, so: port {p}", kdx_net::voice::DCC_PORT),
+                Err(second) => format!("cannot listen: {first}; {second}"),
+            },
+        };
+        voicewin::refresh(ui, &self.voice);
+        voicewin::set_status(ui, &said);
+    }
+
+    /// One click in Voice Controls.
+    fn on_voice_event(&mut self, ui: &mut Ui, e: &Event) {
+        let action = voicewin::on_event(ui, &self.voice, e);
+        let said = match action {
+            voicewin::Action::None => return,
+            voicewin::Action::Close => {
+                // **Closing it stops answering**, which is the other half of
+                // §9.3: a client whose window is shut refuses, and one that
+                // went on accepting would be answering for a window nobody can
+                // see.
+                self.voice.set_answerable(false);
+                self.voice.stop();
+                let mut ev = Vec::new();
+                ui.windows_mut().close_window(ids::VOICE_WIN, &mut ev);
+                self.scratch.append(&mut ev);
+                self.status(ui, "voice: no longer answering calls");
+                return;
+            }
+            voicewin::Action::Dial(addr) => match voicewin::split_addr(&addr) {
+                Err(why) => why,
+                Ok((host, port)) => {
+                    let name = self.settings.name.clone();
+                    match self.voice.dial(&host, port, &name) {
+                        Ok(_) => format!("linked to {host}:{port}"),
+                        Err(why) => why,
+                    }
+                }
+            },
+            voicewin::Action::Call(peer) => match self.voice.call(peer) {
+                Ok(()) => "calling…".to_string(),
+                Err(why) => why,
+            },
+            voicewin::Action::Answer => match self.voice.answer() {
+                Ok(()) => "answered".to_string(),
+                Err(why) => why,
+            },
+            voicewin::Action::HangUp => {
+                self.voice.end_call("you hung up");
+                "hung up".to_string()
+            }
+        };
+        voicewin::refresh(ui, &self.voice);
+        voicewin::set_status(ui, &said);
+    }
+
+    /// Everything voice has to say this tick. Called from `on_frame`.
+    fn poll_voice(&mut self, ui: &mut Ui) -> bool {
+        // Nothing is running until the window has been opened, and this is on
+        // the hot path of every frame.
+        if self.voice.port().is_none() {
+            return false;
+        }
+        let events = self.voice.drain();
+        let open = voicewin::is_open(ui);
+        let mut note = None;
+        for ev in &events {
+            note = Some(match ev {
+                call::Event::PeerUp { who, addr, .. } => format!("{who} is linked ({addr})"),
+                call::Event::PeerVoice { host, port, .. } => {
+                    format!("{host} can be called on {port}")
+                }
+                call::Event::PeerGone { why, .. } => format!("a peer's link ended: {why}"),
+                call::Event::Ringing { addr, .. } => format!("{addr} is calling"),
+                call::Event::CallUp { format, .. } => format!(
+                    "in a call — {} Hz, {} ms",
+                    format.rate, format.latency_ms
+                ),
+                call::Event::CallEnded { why, .. } => format!("the call ended: {why}"),
+                call::Event::Note(what) => what.clone(),
+            });
+        }
+        // The meters move whether or not anything was said, so the window is
+        // rewritten on every tick a call is up rather than on every event.
+        let live = self.voice.in_call().is_some();
+        if open && (!events.is_empty() || live) {
+            voicewin::refresh(ui, &self.voice);
+            if let Some(line) = &note {
+                voicewin::set_status(ui, line);
+            }
+        }
+        if let (false, Some(line)) = (open, note) {
+            // The window is shut and something happened anyway — a peer
+            // dialling us, most likely. It goes on the client's own line.
+            self.status(ui, &line);
+        }
+        !events.is_empty() || live
     }
 
     /// Open the Appearance picker. **Nothing is sent**: a `.hap` is a file on

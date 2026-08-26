@@ -35,19 +35,17 @@ Empty Trash, Broadcast - user icons, **the community's `.hap` appearances**
 and the conversation logs.**
 
 What is left is a list rather than a paragraph, and it is in the binary rather
-than in a comment: `menu::DEFERRED` is **two** commands, each carrying the seam a
-later slice hangs it off, and each appears in its own menu **greyed under its own
-label** rather than being absent - because a menu that omits a command cannot be
-told from a server that refused it.
+than in a comment: `menu::DEFERRED` is **one** command, carrying the seam a later
+slice hangs it off, and it appears in its own menu **greyed under its own label**
+rather than being absent - because a menu that omits a command cannot be told
+from a server that refused it.
 
-Both are **voice**: `Voice Controls` and `Voice Conference With This Room`.
-Their seam said voice was "not in this crate at all", and that turned out to be
-true of the *audio device* and wrong about everything else - §9 is `CONFIRMED`
-end to end. **The protocol is built** (below): a call can be placed, negotiated
-and carried today, and 440 Hz goes down it and comes back. What is missing is a
-microphone, a speaker, and the two windows. Everything else that was ever in
-that table is live: the writes, the administration windows, Appearance, and the
-four commands that talk to the desktop rather than to a server (below).
+**One is left**, and it is `Voice Conference With This Room`. Voice itself is
+built, wire and window and microphone (below): two clients can call each other
+and hear each other. A conference is a full DCC mesh - "in order for everyone in
+the conversation to hear everyone else, they must connect to everyone else" -
+which is N calls mixed together, and the mixing is what is not written.
+Everything else that was ever in that table is live.
 
 More than one server at a time, which the Python defers, because per-server
 state and per-server windows make it nearly free - and because it deletes a
@@ -828,15 +826,85 @@ than the one it got, so no peer could ever dial it back for voice. It never bit
 in practice - the client only ever passes 10600 - and it took a test that asked
 for an ephemeral port to see it. `impl/kdx/dcc.py` is fixed.
 
+## Voice, out loud
+
+The wire above carries PCM; this is where the PCM comes from and goes.
+
+    cargo run -p kdx-gui --example audio_check      # does this machine's audio work?
+    cargo run -p kdx-gui --example shot_voice       # captures/rust23/
+    cargo test -p kdx-gui --test voice_window       # two clients calling each other
+
+**The window is the protocol.** §9.3 is `CONFIRMED`: a peer refuses a call
+unless its **Voice Controls window is open**, and says so in the 1001 -
+`(0, 0)` accepts, `(100, 7)` refuses. That is the precondition that made every
+earlier attempt at voice fail: §9.1 spent a day in front of *"An unknown error
+has occurred (protocol breach). (ID 1/3)"* looking for a reply it had
+mishandled, and the answer was that the clean-room peer had no such window so
+the vendor's client aborted **before sending anything**. So opening the window
+starts the DCC listener and makes this client answerable, and closing it stops
+answering. That is not a design decision; it is read off the wire.
+
+**A call is dialled, not picked from a list.** §8.2: outbound DCC in the vendor's
+client "is reached through Connect... → Type, whose choices are Auto-Detect,
+Server, **Client/DCC**, Tracker and GConsole. It is *not* in the user-list
+context menu ... which is where this was looked for and not found for some
+time." The one server-mediated route is 222/223 Get Chat DCC Addresses, whose
+payload is unrecovered - a server answers a 222 with error `0x14`, because DCC
+is peer to peer. So Voice Controls has a **Dial** box and the user list has no
+voice command; putting one there would be inventing a route the protocol has
+not got.
+
+### The device, and no crate for it
+
+`cpal` is the obvious answer and it is `arboard` again, with the same problem.
+So, as `desktop.rs` does:
+
+* **macOS** gets CoreAudio's AudioQueue by hand (`kdx-gui/src/audio_mac.rs`).
+  It is in the system frameworks and needs no package, and the Python has been
+  doing exactly this through ctypes since its own voice slice.
+* **Everywhere else** gets a pipe to `parecord`/`paplay`, `arecord`/`aplay` or
+  `sox`, which is what `impl/kdx/audio.py` does. macOS is the one platform where
+  that cannot work: `afplay` plays *files*.
+
+**It is in `kdx-gui` and not in `kdx-net`**, because `kdxd` is built from
+`kdx-net` and `otool -L target/release/kdxd` printing `libSystem` and nothing
+else is a claim this file makes. It is still one line, checked after the audio
+landed.
+
+There is `unsafe` here - a callback from a thread we do not own - so its three
+rules are written down at the head of the file rather than assumed: the
+user-data pointer outlives the queue and is reclaimed only after
+`AudioQueueDispose`; a callback never panics, because unwinding into CoreAudio
+is undefined behaviour and not an error message; and `Dispose` is synchronous,
+which is what makes the first rule achievable.
+
+### Checked on this machine
+
+`audio_check` measures the device **without making a sound**: it pushes two
+seconds of silence, watches `Sink::pending` drain, and reports the rate. A queue
+that opens, accepts audio and never plays it is the failure that looks exactly
+like success, and that number is what tells them apart. On the arm64 Mac this
+was written on:
+
+    playback: coreaudio ... drained 12288 samples in 1.21s = 10162 Hz (configured for 11025)
+    capture:  coreaudio ... 21250 samples in 2.01s = 10579 Hz, level 0.0077, real signal
+    through the codec: 5520 samples -> 2760 bytes -> 5520 samples
+    correlation with what went in: 0.999
+
+`tests/voice_window.rs` then puts a call between **two clients** - two Voice
+Controls windows, a typed address, a click on Dial, a click on Call, a click on
+Answer - and checks it comes up at both ends and dies at both ends when one hangs
+up. It also checks the refusal, because the refusal is the part of §9.3 that
+cost a day.
+
 ### What is still missing
 
-The audio device, and the windows. A call can be placed, negotiated and carried
-by this crate today, with PCM in and PCM out; nothing yet reads a microphone or
-writes a speaker, and `Voice Controls` and `Voice Conference` are still the two
-greyed rows in `menu::DEFERRED`. The Python does it with CoreAudio's AudioQueue
-through ctypes on macOS (`impl/kdx/audio_mac.py`, checked on hardware) and by
-piping raw PCM to `paplay`/`arecord`/`sox` elsewhere (`impl/kdx/audio.py`) -
-which is the same shape as `kdx-gui/src/desktop.rs`, and the same argument.
+A **conference**. §9: "in order for everyone in the conversation to hear
+everyone else, they must connect to everyone else" - a full DCC mesh, one link
+and one call per member, which a room flagged `CHAT_FLAG_VOICE` automates.
+`call::Voice` holds one call, because that is what one pair of ears is; a mesh
+is N of them mixed together, and the mixing is the part that is not written.
+`Voice Conference With This Room` is the one row left in `menu::DEFERRED`.
 
 ## Building the client on macOS
 
@@ -959,13 +1027,26 @@ frameworks on macOS and libc plus dlopened X11/Wayland on Linux - nothing
 third-party either way. That is a real change of character and it is the price
 of a window.
 
-**`kdx-gui` keeps the rule too, and it cost something to keep.** The clipboard
-and the URL opener are the one place where a crate was the obvious answer -
-`arboard` alone would have added an `objc2` stack on macOS and both an `x11rb`
-and a `wayland-client` one on Linux, to a client that already links a window
-toolkit. `kdx-gui/src/desktop.rs` spawns the desktop's own helper instead, which
-is what `impl/kdx_gui.py::open_url` already did for half of it. See the section
-above for the argument and for what it costs.
+**`kdx-gui` keeps the rule too, and it cost something to keep - twice.** The
+clipboard and the URL opener were the first place a crate was the obvious
+answer: `arboard` alone would have added an `objc2` stack on macOS and both an
+`x11rb` and a `wayland-client` one on Linux, to a client that already links a
+window toolkit. `kdx-gui/src/desktop.rs` spawns the desktop's own helper
+instead, which is what `impl/kdx_gui.py::open_url` already did for half of it.
+
+**Audio was the second**, and `cpal` is that story again. `kdx-gui/src/audio.rs`
+pipes raw PCM to `paplay`/`arecord`/`sox` where those exist, and
+`kdx-gui/src/audio_mac.rs` calls CoreAudio's AudioQueue directly on macOS, which
+ships no command-line tool that takes PCM on stdin. Both are system frameworks
+or programs the host already has; neither is a package.
+
+**And `kdxd` is unaffected, which was the constraint.** Audio is in `kdx-gui`
+and not in `kdx-net` precisely so that the line below stays true, and it is
+checked after every slice that touches the network crate:
+
+    $ otool -L target/release/kdxd
+    target/release/kdxd:
+            /usr/lib/libSystem.B.dylib
 
 The three DejaVu 2.37 faces in `kdx-ui/fonts/` are `include_bytes!`d into the
 binary (1.8 MB). They are freely-licensed third-party assets, not vendor

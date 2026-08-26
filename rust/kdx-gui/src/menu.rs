@@ -152,23 +152,19 @@ pub struct Deferred {
 ///
 /// `static`, not `const`: [`decode`] hands out `&'static Deferred`, and a
 /// `const` has no address to borrow.
-pub static DEFERRED: [&Deferred; 2] = [
-    // **Two left, and neither is protocol work.** Slice 20 takes the other
-    // five: `Copy All`, `Copy Description` and `Copy Name` were waiting on a
-    // clipboard, `Open URL` on a way to hand a URL to a browser, and
-    // `Refresh User List` on a decision about a command that had nothing to
-    // send. `crate::desktop` is the first three and the fourth; the fifth is
-    // now a local redraw, which is what `kdx_gui.py::refresh_users` always was.
+pub static DEFERRED: [&Deferred; 1] = [
+    // **One left.** Slice 22 takes `Voice Controls`: §9 turned out to be
+    // recovered end to end, and what its seam called "not in this crate at all"
+    // was the audio device, which `kdx-gui::audio` now is.
     //
-    // What is left is voice, in both its forms, and it is left for a reason
-    // that will not go away with a dependency: it is peer-to-peer audio. It
-    // needs a listener, a peer connection and a sound device, none of which is
-    // in this workspace, and `impl/kdxui/sounds.py` has no audio backend
-    // either — so the Python cannot be ported here, only reimplemented.
-    &VOICE,
+    // A CONFERENCE is a different thing and not a bigger one. §9: "in order for
+    // everyone in the conversation to hear everyone else, they must connect to
+    // everyone else" — a full DCC mesh, one link and one call per member, and a
+    // room flagged CHAT_FLAG_VOICE automates it. `call::Voice` holds one call,
+    // because that is what one pair of ears is; a mesh is N of them mixed
+    // together, and mixing is the part that is not written.
     &VOICE_CONFERENCE,
 ];
-
 // `APPEARANCE` used to be here, holding `LATER_BASE + 1`. Its seam read
 // "hap::list_appearances + hap::to_theme + retheme over every window;
 // Client::set_theme is the one function to add" — and slice 19 adds exactly
@@ -176,13 +172,14 @@ pub static DEFERRED: [&Deferred; 2] = [
 // the values they had, because an action number that changes meaning is the
 // trap the doc comment above `DEFERRED` describes.
 
-static VOICE: Deferred = Deferred {
-    action: LATER_BASE + 2,
-    label: "Voice Controls…",
-    name: "Voice",
-    seam: "a peer connection and a listener, not a session; not in this crate \
-           at all, and impl/kdxui/sounds.py must never enter kdx-ui",
-};
+// `VOICE` used to be here at `LATER_BASE + 2`, with a seam reading "a peer
+// connection and a listener, not a session; not in this crate at all, and
+// impl/kdxui/sounds.py must never enter kdx-ui". Two of those three were right:
+// there IS a peer connection and a listener, and `kdxui`'s sounds stayed out —
+// `kdx-gui::audio` is where a device belongs, because `kdx-ui` is a toolkit and
+// `kdx-net` is what `kdxd` is built from. The third was wrong: voice is very
+// much in this crate now. **`LATER_BASE + 2` is not reused.**
+
 
 
 
@@ -474,6 +471,10 @@ pub enum Command {
     /// Open the Appearance picker. **Nothing goes on the wire**: a `.hap` is a
     /// file on this disk and wearing one repaints this client only.
     Appearance,
+    /// Open Voice Controls (§9). **Nothing goes to a server**: a call is
+    /// peer-to-peer, and opening the window is what makes this client
+    /// answerable at all.
+    Voice,
     /// Copy the whole transcript the menu was opened over. Local.
     CopyAll,
     /// Copy the description of the person the menu was opened over. Local.
@@ -568,6 +569,7 @@ pub fn decode(action: u32) -> Option<Command> {
         act::XFER_PAUSE => Some(Command::TransferPause),
         act::SERVER_SETTINGS => Some(Command::ServerSettings),
         act::APPEARANCE => Some(Command::Appearance),
+        act::VOICE => Some(Command::Voice),
         act::COPY_ALL => Some(Command::CopyAll),
         act::COPY_DESCRIPTION => Some(Command::CopyDescription),
         act::COPY_NAME => Some(Command::CopyName),
@@ -746,7 +748,7 @@ pub fn commands_menu(f: &Facts) -> Vec<MenuItem> {
         // name, colours, icon — which is what `Role::Identity` is.
         MenuItem::new("Settings…", act::IDENTITY).icon(MenuIcon::Gear),
         MenuItem::new("Appearance\u{2026}", act::APPEARANCE).icon(MenuIcon::Gear),
-        later(&VOICE, MenuIcon::Chat),
+        MenuItem::new("Voice Controls\u{2026}", act::VOICE).icon(MenuIcon::Chat),
         MenuItem::separator(),
     ];
     items.extend(scale_items(f));
@@ -1940,21 +1942,18 @@ mod tests {
             assert!(!d.label.is_empty(), "{} has no label", d.name);
         }
         // The rule: an ellipsis means "this opens something that asks you a
-        // question", and its absence means the command just happens. **Both
-        // rows are voice now**, and they differ on exactly this — `Voice
-        // Controls…` opens a panel, while `Voice Conference With This Room` is
+        // question", and its absence means the command just happens. One row is
+        // left and it is the second kind — `Voice Conference With This Room` is
         // the vendor's own label for a command that starts a conference rather
-        // than asking about one. So the expectation is a table and not a blanket
-        // assertion, which is what caught a blanket one written in a hurry.
-        for (d, opens) in [(&VOICE, true), (&VOICE_CONFERENCE, false)] {
-            assert_eq!(
-                d.label.ends_with('\u{2026}'),
-                opens,
-                "{} is labelled {:?}",
-                d.name,
-                d.label
-            );
-        }
+        // than asking about one, so it carries no ellipsis and must not grow
+        // one. `Voice Controls…` did open a panel, and is live now.
+        assert_eq!(DEFERRED.len(), 1);
+        assert!(
+            !VOICE_CONFERENCE.label.ends_with('\u{2026}'),
+            "{} is labelled {:?}",
+            VOICE_CONFERENCE.name,
+            VOICE_CONFERENCE.label
+        );
     }
 
     /// Slice 7 turned two of these on and slice 9 turned three more on.
