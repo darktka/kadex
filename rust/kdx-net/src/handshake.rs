@@ -627,6 +627,537 @@ pub fn token_for(
 // ourselves. The captured triple and password below are the ones protocol.md
 // §4.1a quotes.
 
+// ===========================================================================
+// The byte layouts a responder needs.
+//
+// **This arrived here from `kdx-server/src/accept.rs`**, where it sat while
+// only one program had a responder in it. Its own note there said where it
+// belonged and why: "A DCC listener (kdx-gui) and a voice listener need the
+// identical bytes, and §8.2 records what happens when a responder's bytes get
+// copied instead of shared" — there are *two* responder paths in
+// `impl/kdx/dcc.py`, and "fixing one and testing through the other is how the
+// demanded-position rule appeared to still be broken after it had been found".
+//
+// The DCC and voice listeners in `crate::dcc` are the second and third callers
+// that made the move worth making, and they call the same functions the server
+// does. `kdx-server`'s `accept` re-exports every name from here, so the socket
+// driver, the admission gate and the entropy source stayed with it — those are
+// a *server's* concerns, and a client answering one DCC call needs none of
+// them.
+// ===========================================================================
+pub mod responder {
+    use super as hs;
+    use kdx_proto::cipher::ExpandedKey;
+    use kdx_proto::keyderive::MASTER_LEN;
+
+    // --- constants ---------------------------------------------------------
+
+    /// The version word in a **server's** challenge (§8.2 `CONFIRMED`: "the
+    /// DCC challenge uses version `0x01100000`, **not** the `0x01200000` a
+    /// *server* sends"). A DCC or voice responder sends
+    /// [`hs::VERSION_NO_LOGIN`] instead.
+    pub const SERVER_CHALLENGE_VERSION: u32 = 0x0120_0000;
+
+    /// The two bytes that end nonce word 0 in every capture, from both ends
+    /// (§4.1a: 95 of 98, the exceptions being no-login openers). A tag, not
+    /// entropy — and **not checked** by the vendor client (§8.1 keeps that as
+    /// an explicit negative). Written for wire fidelity, never required on
+    /// the way in.
+    pub const NONCE_TAG: [u8; 2] = [0x03, 0xA2];
+
+    /// The twelve nonce bytes a challenge carries at +0x18.
+    pub const NONCE_LEN: usize = 12;
+
+    /// How many story positions a challenge may demand: `len - 19` = 1720
+    /// (§4.1a). [`hs::STORY_POS_MAX`] is the largest, inclusive; this is the
+    /// count, and it is the modulus a responder reduces a peer's field20 by.
+    ///
+    /// The two differ by one and the Python wrote the count as `len - 20` in
+    /// five places, which is a responder that refuses a spec-following
+    /// caller.
+    pub const STORY_POSITIONS: usize = hs::STORY_POS_MAX + 1;
+
+    /// The largest opener that can exist: the version's low byte is a u8, so
+    /// the name is at most 255 bytes, its field at most 256, and the message
+    /// at most 292 (§4.1a). This is the bound a responder sizes its read
+    /// buffer from — the length field is the peer's, and it is never allowed
+    /// to size an allocation.
+    pub const OPENER_MAX: usize = hs::OPENER_BASE + 256;
+
+    /// A refusal is the same 44 bytes as a token, with subtype `0x01` (§7.4).
+    pub const REFUSAL_LEN: usize = hs::TOKEN_LEN;
+
+    /// How far our challenge's word 1 may sit from the peer's, in either
+    /// direction (§4.1a: "the difference is a few hundred").
+    /// `kdxsrv.make_nonce` draws from `random.randint(-1500, 1500)`.
+    pub const NONCE_CLOCK_SKEW: i32 = 1500;
+
+    // --- errors ------------------------------------------------------------
+
+    /// What can be wrong with an opener's *bytes*. A login that is merely
+    /// unusable — outside 3..=31, or naming no account — is not one of these:
+    /// that is a refusal, and it happens two messages later (§4.4).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum OpenerError {
+        /// +4 was not `%TXP`, or +8 was not `%KDX`: not a KDX peer, or a port
+        /// scan. Carries whichever of the two failed.
+        NotKdx([u8; 4]),
+        /// An opener whose declared login field the buffer does not reach.
+        ShortOpener { got: usize, want: usize },
+    }
+
+    impl std::fmt::Display for OpenerError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::NotKdx(m) => write!(
+                    f,
+                    "expected the %TXP%KDX magics at offset 4 of the opener, got {m:02x?}; \
+                     this is not a KDX peer, or not the KDX port"
+                ),
+                Self::ShortOpener { got, want } => write!(
+                    f,
+                    "this opener's version declares a {want}-byte message and only {got} \
+                     bytes arrived"
+                ),
+            }
+        }
+    }
+
+    impl std::error::Error for OpenerError {}
+
+    /// Why a peer's token did not verify.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum TokenReject {
+        /// Not 44 bytes.
+        BadLength(usize),
+        /// `[0..20]` does not match `E_k(SHA1(master ⋈ our nonces))` followed
+        /// by the digest's tail — the wrong key, which for an account means
+        /// the wrong password (§4.3).
+        KeyMismatch,
+        /// `[20..40]` is not `story[pos..pos+20]`: the peer does not hold the
+        /// blob, or answered at a position we did not ask for (§4.1a).
+        StoryMismatch,
+        /// Byte 40 was not [`hs::SUBTYPE_TOKEN`]. Advisory only — see
+        /// [`check_token_subtype`].
+        BadSubtype(u8),
+    }
+
+    impl std::fmt::Display for TokenReject {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::BadLength(n) => write!(f, "a token is 44 bytes and this one is {n}"),
+                Self::KeyMismatch => write!(
+                    f,
+                    "the token does not match this account's key: the password is wrong, \
+                     or the transfer key belongs to another session"
+                ),
+                Self::StoryMismatch => write!(
+                    f,
+                    "the token quotes the story blob at a position other than the one the \
+                     challenge asked for"
+                ),
+                Self::BadSubtype(b) => {
+                    write!(f, "a token carries subtype 0x10 at byte 40, and this one 0x{b:02x}")
+                }
+            }
+        }
+    }
+
+    impl std::error::Error for TokenReject {}
+
+    // --- the opener (§4.1a, §7.4, §8.1, §9.2) ------------------------------
+
+    /// Which of the four §4.1a shapes an opener is.
+    ///
+    /// The discriminator is the **version's low byte** and the login field,
+    /// never the message's byte count: a peer may declare a field its message
+    /// does not fill, and `kdx.handshake.build_opener` can be talked into
+    /// exactly that (a 44-byte body at version `0x01100000`). Size the
+    /// message from the version and that opener is simply short by eight
+    /// bytes we never read; size it from what arrived and the peer is telling
+    /// us how much to believe.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum OpenerShape {
+        /// A named account (§4.1a).
+        Login,
+        /// 36 bytes, version low byte 0: DCC (§8.1) or tracker (§7.9a).
+        NoLogin,
+        /// 44 bytes at `0x01100005`, empty name, a non-zero user id at +37
+        /// (§7.4).
+        Transfer { user_id: u32 },
+        /// 44 bytes at `0x01100005`, empty name, id field all zero (§9.2).
+        Voice,
+    }
+
+    /// A deframed opener, parsed.
+    #[derive(Debug, Clone)]
+    pub struct Opener {
+        /// u32be at +0x0c. Only the low byte is meaningful (§4.1a); the high
+        /// three are recorded and never gated on — every initiator we have
+        /// seen sends `0x0110`, and refusing anything else is a check that
+        /// can only turn away a real peer (§6.10 of the porting notes).
+        pub version: u32,
+        /// u32be at +0x14: the story position the **caller** demands of us.
+        /// The load-bearing field of this whole module.
+        pub field20: u32,
+        /// The three session words, little-endian at +0x18 (§4.1a). Opaque:
+        /// they are copied verbatim into the SHA-1 input.
+        pub words: [u32; 3],
+        /// `version & 0xFF` — the login's length in bytes.
+        pub name_len: usize,
+        /// `round4(name_len)`; 0 for the no-login shape.
+        pub field_len: usize,
+        /// The name, **truncated at the first NUL** inside `name_len` bytes.
+        /// Raw bytes and not a `String`: `from_utf8_lossy` maps every invalid
+        /// byte to U+FFFD, so two distinct logins can collide into one.
+        pub login: Vec<u8>,
+        pub shape: OpenerShape,
+        /// `field20 % STORY_POSITIONS` — where our accept's slice must sit.
+        pub demanded: usize,
+        /// The whole deframed message, for a lookup that wants a field this
+        /// struct does not name.
+        pub raw: Vec<u8>,
+    }
+
+    impl Opener {
+        /// The login rendered for a **log line** and nothing else.
+        ///
+        /// Lossy, so it must never reach a lookup, a comparison or a path.
+        pub fn login_lossy(&self) -> String {
+            String::from_utf8_lossy(&self.login).into_owned()
+        }
+
+        /// Whether this login's byte length can authenticate against a real
+        /// server: 3..=31 (§4.1a `CONFIRMED`, swept 3..48 against a real
+        /// 1.620 server — 32 and longer are refused with subtype `0x01`
+        /// **even for accounts it created**).
+        ///
+        /// Measured on the NUL-truncated name rather than on `name_len`. The
+        /// two agree for every real opener; they differ only for a name with
+        /// an embedded NUL, where the truncated form is the one we would look
+        /// up, so it is the one worth measuring.
+        pub fn login_len_ok(&self) -> bool {
+            (hs::LOGIN_MIN..=hs::LOGIN_MAX).contains(&self.login.len())
+        }
+    }
+
+    /// The login field a version declares: `round4(version & 0xFF)` (§4.1a).
+    ///
+    /// **Not** [`hs::login_field_len`]: that one has a `max(4, …)` floor
+    /// because a *sender* never builds a zero-length field, and applying it
+    /// here would make a 36-byte DCC opener demand four bytes that will never
+    /// arrive. The two agree for every name of one byte or more, which
+    /// `opener_field_len_agrees_with_the_senders_rule` pins.
+    pub fn opener_field_len(version: u32) -> usize {
+        // round4, written as the division it is: the low byte is at most
+        // 255, so nothing here can overflow.
+        let n = (version & 0xFF) as usize;
+        n.div_ceil(4) * 4
+    }
+
+    /// How many more bytes to read after the first 36.
+    pub fn opener_rest_len(version: u32) -> usize {
+        opener_field_len(version)
+    }
+
+    /// `field20 % STORY_POSITIONS` (§4.1a, §8.2).
+    ///
+    /// The modulus is ours, not the spec's — §4.1a states the rule as
+    /// `story[field20 : field20+20]`, and every captured field20 is in
+    /// `0x000..0x6a0`, well under 1720, so no capture can tell the two apart.
+    /// It is protective: without it `field20 = 1725` makes Python's
+    /// `STORY[1725:1745]` return **14** bytes and `b[20:40] = <14 bytes>`
+    /// *shrinks* the bytearray, sending a 38-byte accept that desynchronises
+    /// the stream. Rust would not shrink — [`hs::story_slice`] zero-fills —
+    /// but a zero-filled proof is one the peer cannot verify, and it is
+    /// refused with no reason given. The modulus makes the case unreachable.
+    pub fn demanded_pos(field20: u32) -> usize {
+        (field20 % STORY_POSITIONS as u32) as usize
+    }
+
+    /// The `%TXP%KDX` check, shared by [`parse_opener`] and the socket driver
+    /// so that both name the same bytes when they fail.
+    pub fn check_magics(plain: &[u8]) -> Result<(), OpenerError> {
+        let four = |o: usize| -> [u8; 4] {
+            let mut m = [0u8; 4];
+            if let Some(s) = plain.get(o..o + 4) {
+                m.copy_from_slice(s);
+            }
+            m
+        };
+        if plain.len() < 12 {
+            return Err(OpenerError::ShortOpener {
+                got: plain.len(),
+                want: hs::OPENER_BASE,
+            });
+        }
+        // Report whichever magic failed rather than always the first: an
+        // error that quotes `%TXP` about a broken `%KDX` sends the reader to
+        // the wrong offset.
+        if four(4) != hs::MAGIC_TXP {
+            return Err(OpenerError::NotKdx(four(4)));
+        }
+        if four(8) != hs::MAGIC_KDX {
+            return Err(OpenerError::NotKdx(four(8)));
+        }
+        Ok(())
+    }
+
+    /// Parse a deframed opener. Errors; never panics.
+    pub fn parse_opener(plain: &[u8]) -> Result<Opener, OpenerError> {
+        if plain.len() < hs::OPENER_BASE {
+            return Err(OpenerError::ShortOpener {
+                got: plain.len(),
+                want: hs::OPENER_BASE,
+            });
+        }
+        check_magics(plain)?;
+
+        let be = |o: usize| u32::from_be_bytes([plain[o], plain[o + 1], plain[o + 2], plain[o + 3]]);
+        let le = |o: usize| u32::from_le_bytes([plain[o], plain[o + 1], plain[o + 2], plain[o + 3]]);
+
+        let version = be(12);
+        let name_len = (version & 0xFF) as usize;
+        let field_len = opener_field_len(version);
+        let want = hs::OPENER_BASE + field_len;
+        if plain.len() < want {
+            return Err(OpenerError::ShortOpener {
+                got: plain.len(),
+                want,
+            });
+        }
+        // [0x10] is zero in every capture and is not checked; field20's range
+        // is the caller's free choice (§4.1a: ninety openers, ninety values).
+        let field20 = be(20);
+        let words = [le(24), le(28), le(32)];
+
+        // The name is NUL-terminated *within* `name_len`, and truncating at
+        // the NUL is what makes a transfer opener recognisable at all: it
+        // declares version 0x01100005, so `name_len` is nominally 5, and
+        // `plain[0x24..0x29]` for user 975 is `00 00 00 03 cf`. Read as raw
+        // bytes that is a five-character login. Truncated at the NUL it is
+        // the empty name that identifies a transfer link (§7.4) — and byte
+        // 0x24 is zero on a transfer opener whatever the id, so the
+        // truncation always fires.
+        let name = &plain[hs::OPENER_BASE..hs::OPENER_BASE + name_len];
+        let login = name.split(|&b| b == 0).next().unwrap_or(&[]).to_vec();
+
+        let user_id = match plain.get(37..41) {
+            Some(b) => u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+            None => 0,
+        };
+        let shape = if name_len == 0 {
+            // A 36-byte opener: DCC (§8.1) or tracker (§7.9a). There is
+            // nothing after +0x24 at all.
+            OpenerShape::NoLogin
+        } else if !login.is_empty() {
+            OpenerShape::Login
+        } else if field_len >= 8 && user_id != 0 {
+            // The id is a u32be at **offset 37**, unaligned — one zero byte,
+            // the id, then padding. Every id below 256 hides the byte order,
+            // because its one significant byte lands on offset 40 either way
+            // and a local server numbers its sessions 1, 2, 3 (§7.4).
+            OpenerShape::Transfer { user_id }
+        } else if field_len >= 8 {
+            OpenerShape::Voice
+        } else {
+            // An empty name in a four-byte field. No lookup will match it,
+            // and calling it a login is what makes it refusable rather than
+            // an unnamed fifth shape.
+            OpenerShape::Login
+        };
+
+        Ok(Opener {
+            version,
+            field20,
+            words,
+            name_len,
+            field_len,
+            login,
+            shape,
+            demanded: demanded_pos(field20),
+            raw: plain.to_vec(),
+        })
+    }
+
+    // --- the challenge (§4.1a, §8.2) ---------------------------------------
+
+    /// The twelve nonce bytes, with every random input stated so a vector can
+    /// pin them (§4.1a).
+    ///
+    /// * word 0 = `w0_high` big-endian, then [`NONCE_TAG`];
+    /// * word 1 = the peer's word 1 **read big-endian** plus `skew`,
+    ///   wrapping, written big-endian;
+    /// * word 2 = `w2` big-endian, free.
+    ///
+    /// None of this is validated by anything we have met — §8.1 keeps "the
+    /// `03 a2` tag in nonce word 0 is **not checked**" as an explicit
+    /// negative, and `kdx/dcc.py`'s responders send three fully random words
+    /// to a real 1.620 client that completes the handshake anyway. The shape
+    /// is free, matches every capture, and is worth sending; it must never be
+    /// *required* on the way in, and a handshake that fails must never be
+    /// diagnosed as a nonce problem.
+    ///
+    /// (`kdxsrv.make_nonce`'s docstring says a real client checks this and
+    /// refuses three random words. That finding was withdrawn — §8.1 — and
+    /// the same withdrawn claim is repeated in `conn.rs`'s `session_words`
+    /// doc comment, which will mislead the next reader.)
+    pub fn build_nonce(peer_words: [u32; 3], w0_high: u16, skew: i16, w2: u32) -> [u8; NONCE_LEN] {
+        let mut n = [0u8; NONCE_LEN];
+        n[0..2].copy_from_slice(&w0_high.to_be_bytes());
+        n[2..4].copy_from_slice(&NONCE_TAG);
+        // The endianness trap. The same four bytes at opener +0x1c are read
+        // twice, two different ways: little-endian (or better, verbatim) for
+        // the SHA-1 input, and **big-endian** for the clock relation, because
+        // that is the reading in which `52 7f 93 24` and `52 7f 90 f2` are "a
+        // few hundred apart" (§4.1a). `peer_words` holds the little-endian
+        // reading, so the big-endian one is its byte swap.
+        let theirs = peer_words[1].swap_bytes();
+        let w1 = theirs.wrapping_add(skew as i32 as u32);
+        n[4..8].copy_from_slice(&w1.to_be_bytes());
+        n[8..12].copy_from_slice(&w2.to_be_bytes());
+        n
+    }
+
+    /// The same, drawing `w0_high`, `skew` (uniform in ±[`NONCE_CLOCK_SKEW`])
+    /// and `w2` from `rand`.
+    ///
+    /// The source is a parameter because our challenge nonce is what binds
+    /// the peer's token: a predictable one turns a captured token into a
+    /// replayable one. See [`super::OsRandom`], which reads `/dev/urandom`.
+    pub fn challenge_nonce(peer_words: [u32; 3], rand: &mut dyn FnMut() -> u32) -> [u8; NONCE_LEN] {
+        let w0_high = (rand() & 0xFFFF) as u16;
+        // The span is 3001 values, which fits an i16 in both directions. The
+        // modulo bias is a fraction of a nanosecond of clock skew on a field
+        // nothing validates, and buying it off with a rejection loop would
+        // make the draw count depend on the draw.
+        let span = (2 * NONCE_CLOCK_SKEW + 1) as u32;
+        let skew = ((rand() % span) as i32 - NONCE_CLOCK_SKEW) as i16;
+        build_nonce(peer_words, w0_high, skew, rand())
+    }
+
+    /// The same twelve bytes as the three integers the token hash uses: both
+    /// ends read them little-endian (§4.1a), so the hash agrees whatever the
+    /// fields mean.
+    pub fn nonce_words(nonce: &[u8; NONCE_LEN]) -> [u32; 3] {
+        let le = |o: usize| u32::from_le_bytes([nonce[o], nonce[o + 1], nonce[o + 2], nonce[o + 3]]);
+        [le(0), le(4), le(8)]
+    }
+
+    /// The 36-byte challenge, unframed. Dword 0 is left zero for
+    /// [`hs::frame`] to replace.
+    ///
+    /// `story_pos` is written as a u32be at +0x14, whose low half is the
+    /// u16be at +0x16 the vendor client actually reads (§4.1a, §8.2: "the
+    /// position read as a `u16be` at +0x16 and the `u32be` at +0x14 are the
+    /// same number"). Writing the u32 with a zero high half satisfies both
+    /// readings; `kdx/dcc.py` writes only the u16 and `kdxsrv` only the u32.
+    ///
+    /// A position past [`hs::STORY_POS_MAX`] is the caller's mistake and not
+    /// a peer's, so this saturates rather than truncating — but pick from
+    /// `0..=STORY_POS_MAX`, which includes 1719.
+    pub fn build_challenge(
+        version: u32,
+        nonce: &[u8; NONCE_LEN],
+        story_pos: usize,
+    ) -> [u8; hs::CHALLENGE_LEN] {
+        let mut ch = [0u8; hs::CHALLENGE_LEN];
+        ch[4..8].copy_from_slice(&hs::MAGIC_TXP);
+        ch[8..12].copy_from_slice(&hs::MAGIC_KDX);
+        ch[12..16].copy_from_slice(&version.to_be_bytes());
+        // [0x10] stays zero, as it is in every captured challenge.
+        let pos = u32::try_from(story_pos).unwrap_or(u32::MAX);
+        ch[20..24].copy_from_slice(&pos.to_be_bytes());
+        ch[24..36].copy_from_slice(nonce);
+        ch
+    }
+
+    // --- verifying the peer's token (§4.3) ---------------------------------
+
+    /// Fold two equal-length byte strings into one difference. Constant time:
+    /// the peer controls the token and may retry as often as it likes, and
+    /// `memcmp`'s early exit is a length oracle on the proof.
+    fn ct_diff(a: &[u8], b: &[u8]) -> u8 {
+        let mut diff = 0u8;
+        for (x, y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        // Unequal lengths are caught before this is called; folding the
+        // difference in makes that a compile-time-visible fact rather than a
+        // convention.
+        diff | ((a.len() != b.len()) as u8)
+    }
+
+    /// Check a peer's token against `master` and the position **we**
+    /// demanded.
+    ///
+    /// Compares 20 bytes, not 16: `[16..20]` is the digest's tail travelling
+    /// in the clear, so it is free extra binding. `kdx/dcc.py` checks only 16
+    /// and `DCCServer._finish` checks no story slice at all; `kdxsrv` checks
+    /// both over 20 bytes and is the one to port. A peer that cannot quote
+    /// the blob has not proved it is a KDX peer.
+    ///
+    /// `our_words` are the nonces from **our** challenge — each side signs
+    /// the other's (§4.3, §8.2).
+    pub fn verify_token(
+        token: &[u8],
+        master: &[u8; MASTER_LEN],
+        ek: &ExpandedKey,
+        our_words: [u32; 3],
+        story_pos: usize,
+    ) -> Result<(), TokenReject> {
+        // Checked first and reported as its own variant so that every other
+        // path compares the same number of bytes.
+        if token.len() != hs::TOKEN_LEN {
+            return Err(TokenReject::BadLength(token.len()));
+        }
+        let want = hs::token_for(master, ek, our_words, story_pos);
+        let key = ct_diff(&token[0..20], &want[0..20]);
+        let story = ct_diff(&token[20..40], &want[20..40]);
+        if key != 0 {
+            return Err(TokenReject::KeyMismatch);
+        }
+        if story != 0 {
+            return Err(TokenReject::StoryMismatch);
+        }
+        Ok(())
+    }
+
+    /// The token's subtype byte, checked separately **and not gated on** by
+    /// [`super::accept`].
+    ///
+    /// Neither Python responder looks at byte 40 of an inbound token, and
+    /// every real token carries `0x10`. Gating on it would be a behaviour
+    /// change against the vendor with no evidence either way, and the two
+    /// real checks — the key and the story — already reject anything that is
+    /// not a token. It is exposed so a probe can tighten it later.
+    pub fn check_token_subtype(token: &[u8]) -> Result<(), TokenReject> {
+        match token.get(40) {
+            Some(&hs::SUBTYPE_TOKEN) => Ok(()),
+            Some(&other) => Err(TokenReject::BadSubtype(other)),
+            None => Err(TokenReject::BadLength(token.len())),
+        }
+    }
+
+    /// The 44-byte blanket refusal, unframed: magics, `version`, subtype
+    /// `0x01` at +40, zero elsewhere (§7.4).
+    ///
+    /// It names no cause, deliberately: §7.4 is `CONFIRMED` that the vendor
+    /// returns the same value for a wrong password, an unknown login, a wrong
+    /// transfer key and a wrong user id, "so it identifies nothing beyond
+    /// refused". The client reads byte 40 and nothing else, so the magics and
+    /// the version are cosmetic — kept because a trace of a refusal that
+    /// carries them is readable.
+    pub fn build_refusal(version: u32) -> [u8; REFUSAL_LEN] {
+        let mut msg = [0u8; REFUSAL_LEN];
+        msg[4..8].copy_from_slice(&hs::MAGIC_TXP);
+        msg[8..12].copy_from_slice(&hs::MAGIC_KDX);
+        msg[12..16].copy_from_slice(&version.to_be_bytes());
+        msg[40] = hs::SUBTYPE_REFUSED;
+        msg
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

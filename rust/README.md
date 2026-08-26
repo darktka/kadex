@@ -40,13 +40,14 @@ later slice hangs it off, and each appears in its own menu **greyed under its ow
 label** rather than being absent - because a menu that omits a command cannot be
 told from a server that refused it.
 
-Both are **voice**: `Voice Controls` and `Voice Conference With This Room`. They
-are peer-to-peer audio - a listener, a peer connection and a sound device, none
-of which is in this workspace - and `impl/kdxui/sounds.py` has no audio backend
-either, so the Python cannot be ported here, only reimplemented. Everything else
-that was ever in that table is live: the writes, the administration windows,
-Appearance, and the four commands that talk to the desktop rather than to a
-server (below).
+Both are **voice**: `Voice Controls` and `Voice Conference With This Room`.
+Their seam said voice was "not in this crate at all", and that turned out to be
+true of the *audio device* and wrong about everything else - §9 is `CONFIRMED`
+end to end. **The protocol is built** (below): a call can be placed, negotiated
+and carried today, and 440 Hz goes down it and comes back. What is missing is a
+microphone, a speaker, and the two windows. Everything else that was ever in
+that table is live: the writes, the administration windows, Appearance, and the
+four commands that talk to the desktop rather than to a server (below).
 
 More than one server at a time, which the Python defers, because per-server
 state and per-server windows make it nearly free - and because it deletes a
@@ -747,6 +748,95 @@ popup against the items it is picking from, because a click that lands on the
 wrong row would otherwise fail somewhere else entirely.
 
     cargo test -p kdx-gui --test desktop_commands     # captures/rust23/gui-chat-urls.png
+
+## Voice, on the wire
+
+`menu::DEFERRED`'s last two rows are voice, and their seam said it was "not in
+this crate at all". That was true of the *audio device* and wrong about
+everything else: §9 is `CONFIRMED` end to end, recovered from a capture between
+two vendor clients with a 440 Hz tone fed into a virtual microphone. This slice
+is the whole protocol, with no sound hardware anywhere near it.
+
+    cargo test -p kdx-net --test voice_call      # a call between two of ours
+    cargo test -p kdx-net --test voice_interop   # ... and one across to the Python
+    cargo test -p kdx-net --test adpcm           # the codec, against captured audio
+
+**A call is a second connection.** Voice does not ride the server link and does
+not ride the DCC control link either: it opens another TCP connection to the
+peer's DCC port (§9.2), exactly as a file transfer opens a second connection to
+the server (§7.4). The two are told apart by the opener - 36 bytes at
+`0x01100000` is a control link keyed with the guest key, 44 bytes at
+`0x01100005` is voice - and voice is keyed by the **peer's SKPK**, the 48-byte
+117 both sides send on the control link. Decoding the capture with the
+*initiator's* SKPK yields nothing, which is what made an earlier extraction
+attempt look like a dead end.
+
+**The codec is standard 4-bit IMA/DVI ADPCM**, implemented from its published
+description: `kdx-net/src/adpcm.rs`. Two things make it KDX's use of it, and
+both were settled from captured audio rather than from a binary. The coder
+state **resets every frame**, so frames are independently decodable - the
+giveaway was statistical, since 95% of a frame's first four bytes are the two
+maximum-magnitude nibbles, which is a predictor climbing from zero and not a
+header. And nibbles are packed **high half first**: on loud frames both orders
+decode to ~440 Hz, so `tests/adpcm.rs` runs on the **onset** frames, where the
+wrong order lands between 26 and 375 Hz, and asserts that low-first does *not*
+pass so the test cannot silently stop discriminating.
+
+### One responder, in one place
+
+`kdx-server`'s `accept.rs` carried the responder - the four messages of §4.1a
+and the two rules that decide whether a vendor client logs in. It moved to
+`kdx-net::accept`, because a DCC listener and a voice listener need the
+identical bytes and `kdx-server` is a binary with no `[lib]`. The file had said
+so itself since it was written: *"This module belongs in
+`kdx-net/src/handshake.rs`… A DCC listener (kdx-gui) and a voice listener need
+the identical bytes."*
+
+§8.2 is why that mattered enough to do first. `impl/kdx/dcc.py` has **two**
+responder paths, and "fixing one and testing through the other is how the
+demanded-position rule appeared to still be broken after it had been found".
+There is one driver here. `kdx-net::accept::accept_after_opener` exists so a
+listener that had to read the opener before it could choose a key - which is
+every DCC listener, since the key *is* a property of the opener - hands it back
+rather than answering the last three messages itself.
+
+What stayed in `kdx-server` is a server's policy: the admission gate, and the
+one line in the operator's log when `/dev/urandom` could not be read.
+`Limits::on_degraded_entropy` is a hook because a client answering one DCC call
+has no operator's log and nobody reading it.
+
+### The tests, and why there are two kinds
+
+`tests/voice_call.rs` places a call between two of **our** endpoints: listen,
+dial, swap SKPKs, open the voice link, 1000 → 1001 → 1002 → 1003, and 440 Hz
+comes back out. It also has the negative that gives it meaning - a voice link
+keyed with the **wrong** SKPK must not come up - because two clean-room peers
+agreeing proves nothing if any key would have done.
+
+`tests/voice_interop.rs` places one **across implementations**, both ways, by
+driving `impl/kdx` in a subprocess. §8.2 is the reason: our DCC responder once
+sent an accept "with nothing in it but subtype `0x10`", "our own client only
+checks that byte, so peers of ours accepted each other and the fault stayed
+hidden", and every real client refused it. So the interesting direction is the
+one where **the Python dials us** and reads our accept - it checks the story
+slice against the position it demanded, which our own client does not. Both
+directions report 439.9 Hz.
+
+That test found a bug, in the Python. `DCCServer(port=0)` advertised port **0**
+in its SKPK, because it built the SKPK from the port it was *asked* for rather
+than the one it got, so no peer could ever dial it back for voice. It never bit
+in practice - the client only ever passes 10600 - and it took a test that asked
+for an ephemeral port to see it. `impl/kdx/dcc.py` is fixed.
+
+### What is still missing
+
+The audio device, and the windows. A call can be placed, negotiated and carried
+by this crate today, with PCM in and PCM out; nothing yet reads a microphone or
+writes a speaker, and `Voice Controls` and `Voice Conference` are still the two
+greyed rows in `menu::DEFERRED`. The Python does it with CoreAudio's AudioQueue
+through ctypes on macOS (`impl/kdx/audio_mac.py`, checked on hardware) and by
+piping raw PCM to `paplay`/`arecord`/`sox` elsewhere (`impl/kdx/audio.py`) -
+which is the same shape as `kdx-gui/src/desktop.rs`, and the same argument.
 
 ## Building the client on macOS
 
