@@ -1220,8 +1220,11 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
         // acknowledgement is NOT one of these — `session::decode` delivers it
         // as a `Frame` — so anything arriving here is worth showing.
         NetEvent::Error { opcode, text } => {
-            let note = format!("* the server refused {opcode}: {text} *");
-            st.status = format!("server error on {opcode}: {text}");
+            // The ACT and not the opcode. `crate::text::refused` says why, and
+            // the number is still in the trace file for anybody who wants it.
+            let what = crate::text::refused(*opcode);
+            let note = format!("* the server refused {what}: {text} *");
+            st.status = format!("refused {what}: {text}");
             let name = st.room_log_name(PUBLIC_CHAT);
             c.log(&name, LogKind::Note, "", &note);
             let rows = c.rows(PUBLIC_CHAT, &note, "", false);

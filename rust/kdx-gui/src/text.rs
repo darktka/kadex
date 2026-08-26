@@ -501,6 +501,123 @@ pub fn chat_rows(
 /// `kdx-cli` already made the same call. The `Z` is on the end so that a file
 /// written by either client says which it means, and a reader of a mixed
 /// directory is never left guessing.
+/// What the server refused, in the words somebody using the client would use.
+///
+/// The status line used to read `server error on 411: Access Denied`, which
+/// names the opcode and not the act — and the number is the one part of it a
+/// person cannot look up. Reported that way from real use: *"could be more
+/// informative for users unfamiliar with the opcodes — describe what was
+/// denied exactly (listing files, setting a topic, reading news?), not which
+/// number"*.
+///
+/// # Why the table is here and not in `kdx-net`
+///
+/// `kdx_net::messages::type_name` already maps 411 to *"Set File Info"*, and
+/// that is the **protocol's** name for the message: it is what a trace file
+/// and protocol.md call it, and it must stay that. This is the *client's*
+/// name for what the user was doing, which is a different question with a
+/// different answer — 411 is "renaming" because renaming is what the client
+/// sends it for, and a server that used it for something else would not change
+/// this line.
+///
+/// A verb phrase, so it reads after "refused": *the server refused renaming
+/// that item*. An opcode with no phrase falls back to the catalog name and
+/// then to the number, so a message this table has never heard of still says
+/// something rather than nothing.
+pub fn refused(opcode: u32) -> String {
+    if let Some(what) = act(opcode) {
+        return what.to_string();
+    }
+    match kdx_net::messages::type_name(opcode) {
+        // The catalog name is at least English, even if it is the protocol's
+        // English: "Get Volume Info" beats "422".
+        Some(name) => format!("{name} ({opcode})"),
+        None => format!("request {opcode}"),
+    }
+}
+
+/// The phrase for one opcode, or `None` for one nobody has written words for.
+///
+/// Only the messages a **client** sends are here. A push it receives is never
+/// refused — there is nothing to refuse — and a reply is answered by the
+/// request that asked for it.
+fn act(opcode: u32) -> Option<&'static str> {
+    Some(match opcode {
+        // §6.7b, §7.10 — the session and the server itself.
+        100 => "setting your identity",
+        108 => "a ping",
+        112 => "showing the greeting",
+        113 => "asking what the server is",
+        115 => "asking for your address",
+        140..=142 => "the connection monitor",
+        150 => "disconnecting a user",
+        152 => "asking about a user",
+        154 => "sending a broadcast",
+        170 => "reading the server settings",
+        172 => "saving the server settings",
+        180 | 182 => "the server history",
+        800..=802 => "the process monitor",
+        804 => "terminating a process",
+        // §6.8, §7.6 — chat.
+        200 => "starting a private chat",
+        201 => "deleting a chat room",
+        202 => "joining a chat room",
+        204 => "leaving a chat room",
+        207 => "sending chat",
+        209 => "setting the topic",
+        211 => "inviting somebody to a chat",
+        214 => "listing the chat rooms",
+        217 => "creating a chat room",
+        218 => "reading a room's settings",
+        220 => "saving a room's settings",
+        222 => "asking for the room's voice addresses",
+        300 => "sending a private message",
+        // §7.3, §7.4, §7.9 — files.
+        400 => "listing files",
+        402 => "creating a folder",
+        403 => "making an alias",
+        405 => "deleting an item",
+        407 => "moving an item",
+        409 => "asking about an item",
+        // 411 Set File Info is the client's rename *and* its comment editor;
+        // "renaming" is what it is reached through in every window here.
+        411 => "renaming an item",
+        412 => "downloading a file",
+        415 => "uploading a file",
+        420 => "launching a file on the server",
+        421 => "emptying the trash",
+        450 => "building the search catalog",
+        452 => "searching for files",
+        // §7.5 — accounts.
+        502 => "reading an account class",
+        504 => "renaming an account class",
+        505 => "listing the account classes",
+        507 => "creating an account",
+        508 => "deleting an account",
+        509 => "reading an account",
+        511 => "saving an account",
+        512 => "listing the accounts",
+        550 => "changing your password",
+        // §7.2, §7.6 — news.
+        600 => "creating a newsgroup",
+        601 => "deleting a newsgroup",
+        602 => "reading a newsgroup's settings",
+        604 => "saving a newsgroup's settings",
+        605 => "listing the newsgroups",
+        607 => "reading the news",
+        609 => "reading a news message",
+        611 => "posting to the news",
+        612 => "deleting a news message",
+        // §7.8 — folder access.
+        1100 => "creating a folder-access item",
+        1101 => "deleting a folder-access item",
+        1103 => "reading a folder-access item",
+        1105 => "saving a folder-access item",
+        1106 => "listing folder access",
+        _ => return None,
+    })
+}
+
 pub fn iso(unix_secs: i64) -> String {
     let days = unix_secs.div_euclid(86_400);
     let sod = unix_secs.rem_euclid(86_400);
@@ -1054,5 +1171,84 @@ mod clip_tests {
         let ms = t.elapsed().as_millis();
         assert!(!rows.is_empty());
         assert!(ms < 2000, "the funnel plus the wrapper took {ms} ms");
+    }
+
+    // --- what the server refused ------------------------------------------
+
+    /// The reported line, before and after.
+    ///
+    /// From real use: "Error messages currently say something like '615:
+    /// access denied', could be more informative for users unfamiliar with the
+    /// opcodes — describe what was denied exactly (listing files, setting a
+    /// topic, reading news?), not which number."
+    #[test]
+    fn a_refusal_names_the_act_and_not_the_number() {
+        for (opcode, want) in [
+            (400u32, "listing files"),
+            (209, "setting the topic"),
+            (607, "reading the news"),
+            (411, "renaming an item"),
+            (507, "creating an account"),
+            (550, "changing your password"),
+            (1106, "listing folder access"),
+        ] {
+            assert_eq!(refused(opcode), want);
+            // The whole point: no digits in the line a person reads.
+            assert!(
+                !refused(opcode).contains(char::is_numeric),
+                "{opcode} still shows a number: {}",
+                refused(opcode)
+            );
+        }
+        // And it reads as a sentence where it is used.
+        assert_eq!(
+            format!("refused {}: {}", refused(400), "Access Denied"),
+            "refused listing files: Access Denied"
+        );
+    }
+
+    /// An opcode with no phrase still says something.
+    ///
+    /// Two fallbacks and they are different on purpose: a message the protocol
+    /// catalog knows gets the catalog's name, which is at least English, and
+    /// one it does not gets the number, because inventing words for a message
+    /// nobody has identified would be a worse lie than the number.
+    #[test]
+    fn an_opcode_with_no_words_falls_back_twice() {
+        // 422 Get Volume Info: in the catalog, and not something this client
+        // sends, so it has no phrase.
+        assert_eq!(refused(422), "Volume Info (422)");
+        // Nothing at all.
+        assert_eq!(refused(64_000), "request 64000");
+    }
+
+    /// Every phrase reads after the word "refused".
+    ///
+    /// A noun would not — "the server refused a broadcast" and "the server
+    /// refused sending a broadcast" are a small difference that is the whole
+    /// difference between a line that reads and one that does not — so this
+    /// checks the shape rather than trusting the table's author. The two
+    /// exceptions are named because they are nouns for a *thing* rather than
+    /// an act, and both read correctly anyway.
+    #[test]
+    fn every_phrase_is_a_verb_phrase() {
+        const NOUNS: [&str; 4] = [
+            "a ping",
+            "the connection monitor",
+            "the process monitor",
+            "the server history",
+        ];
+        // The whole span this client can send, which is cheap to walk.
+        for opcode in 0u32..1200 {
+            let Some(phrase) = act(opcode) else { continue };
+            if NOUNS.contains(&phrase) {
+                continue;
+            }
+            let first = phrase.split(' ').next().unwrap_or("");
+            assert!(
+                first.ends_with("ing"),
+                "{opcode} is {phrase:?}, which does not read after \"refused\""
+            );
+        }
     }
 }

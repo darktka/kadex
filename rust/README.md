@@ -648,6 +648,29 @@ same reason but computes it *from the header's own numbers*, which grants
 whatever the file asks for; this is a fixed ceiling instead, and a test edits a
 real store's cost byte to check.
 
+## What the server refused, in words
+
+The status line read `server error on 411: Access Denied`, and the number is
+the one part of it a person cannot look up. Reported that way from real use:
+*"describe what was denied exactly (listing files, setting a topic, reading
+news?), not which number"*. It now reads **`refused renaming an item: Access
+Denied`**.
+
+`kdx_net::messages::type_name` already maps 411 to *"Set File Info"* and that
+stays what it is — the **protocol's** name, which a trace file and protocol.md
+use. `text::refused` is the **client's** name for what the person was doing,
+which is a different question with a different answer: 411 is "renaming"
+because renaming is what this client sends it for, and a server that used it
+for something else would not change the line.
+
+Verb phrases, so they read after "refused", and a test walks the whole table to
+check they do — a noun would give *the server refused a broadcast* where the
+act wants *sending a broadcast*. Two fallbacks for an opcode with no phrase,
+and they differ on purpose: one the catalog knows gets the catalog's name,
+which is at least English, and one it does not gets the number, because
+inventing words for a message nobody has identified would be a worse lie than
+the number.
+
 ## Two windows that Wayland does not let an application place
 
 Both of these came from the client being used rather than tested, and both are
