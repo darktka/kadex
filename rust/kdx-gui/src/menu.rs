@@ -152,7 +152,7 @@ pub struct Deferred {
 ///
 /// `static`, not `const`: [`decode`] hands out `&'static Deferred`, and a
 /// `const` has no address to borrow.
-pub static DEFERRED: [&Deferred; 34] = [
+pub static DEFERRED: [&Deferred; 31] = [
     &HISTORY,
     &APPEARANCE,
     &VOICE,
@@ -171,9 +171,15 @@ pub static DEFERRED: [&Deferred; 34] = [
     &COPY_DESCRIPTION,
     &KICK_BAN,
     &REFRESH_USERS,
-    // Slice 8: the twelve commands the five new context menus name and this
-    // client cannot do. Every one of them is a WRITE against a server — which
-    // is exactly why they are here rather than half-built: the read-only rule
+    // Slice 8 named twelve commands here; **nine are left**, and the three that
+    // went are the newsgroup ones — 600 Create, 604 Set and 601 Delete, which
+    // `newsgroup.rs` now builds. They were the expensive three to leave grey:
+    // without them a newsgroup could not be made from this client at all, so
+    // posting could only be exercised against a group somebody else had
+    // created.
+    //
+    // The nine that remain are all still WRITES against a server, which is
+    // exactly why they are here rather than half-built: the read-only rule
     // makes them untestable against anything but `kdxd`, and a menu item that
     // looks live and does nothing is worse than no menu at all.
     &COPY_NAME,
@@ -184,9 +190,6 @@ pub static DEFERRED: [&Deferred; 34] = [
     &NEW_FOLDER,
     &SEARCH_FILES,
     &PAUSE_TRANSFER,
-    &NEW_NEWSGROUP,
-    &EDIT_NEWSGROUP,
-    &DELETE_NEWSGROUP,
     &DELETE_MESSAGE,
     // Slice 9: the four parts of §6.8/§7.6 the chat-room UI still cannot do.
     //
@@ -411,32 +414,6 @@ static PAUSE_TRANSFER: Deferred = Deferred {
     seam: "transfer.rs's run loop already tests a cancel flag once a block; a \
            pause is a second AtomicBool beside it and a Phase the loop parks \
            in, plus a word for `xferwin::status_of` to draw",
-};
-
-static NEW_NEWSGROUP: Deferred = Deferred {
-    action: LATER_BASE + 27,
-    label: "New Newsgroup\u{2026}",
-    name: "New Newsgroup",
-    seam: "600 Create Newsgroup with a group id of 0 \
-           (kdx_net::news::op::CREATE_NEWSGROUP); the window is the vendor \
-           manual's four fields — Name, Description, Archive Size and \u{a7}7.8's \
-           access list of account classes",
-};
-
-static EDIT_NEWSGROUP: Deferred = Deferred {
-    action: LATER_BASE + 28,
-    label: "Edit Newsgroup\u{2026}",
-    name: "Edit Newsgroup",
-    seam: "602 -> 603 to read the record and 604 Set Newsgroup to write it \
-           back; the same window as New Newsgroup with the group id filled in",
-};
-
-static DELETE_NEWSGROUP: Deferred = Deferred {
-    action: LATER_BASE + 29,
-    label: "Delete Newsgroup",
-    name: "Delete Newsgroup",
-    seam: "601 Delete Newsgroup, a bare u32be group id. The tree needs nothing \
-           else: a 605 already re-reads it",
 };
 
 static DELETE_ROOM: Deferred = Deferred {
@@ -668,6 +645,23 @@ pub enum Command {
     ChatNew,
     /// 214 again.
     ChatRefresh,
+
+    // -------------------------------------------------------------------------
+    // Slice 10: administering a newsgroup (§7.6)
+    // -------------------------------------------------------------------------
+    //
+    // The same discipline once more: **neither Edit nor Delete names its
+    // group.** Which group the second-click landed on is resolved when the menu
+    // opens and kept in `shell::Context::NewsTree`, because a 606 answering
+    // somebody else's Refresh renumbers the tree.
+
+    /// Open the newsgroup editor with no group in it (600 Create Newsgroup).
+    NewsgroupNew,
+    /// Open it on the group the menu was opened on: 602 to read the record,
+    /// 604 to write it back.
+    NewsgroupEdit,
+    /// Ask, then 601 Delete Newsgroup.
+    NewsgroupDelete,
     /// A command that is in the menu to say it is not built. Unreachable by
     /// clicking — [`kdx_ui::widgets::Menu`] does not emit a pick for a disabled
     /// item — and decodable anyway, so a sidebar button can share the table and
@@ -723,6 +717,9 @@ pub fn decode(action: u32) -> Option<Command> {
         act::CHAT_INVITE => Some(Command::ChatInvite),
         act::CHAT_NEW => Some(Command::ChatNew),
         act::CHAT_REFRESH => Some(Command::ChatRefresh),
+        act::NEWSGROUP_NEW => Some(Command::NewsgroupNew),
+        act::NEWSGROUP_EDIT => Some(Command::NewsgroupEdit),
+        act::NEWSGROUP_DELETE => Some(Command::NewsgroupDelete),
         NOTICE => Some(Command::Notice),
         a if (act::SCALE..SCALE_END).contains(&a) => {
             Some(Command::Scale(act::SCALES[(a - act::SCALE) as usize]))
@@ -1309,20 +1306,30 @@ pub enum NewsNode {
 /// can do to a server's news at all; a click on nothing still offers `Refresh`,
 /// because 605 goes to every live connection and needs no row.
 ///
-/// The three newsgroup commands are administration and are deferred — 600, 604
-/// and 601 are named in `kdx_net::news::op` and nothing builds one yet.
+/// All three newsgroup commands are **live**. They used to be greyed rows in
+/// `DEFERRED` — 600, 604 and 601 were named in `kdx_net::news::op` with nothing
+/// building one — which meant a newsgroup could not be created from this client
+/// at all, and therefore that posting could not be tested against anything but
+/// a group somebody else had made. `newsgroup.rs` is the window; §7.6's two
+/// `u32be` access masks at `+0x18`/`+0x1c` are the part of it that had to be
+/// right.
+///
+/// `Edit` and `Delete` are on a **group** node and nowhere else: both take a
+/// group id, and a server node has none. `New` is on both, because it takes
+/// only the connection.
 pub fn news_tree_context_menu(on: Option<NewsNode>) -> Vec<MenuItem> {
     let refresh = MenuItem::new("Refresh", act::NEWS_REFRESH).icon(MenuIcon::Gear);
+    let new_group = MenuItem::new("New Newsgroup\u{2026}", act::NEWSGROUP_NEW).icon(MenuIcon::News);
     match on {
         Some(NewsNode::Group) => vec![
             MenuItem::new("Post Message\u{2026}", act::NEWS_POST).icon(MenuIcon::News),
             refresh,
             MenuItem::separator(),
-            later(&NEW_NEWSGROUP, MenuIcon::News),
-            later(&EDIT_NEWSGROUP, MenuIcon::Gear),
-            later(&DELETE_NEWSGROUP, MenuIcon::Delete),
+            new_group,
+            MenuItem::new("Edit Newsgroup\u{2026}", act::NEWSGROUP_EDIT).icon(MenuIcon::Gear),
+            MenuItem::new("Delete Newsgroup", act::NEWSGROUP_DELETE).icon(MenuIcon::Delete),
         ],
-        Some(NewsNode::Server) => vec![refresh, later(&NEW_NEWSGROUP, MenuIcon::News)],
+        Some(NewsNode::Server) => vec![refresh, new_group],
         None => vec![refresh],
     }
 }
@@ -1934,12 +1941,25 @@ mod tests {
             vec!["Refresh", "New Newsgroup…"]
         );
         assert_eq!(labels(&news_tree_context_menu(None)), vec!["Refresh"]);
-        // Administration is deferred everywhere it appears.
+        // **Administration is live now**, and this assertion is the one that
+        // used to say the opposite: it read `["Post Message…", "Refresh"]`
+        // for a group and `["Refresh"]` for a server, because 600, 604 and 601
+        // were greyed rows in `DEFERRED`. `newsgroup.rs` builds all three, so
+        // every item in every shape of this menu is reachable by clicking it.
         assert_eq!(
             live(&news_tree_context_menu(Some(NewsNode::Group))),
-            vec!["Post Message…", "Refresh"]
+            vec![
+                "Post Message…",
+                "Refresh",
+                "New Newsgroup…",
+                "Edit Newsgroup…",
+                "Delete Newsgroup",
+            ]
         );
-        assert_eq!(live(&news_tree_context_menu(Some(NewsNode::Server))), vec!["Refresh"]);
+        assert_eq!(
+            live(&news_tree_context_menu(Some(NewsNode::Server))),
+            vec!["Refresh", "New Newsgroup…"]
+        );
     }
 
     /// `news_posts_context` (kdx_gui.py:4225). `Post Message…` stays live with
@@ -2007,9 +2027,6 @@ mod tests {
             (&NEW_FOLDER, true),
             (&SEARCH_FILES, true),
             (&PAUSE_TRANSFER, false),
-            (&NEW_NEWSGROUP, true),
-            (&EDIT_NEWSGROUP, true),
-            (&DELETE_NEWSGROUP, false),
             (&DELETE_MESSAGE, false),
         ] {
             assert_eq!(

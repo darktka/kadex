@@ -125,6 +125,22 @@ pub const TOPIC_WIN: WidgetId = 0x000B_0000;
 /// Who to invite, or what to invite them to (211).
 pub const INVITE_WIN: WidgetId = 0x000C_0000;
 
+/// New Newsgroup and Edit Newsgroup — **one window, two verbs** (600 / 604).
+///
+/// Global for the three chat dialogs' reason above, and one id for both verbs
+/// for `NEWS_COMPOSE_WIN`'s: the vendor's own dialog is the same four controls
+/// either way (`captures/ng-edit.png`), the only difference is whether the
+/// group id it carries is 0, and two of them open at once is two forms with one
+/// Save button between them and a way to write the wrong group.
+pub const NEWSGROUP_WIN: WidgetId = 0x000D_0000;
+
+/// "Delete newsgroup X?" — the confirmation in front of a 601.
+///
+/// Its own window and not a mode of [`NEWSGROUP_WIN`]: it can be opened from
+/// the tree with no edit in progress, and a confirmation that borrowed the
+/// editor's window would throw away whatever was typed in it.
+pub const NEWSGROUP_DELETE_WIN: WidgetId = 0x000E_0000;
+
 // =============================================================================
 // The sidebar's buttons
 // =============================================================================
@@ -762,6 +778,23 @@ pub mod act {
     pub const CHAT_NEW: u32 = APP_BASE + 0x45;
     /// 214 again: re-read the room list.
     pub const CHAT_REFRESH: u32 = APP_BASE + 0x46;
+
+    // -------------------------------------------------------------------------
+    // Slice 10: administering a newsgroup (§7.6)
+    // -------------------------------------------------------------------------
+    //
+    // At `APP_BASE + 0x50`, still below the picker's `0x100`. **None of these
+    // carries its group** either, for the reason both blocks above give: which
+    // group the second-click landed on is resolved when the menu opens and kept
+    // in `shell::Context::NewsTree`, because a 606 answering somebody else's
+    // Refresh can push every row down a line between the click and the pick.
+
+    /// Open the editor with no group in it (600).
+    pub const NEWSGROUP_NEW: u32 = APP_BASE + 0x50;
+    /// Open it on the group the menu was opened on (602 -> 603, then 604).
+    pub const NEWSGROUP_EDIT: u32 = APP_BASE + 0x51;
+    /// Open the confirmation in front of a 601.
+    pub const NEWSGROUP_DELETE: u32 = APP_BASE + 0x52;
 
     /// `PICK_SERVER + n` makes `servers[n]` the active one — an INDEX into the
     /// slice the menu was built from, not a [`crate::session::ServerId`].

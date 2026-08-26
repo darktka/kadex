@@ -13,7 +13,7 @@ rust/
   kdx-cli/     a scriptable client                  <- done
   kdx-server/  the daemon                           <- done
   kdx-ui/      the widget toolkit, a port of kdxui  <- done
-  kdx-gui/     the client itself, a port of kdx_gui.py  <- connect, chat, users
+  kdx-gui/     the client itself, a port of kdx_gui.py  <- chat, files, news
 ```
 
 `kdx-ui` is the toolkit and knows nothing about KDX: a `ListView` does not know
@@ -22,13 +22,30 @@ it is showing users, a `Window` does not know it belongs to a server. The client
 `impl/kdx_gui.py` and **is** `kdx-gui`. The two names are deliberately different
 so neither can quietly absorb the other, and the dependency runs one way only.
 
-`kdx-gui` is a vertical slice, not the whole client: **connect, the session on a
-worker thread, a window per server with the user list and the public chat live
-in both directions, the sidebar and its menus, markdown for chat lines, the
-address book, the settings file and the conversation logs.** Private messages,
-files, transfers, news, accounts, the tracker, voice and appearances are not
-built; every one of them has a named seam in `kdx-gui/src/lib.rs`'s module map
-and in the menus, where they appear greyed out with the reason.
+`kdx-gui` is most of the client and not yet all of it. Live: **connect and the
+address book, the session on a worker thread, one top-level window per KDX
+window, the user list and the public chat both ways, the chat rooms with their
+list and topics, private messages, the file browser with uploads and with
+downloads that are byte-exact by md5, the transfer list, the news board with
+posting, newsgroup administration (below), user icons, the sidebar and its
+menus, markdown for chat lines, the settings file and the conversation logs.**
+
+What is left is a list rather than a paragraph, and it is in the binary rather
+than in a comment: `menu::DEFERRED` is thirty-one commands, each carrying the
+seam a later slice hangs it off, and each appears in its own menu **greyed under
+its own label** rather than being absent - because a menu that omits a command
+cannot be told from a server that refused it. Nine of them sit on the file
+browser and the transfer and message lists (Rename, Move, Make Alias, Delete,
+New Folder, Search Files, Pause, Delete Message, Copy Name). Ten are the
+administration windows (Accounts, Folder Access, Server Settings, the two
+monitors, Change Password, Empty Trash, Broadcast, Kick / Ban, Refresh User
+List). Seventeen of those nineteen are deferred together for one reason: each is
+a **write** against a server, and the read-only rule for public servers makes a
+write untestable against anything but `kdxd`. The other two - Copy Name and
+Refresh User List - are simply not built yet. The remaining twelve are History,
+Appearance and All Servers; Copy All, Copy Description, Open URL and Get Info on
+the server and user menus; Delete Room, Room Settings and Invite To New Chat on
+the rooms; and **voice**, which is not in this crate at all.
 
 More than one server at a time, which the Python defers, because per-server
 state and per-server windows make it nearly free - and because it deletes a
@@ -42,6 +59,9 @@ are written only from state. `kdx-gui/src/state.rs` says so at the top and
     cargo run -p kdx-gui                         # opens the connect window
     cargo run -p kdx-gui -- --connect HOST[:PORT] --login L --password P
     cargo run -p kdx-gui -- --scale 2 --trace /tmp/frames.txt
+
+**On macOS, build it with `./build-macos-app.sh`** and not with `cargo build` -
+see *Building the client on macOS* below for the one thing cargo cannot do.
 
 It keeps `~/.kdx`: `settings.conf` (`key = value` lines, not JSON),
 `addressbook.tsv` (**passwords in the clear, and `book.rs` says why**), and
@@ -68,6 +88,146 @@ Python would never have picked.
 One weakness worth stating because a green test run hides it: the client
 checks the accept **one byte deep**. A peer holding no key at all completes
 our handshake and fails only on the first real frame.
+
+## Newsgroups, and the two words that lock you out
+
+`kdx-gui/src/newsgroup.rs` is New, Edit and Delete on a newsgroup - 600, 604 and
+601 - and it is the first window in this port whose whole difficulty is a spec
+correction rather than a widget.
+
+**§7.6's access masks are two `u32be` at `+0x18` and `+0x1c`, bit 31 = class 0.**
+protocol.md read them for months as two 8-byte per-class bitmaps indexed by
+`id // 8`, under a `CONFIRMED` tag that had never been earned. Under that
+reading the vendor client's own `80000000`/`80000000` decodes as *"classes 7 and
+39 may read, nobody may post"*, and the visible cost was that a client which
+created a newsgroup **was denied access to it** - `1/20` - the moment it clicked
+on the thing it had just made. Archive size is the same section's second
+correction: a `u16be` at `+0x32`, not a `u32be` at `+0x30`. The two readings
+agree on anything a client is likely to write and disagree on the `00 01 00 32`
+a stock server's own group carries, which is the shape this project keeps
+finding - a field that only one sample in the world tells apart.
+
+Three things follow, and each is a decision this window makes rather than a
+fact it inherits.
+
+**A class is a level, not two bits.** `No access / Read only / Read and post`,
+the Python's own tuple, kept. Two masks give four combinations and the fourth is
+post-without-read - a class that may write where it cannot look, which no vendor
+dialog can express. So the level is the state and the masks are derived from it,
+which makes the fourth combination *unreachable* rather than merely
+discouraged.
+
+**An empty class list must not empty the masks.** This is the one place the port
+deliberately does not follow `kdx_gui.py`. The Python builds its rows from the
+account-class list (505) and then rebuilds both masks from the rows - so a
+client whose 505 was refused, which is every client that is not an
+administrator, sends `read = 0, post = 0` and creates a group nobody may read.
+That is the lockout again by a different road. Here the masks are the state and
+the rows are a **view** of them: a missing class list costs the *names*, and the
+grid says so in as many words, and never the bits. An unedited New window sends
+`READ_ALL` and `POST_ADMIN_ONLY`, which is what a stock group holds; an Edit
+window sends back whatever the group's own 603 gave it.
+
+**One place knows which bit a class is.** `kdx-net::news::class_mask`, and both
+the window and the record builder go through it.
+
+Checked twice, because the two checks answer different questions.
+`tests/newsgroup_admin.rs` drives the window through the real input path -
+second-clicks routed by hit-testing, text typed into fields key by key - and
+asserts on the bytes that leave. `tests/newsgroup_live.rs` starts **this
+repository's own `kdxd`** on a port the kernel picks, then creates a group,
+reads it back with a 602, posts to it, edits it, and deletes it: our own writer
+read back by our own reader agrees on any shape at all including a wrong one,
+and the 610 of §7.6 round-tripped green through this tree's tests for as long as
+it was broken on the wire. With no `kdxd` built, that one prints `SKIP` and
+returns rather than failing. A public server is never a test target for any of
+it.
+
+    cargo run -p kdx-gui --example shot_newsgroup   # captures/rust18/
+
+The example photographs the hard cases and not the happy one, because every
+overflow in this project has been found by a person looking at a screen: a
+create before any 506 has arrived, an edit over the twelve classes a stock
+server ships with three of them at three different levels, every string at the
+255 bytes a peer can actually send, an archive size past the cap, and the delete
+confirmation - whose default button is Cancel.
+
+## Building the client on macOS
+
+    ./build-macos-app.sh            # from rust/. Compiles AND packages.
+    ./build-macos-app.sh --open     # ... and launches it.
+
+That is the whole build. It produces `target/release/KDX.app`: the release
+binary, an `Info.plist`, a `PkgInfo` and a `KDX.icns`, laid out the way macOS
+wants them.
+
+**Why there is a bundle at all.** Run as a bare binary, the client appears in
+the Dock as `kdx-gui` with the generic executable icon, because on macOS an
+application's name and icon come from the bundle around the binary. `KDX.app`
+is what makes it *KDX*, and `NSHighResolutionCapable` in the plist is the other
+half: this client renders at the display's own scale factor - `RasterSurface`
+owns one `scale` and `app.rs` sets it to the display's - and a bundle without
+that flag has its 1x output stretched to 2x by the window server. Every
+hairline bevel the toolkit draws, blurred, on the one kind of screen that could
+have shown them.
+
+**Why it is one script and not two.** A stale bundle is worse than no bundle:
+it launches, it looks right, and it silently runs yesterday's binary, and the
+mistake has no symptom until somebody spends an afternoon on a bug they already
+fixed. So packaging is not a separate step anyone can forget - the script
+compiles and then packages, and there is no way through it that produces one
+without the other. `plain cargo build --release` still works and is still
+useful, but it leaves the bundle behind; that is the reason this script is the
+documented build.
+
+Re-running it on an unchanged tree takes about half a second and writes
+nothing: every file is compared by CONTENTS before being copied, so mtimes do
+not move, `iconutil` does not run, and the bundle is byte-identical to the one
+before. The same test repairs a bundle whose executable is wrong even when
+nothing in the tree changed. `captures/rust19/macos-bundle.txt` is that
+demonstrated rather than claimed, along with what `lsappinfo` calls the two
+processes when the bare binary and the bundle are running side by side.
+
+The version comes out of `kdx-gui/Cargo.toml` and is written down nowhere else.
+There is no `codesign` step: the linker already gives the binary the ad-hoc
+signature Apple Silicon requires and `cp` preserves it, so the bundle launches;
+signing the *bundle* would rewrite the executable inside it on every run and
+make "did anything change?" undecidable. A notarised, distributable build is a
+different job for a different script.
+
+### The icon is drawn by the client's own rasteriser
+
+`kdx-gui/examples/appicon.rs` renders the wordmark at every size an `.icns`
+needs - 16 through 1024, 1x and 2x, ten files at six distinct sizes - and the
+script hands them to `iconutil`, which ships with macOS and so is not a
+dependency. There is no artwork file in this repository. The icon is drawn by
+`kdx-ui`'s `RasterSurface` out of `Theme::default`'s palette, which means it
+cannot drift from the client: change the theme and the Dock icon changes with
+it, because there is no second copy of the colours.
+
+**The mark is ours.** Haxial's own is almost certainly still under copyright -
+abandonware is not public domain - and reimplementing a *protocol* from
+observed behaviour is a different act from reproducing somebody's logo. Nothing
+here is traced from a vendor screenshot. What is taken is an era and a palette:
+a chamfered panel standing proud, a sunken plaque inside it, and `K D X` in
+`accent_hi` red, bevelled the way `Surface::bevel` bevels everything else -
+lit top-left, shaded bottom-right. The letters are convex quadrilaterals in a
+space where the cap height is 1.0, so one description serves every size.
+
+Three per-size rules, and each is one number in that file: the stroke widens at
+small sizes until it is at least 1.25 px (a thinner one falls between pixel
+centres and a K loses its leg), the bevel is dropped below a 3 px stroke, and
+the plaque is dropped below a 56 px tile. 16 px is three letters across sixteen
+pixels and it looks like it; `captures/rust19/app-icon-small.png` shows the
+small sizes magnified, which is the only way to judge them.
+
+    cargo run -p kdx-gui --example appicon        # the evidence sheets
+
+**The sidebar's logo well still uses the plain `K D X` label.** The wordmark
+would be better there - it is bolder, it fills the well, and it would tie the
+sidebar to the Dock icon - and `captures/rust19/sidebar-wordmark.png` shows the
+two side by side and magnified so the claim can be judged. It is a change to
+`shell.rs`, which was not this round's to make.
 
 ## No dependencies, on purpose - and the one crate that cannot keep it
 

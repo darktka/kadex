@@ -52,6 +52,7 @@
 //! it reads from disk is the identity name (`load_identity`, used by
 //! `_connect_worker` for `set_identity`).
 
+use kdx_net::messages::Icon;
 use kdx_ui::app::Ui;
 use kdx_ui::theme::{Color, Theme};
 use kdx_ui::widgets::{widget_mut, Button, Event, EventKind, Label, Panel, TextField, WidgetId};
@@ -118,15 +119,29 @@ pub struct Identity {
     pub name: String,
     pub foreground: [u8; 3],
     pub background: [u8; 3],
+    /// Our own §6.1 icon, if there is one.
+    ///
+    /// **Here, beside the colours, because the colours were already here and
+    /// the icon is the same field of the same record.** It travelled nowhere
+    /// before: the login's 100 was built with `None` for the icon and `Some`
+    /// for both colours, so a person's icon reached a server only if they
+    /// opened the settings window and pressed Apply *after* connecting — once
+    /// per connection, every time.
+    ///
+    /// `None` is not an omission on the wire: `build_set_identity` answers it
+    /// with the stock template block, which is a valid icon block and is what
+    /// the vendor client sends when nobody has picked a picture.
+    pub icon: Option<Icon>,
 }
 
 impl Default for Identity {
-    /// `DEFAULT_IDENTITY`: black on KDX amber, and the name `kdxui`.
+    /// `DEFAULT_IDENTITY`: black on KDX amber, the name `kdxui`, no picture.
     fn default() -> Identity {
         Identity {
             name: "kdxui".to_string(),
             foreground: [0x00, 0x00, 0x00],
             background: [0xff, 0xcc, 0x00],
+            icon: None,
         }
     }
 }
@@ -512,6 +527,9 @@ pub fn read_dial(ui: &mut Ui, ident: &Identity) -> Result<Dial, String> {
         nick,
         foreground: ident.foreground,
         background: ident.background,
+        // Cloned into the `Dial` because the worker is another thread and an
+        // `Icon` is three vectors: about 1.8 kB, once per connection.
+        icon: ident.icon.clone(),
     })
 }
 
@@ -629,6 +647,7 @@ mod tests {
             name: "kdxui".to_string(),
             foreground: [1, 2, 3],
             background: [4, 5, 6],
+            icon: None,
         }
     }
 

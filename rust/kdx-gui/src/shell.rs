@@ -57,8 +57,8 @@ use crate::state::{self, Change, Compose, ServerState};
 use crate::store::{self, LogKind};
 use crate::transfer::{self, Transfer, TransferId, XferMsg};
 use crate::{
-    book, chatwin, connect, files, identity, ids, menu, news, newspost, pm, rooms, serverwin,
-    session, text, xferwin, Args,
+    book, chatwin, connect, files, icon, identity, ids, menu, news, newsgroup, newspost, pm, rooms,
+    serverwin, session, text, xferwin, Args,
 };
 
 use crate::session::{Inbound, LinkState, NetCmd, NetEvent, ServerId, SessionHandle};
@@ -275,6 +275,11 @@ pub enum Role {
     ChatTopic,
     /// The one invite box.
     ChatInvite,
+    /// The one newsgroup editor — New and Edit share it, because they are one
+    /// form and one record (§7.6).
+    Newsgroup,
+    /// The one "delete this newsgroup?" confirmation.
+    NewsgroupDelete,
 }
 
 /// Role -> window id, checked against the window set on every read.
@@ -608,6 +613,13 @@ impl Client {
 
         c.build_sidebar(ui);
 
+        // **Before the connect box, because the connect box reads the icon.**
+        // `Client::identity` is what fills `connect::Identity`, which fills
+        // `session::Dial`, which is what the login's own 100 Set Identity is
+        // built from; an icon restored after that point would miss the dial
+        // `--connect` performs a few lines below. See `identity::restore`.
+        identity::restore();
+
         // The connect box is open from the first frame, because a client that
         // starts with an empty screen looks broken. `kdx_gui.py`'s `__main__`
         // opens it too.
@@ -769,6 +781,11 @@ impl Client {
                 if let Some((op, p)) = ask {
                     self.send_raw(msg.server, op, p);
                 }
+                // The two frames the newsgroup EDITOR waits for. Separate from
+                // `apply_news_frame` because both of them write into a window
+                // rather than into a `ServerState`, and that function is a fold
+                // with no `Ui` in it on purpose.
+                self.apply_newsgroup_frame(ui, msg.server, *msgtype, payload);
             }
 
             // A 301 arrived. **Nothing is opened by it** — *"a window appearing
@@ -1176,6 +1193,14 @@ impl Client {
             (_, id) if newspost::owns(id) => {
                 let act = newspost::on_event(ui, e);
                 self.on_compose_action(ui, act);
+                true
+            }
+            // The newsgroup editor and its delete confirmation, one guard for
+            // both because both answer one function — `rooms::owns_dialog`'s
+            // arrangement, for `newsgroup::on_event`'s reason.
+            (_, id) if newsgroup::owns(id) => {
+                let act = newsgroup::on_event(ui, e);
+                self.on_newsgroup_action(ui, act);
                 true
             }
             (_, id) if pm::owns(id) => {
@@ -1621,6 +1646,9 @@ impl Client {
             Command::NewsRefresh => self.on_news_action(ui, news::Action::RefreshAll),
             Command::NewsPost => self.news_post_from_context(ui),
             Command::NewsReply => self.news_reply_from_context(ui),
+            Command::NewsgroupNew => self.newsgroup_edit_from_context(ui, false),
+            Command::NewsgroupEdit => self.newsgroup_edit_from_context(ui, true),
+            Command::NewsgroupDelete => self.newsgroup_delete_from_context(ui),
 
             // --- slice 9: the chat rooms ------------------------------------
             //
@@ -1658,6 +1686,11 @@ impl Client {
             name: self.settings.name.clone(),
             foreground: connect::rgb(self.settings.foreground),
             background: connect::rgb(self.settings.background),
+            // Not from `self.settings`: an icon is not a `key = value` line and
+            // does not live in that file (`store::icon_path`). `identity`
+            // module is the client's one live copy, seeded from disk by
+            // `identity::restore` in `Client::new`.
+            icon: identity::picked(),
         }
     }
 
@@ -2074,6 +2107,9 @@ impl Client {
             ids::NEW_ROOM_WIN => "room.new",
             ids::TOPIC_WIN => "room.topic",
             ids::INVITE_WIN => "room.invite",
+            // Fixed-size forms too, so the same rule applies: position only.
+            ids::NEWSGROUP_WIN => "newsgroup",
+            ids::NEWSGROUP_DELETE_WIN => "newsgroup.delete",
             _ => return None,
         };
         Some((role.to_string(), String::new()))
@@ -2238,6 +2274,13 @@ impl Client {
             let _ = news::on_event(ui, &view, e);
         } else if newspost::owns(id) {
             let _ = newspost::on_event(ui, e);
+        } else if newsgroup::owns(id) {
+            // Which group is being edited, and which one a 601 would delete,
+            // live outside the widget tree; `newsgroup::on_event`'s two
+            // `WindowClosed` arms hold the same "only if it is really gone"
+            // guard `newspost` does, because opening the editor closes the
+            // previous one.
+            let _ = newsgroup::on_event(ui, e);
         } else if identity::owns(id) {
             let _ = identity::on_event(ui, e);
         } else if rooms::owns_dialog(id) {
@@ -2499,6 +2542,225 @@ impl Client {
         let win = newspost::open(ui, s, group, &name, quoted.as_ref(), &mut ev);
         self.scratch.append(&mut ev);
         self.registry.remember(Role::NewsCompose, win);
+    }
+
+    // -------------------------------------------------------------------------
+    // Administering a newsgroup: 600, 604 and 601 (§7.6)
+    // -------------------------------------------------------------------------
+
+    /// 505 Get Account Class List (§7.5). Its payload is empty and is ignored.
+    ///
+    /// Named here rather than taken from `kdx_net`: that crate has no accounts
+    /// module, and this client asks for exactly one thing out of §7.5 — the
+    /// class **names** that go beside a newsgroup's access levels. See
+    /// `newsgroup::parse_class_names`, which carries the same argument about
+    /// where this belongs when an accounts editor arrives.
+    const GET_ACCOUNT_CLASS_LIST: u32 = 505;
+
+    /// 603 and 506: the two answers the newsgroup editor is waiting for.
+    ///
+    /// Both are dropped on the floor when the editor is shut, and 603 is
+    /// checked against the group the editor is actually on — a 603 is a reply
+    /// on one link and the form may have been reopened on another since the
+    /// 602 went out.
+    fn apply_newsgroup_frame(&mut self, ui: &mut Ui, s: ServerId, msgtype: u32, payload: &[u8]) {
+        let Some((server, group)) = newsgroup::editing() else {
+            return;
+        };
+        if server != s || !newsgroup::is_open(ui) {
+            return;
+        }
+        match msgtype {
+            // 603 Newsgroup Info — **this same 0x40-byte record**, not a
+            // variant (§7.6): the id at +0x00, the two masks at +0x18/+0x1c,
+            // the archive size at +0x32, the two lengths at +0x3c/+0x3d.
+            wirenews::op::NEWSGROUP_INFO => {
+                let Some(info) = wirenews::parse_newsgroup_info(payload) else {
+                    newsgroup::set_status(ui, "the server's 603 did not parse");
+                    return;
+                };
+                if info.group_id != group {
+                    return;
+                }
+                newsgroup::apply_info(ui, &info);
+            }
+            // 506 Account Class List. Names only, and the id is the index.
+            Client::GET_ACCOUNT_CLASS_LIST_REPLY => {
+                let names = newsgroup::parse_class_names(payload);
+                if let Some(i) = self.servers.iter().position(|x| x.id == s) {
+                    self.servers[i].classes = names.clone();
+                }
+                newsgroup::set_classes(ui, &names);
+            }
+            _ => {}
+        }
+    }
+
+    /// 506 Account Class List — the reply to [`Client::GET_ACCOUNT_CLASS_LIST`].
+    const GET_ACCOUNT_CLASS_LIST_REPLY: u32 = 506;
+
+    /// `New Newsgroup…` and `Edit Newsgroup…` — one window, one function.
+    ///
+    /// The group comes out of [`Client::context`] and not out of the event, for
+    /// the reason every command in this block gives: `EventKind::MenuPicked`
+    /// carries the popup's id and nothing else.
+    ///
+    /// `New` accepts a click on a server node *or* on a group, because it needs
+    /// only the connection; `Edit` needs a group and says so when it has none.
+    fn newsgroup_edit_from_context(&mut self, ui: &mut Ui, edit: bool) {
+        let node = match &self.context {
+            Some(Context::NewsTree { node }) => *node,
+            _ => None,
+        };
+        let (s, group_id) = match node {
+            Some(news::TreeRow::Group(s, g)) => (s, Some(g)),
+            Some(news::TreeRow::Server(s)) => (s, None),
+            // A `New` with no node at all falls back to whichever server is
+            // active, so the command works from a click on empty tree.
+            None => match (edit, self.context_server()) {
+                (false, Some(s)) => (s, None),
+                _ => {
+                    news::set_status(ui, news::WIN, "select a newsgroup to edit");
+                    return;
+                }
+            },
+        };
+        if edit && group_id.is_none() {
+            news::set_status(ui, news::WIN, "select a newsgroup to edit");
+            return;
+        }
+        let Some(i) = self.servers.iter().position(|x| x.id == s) else {
+            news::set_status(ui, news::WIN, "not connected to that server");
+            return;
+        };
+        // Cloned out before `&mut Ui` is handed to the module, which is
+        // `open_compose`'s arrangement for the same borrow.
+        let group = group_id
+            .filter(|_| edit)
+            .and_then(|g| self.servers[i].newsgroups.iter().find(|x| x.group_id == g))
+            .cloned();
+        let classes = self.servers[i].classes.clone();
+
+        // **Not through `show`**, which is `open_compose`'s deliberate
+        // exception: this form is built FOR its group, so raising the one that
+        // is already up would answer "edit this" with another group in the
+        // boxes. `newsgroup::open` closes the previous form itself.
+        let mut ev = Vec::new();
+        let win = newsgroup::open(ui, s, group.as_ref(), &classes, &mut ev);
+        self.scratch.append(&mut ev);
+        self.registry.remember(Role::Newsgroup, win);
+
+        // The class list is what puts NAMES beside the access levels, and it is
+        // asked for once per connection: 505 is gated on §7.5's byte 9 `0x40`,
+        // so an ordinary account is refused and the grid says so rather than
+        // asking again on every open.
+        if classes.is_empty()
+            && !self.send_raw(s, Client::GET_ACCOUNT_CLASS_LIST, Vec::new())
+        {
+            newsgroup::set_status(ui, "not connected to that server");
+        }
+        // 602 -> 603 for the archive size and the two masks, which the 606 list
+        // record does not carry. A create asks for nothing.
+        if let Some(g) = group.as_ref() {
+            if !self.send_raw(
+                s,
+                wirenews::op::GET_NEWSGROUP,
+                wirenews::build_get_newsgroup(g.group_id).to_vec(),
+            ) {
+                newsgroup::set_status(ui, "not connected to that server");
+            }
+        }
+    }
+
+    /// `Delete Newsgroup` — the confirmation, never the 601 itself.
+    fn newsgroup_delete_from_context(&mut self, ui: &mut Ui) {
+        let Some(Context::NewsTree {
+            node: Some(news::TreeRow::Group(s, g)),
+        }) = self.context
+        else {
+            news::set_status(ui, news::WIN, "select a newsgroup to delete");
+            return;
+        };
+        let Some(i) = self.servers.iter().position(|x| x.id == s) else {
+            news::set_status(ui, news::WIN, "not connected to that server");
+            return;
+        };
+        let name = self.servers[i]
+            .newsgroups
+            .iter()
+            .find(|x| x.group_id == g)
+            .map(|x| x.name.clone())
+            .unwrap_or_default();
+        let mut ev = Vec::new();
+        let win = newsgroup::open_delete(ui, s, g, &name, &mut ev);
+        self.scratch.append(&mut ev);
+        self.registry.remember(Role::NewsgroupDelete, win);
+    }
+
+    /// What Create, Save or Delete meant.
+    fn on_newsgroup_action(&mut self, ui: &mut Ui, act: newsgroup::Action) {
+        // Taken before `act` is consumed, as `on_news_action` does: the frame
+        // belongs to the action and the shell decides only who gets it.
+        let req = act.request();
+        match act {
+            newsgroup::Action::None => {}
+            newsgroup::Action::Close => self.close_window(ui, newsgroup::WIN),
+            newsgroup::Action::CloseDelete => self.close_window(ui, newsgroup::DELETE_WIN),
+            newsgroup::Action::Save { server, spec } => {
+                let Some((op, payload)) = req else { return };
+                if !self.send_raw(server, op, payload) {
+                    newsgroup::set_status(ui, "not connected to that server");
+                    return;
+                }
+                let note = newsgroup::saved_note(&spec);
+                self.close_window(ui, newsgroup::WIN);
+                self.after_newsgroup_change(ui, server, note);
+            }
+            newsgroup::Action::Delete { server, group_id } => {
+                let Some((op, payload)) = req else { return };
+                if !self.send_raw(server, op, payload) {
+                    news::set_status(ui, news::WIN, "not connected to that server");
+                    self.close_window(ui, newsgroup::DELETE_WIN);
+                    return;
+                }
+                // Read BEFORE the window is closed: closing it is what makes
+                // the module forget which group it was about.
+                let note = newsgroup::deleted_note();
+                self.close_window(ui, newsgroup::DELETE_WIN);
+                // The board goes with the group. Dropping it here rather than
+                // waiting for the 606 is what stops the reading pane redrawing
+                // posts from a newsgroup that no longer exists.
+                if let Some(i) = self.servers.iter().position(|x| x.id == server) {
+                    self.servers[i].news_msgs.remove(&group_id);
+                }
+                self.after_newsgroup_change(ui, server, note);
+            }
+        }
+    }
+
+    /// **Ask 605 again, on the same link, immediately.**
+    ///
+    /// §7.6 is emphatic and it was measured twice: 600, 604 and 601 each answer
+    /// the requester with an eight-byte type-1 `0/0` and push *nothing* to
+    /// anybody — the creator included. So a News window learns about the group
+    /// it just made the same way every other window does, by asking. Only the
+    /// two *message* operations (611, 612) push, and `news::notice_action`
+    /// already handles those.
+    ///
+    /// `kdx_gui.py::_news_refresh_soon` waits 0.8 seconds before re-asking,
+    /// because it fires the timer from a place that has no connection in hand.
+    /// A timer is the wrong tool: it guesses. The 605 goes out on the **same
+    /// socket, straight behind the request**, and a KDX session is one ordered
+    /// stream handled in order, so the 606 that comes back cannot be older than
+    /// the change that preceded it. No sleep, and nothing to tune.
+    fn after_newsgroup_change(&mut self, ui: &mut Ui, s: ServerId, note: String) {
+        self.send_raw(
+            s,
+            wirenews::op::GET_NEWSGROUP_LIST,
+            wirenews::GET_NEWSGROUP_LIST_PAYLOAD.to_vec(),
+        );
+        self.refresh_news(ui);
+        news::set_status(ui, news::WIN, &note);
     }
 
     /// What the Post button meant.
@@ -3047,7 +3309,18 @@ impl Client {
                 self.settings.background = chosen.background;
                 // Written on change, not at exit — `set_scale`'s reason: a
                 // client that is killed must not lose what somebody just typed.
-                let failed = self.settings.save().err();
+                let mut failed = self.settings.save().err();
+                // The icon is a second file and a second failure. It is written
+                // BEFORE the 100 goes out, so that a disk that refused it says
+                // so on the same line rather than after everybody has already
+                // seen the picture — and a `None` writes nothing at all rather
+                // than deleting: `Chosen::icon` is `identity::picked`, which is
+                // `None` only when there is no icon to store.
+                if let Some(ic) = chosen.icon.as_ref() {
+                    if let Err(e) = icon::store(ic) {
+                        failed.get_or_insert(e);
+                    }
+                }
                 // **Every live session at once.** That is what makes this
                 // window global (`ids.rs`): there is one of us, and a name
                 // changed on one connection and not the others is a person who
@@ -3835,6 +4108,18 @@ impl Client {
         self.servers.push(st);
         self.links.push(link);
     }
+
+    /// Shut one window the way a Close button does — through
+    /// [`Client::close_window`], so the `WindowClosed` it produces goes back
+    /// round dispatch and the modules that keep state outside the widget tree
+    /// are told.
+    ///
+    /// Test-only. It exists because a test that reached into the window set
+    /// directly would skip exactly the half this client keeps getting wrong.
+    pub fn close_for_test(&mut self, ui: &mut Ui, id: WidgetId) {
+        self.close_window(ui, id);
+        self.on_frame(ui, &[]);
+    }
 }
 
 // =============================================================================
@@ -3891,6 +4176,115 @@ mod tests {
         assert!(lamp
             .hit(Point::new(145, 148), Point::new(0, 0), &Theme::default())
             .is_none());
+    }
+
+    // -------------------------------------------------------------------------
+    // The icon at login (§6.1)
+    // -------------------------------------------------------------------------
+
+    /// The §6.1 icon block out of a 100: head `0x1c`, then the block, then the
+    /// name — and the block's length is the `u16be` at `+0x0c`, which is the
+    /// field that makes the record variable.
+    fn icon_block_of(record: &[u8]) -> Vec<u8> {
+        let off = kdx_net::messages::USER_STRINGS_OFF;
+        let len = kdx_net::messages::be16(record, 0x0c).expect("an icon length") as usize;
+        record[off..off + len].to_vec()
+    }
+
+    /// **The whole of the icon bug, in one test.**
+    ///
+    /// It was two halves and neither worked alone: `store.rs` kept no icon, and
+    /// `session::worker` built the login's 100 with `None` for it while passing
+    /// both colours — so the picture had to be re-picked *and* re-applied on
+    /// every single connection, and was gone again at the next start.
+    ///
+    /// This drives the real road: an icon written to `~/.kdx/icon.blk` in one
+    /// run, a fresh `Client` in the next, and the `Dial` that
+    /// `connect::read_dial` builds out of what that client believes about
+    /// itself. The last assertion is the one that matters — the bytes
+    /// `session::worker` would put on the wire are not the stock template.
+    #[test]
+    fn a_stored_icon_reaches_the_logins_own_100() {
+        home("a_stored_icon_reaches_the_logins_own_100");
+        // A picture, quantised by the real path and stored as the real block.
+        let mut png = kdx_ui::raster::Buffer::new(8, 8);
+        for (i, p) in png.px.iter_mut().enumerate() {
+            *p = (i as u32 * 0x0004_0201) & 0x00ff_ffff;
+        }
+        let ic = icon::decode(&png.png_bytes()).expect("a picture");
+        icon::store(&ic).expect("stored");
+
+        // A fresh run. `Client::new` calls `identity::restore` BEFORE it opens
+        // the connect box, which is what puts the icon in reach of the dial
+        // `--connect` performs.
+        identity::forget();
+        let mut ui = ui();
+        let c = Client::new_headless(&mut ui, Args::default());
+        let ident = c.identity();
+        assert_eq!(ident.icon.as_ref(), Some(&ic), "the icon was not restored");
+
+        // Through the connect box, which is where a `Dial` actually comes from.
+        let dial = connect::read_dial(&mut ui, &ident).expect("a dial");
+        assert_eq!(dial.icon.as_ref(), Some(&ic), "the Dial dropped it");
+        // And `Debug` summarises it rather than printing 1024 palette indices
+        // into every trace line.
+        assert!(format!("{dial:?}").contains("icon: \"<set>\""), "{dial:?}");
+
+        // What `session::worker` builds. Compared against the SAME call with
+        // `None`, which is what that line used to pass unconditionally.
+        let with = kdx_net::messages::build_set_identity(
+            &dial.nick,
+            Some(dial.foreground),
+            Some(dial.background),
+            dial.icon.as_ref(),
+            0,
+        );
+        let without = kdx_net::messages::build_set_identity(
+            &dial.nick,
+            Some(dial.foreground),
+            Some(dial.background),
+            None,
+            0,
+        );
+        assert_ne!(with, without, "the 100 is byte-identical with and without");
+        // The record is head(0x1c) + block + name, and the block's length is
+        // the `u16be` at +0x0c — so the block is sliced by its own declared
+        // length rather than by where the payload happens to end.
+        assert_eq!(icon_block_of(&with), icon::to_block(&ic).expect("a block"));
+        assert_ne!(icon_block_of(&with), icon_block_of(&without));
+        drop(c);
+    }
+
+    /// A client with no icon still sends a VALID 100 — the stock template
+    /// block, which is what it sent before any of this and what the vendor
+    /// client sends when nobody has picked a picture. Never an empty block.
+    #[test]
+    fn no_icon_still_sends_a_whole_record() {
+        home("no_icon_still_sends_a_whole_record");
+        identity::forget();
+        let mut ui = ui();
+        let c = Client::new_headless(&mut ui, Args::default());
+        let ident = c.identity();
+        assert!(ident.icon.is_none(), "a fresh home has no icon");
+        let dial = connect::read_dial(&mut ui, &ident).expect("a dial");
+        assert!(dial.icon.is_none());
+
+        let record = kdx_net::messages::build_set_identity(
+            &dial.nick,
+            Some(dial.foreground),
+            Some(dial.background),
+            dial.icon.as_ref(),
+            0,
+        );
+        // The block is there, it parses, and it is 32x32 — an icon and not a
+        // hole where one should be.
+        let block = icon_block_of(&record);
+        assert!(!block.is_empty(), "a 100 with a zero-length icon block");
+        let parsed = kdx_net::messages::parse_icon_block(&block).expect("a valid block");
+        assert_eq!(parsed.rows.len(), 32);
+        assert!(parsed.rows.iter().all(|r| r.len() == 32));
+        assert!(!parsed.palette.is_empty());
+        drop(c);
     }
 
     // -------------------------------------------------------------------------
@@ -4501,6 +4895,54 @@ mod tests {
         // The window stays: `close: false` is Apply, and Save is the one that
         // shuts it.
         assert!(identity::is_open(&ui));
+    }
+
+    /// Apply also **writes the icon to disk**, and the record it sends carries
+    /// it. Both halves in one action, because the bug was that neither
+    /// happened: the settings file had no room for an icon and nothing wrote
+    /// one anywhere else.
+    #[test]
+    fn applying_an_identity_stores_the_icon_where_the_next_run_looks() {
+        home("applying_an_identity_stores_the_icon");
+        let mut ui = ui();
+        let mut c = Client::new_headless(&mut ui, Args::default());
+        let a = attached(&mut c, 1);
+        c.open_identity(&mut ui);
+
+        let mut png = kdx_ui::raster::Buffer::new(4, 4);
+        for (i, p) in png.px.iter_mut().enumerate() {
+            *p = (i as u32) * 0x0011_0011;
+        }
+        let ic = icon::decode(&png.png_bytes()).expect("a picture");
+        assert!(icon::stored().is_none(), "the home was not empty");
+
+        c.on_identity_action(
+            &mut ui,
+            identity::Action::Apply {
+                chosen: Box::new(identity::Chosen {
+                    name: "wren".into(),
+                    description: String::new(),
+                    foreground: kdx_ui::theme::Color(0),
+                    background: kdx_ui::theme::Color(0x00ff_cc00),
+                    icon: Some(ic.clone()),
+                }),
+                close: false,
+            },
+        );
+
+        // On the disk, in its own file — not on a `key = value` line.
+        assert_eq!(icon::stored().as_ref(), Some(&ic));
+        assert!(store::icon_path().is_file());
+        let conf = std::fs::read_to_string(store::settings_path()).expect("a settings file");
+        assert!(!conf.contains("icon"), "the icon leaked into settings.conf");
+
+        // And the 100 that went out carries the same block.
+        let sent = raws(&a);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(
+            icon_block_of(&sent[0].1),
+            icon::to_block(&ic).expect("a block")
+        );
     }
 
     /// The registry is the client's, so a global window opened twice is one

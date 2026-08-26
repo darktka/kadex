@@ -310,6 +310,9 @@ fn sample(th: &Theme, width: i32) -> ServerState {
         newsgroups: Vec::new(),
         news_open: false,
         news_msgs: Default::default(),
+        // Slice 10's one: the account class names, which only the newsgroup
+        // editor reads and which no chat window shows.
+        classes: Vec::new(),
         path: Vec::new(),
         listing: Vec::new(),
         listing_note: None,

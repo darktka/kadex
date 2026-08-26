@@ -821,12 +821,26 @@ fn a_second_click_on_the_news_tree_opens_a_menu_and_refresh_asks_every_server() 
     assert!(ui.windows().menu_open(), "no menu opened on the news tree");
     assert_eq!(ui.windows().popup_owner(), Some(news::WIN));
 
-    // A server node: Refresh and a greyed New Newsgroup…, and nothing else.
+    // A server node: Refresh and New Newsgroup…, and nothing else. Both are
+    // live — `New Newsgroup…` was a greyed `DEFERRED` row and this assertion
+    // used to be `assert!(sent(&rx).is_empty(), "a deferred item reached the
+    // wire")` under it.
     let items = menu::news_tree_context_menu(Some(menu::NewsNode::Server));
     assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|i| i.enabled), "{items:?}");
     pick(&mut c, &mut ui, &items, "New Newsgroup…");
-    assert!(sent(&rx).is_empty(), "a deferred item reached the wire");
+    assert!(
+        ui.windows().window(kdx_gui::newsgroup::WIN).is_some(),
+        "New Newsgroup… opened no window"
+    );
+    // 505 Get Account Class List, and nothing else: a create has no group to
+    // read, so there is no 602 behind it.
+    let out = sent(&rx);
+    assert_eq!(out.len(), 1, "New Newsgroup… sent {out:?}");
+    assert_eq!(out[0].0, 505, "the editor asks for the account classes");
 
+    // Out of the way, so the pick below lands on the tree and not on a form.
+    c.close_for_test(&mut ui, kdx_gui::newsgroup::WIN);
     second_click_row(&mut c, &mut ui, news::WIN, tree, 0);
     pick(&mut c, &mut ui, &items, "Refresh");
     let out = sent(&rx);
@@ -884,13 +898,17 @@ fn post_message_off_a_newsgroup_row_opens_a_draft_on_that_group() {
     assert_eq!(sent(&rx).first().map(|f| f.0), Some(607));
 
     let items = menu::news_tree_context_menu(Some(menu::NewsNode::Group));
-    // The three administration commands are grey, and pressing one is inert.
-    for grey in ["New Newsgroup…", "Edit Newsgroup…", "Delete Newsgroup"] {
-        assert!(!items.iter().find(|i| i.label == grey).unwrap().enabled);
-        pick(&mut c, &mut ui, &items, grey);
+    // All three administration commands are live. This loop used to assert the
+    // opposite — `assert!(!...enabled)` and then "a deferred item reached the
+    // wire" — and what they actually do is `newsgroup_administration`'s, in
+    // `tests/news_window.rs`.
+    for live in ["New Newsgroup…", "Edit Newsgroup…", "Delete Newsgroup"] {
+        assert!(
+            items.iter().find(|i| i.label == live).unwrap().enabled,
+            "{live} is still grey"
+        );
     }
     assert!(ui.windows().window(ids::NEWS_COMPOSE_WIN).is_none());
-    assert!(sent(&rx).is_empty(), "a deferred item reached the wire");
 
     pick(&mut c, &mut ui, &items, "Post Message…");
     assert!(

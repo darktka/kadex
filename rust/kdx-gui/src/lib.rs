@@ -36,6 +36,7 @@
 //!   serverwin  the server window   connect  the connect box   book  the book
 //!   files news newspost pm transfer xferwin icon identity   slice 7's windows
 //!   rooms      the chat-room list and its three boxes   chatwin  one room
+//!   newsgroup  New, Edit and Delete on a newsgroup — §7.6's two masks
 //!   banner     §6.1a's 106, decoded. No widget, no socket.
 //!    ^
 //!   shell      Client: the windows, the sidebar, the registry, on_frame
@@ -58,6 +59,7 @@ pub mod ids;
 pub mod markdown;
 pub mod menu;
 pub mod news;
+pub mod newsgroup;
 pub mod newspost;
 pub mod pm;
 pub mod rooms;

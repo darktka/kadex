@@ -685,6 +685,77 @@ pub fn to_image(icon: &Icon) -> Rc<IndexedImage> {
 }
 
 // =============================================================================
+// The icon that outlives the run
+// =============================================================================
+
+/// The largest a §6.1 icon block can be: the two header bytes, a full 256-entry
+/// palette, and 8bpp indices for every one of the 32x32 pixels.
+///
+/// Computed rather than written down, so it cannot drift from [`SIZE`]. It is
+/// the read cap for [`stored`]: a file this client wrote can never exceed it,
+/// so anything larger is somebody else's file under our name and is refused
+/// before it is parsed rather than after.
+pub const MAX_BLOCK_BYTES: usize = 2 + 3 * MAX_COLOURS + SIZE * SIZE;
+
+/// Write this icon to `~/.kdx/icon.blk` so the next run still has it.
+///
+/// **The block, and not the picture** — [`crate::store::icon_path`] carries the
+/// argument. What is written is exactly what [`to_block`] hands to a 100 Set
+/// Identity, so "what is stored" and "what other people see" are one array of
+/// bytes and cannot drift.
+///
+/// `Err` is the sentence the identity window's status label shows, in the same
+/// shape [`crate::store::Settings::save`] returns: a disk that is full or
+/// read-only must say so on the line the person is already reading, not throw
+/// away the icon in silence.
+pub fn store(icon: &Icon) -> Result<(), String> {
+    let block = to_block(icon)?;
+    let path = crate::store::icon_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::write(&path, &block).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The icon `~/.kdx/icon.blk` holds, or `None`.
+///
+/// # `None` for every kind of wrong, and never a panic or a refusal to start
+///
+/// No file, an empty file, a file somebody truncated, a file that is not a
+/// block at all, a block whose palette count and bitmap length disagree — all
+/// of them are `None`, and `None` is the same state as "this person has never
+/// picked an icon", which [`messages::build_set_identity`] already answers with
+/// the stock template block. So the worst a corrupt icon file can do is put the
+/// amber stock face on somebody's record for one run.
+///
+/// That is deliberate, and it is the one place this module does **not** explain
+/// itself to the person: a startup that stops, or a modal apology, over a
+/// 1.8 kB cache of a picture is out of all proportion to what was lost — and the
+/// identity window shows the preview, so somebody who sees the flat swatch knows
+/// at a glance that the icon is gone and can press Load again.
+///
+/// The size cap is checked against the **file's own length** before the bytes
+/// are read, for [`MAX_PNG_BYTES`]'s reason: a length is the cheapest bound
+/// there is, and this path runs on every start.
+pub fn stored() -> Option<Icon> {
+    let path = crate::store::icon_path();
+    if std::fs::metadata(&path).ok()?.len() > MAX_BLOCK_BYTES as u64 {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    // The parser is `kdx_net`'s, not a second one written here: it is the same
+    // function that reads a PEER's icon off a 101, it is tested against captured
+    // blocks, and it already answers a short or inconsistent block with `None`.
+    let icon = messages::parse_icon_block(&bytes)?;
+    // `parse_icon_block` derives the depth from the bitmap's length, so a block
+    // whose pixel count is neither 512 nor 1024 bytes is already `None` by the
+    // time we get here. What is checked again is the shape `to_image` and
+    // `build_icon_block` both assume — 32 rows of 32 — because a file is exactly
+    // where a bound stops being enforced (§4).
+    (icon.rows.len() == SIZE && icon.rows.iter().all(|r| r.len() == SIZE)).then_some(icon)
+}
+
+// =============================================================================
 // Unit tests — the private half
 // =============================================================================
 //

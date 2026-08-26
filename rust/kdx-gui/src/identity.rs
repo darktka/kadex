@@ -43,6 +43,18 @@
 //! * **UPnP.** `DEFAULT_IDENTITY["upnp"]` is about a DCC listener this client
 //!   does not open (§8).
 //!
+//! # The icon outlives the run, and it travels at login
+//!
+//! Two halves of one bug, and neither works without the other. The picture the
+//! picker decodes is written to `~/.kdx/icon.blk` as the §6.1 block itself
+//! ([`crate::icon::store`], and [`crate::store::icon_path`] argues the file);
+//! [`restore`] reads it back into [`PICKED`] before the first connection is
+//! dialled, and [`crate::connect::Identity`] carries it into every
+//! [`crate::session::Dial`] so the **login's own** 100 has it. Before that, the
+//! login 100 passed `None` for the icon while passing the two colours, so
+//! colours travelled by themselves and an icon had to be re-picked and
+//! re-applied on every connection.
+//!
 //! # The description is stored and is not on the wire
 //!
 //! `store::Settings` carries it, this window edits it, and
@@ -233,8 +245,10 @@ pub struct Chosen {
     pub description: String,
     pub foreground: Color,
     pub background: Color,
-    /// `None` means "no picture picked", and a 100 built from it carries the
-    /// stock template block, which is what everybody else then sees.
+    /// `None` means "no picture", and a 100 built from it carries the stock
+    /// template block — which is a **valid** §6.1 block and not an empty one,
+    /// so a client that has never picked an icon still sends a complete record.
+    /// See [`messages::build_set_identity`], whose `None` arm is exactly that.
     pub icon: Option<Icon>,
 }
 
@@ -249,15 +263,44 @@ thread_local! {
     ///
     /// It outlives the window on purpose — closing the window without pressing
     /// Apply and opening it again should not silently forget the picture you
-    /// just chose. [`forget`] is what clears it, and nothing calls that but a
-    /// test: the shell's own copy of the truth is `store::Settings`, and the
-    /// icon is the one field that file cannot hold (see [`Action::Apply`]).
+    /// just chose. It also outlives the *run*: [`restore`] seeds it at startup
+    /// from `~/.kdx/icon.blk`, so this is the client's one live answer to
+    /// "which icon are we wearing" and not merely a scratch pad for the picker.
+    /// [`forget`] is what clears it, and nothing calls that but a test.
+    ///
+    /// The [`PathBuf`] is only ever the text of the *Image file* box, so a
+    /// restored icon carries an **empty** path: the box is a place to type a
+    /// picture to load, and putting `~/.kdx/icon.blk` in it would offer the
+    /// person a Load button that cannot read what it is pointing at.
     static PICKED: RefCell<Option<(Icon, PathBuf)>> = const { RefCell::new(None) };
 }
 
-/// The picture the person has chosen this run, if any.
+/// The icon this client is wearing, if any — picked this run or restored from
+/// the last one.
 pub fn picked() -> Option<Icon> {
     PICKED.with(|p| p.borrow().as_ref().map(|(ic, _)| ic.clone()))
+}
+
+/// Load the stored icon, once, at startup. `Client::new` is the only caller.
+///
+/// Returns whether there was one, which the shell uses for nothing but its own
+/// tests: a `false` here is *"no icon stored"* and *"the stored icon would not
+/// parse"* at the same time, on purpose — see [`icon::stored`], which explains
+/// why a corrupt file is not an error a person is stopped for.
+///
+/// **Not called from [`open`]**, and that is the point: the icon has to be in
+/// hand before the first connection is dialled, not the first time somebody
+/// opens the settings window. That was the whole bug — the icon reached
+/// `build_set_identity` as `None` at login, so it travelled only for people who
+/// re-picked it after connecting.
+pub fn restore() -> bool {
+    match icon::stored() {
+        Some(ic) => {
+            PICKED.with(|p| *p.borrow_mut() = Some((ic, PathBuf::new())));
+            true
+        }
+        None => false,
+    }
 }
 
 /// Forget it. Test-only in practice; see [`PICKED`].
@@ -281,10 +324,11 @@ pub enum Action {
     ///
     /// The icon travels in [`Chosen::icon`] rather than in the settings file
     /// because that file is `key = value` lines and a 1.8 kB palette bitmap is
-    /// not one. It therefore lasts as long as the client runs, which is the
-    /// same lifetime the Python's `identity.json` gives it only because that
-    /// file is JSON; the seam is an `icon = <path>` line in `store.rs` plus a
-    /// reload at startup, and it is named in the report.
+    /// not one. **The shell writes it with [`icon::store`]**, into
+    /// `store::icon_path` — a file of its own, holding the §6.1 block that goes
+    /// on the wire — and [`restore`] reads it back on the next start. Both
+    /// halves are needed: an icon that is only sent is re-picked every run, and
+    /// an icon that is only stored is worn by nobody.
     ///
     /// `close: true` is the Save button — apply, then shut the window.
     Apply { chosen: Box<Chosen>, close: bool },

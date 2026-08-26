@@ -393,6 +393,21 @@ pub struct ServerState {
     /// group that has been loaded fetches the post, a push for one that has not
     /// moves the Count and nothing else.
     pub news_msgs: BTreeMap<u32, Vec<NewsMessage>>,
+    /// This server's account class names, from 506, **in id order** — the id
+    /// *is* the index (§7.5), which is also how a newsgroup's two access masks
+    /// number their bits (§7.6, bit 31 = class 0).
+    ///
+    /// Empty until a 505 has been asked and answered, and it stays empty for an
+    /// account that may not ask: 505 is gated on §7.5's byte 9 `0x40`, which
+    /// only an administrator holds, and a refusal is a `1/20` that lands in the
+    /// transcript like any other. The newsgroup editor is the only reader, and
+    /// it is built so that an empty list costs the *names* and never the masks
+    /// — see `newsgroup::rows`.
+    ///
+    /// Names only. The 16-byte permission bitmap each 506 record also carries
+    /// is what an accounts editor would need, and there is no accounts editor;
+    /// keeping it here would be storing a privilege table nothing consults.
+    pub classes: Vec<String>,
 
     // --- the file browser (app contract §5.1) --------------------------------
     //
@@ -449,6 +464,7 @@ impl ServerState {
             newsgroups: Vec::new(),
             news_open: true,
             news_msgs: BTreeMap::new(),
+            classes: Vec::new(),
             path: Vec::new(),
             listing: Vec::new(),
             listing_note: None,

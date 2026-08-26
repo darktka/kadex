@@ -101,6 +101,44 @@ pub fn book_path() -> PathBuf {
     kdx_dir().join("addressbook.tsv")
 }
 
+/// `~/.kdx/icon.blk` — the user icon, as the **§6.1 block itself**.
+///
+/// # Why a file of its own, and not a line in `settings.conf`
+///
+/// A §6.1 icon is an indexed 32x32 bitmap: a version byte, a palette of up to
+/// 256 RGB triples and 512 or 1024 bytes of packed indices — about 1.8 kB of
+/// binary at its largest. `settings.conf` is `key = value` lines that a person
+/// is expected to be able to fix in a text editor after a bad edit (see this
+/// module's header), and 1.8 kB of base64 on one of them destroys that property
+/// for the six keys that still deserve it. Two kinds of data, two files, and
+/// the same split `windows.tsv` is on the other side of.
+///
+/// # Why the BLOCK and not the picture the person picked
+///
+/// The alternative was an `icon = <path>` line pointing at the original PNG,
+/// which is what an earlier comment in `identity.rs` proposed. It is worse in
+/// three ways that all have the same shape — *the file is somebody else's*:
+///
+/// * a picture moved, renamed or deleted between runs silently loses the icon,
+///   and the person is never told which of their three hundred files it was;
+/// * it re-runs [`crate::icon::load`] — a PNG decoder — over a file this client
+///   did not choose, **on every start**, where a failure is now a startup
+///   failure rather than a click that says why;
+/// * it re-quantises, so an icon can change appearance between runs because a
+///   library did.
+///
+/// The block is what actually goes on the wire in a 100 Set Identity, it is
+/// bounded and self-describing, and reading it back is
+/// [`kdx_net::messages::parse_icon_block`] — a parser this tree already owns and
+/// tests against captured blocks. Writing what you send is also the only shape
+/// in which "what is stored" and "what other people see" cannot drift apart.
+///
+/// `.blk` and not `.bin`: `kdx-proto`'s `.bin` tables are generated data that
+/// nothing but this tree writes, and a name that says *block* says which block.
+pub fn icon_path() -> PathBuf {
+    kdx_dir().join("icon.blk")
+}
+
 /// `~/.kdx/history`.
 pub fn history_dir() -> PathBuf {
     kdx_dir().join("history")
@@ -307,10 +345,17 @@ fn scrub(s: &str) -> String {
 
 /// What is remembered between runs.
 ///
-/// `kdx_gui.py::DEFAULT_IDENTITY`, minus the keys this slice has nothing to do
-/// with — `icon` (a user icon is §9) and `upnp` (DCC is not in this crate at
-/// all). Both will be lines in the same file when they arrive, and an unknown
-/// key is preserved rather than dropped: see [`Settings::save`].
+/// `kdx_gui.py::DEFAULT_IDENTITY`, minus two keys that are not `key = value`
+/// data here:
+///
+/// * `icon`. The Python's `identity.json` can hold a picture because JSON can;
+///   this file cannot, and the icon lives in [`icon_path`] as the §6.1 block
+///   itself. That entry's own doc says why at length.
+/// * `upnp` — DCC is not in this crate at all.
+///
+/// An unknown key is preserved rather than dropped: see [`Settings::save`]. A
+/// settings file written by the Python therefore keeps its `icon = ...` line
+/// through a save here, unread and unharmed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// The name other people see (100 Set Identity).
@@ -329,7 +374,7 @@ pub struct Settings {
     /// Lines the file had that this version does not understand, kept verbatim
     /// and written back out. A newer client's settings must survive being
     /// opened by an older one; the alternative is a save that silently deletes
-    /// somebody's icon.
+    /// a key somebody's other client depends on.
     unknown: Vec<String>,
 }
 
@@ -916,6 +961,14 @@ mod tests {
 
     /// Settings survive a round trip, and a key this version does not know
     /// survives it too — an older client must not delete a newer one's file.
+    ///
+    /// The unknown key is `icon`, and it is a real one rather than a
+    /// placeholder: `kdx_gui.py`'s `identity.json` holds a picture under that
+    /// name, and this client keeps its icon in [`icon_path`] instead (see the
+    /// doc on [`Settings`]). So a `~/.kdx` shared with the Python has a line
+    /// here that this parser must carry through untouched. It used to read
+    /// `icon = something-a-later-slice-writes`, which was true when nothing
+    /// wrote an icon at all and is not the shape a real file has.
     #[test]
     fn settings_round_trip_and_keep_what_they_do_not_understand() {
         let d = tmpdir("settings");
@@ -923,7 +976,7 @@ mod tests {
         fs::write(
             &p,
             "# a comment\n\nname = wren\nscale = 1.5\nhistory = no\n\
-             foreground = #ff0000\nicon = something-a-later-slice-writes\n",
+             foreground = #ff0000\nicon = /home/wren/pictures/face.png\n",
         )
         .unwrap();
         let s = Settings::read(&p);
@@ -938,10 +991,7 @@ mod tests {
         let again = Settings::read(&p);
         assert_eq!(again, s);
         let text = fs::read_to_string(&p).unwrap();
-        assert!(
-            text.contains("icon = something-a-later-slice-writes"),
-            "{text}"
-        );
+        assert!(text.contains("icon = /home/wren/pictures/face.png"), "{text}");
     }
 
     /// A scale that is not one the toolkit would accept leaves the default

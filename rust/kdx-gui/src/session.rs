@@ -73,7 +73,7 @@ use std::time::Duration;
 use std::{fmt, io};
 
 use kdx_net::conn::{self, Conn, ConnError, Dir, Trace};
-use kdx_net::messages::{self, op, ChatListEntry, UserRecord, PUBLIC_CHAT};
+use kdx_net::messages::{self, op, ChatListEntry, Icon, UserRecord, PUBLIC_CHAT};
 use kdx_proto::keyderive::MASTER_LEN;
 use kdx_ui::app::Waker;
 
@@ -140,6 +140,18 @@ pub struct Dial {
     pub nick: String,
     pub foreground: [u8; 3],
     pub background: [u8; 3],
+    /// Our own §6.1 icon, and `None` when the person has never picked one.
+    ///
+    /// **It is here because the LOGIN's 100 needs it.** The colours were always
+    /// passed to `build_set_identity` and the icon was hard-coded `None`, so a
+    /// person's picture reached a server only if they pressed Apply in the
+    /// settings window after connecting — and then only on that run, because
+    /// nothing stored it either. `connect::Identity` fills this from
+    /// `identity::picked`, which `identity::restore` seeds from
+    /// `~/.kdx/icon.blk` before the first dial.
+    ///
+    /// Owned rather than borrowed: this struct crosses to a worker thread.
+    pub icon: Option<Icon>,
 }
 
 impl fmt::Debug for Dial {
@@ -159,6 +171,13 @@ impl fmt::Debug for Dial {
             .field("nick", &self.nick)
             .field("foreground", &self.foreground)
             .field("background", &self.background)
+            // A summary and not the icon: a derived `Debug` on an `Icon` prints
+            // a 256-entry palette and 32 rows of 32 indices, and `Dial` is what
+            // `--trace` and every failure message in this file print.
+            .field(
+                "icon",
+                &if self.icon.is_some() { "<set>" } else { "<none>" },
+            )
             .finish()
     }
 }
@@ -635,8 +654,19 @@ fn worker<W: Wake>(d: Dial, cmds: &Receiver<NetCmd>, mut out: Out<W>, trace: Opt
     };
     // dcc_port 0 leaves the template's default alone rather than advertising
     // "no listener"; this client never opens one (§8, §9).
-    let record =
-        messages::build_set_identity(ident, Some(d.foreground), Some(d.background), None, 0);
+    // The icon travels HERE, with the colours, and that is the fix: this call
+    // passed `None` for the fourth argument while passing both colours, so a
+    // client's icon never reached a server at login and had to be re-applied by
+    // hand on every connection. `None` is still valid — `build_set_identity`
+    // substitutes the stock template block for it — so a person who has picked
+    // no picture sends exactly the record they sent before.
+    let record = messages::build_set_identity(
+        ident,
+        Some(d.foreground),
+        Some(d.background),
+        d.icon.as_ref(),
+        0,
+    );
     if let Err(e) = conn.send_message(op::SET_IDENTITY, &record) {
         out.send(NetEvent::Failed {
             why: format!("cannot send 100 Set Identity to {addr}: {e}"),
@@ -1242,6 +1272,7 @@ mod tests {
             nick: "tester".to_string(),
             foreground: [0, 0, 0],
             background: [0xff, 0xcc, 0x00],
+            icon: None,
         };
         // `tx` is *moved* into the worker, so the receiver reports
         // `Disconnected` the moment the thread returns: that is how these tests
@@ -1347,6 +1378,7 @@ mod tests {
             nick: String::new(),
             foreground: [0, 0, 0],
             background: [0, 0, 0],
+            icon: None,
         };
         let started = Instant::now();
         let _h = dial(1, d, tx, waker, None);
@@ -1382,6 +1414,7 @@ mod tests {
             nick: String::new(),
             foreground: [0, 0, 0],
             background: [0, 0, 0],
+            icon: None,
         };
         // A path whose parent is a file, not a directory.
         let bad = std::env::temp_dir().join(format!("kdx-gui-trace-parent-{port}"));
@@ -1702,10 +1735,15 @@ mod tests {
             nick: "n".to_string(),
             foreground: [0, 0, 0],
             background: [0, 0, 0],
+            icon: None,
         };
         let s = format!("{d:?}");
         assert!(!s.contains("hunter2"), "{s}");
-        assert!(s.contains("<set>"), "{s}");
+        assert!(s.contains("password: \"<set>\""), "{s}");
+        // The icon is summarised for the same reason, though for length and not
+        // for secrecy: a derived `Debug` prints a 256-entry palette and 1024
+        // indices into every trace line and failure message this file writes.
+        assert!(s.contains("icon: \"<none>\""), "{s}");
     }
 
     // -- the trace file ------------------------------------------------------

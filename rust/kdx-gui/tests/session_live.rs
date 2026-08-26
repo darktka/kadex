@@ -128,6 +128,10 @@ fn dial_of(addr: &str, nick: &str) -> Dial {
         nick: nick.to_string(),
         foreground: [0x00, 0x00, 0x00],
         background: [0xff, 0xcc, 0x00],
+        // No icon: these tests assert what comes back off a live link, and a
+        // 100 carrying the stock template block is exactly the record a client
+        // that has never picked a picture sends.
+        icon: None,
     }
 }
 

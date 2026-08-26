@@ -556,3 +556,115 @@ fn the_decoders_own_message_is_bounded_before_it_reaches_a_label() {
     }
     assert!(seen_long, "no mutation reached png's CRC arm — retune the offsets");
 }
+
+// =============================================================================
+// The icon that outlives the run — `~/.kdx/icon.blk`
+// =============================================================================
+//
+// Two halves of one bug were fixed together, and each is useless alone: an
+// icon that is only sent has to be re-picked every run, and an icon that is
+// only stored is worn by nobody. The **sending** half is proved in
+// `tests/headless_client.rs`, which reads the login's own 100 out of a
+// `session::Dial`; what is here is the storing half and the refusal to break
+// on a bad file.
+//
+// Every one of these points `store::set_root` at a directory of its own first:
+// without it they would read and write the person's real `~/.kdx` and could
+// delete an icon somebody chose.
+
+fn home(name: &str) -> std::path::PathBuf {
+    let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../target/test-home")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    kdx_gui::store::set_root(Some(d.clone()));
+    d
+}
+
+/// A picture decoded, stored, and read back **as the same icon** — which is
+/// what makes the preview, the wire and the file one thing rather than three.
+#[test]
+fn an_icon_survives_being_put_away_and_fetched_again() {
+    let d = home("icon_round_trip");
+    assert_eq!(kdx_gui::store::icon_path(), d.join("icon.blk"));
+    assert!(icon::stored().is_none(), "a fresh home has no icon");
+
+    let png = rgb_png(64, 64, |x, y| (x * 4) << 16 | (y * 4) << 8 | 0x80);
+    let ic = icon::decode(&png).expect("a picture");
+    icon::store(&ic).expect("stored");
+
+    // **The bytes on disk are the bytes on the wire.** Not a private format:
+    // what was written is exactly what `to_block` hands to a 100 Set Identity,
+    // so "what is stored" and "what other people see" cannot drift apart.
+    let raw = std::fs::read(kdx_gui::store::icon_path()).expect("a file");
+    assert_eq!(raw, icon::to_block(&ic).expect("a block"));
+    assert_eq!(messages::parse_icon_block(&raw).as_ref(), Some(&ic));
+
+    let back = icon::stored().expect("it came back");
+    assert_eq!(back, ic, "the icon changed on the way through the disk");
+    // And it draws: the preview and the user list both go through this.
+    assert_eq!(icon::to_image(&back).at(0, 0), icon::to_image(&ic).at(0, 0));
+}
+
+/// **A corrupt or truncated stored icon is ignored, never fatal.**
+///
+/// The worst it may cost is one run's icon, and the identity window's flat
+/// swatch is what says so — see `icon::stored`, which argues why a startup that
+/// stopped over a 1.8 kB cache of a picture would be out of all proportion.
+#[test]
+fn a_stored_icon_that_is_wrong_in_any_way_is_simply_absent() {
+    home("icon_corrupt");
+    let path = kdx_gui::store::icon_path();
+    let ic = icon::decode(&rgb_png(32, 32, |x, y| (x << 16) | (y << 8))).expect("a picture");
+    let good = icon::to_block(&ic).expect("a block");
+
+    // Every prefix of a real block, which is every way a write can be cut short
+    // — a full disk, a machine that lost power, a copy that stopped.
+    for n in 0..good.len() {
+        std::fs::write(&path, &good[..n]).unwrap();
+        assert!(
+            icon::stored().is_none(),
+            "{n} of {} bytes parsed as an icon",
+            good.len()
+        );
+    }
+    // The whole thing still reads, so the loop above is not passing because
+    // nothing ever parses.
+    std::fs::write(&path, &good).unwrap();
+    assert!(icon::stored().is_some());
+
+    // Not a block at all; a directory where the file should be; and a file far
+    // larger than any block, which is refused on its LENGTH before it is read.
+    std::fs::write(&path, b"# kdx-gui settings\nname = wren\n").unwrap();
+    assert!(icon::stored().is_none(), "a settings file read as an icon");
+    std::fs::write(&path, vec![0u8; icon::MAX_BLOCK_BYTES + 1]).unwrap();
+    assert!(icon::stored().is_none(), "an over-long file was parsed");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(icon::stored().is_none(), "a directory read as an icon");
+}
+
+/// A block whose palette and bitmap disagree — the shape a hand-edited or
+/// half-written file has — is `None` rather than an icon with holes in it.
+#[test]
+fn a_block_that_contradicts_itself_is_not_an_icon() {
+    home("icon_inconsistent");
+    let path = kdx_gui::store::icon_path();
+    let ic = icon::decode(&rgb_png(32, 32, |x, _| x << 16)).expect("a picture");
+    let good = icon::to_block(&ic).expect("a block");
+
+    // The palette count is a `u8` at +0x01 holding entries MINUS ONE, so
+    // raising it moves the bitmap's start and leaves the wrong number of pixels.
+    let mut lying = good.clone();
+    lying[1] = 0xff;
+    assert!(icon::stored().is_none() || messages::parse_icon_block(&lying).is_none());
+    std::fs::write(&path, &lying).unwrap();
+    assert!(icon::stored().is_none(), "a lying palette count parsed");
+
+    // One byte of bitmap too many: neither 512 nor 1024, so no depth fits.
+    let mut fat = good.clone();
+    fat.push(0);
+    std::fs::write(&path, &fat).unwrap();
+    assert!(icon::stored().is_none(), "an over-long bitmap parsed");
+}
