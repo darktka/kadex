@@ -780,6 +780,15 @@ impl Client {
         if args.connect.is_some() {
             let act = connect::submit(ui, &ident);
             c.on_connect_action(ui, act);
+        } else if c.autoconnect(ui, &ident) > 0 {
+            // The connect box is open because an empty screen looks broken,
+            // and after this the screen is not empty: every auto entry is
+            // already dialling and its windows are on the way. Leaving the box
+            // up would show the LAST of them typed in and greyed out, which
+            // reads as a connection that has stalled.
+            let mut ev = Vec::new();
+            connect::close(ui, &mut ev);
+            c.scratch.append(&mut ev);
         }
 
         // Before the platform has built a single window: `Runner::reconcile`
@@ -788,6 +797,42 @@ impl Client {
         // a frame later.
         c.place_new(ui);
         c
+    }
+
+    /// Dial every address-book entry marked *Connect when the client starts*,
+    /// and say how many there were.
+    ///
+    /// Asked for from real use: *"Address book could include a 'connect on
+    /// startup' option so that users don't have to connect manually to their
+    /// favorite servers."* More than one may be marked — this client holds
+    /// several servers at once, which is the whole reason `state.rs` is keyed
+    /// by connection — and they go in the order they sit in the book.
+    ///
+    /// **`--connect` wins**, and is why the caller checks it first: somebody
+    /// who names an address on the command line means that one, and dialling
+    /// their four favourites as well would be a surprise with no way to say no
+    /// short of editing the book.
+    ///
+    /// Each entry goes through `connect::open` and `connect::submit` rather
+    /// than straight to `session::dial`, which is the same road `--connect`
+    /// takes and for the reason stated there: a second path to the same place
+    /// is a path that can quietly diverge from the one a person walks. It also
+    /// means an entry with a bad address is refused by the same code with the
+    /// same words.
+    ///
+    /// A tracker entry opens the server browser instead of a session, because
+    /// that is what `connect::submit` answers for one — which is right, and is
+    /// what the flag on the entry already means everywhere else.
+    fn autoconnect(&mut self, ui: &mut Ui, ident: &connect::Identity) -> usize {
+        let wanted: Vec<book::Entry> = book::load().into_iter().filter(|e| e.autoconnect).collect();
+        for e in &wanted {
+            let mut ev = Vec::new();
+            connect::open(ui, ident, Some(&e.prefill()), &mut ev);
+            self.scratch.append(&mut ev);
+            let act = connect::submit(ui, ident);
+            self.on_connect_action(ui, act);
+        }
+        wanted.len()
     }
 
     /// A client with no window behind it, for `tests/headless_client.rs` and

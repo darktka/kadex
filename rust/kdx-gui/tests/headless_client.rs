@@ -1073,3 +1073,92 @@ fn a_handle_whose_worker_has_gone_refuses() {
     drop(rx);
     assert!(!link.send(NetCmd::Join { chat_id: 1 }));
 }
+
+// =============================================================================
+// Connect on startup
+// =============================================================================
+
+/// An address-book entry marked *Connect when the client starts* is dialled
+/// before the first frame, and one that is not marked is left alone.
+///
+/// Asked for from real use: *"Address book could include a 'connect on startup'
+/// option so that users don't have to connect manually to their favorite
+/// servers."*
+///
+/// **No socket is opened by this test either**, and that wants saying because
+/// it looks as though one must be. `Client::dial` returns at once — it spawns
+/// the worker and creates the connection's state and windows — so what is
+/// asserted here is that the client *started* the connections, which is the
+/// decision this feature is. Whether a dial to `127.0.0.1:1` succeeds is the
+/// operating system's business and would make this a test of that.
+#[test]
+fn the_book_dials_its_marked_entries_at_startup() {
+    home("the_book_dials_its_marked_entries_at_startup");
+
+    let mark = |name: &str, address: &str, auto: bool| kdx_gui::book::Entry {
+        name: name.to_string(),
+        address: address.to_string(),
+        login: "wren".to_string(),
+        password: "pw".to_string(),
+        nick: "Wren".to_string(),
+        comments: String::new(),
+        tracker: false,
+        autoconnect: auto,
+    };
+    // Two marked and one not, and the unmarked one is in the MIDDLE so that a
+    // client which simply dialled the first N entries would fail.
+    kdx_gui::book::save(&[
+        mark("first", "127.0.0.1:1", true),
+        mark("skipped", "127.0.0.1:2", false),
+        mark("second", "127.0.0.1:3", true),
+    ])
+    .expect("the book is written");
+
+    let mut ui = ui();
+    let c = client(&mut ui);
+
+    // Two connections, and they are the two that were marked.
+    //
+    // `Client::servers` and not a window: `dial` returns at once and creates
+    // the connection's state and its worker, and the windows arrive when the
+    // server answers — which nothing here does, because nothing here opens a
+    // socket. What is being asserted is the decision, which is this list.
+    let addresses: Vec<String> = c
+        .servers()
+        .iter()
+        .map(|st| format!("{}:{}", st.host, st.port))
+        .collect();
+    assert_eq!(addresses, ["127.0.0.1:1", "127.0.0.1:3"], "in book order");
+
+    // And the connect box is gone: the screen is not empty any more, and a box
+    // left showing the last entry greyed out reads as a stalled connection.
+    assert!(
+        ui.windows().window(kdx_gui::connect::WIN).is_none(),
+        "the connect box was left open over two live connections"
+    );
+}
+
+/// A book with nothing marked leaves the client exactly as it was.
+///
+/// The control, and it is the one that would catch "dial everything".
+#[test]
+fn a_book_with_nothing_marked_dials_nothing() {
+    home("a_book_with_nothing_marked_dials_nothing");
+    kdx_gui::book::save(&[kdx_gui::book::Entry {
+        name: "manual".to_string(),
+        address: "127.0.0.1:1".to_string(),
+        login: "wren".to_string(),
+        password: "pw".to_string(),
+        nick: String::new(),
+        comments: String::new(),
+        tracker: false,
+        autoconnect: false,
+    }])
+    .expect("the book is written");
+
+    let mut ui = ui();
+    let c = client(&mut ui);
+    assert!(c.servers().is_empty(), "an unmarked entry was dialled");
+    // The connect box is still there, which is what an empty screen needs.
+    assert!(ui.windows().window(kdx_gui::connect::WIN).is_some());
+}

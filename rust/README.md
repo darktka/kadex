@@ -648,6 +648,33 @@ same reason but computes it *from the header's own numbers*, which grants
 whatever the file asks for; this is a fixed ceiling instead, and a test edits a
 real store's cost byte to check.
 
+## Connect on startup
+
+Asked for from real use: *"Address book could include a 'connect on startup'
+option so that users don't have to connect manually to their favorite
+servers."* The entry editor grows a second checkbox, and every entry carrying
+it is dialled before the first frame — more than one may be, because the client
+holds several servers at once, and they go in the order they sit in the book.
+
+`addressbook.tsv` grows an eighth column. `Entry::from_line` reads a missing
+column as absent rather than refusing the line, so every book on anybody's disk
+today still loads and every entry in it is `manual`, which is what those
+entries did. A test writes a seven-column line by hand to say so.
+
+Each entry goes through `connect::open` and `connect::submit` and not straight
+to `session::dial`, which is the road `--connect` already takes and for the
+reason stated there: a second path to the same place is a path that can quietly
+diverge from the one a person walks. A bad address is refused by the same code
+with the same words, and a tracker entry opens the server browser, because that
+is what `submit` answers for one.
+
+**`--connect` wins.** Somebody who names an address on the command line means
+that one, and dialling their four favourites as well would be a surprise with
+no way to say no short of editing the book. And when anything was dialled the
+connect box closes: it is open at startup because an empty screen looks broken,
+and after this the screen is not empty — leaving it up would show the last
+entry typed in and greyed out, which reads as a connection that has stalled.
+
 ## What the server refused, in words
 
 The status line read `server error on 411: Access Denied`, and the number is

@@ -55,6 +55,7 @@ const STATUS: WidgetId = WIN + 0x07;
 pub const EDIT_WIN: WidgetId = ids::BOOK_EDIT_WIN;
 const E_FIELD: WidgetId = EDIT_WIN + 0x10; // + 0..6, one per row
 const E_TRACKER: WidgetId = EDIT_WIN + 0x02;
+const E_AUTO: WidgetId = EDIT_WIN + 0x05;
 const E_SAVE: WidgetId = EDIT_WIN + 0x03;
 const E_CANCEL: WidgetId = EDIT_WIN + 0x04;
 
@@ -94,6 +95,21 @@ pub struct Entry {
     /// fails in a way that reads like a broken address. This slice carries the
     /// flag and says so; `session::dial` growing a `Kind` is the seam.
     pub tracker: bool,
+    /// Dial this entry when the client starts.
+    ///
+    /// Asked for from real use: *"Address book could include a 'connect on
+    /// startup' option so that users don't have to connect manually to their
+    /// favorite servers."* More than one entry may carry it — the client holds
+    /// several servers at once, which is the whole reason `state.rs` is keyed
+    /// by connection — and they are dialled in the order they sit in the book.
+    ///
+    /// Whatever the entry holds is what is dialled, an empty password
+    /// included — `connect::submit` never asks for anything, it sends what the
+    /// fields say, and an empty login there becomes `guest`. So an entry left
+    /// without a password because its owner did not want one on disk will be
+    /// refused by the server at startup rather than prompting, which is
+    /// visible and undoable; marking such an entry is a choice, not a trap.
+    pub autoconnect: bool,
 }
 
 impl Entry {
@@ -108,8 +124,13 @@ impl Entry {
         }
     }
 
-    /// One line of the file. Seven columns, always — a shorter line would be
+    /// One line of the file. Eight columns, always — a shorter line would be
     /// ambiguous about which field was missing.
+    ///
+    /// The eighth is newer than the other seven, and `from_line` reads a
+    /// missing column as absent rather than refusing the line, so a book
+    /// written before it existed still loads and every entry in it is
+    /// `manual` — which is what those entries did.
     fn to_line(&self) -> String {
         let f = store::field;
         [
@@ -120,12 +141,14 @@ impl Entry {
             f(&self.nick),
             f(&self.comments),
             (if self.tracker { "tracker" } else { "server" }).to_string(),
+            (if self.autoconnect { "auto" } else { "manual" }).to_string(),
         ]
         .join("\t")
     }
 
-    /// The reverse. A line with fewer than seven columns is read as far as it
-    /// goes rather than dropped: this is a file people edit.
+    /// The reverse. A line with fewer than eight columns is read as far as it
+    /// goes rather than dropped: this is a file people edit, and it is how a
+    /// book written before the eighth column still loads.
     fn from_line(line: &str) -> Option<Entry> {
         let cols: Vec<&str> = line.split('\t').collect();
         let get = |i: usize| cols.get(i).map(|s| store::unfield(s)).unwrap_or_default();
@@ -141,6 +164,7 @@ impl Entry {
             nick: get(4),
             comments: get(5),
             tracker: get(6) == "tracker",
+            autoconnect: get(7) == "auto",
         })
     }
 }
@@ -240,7 +264,9 @@ pub enum Action {
 // =============================================================================
 
 const GEOM: Rect = Rect::new(240, 120, 458, 240);
-const EDIT_GEOM: Rect = Rect::new(320, 180, 418, 260);
+// Two checkboxes under the six rows now, so the window is a row taller
+// than the Python's.
+const EDIT_GEOM: Rect = Rect::new(320, 180, 418, 286);
 
 /// The six rows of the editor, in `_addrbook_edit`'s order.
 const EDIT_ROWS: [(&str, bool); 6] = [
@@ -555,11 +581,21 @@ fn open_editor(ui: &mut Ui, entry: Option<(usize, Entry)>, ev: &mut Vec<Event>) 
             .width(250),
         ));
         c.add(Box::new(
-            Button::new(E_SAVE, Point::new(226, 220), 84, "Save", &th).default(true),
+            CheckBox::new(
+                E_AUTO,
+                Point::new(120, 12 + EDIT_ROWS.len() as i32 * 28 + 24),
+                "Connect when the client starts",
+                &th,
+            )
+            .checked(e.autoconnect)
+            .width(250),
+        ));
+        c.add(Box::new(
+            Button::new(E_SAVE, Point::new(226, 246), 84, "Save", &th).default(true),
         ));
         c.add(Box::new(Button::new(
             E_CANCEL,
-            Point::new(316, 220),
+            Point::new(316, 246),
             84,
             "Cancel",
             &th,
@@ -584,6 +620,9 @@ fn save_editor(ui: &mut Ui, ev: &mut Vec<Event>) {
     let tracker = widget_mut::<CheckBox>(w.content_mut(), E_TRACKER)
         .map(|c| c.is_checked())
         .unwrap_or(false);
+    let autoconnect = widget_mut::<CheckBox>(w.content_mut(), E_AUTO)
+        .map(|c| c.is_checked())
+        .unwrap_or(false);
 
     // The password keeps its spaces; everything else is trimmed. `_addrbook_edit`
     // does exactly this — `{k: fields[k].text.strip()}` and then
@@ -599,6 +638,7 @@ fn save_editor(ui: &mut Ui, ev: &mut Vec<Event>) {
         nick: got[4].trim().to_string(),
         comments: got[5].trim().to_string(),
         tracker,
+        autoconnect,
     };
     ui.windows_mut().close_window(EDIT_WIN, ev);
 
@@ -654,6 +694,7 @@ mod tests {
             nick: "wren".into(),
             comments: "somebody's board".into(),
             tracker: false,
+            autoconnect: false,
         }
     }
 
@@ -689,6 +730,42 @@ mod tests {
         assert_eq!(back[0].name, "label");
         assert_eq!(back[0].address, "host.example");
         assert_eq!(back[0].login, "");
+    }
+
+    /// The eighth column, and the compatibility that matters more than it.
+    #[test]
+    fn connect_on_startup_survives_the_file_and_an_old_book_does_too() {
+        home("connect_on_startup_survives_the_file");
+        let p = tmp("autoconnect");
+        let mut a = entry();
+        a.autoconnect = true;
+        write(&p, &[a.clone(), entry()]).unwrap();
+        let back = read(&p);
+        assert_eq!(back.len(), 2);
+        assert!(back[0].autoconnect, "the flag did not survive the file");
+        assert!(!back[1].autoconnect);
+        assert_eq!(back[0], a, "and nothing else moved");
+
+        // **A book written before this column existed.** Seven fields, which
+        // is what every `addressbook.tsv` on anybody's disk holds today — it
+        // has to load, and every entry in it has to be `manual`, because that
+        // is what those entries did.
+        std::fs::write(
+            &p,
+            "The Board\tkdx.example:10700\twren\tpw\twren\t\tserver\n",
+        )
+        .unwrap();
+        let old = read(&p);
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].login, "wren");
+        assert!(!old[0].autoconnect, "an old book must not dial by itself");
+
+        // And the two spellings are distinguishable, so a hand-edited `auto`
+        // works and a typo does not silently become one.
+        for (col, want) in [("auto", true), ("manual", false), ("", false), ("yes", false)] {
+            std::fs::write(&p, format!("n\tkdx.example\tl\tp\tk\tc\tserver\t{col}\n")).unwrap();
+            assert_eq!(read(&p)[0].autoconnect, want, "column {col:?}");
+        }
     }
 
     /// A book nobody has written is an empty book, not a failure.
@@ -809,7 +886,8 @@ mod tests {
     fn every_id_belongs_to_this_module() {
         home("every_id_belongs_to_this_module");
         for id in [
-            LIST, B_CONNECT, B_ADD, B_EDIT, B_REMOVE, B_CLOSE, STATUS, E_TRACKER, E_SAVE, E_CANCEL,
+            LIST, B_CONNECT, B_ADD, B_EDIT, B_REMOVE, B_CLOSE, STATUS, E_TRACKER, E_AUTO,
+            E_SAVE, E_CANCEL,
         ] {
             assert!(owns(id), "{id:#x}");
             assert!(ids::server_of(id).is_none(), "{id:#x} looks like a server");
