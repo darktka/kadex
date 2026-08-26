@@ -685,6 +685,12 @@ const GAP: i32 = 6;
 /// each side, plus the two pixels of window frame. Change `BUTTON_W` or add a
 /// sixth button and this follows, which is the property that was missing.
 const MIN_W: i32 = 2 + 2 * GAP + BUTTONS_W;
+// Wide enough for the row of buttons, checked at compile time. At 360 the
+// fifth button (Upload) hung off the right edge of the frame; `MIN_W` is
+// computed from the row now, so a sixth button moves it rather than falling
+// off — and if some later edit makes it a literal again, this stops the build
+// instead of a test.
+const _: () = assert!(MIN_W >= 2 + 2 * GAP + BUTTONS_W);
 
 /// The content panel of a 420 px window under an 18 px title bar.
 const DESIGN_CONTENT_H: i32 = 420 - 18 - 2;
@@ -1461,10 +1467,9 @@ mod tests {
     /// so a sixth button would move it rather than fall off.
     #[test]
     fn the_minimum_width_holds_every_button() {
-        assert!(
-            MIN_W >= 2 + 2 * GAP + BUTTONS_W,
-            "MIN_W {MIN_W} is narrower than the {BUTTONS_W} px of buttons it has to hold"
-        );
+        // The constant half of this is a `const _` beside `MIN_W` itself, so
+        // it fails the *build* rather than a test run; what is left here is
+        // the part that depends on how many buttons the row actually has.
         let last_right = GAP + (ids::FILE_BUTTONS.len() as i32 - 1) * BUTTON_STEP + BUTTON_W;
         assert!(
             last_right <= MIN_W - 2,

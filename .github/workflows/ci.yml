@@ -1,0 +1,34 @@
+# Everything is in `ci.sh`, deliberately.
+#
+# A workflow that spelled the steps out here would be a second copy of them,
+# and the copy that runs on a laptop is the one that has to be right — this
+# project is developed by running things, not by pushing them. So this file is
+# a runner and nothing else, and `./ci.sh` is what anybody can run to see the
+# same verdict.
+#
+# What it cannot do here and does on a real machine: the `--ignored` live tests
+# need `KDXServer.lexe`, which this repository does not carry (AGENTS.md: the
+# vendor binaries are never redistributed). `ci.sh` leaves them out for the
+# same reason and says so.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          # The other platforms' arms. `kdx-gui` is the only crate with real
+          # per-platform code, and it is the one that rots silently; `ci.sh`
+          # skips a target whose std is absent, so adding them here is what
+          # turns those two SKIPs into checks.
+          rustup target add x86_64-pc-windows-gnu
+      - name: ci.sh
+        run: ./ci.sh

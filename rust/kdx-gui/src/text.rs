@@ -152,6 +152,14 @@ pub const CLIP_PROSE: usize = 8192;
 /// so the 500 that are kept are the ones being read.
 pub const NEWS_POSTS_MAX: usize = 500;
 
+// The caps have to be ordered the way the windows use them, or a title would
+// be allowed to be longer than a cell. A `const _` and not a test: these are
+// constants, so the check belongs to the build, and clippy says so about any
+// assertion whose value it can compute.
+const _: () = assert!(CLIP_TITLE < CLIP_CELL);
+const _: () = assert!(CLIP_CELL < CLIP_PROSE);
+const _: () = assert!(NEWS_POSTS_MAX > 0);
+
 // =============================================================================
 // Measuring
 // =============================================================================
@@ -950,15 +958,6 @@ mod tests {
 mod clip_tests {
     use super::*;
     use std::time::Instant;
-
-    /// The four caps have to be ordered the way the windows use them, or a
-    /// title would be allowed to be longer than a cell.
-    #[test]
-    fn the_caps_are_ordered_the_way_the_windows_use_them() {
-        assert!(CLIP_TITLE < CLIP_CELL);
-        assert!(CLIP_CELL < CLIP_PROSE);
-        assert!(NEWS_POSTS_MAX > 0);
-    }
 
     /// A string under the cap comes back as itself: this is on the path of
     /// every nickname in every list, and a client that ellipsised `"tim"`
