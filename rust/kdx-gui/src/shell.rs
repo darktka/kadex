@@ -59,8 +59,8 @@ use crate::state::{self, Change, Compose, ServerState};
 use crate::store::{self, LogKind};
 use crate::transfer::{self, Transfer, TransferId, XferMsg};
 use crate::{
-    accounts, admin, appearance, book, chatwin, connect, fileops, files, folderacl, icon,
-    identity, ids, info,
+    accounts, admin, appearance, book, chatwin, connect, desktop, fileops, files, folderacl,
+    icon, identity, ids, info,
     local, menu, monitors, news, newsgroup, newspost, pm, roomedit, rooms, serverwin, session,
     text, xferwin, Args,
 };
@@ -1438,13 +1438,18 @@ impl Client {
                 true
             }
             Some(serverwin::Action::ChatContext { at, row, line }) => {
+                // The menu is built from the line BEFORE the context takes it:
+                // `Open <url>` items are a function of what is under the
+                // pointer, and the shell finds those URLs again in the context
+                // when one is picked. Both ends read the same string.
+                let items = menu::chat_context_menu(row, line.as_deref());
                 self.context = Some(Context::Chat {
                     server: s,
                     chat: PUBLIC_CHAT,
                     line,
                 });
                 ui.windows_mut()
-                    .open_menu(ids::server_win(s), at, menu::chat_context_menu(row));
+                    .open_menu(ids::server_win(s), at, items);
                 true
             }
             Some(serverwin::Action::Rooms) => {
@@ -1805,6 +1810,11 @@ impl Client {
             Command::Accounts => self.open_accounts(ui),
             Command::ChangePassword => self.open_admin_form(ui, AdminForm::Password),
             Command::Appearance => self.open_appearance(ui),
+            Command::CopyAll => self.copy_all(ui),
+            Command::CopyDescription => self.copy_description(ui),
+            Command::CopyName => self.copy_name(ui),
+            Command::RefreshUsers => self.refresh_users(ui),
+            Command::OpenUrl(n) => self.open_url(ui, n),
             Command::ServerSettings => {
                 self.open_admin_form(ui, AdminForm::Settings);
                 if let Some(server) = self.active {
@@ -2027,6 +2037,177 @@ impl Client {
             t.set_text(&line);
         }
         self.say_in_room(ui, s, chat, "the line is in the box, to edit or to send");
+    }
+
+    // -------------------------------------------------------------------------
+    // The four commands that talk to the desktop, and the one that talks to
+    // nobody
+    // -------------------------------------------------------------------------
+    //
+    // None of these sends a byte. Three put text on the clipboard through
+    // `crate::desktop`, whose head argues at length for why that is a process
+    // spawn rather than a dependency; one hands a URL to a browser the same
+    // way; and `Refresh User List` writes nothing anywhere, because there is
+    // nothing to write.
+    //
+    // **Every one of them reports where the text went**, and by name — "copied
+    // 412 characters" is what `kdx_gui.py::copy_text` says, and a copy that
+    // says nothing is indistinguishable from a copy that failed.
+
+    /// Put `text` on the clipboard and say so on the right status line.
+    ///
+    /// It returns the line rather than writing it, because the three callers
+    /// speak in three different places: a transcript's own status line, the
+    /// sidebar, the file browser's. A copy reported in the wrong window is a
+    /// copy a person will think did not happen, and this function does not know
+    /// which window it is in.
+    fn copy_to_clipboard(what: &str, text: &str) -> String {
+        if text.is_empty() {
+            return format!("there is no {what} to copy");
+        }
+        match desktop::copy(text) {
+            // The character count and not the byte count: it is what a person
+            // sees, and `kdx_gui.py` counts the same way because Python does.
+            Ok(who) => format!(
+                "copied {} characters with {who}",
+                text.chars().count()
+            ),
+            Err(why) => format!("copy failed: {why}"),
+        }
+    }
+
+    /// `Copy All` — the whole transcript of the room the menu was opened over.
+    ///
+    /// The rows as they are on screen, joined by newlines: they have already
+    /// been wrapped to the window's width, so what is copied is what is shown
+    /// including the folds. The alternative — keeping an unwrapped copy of every
+    /// line to copy instead — is a second transcript to hold and to keep in
+    /// step, for a difference nobody asked for.
+    fn copy_all(&mut self, ui: &mut Ui) {
+        let Some(Context::Chat { server, chat, .. }) = self.context.clone() else {
+            return;
+        };
+        let text = self
+            .server(server)
+            .and_then(|st| st.chats.get(&chat))
+            .map(|room| {
+                room.rows
+                    .iter()
+                    .map(|(line, _)| line.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        let said = Client::copy_to_clipboard("transcript", &text);
+        self.say_in_room(ui, server, chat, &said);
+    }
+
+    /// `Copy Description` — what the person the menu was opened over says about
+    /// themselves. String 2 of their §6.1 record.
+    fn copy_description(&mut self, ui: &mut Ui) {
+        let Some(Context::User { server, user }) = self.context.clone() else {
+            return;
+        };
+        let Some(id) = user else {
+            self.status(ui, "no one under the pointer");
+            return;
+        };
+        // By user id and never by row: the list is rebuilt by every 202 that
+        // arrives, and the menu is open across those.
+        let found = self
+            .server(server)
+            .and_then(|st| st.users.iter().find(|u| u.user_id == id).cloned());
+        let Some(u) = found else {
+            self.status(ui, "they have left");
+            return;
+        };
+        let said = Client::copy_to_clipboard("description", &u.status);
+        // Named, because a description is short and a person who copied the
+        // wrong one has no other way to find out.
+        let said = match said.starts_with("copied") {
+            true => format!("{said} — {}'s description", text::clip(&u.name, text::CLIP_CELL)),
+            false => said,
+        };
+        self.status(ui, &said);
+    }
+
+    /// `Copy Name` — the §7.3 name of the file or folder the menu was opened
+    /// over, exactly as the 401 gave it.
+    fn copy_name(&mut self, ui: &mut Ui) {
+        let Some(Context::File { server, item, .. }) = self.context.clone() else {
+            return;
+        };
+        let Some(hit) = item else {
+            self.status(ui, "no item under the pointer");
+            return;
+        };
+        let said = Client::copy_to_clipboard("name", &hit.name);
+        // **Into STATE, not into the widget**, and for the reason the refusal
+        // line beside it carries: the browser's status label is rewritten from
+        // `ServerState` on every redraw, so a line poked straight into it lives
+        // until the next frame and then turns back into the row's own
+        // description. That is what the first wiring of this did, and the test
+        // caught it by reading the label rather than by trusting the call.
+        if let Some(st) = self.servers.iter_mut().find(|x| x.id == server) {
+            st.fileop_note = Some(said.clone());
+        }
+        self.refresh_files(ui, server);
+        files::set_status(ui, server, &said);
+    }
+
+    /// `Open URL` — the n-th URL in the line the menu was opened over.
+    ///
+    /// Found again rather than carried: a menu action is a `u32` and cannot
+    /// hold a string, so `menu::chat_context_menu` numbered the URLs it found
+    /// in the line and this reads the same line out of the same context. Both
+    /// ends call `desktop::urls`, so they cannot disagree about what a URL is.
+    fn open_url(&mut self, ui: &mut Ui, n: usize) {
+        let Some(Context::Chat { server, chat, line }) = self.context.clone() else {
+            return;
+        };
+        let Some(url) = line.as_deref().map(desktop::urls).and_then(|u| u.into_iter().nth(n)) else {
+            // Reachable: the menu is open while a 208 can arrive, and a person
+            // can pick an item after the line under it has scrolled away.
+            self.say_in_room(ui, server, chat, "that line has no such URL any more");
+            return;
+        };
+        // The URL as HANDED OVER, not the one the menu labelled: the label is
+        // elided at 40 characters and `www.example.org` is opened as
+        // `http://www.example.org`, so the only string worth putting on a status
+        // line is the one `desktop` reports back.
+        let said = match desktop::open_url(&url) {
+            Ok((who, opened)) => format!("opened {opened} with {who}"),
+            Err(why) => format!("could not open it: {why}"),
+        };
+        self.say_in_room(ui, server, chat, &text::clip(&said, text::CLIP_PROSE));
+    }
+
+    /// `Refresh User List` — **nothing goes on the wire.**
+    ///
+    /// §7.9's table makes 108 a Ping answered by a 109 Pong, and
+    /// `kdx_gui.py::refresh_users` sends nothing either: it re-renders the rows
+    /// it already holds. There is no "send me the user list again" request in
+    /// this protocol; a 202 arrives when the list changes.
+    ///
+    /// So this writes the widgets from state, which in a client whose widgets
+    /// are ONLY ever written from state is a redraw and nothing more. It is
+    /// kept because the vendor's menu has it and an absent command cannot be
+    /// told from a refused one — and it says how many people it drew, so that
+    /// pressing it is not indistinguishable from pressing nothing.
+    fn refresh_users(&mut self, ui: &mut Ui) {
+        let Some(Context::User { server, .. }) = self.context.clone() else {
+            return;
+        };
+        let n = self.server(server).map(|st| st.users.len()).unwrap_or(0);
+        self.refresh(ui, server, Change {
+            users: true,
+            ..Default::default()
+        });
+        serverwin::set_status(
+            ui,
+            server,
+            &format!("{n} {} on the list", if n == 1 { "person" } else { "people" }),
+        );
     }
 
     /// `(window, entry box)` for whichever window shows one room.
@@ -3793,16 +3974,14 @@ impl Client {
                 row,
                 line,
             } => {
+                let items = menu::chat_context_menu(row, line.as_deref());
                 self.context = Some(Context::Chat {
                     server: s,
                     chat: chat_id,
                     line,
                 });
-                ui.windows_mut().open_menu(
-                    ids::room_win(s, slot),
-                    at,
-                    menu::chat_context_menu(row),
-                );
+                ui.windows_mut()
+                    .open_menu(ids::room_win(s, slot), at, items);
             }
             // A member row. A double-click arrives here with `at` at the origin
             // and a row in hand — `menu::open_menu` would put a popup in the

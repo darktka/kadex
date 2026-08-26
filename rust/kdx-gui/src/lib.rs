@@ -59,6 +59,7 @@ pub mod banner;
 pub mod book;
 pub mod chatwin;
 pub mod connect;
+pub mod desktop;
 pub mod fileops;
 pub mod files;
 pub mod folderacl;

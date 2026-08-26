@@ -959,6 +959,34 @@ pub mod act {
     /// Open the Appearance picker. **Local**: a `.hap` is a file on this disk.
     pub const APPEARANCE: u32 = APP_BASE + 0x76;
 
+    // -------------------------------------------------------------------------
+    // The four commands that talk to the DESKTOP rather than to a server
+    // -------------------------------------------------------------------------
+    //
+    // None of these is on the wire, and none of them was waiting for an opcode:
+    // they were waiting for a way to reach the clipboard and the browser, which
+    // `crate::desktop` now has. Its head says why that is a process spawn.
+
+    /// Copy the whole transcript of the room the menu was opened over.
+    pub const COPY_ALL: u32 = APP_BASE + 0x77;
+    /// Copy the description of the person the menu was opened over.
+    pub const COPY_DESCRIPTION: u32 = APP_BASE + 0x78;
+    /// Copy the name of the file or folder the menu was opened over.
+    pub const COPY_NAME: u32 = APP_BASE + 0x79;
+    /// Redraw the user list from state. **Nothing goes on the wire**: 108 is
+    /// Ping (§7.9) and `kdx_gui.py::refresh_users` re-renders what it holds.
+    pub const REFRESH_USERS: u32 = APP_BASE + 0x7A;
+
+    /// `OPEN_URL + n` opens the n-th URL in the line the menu was opened over.
+    ///
+    /// An INDEX into what `desktop::urls` finds in that line, capped at
+    /// [`MAX_URLS`] — the Python's `[:3]`. The URL itself is not carried here:
+    /// a menu action is a `u32`, and the line is in the context the menu was
+    /// opened with, which is the same place `Copy Line` reads it from.
+    pub const OPEN_URL: u32 = APP_BASE + 0x7C;
+    /// How many `Open` items one line may contribute — `URL_RE.findall(line)[:3]`.
+    pub const MAX_URLS: usize = 3;
+
     /// `PICK_SERVER + n` makes `servers[n]` the active one — an INDEX into the
     /// slice the menu was built from, not a [`crate::session::ServerId`].
     pub const PICK_SERVER: u32 = APP_BASE + 0x100;

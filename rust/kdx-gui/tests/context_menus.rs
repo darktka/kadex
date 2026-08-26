@@ -43,7 +43,7 @@ use std::sync::mpsc::Receiver;
 use kdx_gui::session::{self, Inbound, NetCmd, NetEvent, ServerId};
 use kdx_gui::shell::Client;
 use kdx_gui::state::ServerState;
-use kdx_gui::{book, files, ids, menu, news, xferwin, Args};
+use kdx_gui::{book, desktop, files, ids, menu, news, xferwin, Args};
 use kdx_net::files::{FileItem, FOLDER_SIZE, KIND_FILE, KIND_FOLDER, SUBTYPE_FILE, SUBTYPE_PLAIN_FOLDER};
 use kdx_ui::app::Ui;
 use kdx_ui::list::ListView;
@@ -59,13 +59,14 @@ use kdx_ui::{Event, Point, Rect, WidgetId};
 /// `headless_client.rs` says why at length and it applies here twice over: the
 /// address book tests READ that directory, so a book left behind by an earlier
 /// run would decide whether a menu had a `Connect` in it.
-fn home(name: &str) {
+fn home(name: &str) -> PathBuf {
     let d = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../target/test-home")
         .join(name);
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    kdx_gui::store::set_root(Some(d));
+    kdx_gui::store::set_root(Some(d.clone()));
+    d
 }
 
 /// A screen of 1024x768 logical pixels with the clock pinned — a title bar's
@@ -548,41 +549,65 @@ fn upload_off_the_menu_opens_the_dialog() {
     );
 }
 
-/// A greyed item is inert when it is pressed.
+/// `Copy Name` — **the last greyed item on this menu, and it is not grey now.**
 ///
-/// `Menu::on_mouse_down` pushes no pick for a disabled item, so the shell never
-/// hears about it — and the proof is that nothing at all happened: no frame on
-/// the wire, no window, and the status line unchanged.
+/// This test used to prove the opposite: that a disabled item is inert when it
+/// is pressed, because `Menu::on_mouse_down` pushes no pick for one. There is
+/// no disabled item left in the browser's menu to prove it with, so it proves
+/// the thing that replaced it — that picking `Copy Name` puts the name where a
+/// clipboard would be, and still sends nothing.
+///
+/// The clipboard is a `sh` script writing to a file, through
+/// `desktop::set_helpers_for_test`: a test must not replace the clipboard of
+/// the person running it, and must not fail on a machine with no `xclip`.
 #[test]
-fn a_deferred_item_in_the_browsers_menu_does_nothing_at_all() {
-    home("files_menu_deferred");
+fn copy_name_puts_the_name_on_the_clipboard_and_nothing_on_the_wire() {
+    let dir = home("files_menu_copy");
     let mut ui = ui();
     let mut c = client(&mut ui);
     let rx = browser(&mut c, &mut ui);
     let win = ids::files_win(1);
     let list = ids::files_list(1);
 
-    second_click_row(&mut c, &mut ui, win, list, FILE_ROW);
-    let before = label_text(&ui, win, ids::files_status(1));
-    let _ = sent(&rx);
+    let out = dir.join("clipboard.txt");
+    let script: &'static str = Box::leak(format!("cat > {out:?}").into_boxed_str());
+    desktop::set_helpers_for_test(Some((
+        vec![desktop::Helper {
+            program: "sh",
+            args: Box::leak(Box::new(["-c", script])),
+        }],
+        Vec::new(),
+    )));
 
-    // **One, where this list used to be six.** Rename, Move, Make Alias and
-    // Delete became `fileops`'s, `Get Info` became `info`'s, and what is left
-    // grey on this menu is the one command that waits on a clipboard.
+    second_click_row(&mut c, &mut ui, win, list, FILE_ROW);
+    let _ = sent(&rx);
     let items = menu::files_context_menu(Some(menu::FileTarget::File));
-    let grey = "Copy Name";
     let it = items
         .iter()
-        .find(|i| i.label == grey)
-        .unwrap_or_else(|| panic!("no {grey:?}"));
-    assert!(!it.enabled, "{grey:?} is drawn live");
-    pick(&mut c, &mut ui, &items, grey);
-    assert!(sent(&rx).is_empty(), "a deferred item reached the wire");
-    assert_eq!(label_text(&ui, win, ids::files_status(1)), before);
+        .find(|i| i.label == "Copy Name")
+        .expect("no Copy Name");
+    assert!(it.enabled, "Copy Name is still drawn grey");
+    pick(&mut c, &mut ui, &items, "Copy Name");
+
+    assert_eq!(
+        std::fs::read_to_string(&out).expect("the clipboard file"),
+        "readme.txt",
+        "the §7.3 name, exactly as the 401 gave it"
+    );
+    assert!(
+        sent(&rx).is_empty(),
+        "a local command reached the wire — there is no copy opcode"
+    );
+    // And it says so, in the browser's own status line rather than the
+    // sidebar's: a copy reported in the wrong window reads as a copy that did
+    // not happen.
+    let said = label_text(&ui, win, ids::files_status(1));
+    assert!(said.starts_with("copied 10 characters"), "status was {said:?}");
     assert!(
         ui.windows().window(ids::upload_win(1)).is_none(),
-        "a deferred item opened a window"
+        "Copy Name opened a window"
     );
+    desktop::set_helpers_for_test(None);
 }
 
 /// **Peer text under a menu never reaches a measurer whole.**

@@ -35,25 +35,18 @@ Empty Trash, Broadcast - user icons, **the community's `.hap` appearances**
 and the conversation logs.**
 
 What is left is a list rather than a paragraph, and it is in the binary rather
-than in a comment: `menu::DEFERRED` is **seven** commands, each carrying the
-seam a later slice hangs it off, and each appears in its own menu **greyed under
-its own label** rather than being absent - because a menu that omits a command
-cannot be told from a server that refused it. What is in it now is nothing to do
-with the wire:
+than in a comment: `menu::DEFERRED` is **two** commands, each carrying the seam a
+later slice hangs it off, and each appears in its own menu **greyed under its own
+label** rather than being absent - because a menu that omits a command cannot be
+told from a server that refused it.
 
-* **Copy All, Copy Name, Copy Description** and **Open URL** want a clipboard
-  and a way to hand a URL to the desktop. `winit` 0.30 has neither - its own
-  `event_loop.rs` carries the maintainer's TODO where a clipboard API would go -
-  so these four are a decision about a dependency rather than a slice of
-  protocol work.
-* **Refresh User List** has nothing to send. 108 is Ping and 109 is Pong; the
-  Python's own command re-renders the list it already has.
-* **Voice Controls** and **Voice Conference** are peer-to-peer audio and are not
-  in this crate at all. The Python's voice has no audio backend either.
-
-Everything that was deferred for being a *write* is now live, and so is
-Appearance - the last of the deferred commands that was finished work waiting
-for a caller.
+Both are **voice**: `Voice Controls` and `Voice Conference With This Room`. They
+are peer-to-peer audio - a listener, a peer connection and a sound device, none
+of which is in this workspace - and `impl/kdxui/sounds.py` has no audio backend
+either, so the Python cannot be ported here, only reimplemented. Everything else
+that was ever in that table is live: the writes, the administration windows,
+Appearance, and the four commands that talk to the desktop rather than to a
+server (below).
 
 More than one server at a time, which the Python defers, because per-server
 state and per-server windows make it nearly free - and because it deletes a
@@ -687,6 +680,74 @@ absent; the four that matter most - the unreadable file, the missing folder, the
 KDX default, the setting that no longer resolves - need nothing but this
 repository.
 
+## The clipboard, and a URL out of a chat line
+
+Four commands sat in `menu::DEFERRED` for the same reason and it was not a
+protocol one. **`winit` 0.30 has no clipboard API** - its `event_loop.rs`
+carries the maintainer's own `TODO(kchibisov): Remove cfg when the clipboard
+will be added` - so `Copy All`, `Copy Name` and `Copy Description` had nowhere
+to put anything, and `Open URL` had no way to reach a browser.
+
+`kdx-gui/src/desktop.rs` is the answer, and it is a **process spawn**:
+`pbcopy` / `wl-copy` / `xclip` / `xsel` / `clip.exe`, and `open` / `xdg-open` /
+`gio open` / `cmd /c start`. The alternative was a crate - `arboard` or
+`copypasta`, each pulling a per-platform stack of `objc2` or of `x11rb` *and*
+`wayland-client` - into a workspace whose §"No dependencies, on purpose" argues
+at length for having taken exactly one, and taken it only because a window
+cannot be opened without the platform's help.
+
+The case is not only "no dependency". **A clipboard owner in X11 is a process
+that stays alive to serve the selection**, which is exactly what `xclip` is and
+what a library linked in here would have to become; handing that to the tool the
+desktop already ships keeps this client's lifetime simple. And half of it was
+already the reference implementation's answer: `kdx_gui.py::open_url` spawns
+`open`/`xdg-open` too. What it costs is a machine with none of the helpers
+installed, where copying fails - **with a line naming what it looked for**,
+which is a better failure than a silent one.
+
+### Three things worth knowing
+
+**A URL out of a chat line is a peer's bytes.** `desktop::open_url` refuses
+anything that is not `http://`, `https://` or `ftp://`. `open` on macOS will
+happily open a `file://` URL or an application's own scheme, and an argument
+beginning with `-` can be read as a flag by the helper rather than as a URL.
+Both are reachable from a line somebody else typed, so the check lives in the
+function that hands the string to the operating system rather than at the call
+site. `www.example.org` is opened as `http://www.example.org`, and the status
+line names **what was handed over** rather than what was clicked - they differ in
+exactly that case.
+
+**The chat menu takes the vendor's shape again.** `_text_context` appends an
+`Open <url>` item per URL in the line, up to three, and none when the line has
+none; this was a single greyed `Open URL`, because a menu that changed shape with
+the line under the pointer would only have made a missing feature harder to
+find. `act::OPEN_URL + n` is the n-th URL, and the shell re-finds it in the same
+context the menu was built from - both ends call `desktop::urls`, so they cannot
+disagree about what a URL is. `URL_RE` is ported by hand rather than by pulling
+in a regex engine for one pattern.
+
+**`Refresh User List` sends nothing, and that is the whole finding.** Its seam
+used to promise "108 over `NetCmd::Raw`; 101 comes back". §7.9 makes **108 Ping,
+answered by 109 Pong**, and `kdx_gui.py::refresh_users` sends nothing either - it
+re-renders the rows it already holds. There is no "send me the user list again"
+request in this protocol. So the command writes the widgets from state, which in
+a client whose widgets are only ever written from state is a redraw; it is kept
+because the vendor's menu has it, and it says how many people it drew so that
+pressing it is not indistinguishable from pressing nothing.
+
+`tests/desktop_commands.rs` drives all four through the real input path, with a
+`sh` script in place of `pbcopy` and of `open` (`desktop::set_helpers_for_test`,
+which is `store::set_root`'s pattern): **a test must not replace the clipboard of
+the person running it**, and must not fail on a machine with no `xclip`. The real
+`pbcopy` is checked by `desktop`'s own round-trip test, `#[ignore]`d and run
+deliberately - it saves the clipboard and puts it back. The tests pick the
+SECOND URL in a two-URL line, because an off-by-one between the menu and the
+shell is invisible when there is only ever one; and each one measures the open
+popup against the items it is picking from, because a click that lands on the
+wrong row would otherwise fail somewhere else entirely.
+
+    cargo test -p kdx-gui --test desktop_commands     # captures/rust23/gui-chat-urls.png
+
 ## Building the client on macOS
 
     ./build-macos-app.sh            # from rust/. Compiles AND packages.
@@ -807,6 +868,14 @@ other four crates are unchanged and it is shown rather than claimed:
 frameworks on macOS and libc plus dlopened X11/Wayland on Linux - nothing
 third-party either way. That is a real change of character and it is the price
 of a window.
+
+**`kdx-gui` keeps the rule too, and it cost something to keep.** The clipboard
+and the URL opener are the one place where a crate was the obvious answer -
+`arboard` alone would have added an `objc2` stack on macOS and both an `x11rb`
+and a `wayland-client` one on Linux, to a client that already links a window
+toolkit. `kdx-gui/src/desktop.rs` spawns the desktop's own helper instead, which
+is what `impl/kdx_gui.py::open_url` already did for half of it. See the section
+above for the argument and for what it costs.
 
 The three DejaVu 2.37 faces in `kdx-ui/fonts/` are `include_bytes!`d into the
 binary (1.8 MB). They are freely-licensed third-party assets, not vendor

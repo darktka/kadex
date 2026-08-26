@@ -152,40 +152,22 @@ pub struct Deferred {
 ///
 /// `static`, not `const`: [`decode`] hands out `&'static Deferred`, and a
 /// `const` has no address to borrow.
-pub static DEFERRED: [&Deferred; 7] = [
+pub static DEFERRED: [&Deferred; 2] = [
+    // **Two left, and neither is protocol work.** Slice 20 takes the other
+    // five: `Copy All`, `Copy Description` and `Copy Name` were waiting on a
+    // clipboard, `Open URL` on a way to hand a URL to a browser, and
+    // `Refresh User List` on a decision about a command that had nothing to
+    // send. `crate::desktop` is the first three and the fourth; the fifth is
+    // now a local redraw, which is what `kdx_gui.py::refresh_users` always was.
+    //
+    // What is left is voice, in both its forms, and it is left for a reason
+    // that will not go away with a dependency: it is peer-to-peer audio. It
+    // needs a listener, a peer connection and a sound device, none of which is
+    // in this workspace, and `impl/kdxui/sounds.py` has no audio backend
+    // either — so the Python cannot be ported here, only reimplemented.
     &VOICE,
-    &COPY_ALL,
-    &OPEN_URL,
-    &COPY_DESCRIPTION,
-    &REFRESH_USERS,
-    // Slice 8 named twelve commands here; **nine are left**, and the three that
-    // went are the newsgroup ones — 600 Create, 604 Set and 601 Delete, which
-    // `newsgroup.rs` now builds. They were the expensive three to leave grey:
-    // without them a newsgroup could not be made from this client at all, so
-    // posting could only be exercised against a group somebody else had
-    // created.
-    //
-    // Slice 10 takes SIX more, and they are the six that comment named: New
-    // Folder, Rename, Move, Make Alias, Delete and Search Files are
-    // `fileops.rs` now. The argument for leaving them grey was that a write is
-    // untestable against anything but `kdxd` — so `kdxd` grew the handlers
-    // first, and the order was the point rather than an accident.
-    //
-    // **Three are left, and none of them is a file write.** `Copy Name` wants
-    // a clipboard this workspace has taken no dependency for, `Pause` wants a
-    // second flag in `transfer.rs`'s run loop, and `Delete Message` is 612 in
-    // the news window rather than the browser.
-    &COPY_NAME,
-    // Slice 9: the four parts of §6.8/§7.6 the chat-room UI still cannot do.
-    //
-    // **This entry is the whole reason the slice exists.** Rooms were missing
-    // from the client AND from this table, so a reader of the deferred list
-    // would have concluded that chat was finished. Three of the four below are
-    // writes whose privilege gate has been measured (`captures/rust16`), and
-    // the fourth is a peer-to-peer feature that is not in this crate at all.
     &VOICE_CONFERENCE,
 ];
-
 
 // `APPEARANCE` used to be here, holding `LATER_BASE + 1`. Its seam read
 // "hap::list_appearances + hap::to_theme + retheme over every window;
@@ -211,81 +193,12 @@ static VOICE: Deferred = Deferred {
 
 
 
-static COPY_ALL: Deferred = Deferred {
-    action: LATER_BASE + 12,
-    label: "Copy All",
-    name: "Copy All",
-    // **Corrected.** This said winit's clipboard was "behind a feature this
-    // workspace has not taken", which is not true: winit 0.30.13 has **no
-    // clipboard API at all** — `event_loop.rs:622` carries the maintainer's own
-    // `TODO(kchibisov): Remove cfg when the clipboard will be added`. So there
-    // is no feature to take, and these three are not one flag away.
-    //
-    // What they are away from is a DECISION: a new dependency (`arboard` or
-    // `copypasta`, each of which pulls a per-platform stack), or hand-written
-    // FFI per platform, against a project whose §"No dependencies, on purpose"
-    // has taken exactly one crate and argued it at length. That is the user's
-    // call and not this table's, which is why the seam now names the choice
-    // rather than a flag that does not exist.
-    seam: "there is NO clipboard in winit 0.30 — event_loop.rs:622 is the \
-           maintainer's own TODO, so this is a new dependency (arboard, \
-           copypasta) or per-platform FFI, and therefore a decision rather \
-           than a task. shell::copy_line's \"put it in the entry box\" stands \
-           in, and is the seam all three will use",
-};
-
-static OPEN_URL: Deferred = Deferred {
-    action: LATER_BASE + 13,
-    label: "Open URL",
-    name: "Open URL",
-    seam: "kdx_gui.py::URL_RE over a chat row, plus a platform opener; \
-           `open`/`xdg-open` is a process spawn, which is a decision of its own",
-};
 
 
-static COPY_DESCRIPTION: Deferred = Deferred {
-    action: LATER_BASE + 16,
-    label: "Copy Description",
-    name: "Copy Description",
-    seam: "the clipboard seam, as Copy All",
-};
 
 
-static REFRESH_USERS: Deferred = Deferred {
-    action: LATER_BASE + 18,
-    label: "Refresh User List",
-    name: "Refresh User List",
-    // **This seam was wrong twice over**, and it is the kind of wrong this
-    // table exists to prevent: a promise with the wrong thing behind it.
-    //
-    // It said "108 over NetCmd::Raw; 101 comes back". protocol.md's §7.9 table
-    // makes **108 Ping, answered by 109 Pong** — a client following that seam
-    // would send a Ping and wait for a user list that never arrives. And
-    // `impl/kdx_gui.py::refresh_users` (line 2999) sends **nothing at all**: it
-    // re-renders the rows it already holds. There is no "refresh the user list"
-    // request in this protocol.
-    //
-    // Which leaves the command with nothing to do HERE in particular. This port
-    // updates state for every event from every server and writes widgets only
-    // from state (`state.rs`'s opening argument), so the list cannot be stale
-    // in the way a redraw would fix. It stays in the menu because the vendor's
-    // menu has it and an absent command cannot be told from a refused one — but
-    // what it is waiting for is a person's decision about a command that is
-    // already true, not an opcode.
-    seam: "NOTHING on the wire: 108 is Ping/109 Pong (§7.9) and the Python's \
-           refresh_users is a local redraw. In a client whose widgets are \
-           written only from state this command is already satisfied; it is \
-           here for menu parity",
-};
 
-static COPY_NAME: Deferred = Deferred {
-    action: LATER_BASE + 19,
-    label: "Copy Name",
-    name: "Copy Name",
-    seam: "the clipboard seam, as Copy All — and note that `shell::copy_line`'s \
-           stand-in does not reach here: the browser has no entry box to put a \
-           name into, so this one waits for a real clipboard in kdx-ui",
-};
+
 
 
 
@@ -561,6 +474,17 @@ pub enum Command {
     /// Open the Appearance picker. **Nothing goes on the wire**: a `.hap` is a
     /// file on this disk and wearing one repaints this client only.
     Appearance,
+    /// Copy the whole transcript the menu was opened over. Local.
+    CopyAll,
+    /// Copy the description of the person the menu was opened over. Local.
+    CopyDescription,
+    /// Copy the name of the item the menu was opened over. Local.
+    CopyName,
+    /// Redraw the user list. **Nothing goes on the wire** — see
+    /// [`crate::ids::act::REFRESH_USERS`].
+    RefreshUsers,
+    /// Open the n-th URL in the line the menu was opened over. Local.
+    OpenUrl(usize),
     /// A command that is in the menu to say it is not built. Unreachable by
     /// clicking — [`kdx_ui::widgets::Menu`] does not emit a pick for a disabled
     /// item — and decodable anyway, so a sidebar button can share the table and
@@ -580,6 +504,7 @@ pub enum Command {
 pub fn decode(action: u32) -> Option<Command> {
     const SCALE_END: u32 = act::SCALE + act::SCALES.len() as u32;
     const PICK_END: u32 = act::PICK_SERVER + MAX_PICKABLE as u32;
+    const OPEN_URL_END: u32 = act::OPEN_URL + act::MAX_URLS as u32;
     match action {
         act::CONNECT => Some(Command::Connect),
         act::ADDRESS_BOOK => Some(Command::AddressBook),
@@ -643,6 +568,13 @@ pub fn decode(action: u32) -> Option<Command> {
         act::XFER_PAUSE => Some(Command::TransferPause),
         act::SERVER_SETTINGS => Some(Command::ServerSettings),
         act::APPEARANCE => Some(Command::Appearance),
+        act::COPY_ALL => Some(Command::CopyAll),
+        act::COPY_DESCRIPTION => Some(Command::CopyDescription),
+        act::COPY_NAME => Some(Command::CopyName),
+        act::REFRESH_USERS => Some(Command::RefreshUsers),
+        a if (act::OPEN_URL..OPEN_URL_END).contains(&a) => {
+            Some(Command::OpenUrl((a - act::OPEN_URL) as usize))
+        }
         NOTICE => Some(Command::Notice),
         a if (act::SCALE..SCALE_END).contains(&a) => {
             Some(Command::Scale(act::SCALES[(a - act::SCALE) as usize]))
@@ -1050,23 +982,49 @@ pub fn server_button_text(f: &Facts) -> String {
 /// menu. That is stated here because it is the one place a second server's
 /// window could quietly be cleared instead of the one you clicked.
 ///
-/// One DIVERGENCE from `_text_context`: it appends an `Open <url>` item per URL
-/// it finds in the line, up to three, and none when the line has none. Ours is
-/// a single greyed `Open URL`, because until there is something to open, a menu
-/// that changes shape with the line under the pointer would only make the
-/// missing feature harder to find.
-pub fn chat_context_menu(row: Option<usize>) -> Vec<MenuItem> {
+/// **The URL items are `_text_context`'s, and the divergence is over.** The
+/// Python appends an `Open <url>` item per URL in the line, up to three, and
+/// none when the line has none; this used to be a single greyed `Open URL`,
+/// because a menu that changes shape with the line under the pointer would only
+/// have made a missing feature harder to find. It is not missing now, so the
+/// menu takes the vendor's shape: `act::OPEN_URL + n` is the n-th URL in the
+/// line, and the shell finds it again in the context it opened the menu with.
+///
+/// The label is elided at 40 characters, which is the Python's number, so the
+/// URL a person sees is not always the whole URL that will open — which is why
+/// the shell's status line names the whole of it when it does.
+pub fn chat_context_menu(row: Option<usize>, line: Option<&str>) -> Vec<MenuItem> {
     let copy = MenuItem::new("Copy Line", act::COPY_LINE).icon(MenuIcon::File);
-    vec![
+    let mut items = vec![
         if row.is_some() { copy } else { copy.disabled() },
-        later(&COPY_ALL, MenuIcon::File),
-        later(&OPEN_URL, MenuIcon::Connect),
+        MenuItem::new("Copy All", act::COPY_ALL).icon(MenuIcon::File),
+    ];
+    for (i, url) in line
+        .map(crate::desktop::urls)
+        .unwrap_or_default()
+        .into_iter()
+        .take(act::MAX_URLS)
+        .enumerate()
+    {
+        let shown = if url.chars().count() > 40 {
+            let cut: String = url.chars().take(40).collect();
+            format!("{cut}\u{2026}")
+        } else {
+            url
+        };
+        items.push(
+            MenuItem::new(format!("Open {shown}"), act::OPEN_URL + i as u32)
+                .icon(MenuIcon::Connect),
+        );
+    }
+    items.extend([
         MenuItem::separator(),
         // The vendor's own wording, and its own purpose: "remove the contents
         // of the transcript text box — for example, to remove sensitive
         // information from the screen without leaving the chat".
         MenuItem::new("Clear Text", act::CLEAR_CHAT).icon(MenuIcon::Delete),
-    ]
+    ]);
+    items
 }
 
 /// A second-click on the user list.
@@ -1084,7 +1042,7 @@ pub fn user_context_menu(row: Option<usize>) -> Vec<MenuItem> {
         items.extend([
             MenuItem::new("Get Info", act::GET_INFO).icon(MenuIcon::Info),
             MenuItem::new("Send Message…", act::SEND_MESSAGE).icon(MenuIcon::Chat),
-            later(&COPY_DESCRIPTION, MenuIcon::File),
+            MenuItem::new("Copy Description", act::COPY_DESCRIPTION).icon(MenuIcon::File),
             // The vendor's User List window offers ONE invite command, `Invite
             // To New Chat`, which makes a private room and asks the person into
             // it (200 -> 216 -> 211). We offer two, and the split is honest:
@@ -1097,7 +1055,7 @@ pub fn user_context_menu(row: Option<usize>) -> Vec<MenuItem> {
             MenuItem::separator(),
         ]);
     }
-    items.push(later(&REFRESH_USERS, MenuIcon::Gear));
+    items.push(MenuItem::new("Refresh User List", act::REFRESH_USERS).icon(MenuIcon::Gear));
     items
 }
 
@@ -1153,7 +1111,7 @@ pub fn files_context_menu(on: Option<FileTarget>) -> Vec<MenuItem> {
         items.extend([
             MenuItem::separator(),
             MenuItem::new("Get Info", act::GET_INFO).icon(MenuIcon::Info),
-            later(&COPY_NAME, MenuIcon::File),
+            MenuItem::new("Copy Name", act::COPY_NAME).icon(MenuIcon::File),
             MenuItem::new("Rename\u{2026}", act::FILE_RENAME).icon(MenuIcon::File),
             MenuItem::new("Move\u{2026}", act::FILE_MOVE).icon(MenuIcon::File),
             MenuItem::new("Make Alias\u{2026}", act::FILE_ALIAS).icon(MenuIcon::File),
@@ -1500,8 +1458,8 @@ mod tests {
             commands_menu(&facts(&[], None)),
             server_menu(&f),
             server_menu(&facts(&[], None)),
-            chat_context_menu(Some(2)),
-            chat_context_menu(None),
+            chat_context_menu(Some(2), Some("a line with http://example.com in it")),
+            chat_context_menu(None, None),
             user_context_menu(Some(0)),
             user_context_menu(None),
             chat_window_menu(true),
@@ -1743,11 +1701,11 @@ mod tests {
 
     #[test]
     fn copy_line_is_grey_when_the_click_missed_every_row() {
-        assert!(find(&chat_context_menu(Some(0)), "Copy Line").enabled);
-        assert!(!find(&chat_context_menu(None), "Copy Line").enabled);
+        assert!(find(&chat_context_menu(Some(0), None), "Copy Line").enabled);
+        assert!(!find(&chat_context_menu(None, None), "Copy Line").enabled);
         // Clear Text is about the whole transcript, so it never depends on the
         // row: this is the one item in that menu a miss must not disable.
-        assert!(find(&chat_context_menu(None), "Clear Text").enabled);
+        assert!(find(&chat_context_menu(None, None), "Clear Text").enabled);
     }
 
     #[test]
@@ -1816,10 +1774,10 @@ mod tests {
                 "Search Files…",
             ]
         );
-        // **Eleven live commands now.** Slice 8 had four, slice 10 added the
-        // six writes, and `Get Info` is slice 11's. The one still grey is
-        // `Copy Name`, which waits on a clipboard this workspace has taken no
-        // dependency for.
+        // **Twelve live commands, and nothing on this menu is grey any more.**
+        // Slice 8 had four, slice 10 added the six writes, `Get Info` is slice
+        // 11's, and `Copy Name` is slice 20's — it was the last one here, and
+        // what it waited for was a clipboard rather than an opcode.
         assert_eq!(
             live(&on_file),
             vec![
@@ -1827,6 +1785,7 @@ mod tests {
                 "Refresh",
                 "Up One Level",
                 "Get Info",
+                "Copy Name",
                 "Rename…",
                 "Move…",
                 "Make Alias…",
@@ -1980,16 +1939,14 @@ mod tests {
             assert!(!d.seam.is_empty(), "{} has no seam", d.name);
             assert!(!d.label.is_empty(), "{} has no label", d.name);
         }
-        // Six of the nine this list used to name are live now and their
-        // `static`s are gone; three are left and none of them opens a window.
-        // The rule they are checked against is unchanged.
-        // Two left of the nine this list once named, and neither opens a
-        // window. Delete Message was the third and is `news::Action::Delete`
-        // now — deliberately without an ellipsis, because it asks nothing.
-        // **One left of the nine**, and it does not open a window. The rule is
-        // unchanged; what is left to apply it to is a single row.
-        {
-            let (d, opens) = (&COPY_NAME, false);
+        // The rule: an ellipsis means "this opens something that asks you a
+        // question", and its absence means the command just happens. **Both
+        // rows are voice now**, and they differ on exactly this — `Voice
+        // Controls…` opens a panel, while `Voice Conference With This Room` is
+        // the vendor's own label for a command that starts a conference rather
+        // than asking about one. So the expectation is a table and not a blanket
+        // assertion, which is what caught a blanket one written in a hurry.
+        for (d, opens) in [(&VOICE, true), (&VOICE_CONFERENCE, false)] {
             assert_eq!(
                 d.label.ends_with('\u{2026}'),
                 opens,
@@ -2366,12 +2323,17 @@ mod tests {
             ),
             ("Server picker - nothing connected", server_menu(&empty)),
             (
-                "Chat log, second-clicked on a line",
-                chat_context_menu(Some(4)),
+                "Chat log, second-clicked on a line with two URLs in it",
+                chat_context_menu(
+                    Some(4),
+                    Some(
+                        "the rules are at http://example.com/rules and the mirror is                          www.example.org/a/very/long/path/that/the/label/has/to/elide",
+                    ),
+                ),
             ),
             (
                 "Chat log, second-clicked past the end",
-                chat_context_menu(None),
+                chat_context_menu(None, None),
             ),
             (
                 "User list, second-clicked on a user",

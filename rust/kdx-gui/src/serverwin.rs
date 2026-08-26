@@ -1417,7 +1417,10 @@ mod tests {
         assert_eq!(line.as_deref(), Some("<who> line 3"));
         // The items themselves are `menu.rs`'s, and it greys Copy Line rather
         // than dropping it — which it can only do because the row travels.
-        assert_eq!(menu::chat_context_menu(row).len(), 5);
+        // Four without a URL in the line: Copy Line, Copy All, a separator,
+        // Clear Text. The line that travelled has none, so the menu built from
+        // it has none either — which is the point of passing it.
+        assert_eq!(menu::chat_context_menu(row, line.as_deref()).len(), 4);
 
         // Off the end of the rows there is nothing to copy.
         let b = handle(
