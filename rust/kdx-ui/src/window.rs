@@ -1586,6 +1586,43 @@ impl WindowSet {
     /// it actually draws in, so a long label ran off the edge. The clamp is
     /// therefore applied to the MEASURED size, and it measures against the
     /// screen because the menu is not inside its owner.
+    /// Where the open menu goes **inside its owner's own surface**, in that
+    /// window's FRAME coordinates — or `None` if it does not fit.
+    ///
+    /// The other half of [`WindowSet::popup_origin`], for a platform that will
+    /// not let an application place a window. On Wayland a toplevel has no
+    /// position: `with_position` is ignored and `inner_position` is an error,
+    /// so the menu's own window went wherever the compositor felt like putting
+    /// it — the middle of the screen — and the owner's corner, which the
+    /// screen-space clamp is measured from, read as `(0, 0)`. Drawing the menu
+    /// into the owner instead needs no position from anybody.
+    ///
+    /// **`None` when it does not fit, and that is not a formality.** The
+    /// client's Commands menu is nineteen rows at an 18-pixel row height and
+    /// the sidebar it opens from is barely 300 tall; `menu.rs` has no
+    /// scrolling by design, so a menu clamped into a window too short for it
+    /// would have commands nobody could reach. A caller that gets `None` keeps
+    /// the separate window, which is wrong about *where* but right about
+    /// *what* — every row is at least reachable.
+    pub fn popup_inside_owner(&self) -> Option<Point> {
+        let p = self.popup.as_ref()?;
+        let w = self.window(p.owner)?;
+        let (fw, fh) = w.frame_size(&self.theme);
+        let r = p.menu.base().rect;
+        if r.w > fw || r.h > fh {
+            return None;
+        }
+        // `at` is in CONTENT coordinates and this is measured in FRAME ones,
+        // so the chrome inset goes between them — the same second step
+        // `popup_origin` takes, and the one whose absence put every window
+        // menu a title bar too high.
+        let c = Window::content_origin(&self.theme);
+        Some(Point::new(
+            (c.x + p.at.x).min(fw - r.w).max(0),
+            (c.y + p.at.y).min(fh - r.h).max(0),
+        ))
+    }
+
     pub fn popup_origin(&self) -> Option<Point> {
         let p = self.popup.as_ref()?;
         let o = self.window(p.owner).map(|w| w.rect).unwrap_or_default();
@@ -2917,6 +2954,101 @@ mod tests {
         assert!(at.x + w <= 640, "{at:?} + {w} ran off the right edge");
         assert!(at.y + h <= 480, "{at:?} + {h} ran off the bottom");
         assert!(at.x >= 0 && at.y >= 0);
+    }
+
+    /// The other placement, for a platform that will not place a window: the
+    /// menu goes inside its owner, in the owner's own frame coordinates.
+    ///
+    /// Measured on this machine before it was written, with
+    /// `cargo run -p kdx-ui --example menu_probe` and the compositor's own
+    /// toplevel list under Hyprland — one window, a four-row menu opened on it
+    /// two seconds in:
+    ///
+    /// | | toplevels | where the menu landed |
+    /// |---|---|---|
+    /// | with `can_place = true` (the old behaviour) | 2 | `[1229, 693]`, with its owner at `[652, 38]` |
+    /// | with `can_place` probed (this) | 1 | inside the owner |
+    ///
+    /// The second toplevel in the first row is titled `winit window` and is
+    /// 102x80: the menu, placed by the compositor because Wayland ignores
+    /// `with_position` — which is the bug report, in the compositor's own
+    /// words.
+    #[test]
+    fn a_menu_that_fits_goes_inside_its_owner() {
+        let (mut d, th) = desk();
+        let mut s = crate::raster::NullSurface::new(1.0);
+        d.add_window(Window::new(1, Rect::new(100, 100, 300, 240), "w"));
+        d.open_menu(
+            1,
+            Point::new(40, 30),
+            vec![
+                MenuItem::new("Get Info…", menu_action::APP_BASE),
+                MenuItem::new("Download", menu_action::APP_BASE + 1),
+            ],
+        );
+        d.measure_popup(&mut s, &ctx(&th, 0.0));
+        let (w, h) = d.popup_size().unwrap();
+        let at = d.popup_inside_owner().expect("two rows fit in 300x240");
+
+        // The chrome inset is included — `at` is a FRAME point and the menu
+        // was asked for in CONTENT coordinates. Missing it is the
+        // off-by-a-title-bar this file has now made twice.
+        let c = Window::content_origin(&th);
+        assert_eq!(at, Point::new(c.x + 40, c.y + 30));
+
+        // And it is inside the frame it is drawn into. The frame, not the
+        // content: the menu is composited over the whole window surface.
+        let win = d.window(1).unwrap();
+        let (fw, fh) = win.frame_size(&th);
+        assert!(at.x + w <= fw, "{at:?} + {w} runs off a {fw}-wide frame");
+        assert!(at.y + h <= fh, "{at:?} + {h} runs off a {fh}-tall frame");
+
+        // Owner-relative, so moving the window does not move the menu within
+        // it — where `popup_origin` is screen-relative and does.
+        let before = d.popup_origin().unwrap();
+        d.window_mut(1).unwrap().rect.x += 40;
+        assert_eq!(d.popup_inside_owner(), Some(at), "the inside position is the owner's");
+        assert_ne!(d.popup_origin(), Some(before), "the screen position is not");
+    }
+
+    /// A menu near the owner's edge is pulled back into it, and a menu too big
+    /// for the owner is refused rather than clamped into something unusable.
+    #[test]
+    fn a_menu_too_tall_for_its_owner_keeps_its_own_window() {
+        let (mut d, th) = desk();
+        let mut s = crate::raster::NullSurface::new(1.0);
+        // Deliberately small: the client's own sidebar is 164x308 and its
+        // Commands menu is taller than that, which is the case this `None`
+        // exists for — `menu.rs` has no scrolling, so a menu clamped into a
+        // window too short for it would have rows nobody could click.
+        d.add_window(Window::new(1, Rect::new(0, 0, 160, 90), "small"));
+        let many: Vec<MenuItem> = (0..12)
+            .map(|i| MenuItem::new(format!("Command {i}"), menu_action::APP_BASE + i))
+            .collect();
+        d.open_menu(1, Point::new(10, 10), many);
+        d.measure_popup(&mut s, &ctx(&th, 0.0));
+        let (_, h) = d.popup_size().unwrap();
+        let (_, fh) = d.window(1).unwrap().frame_size(&th);
+        assert!(h > fh, "the test menu must not fit: {h} in {fh}");
+        assert_eq!(d.popup_inside_owner(), None);
+        // The screen-space placement still works, which is what the caller
+        // falls back to.
+        assert!(d.popup_origin().is_some());
+
+        // A menu that fits but is asked for past the edge is pulled back.
+        d.close_menu();
+        d.add_window(Window::new(2, Rect::new(0, 0, 300, 240), "w"));
+        d.open_menu(
+            2,
+            Point::new(280, 300),
+            vec![MenuItem::new("Disconnect From Server", menu_action::APP_BASE)],
+        );
+        d.measure_popup(&mut s, &ctx(&th, 0.0));
+        let (w, h) = d.popup_size().unwrap();
+        let at = d.popup_inside_owner().expect("one row fits");
+        let (fw, fh) = d.window(2).unwrap().frame_size(&th);
+        assert_eq!(at.x, fw - w, "pulled back to the right edge");
+        assert_eq!(at.y, fh - h, "pulled back to the bottom edge");
     }
 
     #[test]

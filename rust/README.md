@@ -648,6 +648,53 @@ same reason but computes it *from the header's own numbers*, which grants
 whatever the file asks for; this is a fixed ceiling instead, and a test edits a
 real store's cost byte to check.
 
+## Two windows that Wayland does not let an application place
+
+Both of these came from the client being used rather than tested, and both are
+the same platform fact wearing two hats: **on Wayland an application cannot
+place or hide a toplevel.** `with_position` is ignored, `inner_position` is an
+error, and `set_visible` is a no-op. winit says so by having `is_visible()` and
+`inner_position()` return `None`/`Err`, which is what both fixes ask instead of
+reaching for a `cfg` — the answer is then right for XWayland too.
+
+**Minimising did not minimise.** `WindowSet::minimize` sets `visible = false`
+and the shell mirrored that with `set_visible(false)`, which is correct on
+macOS and X11 and does nothing on Wayland: the Dock button appeared and the
+window sat where it was. A window that cannot be hidden is now **closed** and
+reopened on restore. Nothing is lost — content, size, focus and scroll
+positions live in the `WindowSet` and never in the platform `Host`, and the one
+thing a destroyed window forgets is where the compositor put it, which Wayland
+does not let an application choose anyway.
+
+**Menus opened in the middle of the screen.** A menu is its own undecorated
+always-on-top window, positioned from its owner's client corner — two things
+Wayland supplies neither of, so the arithmetic was done against a `(0, 0)`
+fallback and then ignored. A menu that **fits inside its owner** is now drawn
+into that window's own surface instead, and needs no position from anybody.
+
+The size test is not a formality. The client's Commands menu is nineteen rows
+at an 18-pixel row height and the sidebar it opens from is 164x308; `menu.rs`
+has no scrolling by design, so a menu clamped into a window too short for it
+would have rows nobody could reach. A menu that does not fit keeps its own
+window — wrong about *where*, right about *what*. Context menus, which is what
+the bug report was about, all fit.
+
+### Measured with the compositor, because no headless test can see this
+
+Three probes under `kdx-ui/examples/`, run under Hyprland:
+
+| probe | with the fix off | with it on |
+|---|---|---|
+| `visibility_probe` | `is_visible()` is `None` before and after `set_visible(false)` | — |
+| `dock_probe` | 2 toplevels, then **2** after minimising one | 2, then **1** |
+| `menu_probe` | 1 toplevel, then **2** — the second titled `winit window`, 102x80, at `[1229, 693]` with its owner at `[652, 38]` | 1, then **1** |
+
+That second row of `menu_probe` is the bug report in the compositor's own
+words. What is left in the unit tests is the decision each fix turns on —
+`wants_host(visible, can_hide)` as a truth table, and
+`WindowSet::popup_inside_owner` for the geometry and for the case that does not
+fit.
+
 ## Get Info — one command, two frames
 
 `kdx-gui/src/info.rs` answers the entry that sits on **both** menus: 409 → 410

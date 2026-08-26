@@ -382,6 +382,19 @@ impl Ui {
     /// Draw ONE window's client area into `buf`, which must already be its
     /// physical size.
     pub fn render_window_into(&mut self, win: WidgetId, buf: &mut Buffer) {
+        self.render_window_menued(win, buf, false)
+    }
+
+    /// [`Ui::render_window_into`], optionally with the open menu drawn **into
+    /// this window** on top of it.
+    ///
+    /// `with_menu` is the caller's decision and not this function's, because
+    /// it is a question about the platform: a menu lives in its own window
+    /// where one can be placed, and inside its owner where one cannot. See
+    /// [`crate::window::WindowSet::popup_inside_owner`]. Every golden image in
+    /// this workspace goes through the `false` path, so a menu never appears
+    /// in one by surprise.
+    pub fn render_window_menued(&mut self, win: WidgetId, buf: &mut Buffer, with_menu: bool) {
         let k = self.scale_of(win);
         let now = self.now();
         // Split the borrow by field: the windows are drawn while the theme is
@@ -392,6 +405,17 @@ impl Ui {
         let cx = Ctx { theme, now };
         let mut s = RasterSurface::new(buf, fonts, k);
         wins.draw_window(win, &mut s, &cx);
+        if with_menu {
+            // Measure first, exactly as `render_sheet` does: `Menu::new` can
+            // only guess its own width, so the clamp has to be applied to the
+            // measured size and the origin re-read afterwards.
+            if wins.popup_owner() == Some(win) {
+                wins.measure_popup(&mut s, &cx);
+                if let Some(at) = wins.popup_inside_owner() {
+                    wins.draw_popup(&mut s, at, &cx);
+                }
+            }
+        }
     }
 
     /// The same into a fresh buffer, optionally written as a PNG. This is what
@@ -812,6 +836,7 @@ impl App {
             by_os: HashMap::new(),
             hosts: HashMap::new(),
             can_hide: None,
+            can_place: None,
             popup: None,
             popup_was_focused: false,
             events: Vec::new(),
@@ -933,6 +958,20 @@ struct Runner {
     /// asking one. See [`Runner::reconcile`]'s step 1 for what it decides and
     /// why it is not a `cfg`.
     can_hide: Option<bool>,
+    /// Whether this platform lets an application place a window.
+    ///
+    /// The menu's whole position depends on it. `with_position` is honoured on
+    /// macOS, Windows and X11 and **ignored on Wayland**, where a toplevel has
+    /// no position at all — and `inner_position`, which the menu's origin is
+    /// measured from, is an error there for the same reason. So a menu got the
+    /// compositor's idea of where a new window goes, which is the middle of
+    /// the screen, and `reconcile_popup`'s careful owner-relative arithmetic
+    /// was computed from a `(0, 0)` fallback and thrown away.
+    ///
+    /// Probed rather than `cfg`-ed, like [`Runner::can_hide`]: `inner_position`
+    /// returning `Err` is winit's own way of saying the platform will not
+    /// answer, and it answers correctly for XWayland too.
+    can_place: Option<bool>,
     /// The popup menu's own OS window, when one is open.
     popup: Option<(winit::window::WindowId, Host)>,
     /// Whether the popup window has ever actually held focus.
@@ -1181,6 +1220,9 @@ impl Runner {
             if self.can_hide.is_none() {
                 self.can_hide = Some(host.win.is_visible().is_some());
             }
+            if self.can_place.is_none() {
+                self.can_place = Some(host.win.inner_position().is_ok());
+            }
             self.by_os.insert(host.win.id(), id);
             self.hosts.insert(id, host);
             self.app.ui.windows_mut().mark_dirty_window(id);
@@ -1314,6 +1356,27 @@ impl Runner {
         self.reconcile_popup(el);
     }
 
+    /// Where an in-window menu is drawn, when the menu is drawn in a window
+    /// at all: `(owner, origin in the owner's FRAME coordinates)`.
+    ///
+    /// `None` means the menu gets its own OS window, which is the case on
+    /// every platform that will place one and the fallback on the platforms
+    /// that will not when the menu is too tall for its owner —
+    /// [`WindowSet::popup_inside_owner`] says why that fallback exists.
+    ///
+    /// Asked in four places (what to create, what to draw, where to route a
+    /// click, and what to redraw) and computed in one, because four copies of
+    /// "is the menu inside" is four chances for the drawing and the hit
+    /// testing to disagree by a title bar.
+    fn menu_in_window(&self) -> Option<(WidgetId, Point)> {
+        if self.can_place.unwrap_or(true) {
+            return None;
+        }
+        let wins = self.app.ui.windows();
+        let owner = wins.popup_owner()?;
+        Some((owner, wins.popup_inside_owner()?))
+    }
+
     /// The popup menu's own window: created on open, dropped on close.
     ///
     /// It cannot live inside its owner. The client's Commands menu is nineteen
@@ -1330,11 +1393,21 @@ impl Runner {
             self.popup_was_focused = false;
             return;
         }
+        // Sized before anything is decided: whether the menu fits inside its
+        // owner is a question about its measured height, and `Menu::new` only
+        // guesses. `measure_popup` takes any surface and needs no window.
+        self.app.ui.measure_popup();
+        if self.menu_in_window().is_some() {
+            // Drawn into the owner instead. Dropping the host closes any
+            // window a previous menu left open — which happens when a tall
+            // menu is dismissed and a short one opens.
+            self.popup = None;
+            self.popup_was_focused = false;
+            return;
+        }
         if self.popup.is_some() {
             return;
         }
-        // Sized before the window exists: `Menu::measure` takes any surface.
-        self.app.ui.measure_popup();
         let (Some((pw, ph)), Some(owner), Some(at)) = (
             self.app.ui.windows().popup_size(),
             self.app.ui.windows().popup_owner(),
@@ -1418,6 +1491,25 @@ impl Runner {
         }
     }
 
+    /// `p`, a FRAME point in window `id`, expressed in an in-window menu's own
+    /// coordinates — or `None` if there is no such menu here or the point is
+    /// outside it.
+    ///
+    /// The menu's own coordinates are what [`Ui::popup_move`] and
+    /// [`Ui::popup_down`] take, because that is what they take from the menu's
+    /// OS window, where the origin is the window's corner. Subtracting the
+    /// origin is the whole of the difference between the two paths.
+    fn in_window_menu_point(&self, id: WidgetId, p: Point) -> Option<Point> {
+        let (owner, at) = self.menu_in_window()?;
+        if owner != id {
+            return None;
+        }
+        let (w, h) = self.app.ui.windows().popup_size()?;
+        let inside =
+            p.x >= at.x && p.y >= at.y && p.x < at.x.saturating_add(w) && p.y < at.y.saturating_add(h);
+        inside.then(|| Point::new(p.x - at.x, p.y - at.y))
+    }
+
     /// A frame point from the platform, in the content coordinates every
     /// widget below [`WindowSet::frame_mouse_down`] is measured in.
     fn content_of(&self, p: Point) -> Point {
@@ -1426,6 +1518,8 @@ impl Runner {
     }
 
     fn redraw(&mut self, id: WidgetId) {
+        // Read before the host is borrowed mutably: both want `self`.
+        let with_menu = self.menu_in_window().is_some_and(|(o, _)| o == id);
         let Some(host) = self.hosts.get_mut(&id) else {
             return;
         };
@@ -1443,7 +1537,7 @@ impl Runner {
         if host.buf.w != size.width || host.buf.h != size.height {
             host.buf = Buffer::new(size.width, size.height);
         }
-        self.app.ui.render_window_into(id, &mut host.buf);
+        self.app.ui.render_window_menued(id, &mut host.buf, with_menu);
         present(host, &mut self.error);
     }
 
@@ -1694,6 +1788,13 @@ impl winit::application::ApplicationHandler<UserEvent> for Runner {
                 if let Some(host) = self.hosts.get_mut(&id) {
                     host.cursor = p;
                 }
+                // An in-window menu is on top of this window and takes the
+                // pointer while it is over it — the same precedence the menu's
+                // own OS window gets for free by being a window.
+                if let Some(local) = self.in_window_menu_point(id, p) {
+                    self.app.ui.popup_move(local, &mut self.events);
+                    return;
+                }
                 let c = self.content_of(p);
                 self.app.ui.mouse_move(id, c, &mut self.events);
             }
@@ -1703,6 +1804,25 @@ impl winit::application::ApplicationHandler<UserEvent> for Runner {
                     return;
                 };
                 let p = self.hosts.get(&id).map(|h| h.cursor).unwrap_or_default();
+                // An in-window menu, again: a press inside it picks a row, and
+                // a press anywhere else dismisses it and then goes on to the
+                // window, which is what a press in another window already does
+                // through `WindowSet::on_mouse_down`.
+                if self.menu_in_window().is_some() {
+                    if let Some(local) = self.in_window_menu_point(id, p) {
+                        if state == ElementState::Pressed {
+                            if let Some(b) = translate_button(button, self.mods) {
+                                self.app.ui.popup_down(local, b, &mut self.events);
+                            }
+                        }
+                        self.pump();
+                        self.reconcile(event_loop);
+                        return;
+                    }
+                    if state == ElementState::Pressed {
+                        self.app.ui.windows_mut().close_menu();
+                    }
+                }
                 match state {
                     // THE SEAM. The chrome gets first refusal and routes into
                     // the content itself when it does not want the press; a
@@ -1733,8 +1853,18 @@ impl winit::application::ApplicationHandler<UserEvent> for Runner {
                     return;
                 }
                 if let Some((k, ch)) = translate_key(&event.logical_key) {
-                    let m = self.mods;
-                    self.app.ui.key(id, k, ch, m, &mut self.events);
+                    // Escape closes an in-window menu and goes no further.
+                    // With the menu in its own window this is `popup_event`'s
+                    // job and the key never reaches a KDX window at all; with
+                    // the menu inside, the owner has the keyboard and would
+                    // otherwise hand Escape to whatever widget has focus
+                    // underneath the open menu.
+                    if k == Key::Escape && self.menu_in_window().is_some() {
+                        self.app.ui.windows_mut().close_menu();
+                    } else {
+                        let m = self.mods;
+                        self.app.ui.key(id, k, ch, m, &mut self.events);
+                    }
                 }
             }
 
@@ -1803,8 +1933,20 @@ impl winit::application::ApplicationHandler<UserEvent> for Runner {
             }
         }
         if self.app.ui.windows().popup_dirty() {
-            if let Some((_, h)) = self.popup.as_ref() {
-                h.win.request_redraw();
+            // Whichever surface the menu is actually on. An in-window menu is
+            // part of its owner's frame, so a highlight that moved between
+            // rows is a redraw of the owner and there is no popup host at all.
+            match self.menu_in_window() {
+                Some((owner, _)) => {
+                    if let Some(h) = self.hosts.get(&owner) {
+                        h.win.request_redraw();
+                    }
+                }
+                None => {
+                    if let Some((_, h)) = self.popup.as_ref() {
+                        h.win.request_redraw();
+                    }
+                }
             }
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + TICK));
@@ -2056,6 +2198,7 @@ mod tests {
             by_os: HashMap::new(),
             hosts: HashMap::new(),
             can_hide: None,
+            can_place: None,
             popup: None,
             popup_was_focused: false,
             events: Vec::new(),
