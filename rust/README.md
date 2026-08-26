@@ -92,9 +92,20 @@ also unproven, and it is the one place the story-position correction changes
 observable behaviour, since a spec-following peer may demand a position our
 Python would never have picked.
 
-One weakness worth stating because a green test run hides it: the client
-checks the accept **one byte deep**. A peer holding no key at all completes
-our handshake and fails only on the first real frame.
+**The client used to check the accept one byte deep** — a peer holding no key
+at all completed our handshake and failed only on the first application frame.
+It now verifies the whole thing, and what unblocked that was the vendor
+binaries running natively: §8.2 recorded the accept as a proof for a DCC
+*peer*, and nothing had confirmed it for a server, so switching the check on
+would have been a guess that broke every login. Measured instead, against
+three vendor binaries at once — `KDXServer.lexe`'s login, its §7.4 transfer
+link, and `KDXTrackerServ.lexe` — and all three carry
+`E_k(SHA1(master ⋈ our opener nonces))` in `[0..20]` and the story blob at our
+own opener's `field20` in `[20..40]`. protocol.md §4 now says so with the
+numbers. The transfer link is the row that matters: its `field20` is `0x332`
+and its challenge names some other position entirely, so a client that checked
+the accept against the *challenge's* position would pass a login and fail a
+download.
 
 ## The file writes, client side — the six that were grey
 

@@ -5138,6 +5138,31 @@ one such pair observed (§7.10); whether others exist is `OPEN`.
 offline against a real login capture: the server's token `E_k` matches
 `SHA1(master ⋈ client-opener nonces)`, not its own challenge nonces).
 
+`CONFIRMED` — **the accept is a complete proof, on every kind of link, and the
+story slice sits at the position the caller demanded in its own opener.** §8.2
+records both halves for a DCC *peer*; they were untested for a server, which is
+why a client could get away with reading byte 40 and nothing else. Measured
+2026-08-26 on a native x86-64 Linux host, with the vendor binaries running
+directly rather than under emulation — for each link, the accept's `[0..20]`
+was compared against `E_k(SHA1(master ⋈ our opener nonces))` and its `[20..40]`
+against `story[pos .. pos+20]`, with `pos` taken from **our opener's `field20`
+at +0x14**:
+
+| Link | our `field20` | `E_k` digest | digest tail `[16:20]` | story slice |
+|---|---|---|---|---|
+| `KDXServer.lexe` login | `0x205` = 517 | match | match | match |
+| its §7.4 transfer link | `0x332` = 818 | match | match | match |
+| `KDXTrackerServ.lexe` | `0x205` = 517 | match | match | match |
+
+The slice at 517 begins `rupted. "My buzzer's` and the one at 818
+`med his fist down on`, which are the blob's own words at those offsets.
+
+Two things follow. **A client can and should verify the accept** — before this
+was measured, a peer holding no key at all could complete a handshake and fail
+only on the first application frame. And **the position is the opener's, not
+the challenge's**: the transfer row is the proof, since that server chose its
+own position for the challenge while its accept quoted 818.
+
 ## 9. Voice (reconnaissance)
 
 Voice rides on **DCC** (§8), not on the server connection: the manual is explicit

@@ -223,6 +223,16 @@ pub enum ConnError {
     /// The challenge did not start with `%TXP` — not a KDX peer, or the wrong
     /// port.
     NotKdx([u8; 4]),
+    /// The accept said `0x10` and then did not prove it (§4.3, §8.2).
+    ///
+    /// A peer that reached this **answered** — it is not a refusal and not a
+    /// network failure — but its 44 bytes do not carry
+    /// `E_k(SHA1(master ⋈ our nonces))`, or do not quote the story blob at the
+    /// position we demanded. Either it holds a different key or it is not a
+    /// KDX peer at all.
+    AcceptNotProved {
+        why: hs::responder::TokenReject,
+    },
     /// The accept's subtype was not `0x10`. `0x01` is the blanket refusal
     /// (§7.4), which names no cause at all.
     Refused { subtype: u8 },
@@ -272,6 +282,12 @@ impl fmt::Display for ConnError {
             // reason, so the useful thing is to say what is being refused
             // rather than to print a byte. Every cause seen so far is about
             // the account, not the connection.
+            Self::AcceptNotProved { why } => write!(
+                f,
+                "the peer accepted and then failed to prove it ({why}). It answered \
+                 the handshake but cannot show it holds this key, so it is either \
+                 keyed differently or not a KDX peer"
+            ),
             Self::Refused { subtype } => write!(
                 f,
                 "the server refused this login (subtype 0x{subtype:02x}). It got as far as the \
@@ -941,18 +957,54 @@ impl Conn {
             "the accept is not a whole number of dwords",
         ))?;
         self.trace_out(Dir::HsRx, 0, &accept);
-        // One byte deep, as the Python is. The accept is a proof — it signs
-        // our nonces and quotes the story at the position we demanded at
-        // opener +0x14 — and we check none of it, so a peer holding no key at
-        // all can complete a handshake with us and only fail on the first real
-        // frame. Our *server* has to produce a correct accept because a vendor
-        // client does check (§8.2); this asymmetry is deliberate on the client
-        // side and is the obvious candidate for later strictness.
+        // The subtype first, because `0x01` is a refusal with a name and
+        // everything below would report it as a bad proof instead (§7.4: the
+        // blanket refusal is the same value for a wrong password, an unknown
+        // login, a wrong transfer key and a wrong user id).
         match accept.get(40) {
-            Some(&hs::SUBTYPE_TOKEN) => Ok(()),
-            Some(&subtype) => Err(ConnError::Refused { subtype }),
-            None => Err(ConnError::Malformed("the accept is shorter than 41 bytes")),
+            Some(&hs::SUBTYPE_TOKEN) => {}
+            Some(&subtype) => return Err(ConnError::Refused { subtype }),
+            None => return Err(ConnError::Malformed("the accept is shorter than 41 bytes")),
         }
+
+        // **And then the proof, which this used not to look at at all.**
+        //
+        // The accept is the same 44-byte shape as the token and carries the
+        // same two claims in the other direction: `[0..20]` is
+        // `E_k(SHA1(master ⋈ our opener nonces))` with the digest's tail in
+        // the clear, and `[20..40]` is twenty bytes of the story blob at the
+        // position **we** demanded in our own opener at `+0x14` (§4.3, §8.2).
+        // A peer that cannot produce both does not hold the key and has not
+        // read the blob.
+        //
+        // Checking none of it meant a peer holding no key completed our
+        // handshake and failed only on the first real frame — which for a DCC
+        // dial is a stranger who gets to speak to our voice code, and for a
+        // transfer is a file written from a link nobody authenticated. Our own
+        // *server* has always had to produce a correct accept, because a
+        // vendor client checks (§8.2); the asymmetry was on this side.
+        //
+        // # Measured before it was switched on, against three vendor binaries
+        //
+        // The reason it stayed off was that nothing had confirmed a *server's*
+        // accept is a proof — §4 says the token signs the initiator's nonces,
+        // and §8.2 says the story slice sits at the demanded position, but the
+        // second was recorded for a DCC peer only. Both now hold for every
+        // vendor link this port opens, measured on a native x86-64 host with
+        // `spec.field20` as the position:
+        //
+        // | link | `field20` | key | digest tail | story slice |
+        // |---|---|---|---|---|
+        // | `KDXServer.lexe` login | `0x205` | ✓ | ✓ | ✓ |
+        // | its §7.4 transfer link | `0x332` | ✓ | ✓ | ✓ |
+        // | `KDXTrackerServ.lexe` | `0x205` | ✓ | ✓ | ✓ |
+        //
+        // The position is the opener's `field20` and not the challenge's: the
+        // two are unrelated, and a transfer link proves it — its challenge
+        // carries whatever the server chose while its accept quotes 818.
+        hs::responder::verify_token(&accept, &self.master, &self.ek, words, spec.field20 as usize)
+            .map_err(|why| ConnError::AcceptNotProved { why })?;
+        Ok(())
     }
 
     // -- traffic ------------------------------------------------------------
@@ -2150,6 +2202,110 @@ mod tests {
         );
         peer.join().expect("the peer thread");
     }
+
+    /// A peer that says `0x10` and cannot prove it is refused (§4.3, §8.2).
+    ///
+    /// This is the whole of the "one byte deep" weakness, driven: the peer
+    /// below answers the opener with a well-formed challenge and then an
+    /// accept whose subtype is right and whose forty bytes are nothing —
+    /// exactly what a peer holding no key produces, and exactly what this
+    /// client used to complete a handshake with.
+    ///
+    /// The three cases are the three ways an accept can be wrong, kept apart
+    /// on purpose: an accept that proves the *key* and quotes the wrong story
+    /// is a KDX peer answering the wrong question, one that proves neither is
+    /// a stranger, and the good one is the control — without it a client that
+    /// refused *every* accept would pass.
+    ///
+    /// The peer's own challenge names story position 999 while the accept has
+    /// to answer at the caller's `field20` of 517. That is not decoration: the
+    /// two positions are unrelated (§8.2), and a client that checked the
+    /// accept against the challenge's would pass the first two cases and fail
+    /// the third.
+    #[test]
+    fn an_accept_that_cannot_prove_itself_is_refused() {
+        use crate::handshake::responder as resp;
+        use kdx_proto::keysched::expand as expand_key;
+
+        /// What the far end fills the accept's forty bytes with.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum Proof {
+            /// Nothing: a peer with no key at all.
+            None,
+            /// The right key, the wrong story position.
+            WrongStory,
+            /// Everything right.
+            Good,
+        }
+
+        // `connect_login` takes a **password** and derives the key (§4.4), so
+        // the peer has to derive the same one rather than reusing the bytes.
+        const PASSWORD: &[u8] = b"a password";
+        let master = kdx_proto::keyderive::master_key(PASSWORD);
+        for (proof, want) in [
+            (Proof::None, Some(resp::TokenReject::KeyMismatch)),
+            (Proof::WrongStory, Some(resp::TokenReject::StoryMismatch)),
+            (Proof::Good, None),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+            let addr = listener.local_addr().expect("the bound address");
+            let peer = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().expect("a caller");
+                // The opener says who is calling: its nonces are what the
+                // accept must sign, and its field20 is where the story slice
+                // must come from. Read through `crate::accept`, which is the
+                // responder every other program here uses — a hand-rolled
+                // reader would have to know how a login's length changes the
+                // opener's size, and getting that wrong is a test that hangs.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let Ok(o) = crate::accept::read_opener(&mut s, deadline) else {
+                    return;
+                };
+
+                let ch = resp::build_challenge(
+                    resp::SERVER_CHALLENGE_VERSION,
+                    &[0xA5u8; resp::NONCE_LEN],
+                    999,
+                );
+                let _ = s.write_all(&hs::frame(&ch, 1).expect("framed"));
+
+                // Read the caller's token and ignore it: this peer is being
+                // checked, not checking.
+                let mut tok = [0u8; hs::TOKEN_LEN];
+                if s.read_exact(&mut tok).is_err() {
+                    return;
+                }
+
+                let ek = expand_key(&master);
+                let accept = match proof {
+                    Proof::None => {
+                        let mut a = [0u8; hs::TOKEN_LEN];
+                        a[40] = hs::SUBTYPE_TOKEN;
+                        a
+                    }
+                    Proof::WrongStory => hs::token_for(&master, &ek, o.words, 4),
+                    Proof::Good => hs::token_for(&master, &ek, o.words, o.field20 as usize),
+                };
+                let _ = s.write_all(&hs::frame_token(&accept).expect("framed"));
+                // Hold the socket open long enough for the caller to read it.
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            });
+
+            let got = Conn::connect_login("127.0.0.1", addr.port(), "tester", PASSWORD);
+            match want {
+                Some(reject) => match got {
+                    Err(ConnError::AcceptNotProved { why }) => assert_eq!(why, reject, "{proof:?}"),
+                    Err(other) => panic!("{proof:?}: {other}"),
+                    Ok(_) => panic!("{proof:?} was accepted"),
+                },
+                None => {
+                    got.unwrap_or_else(|e| panic!("the control case failed: {e}"));
+                }
+            }
+            peer.join().expect("the peer thread");
+        }
+    }
+
 
     // -- streaming reads ----------------------------------------------------
 
