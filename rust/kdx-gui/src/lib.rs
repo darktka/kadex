@@ -91,6 +91,8 @@ pub mod text;
 pub mod trackerwin;
 pub mod trackers;
 pub mod transfer;
+pub mod upnp;
+pub mod upnpwin;
 pub mod voicewin;
 pub mod xferwin;
 

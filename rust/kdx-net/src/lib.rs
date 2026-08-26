@@ -16,4 +16,5 @@ pub mod messages;
 pub mod news;
 pub mod settings;
 pub mod tracker;
+pub mod upnp;
 pub mod voice;

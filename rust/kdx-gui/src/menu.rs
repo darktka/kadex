@@ -770,6 +770,12 @@ pub fn commands_menu(f: &Facts) -> Vec<MenuItem> {
         // name, colours, icon — which is what `Role::Identity` is.
         MenuItem::new("Settings…", act::IDENTITY).icon(MenuIcon::Gear),
         MenuItem::new("Appearance\u{2026}", act::APPEARANCE).icon(MenuIcon::Gear),
+        // **No `UPnP Journal…` item here**, and not for want of somewhere to
+        // put it: this menu is already within four pixels of `SMALLEST_H` and
+        // one more row clamps its bottom item off a 384px screen with no way
+        // to scroll to it. The vendor does not put it on a menu either — its
+        // route is the `UPnP Journal…` button inside Voice Controls, which is
+        // the window it is about. `kdx_gui.py` does the same.
         MenuItem::new("Voice Controls\u{2026}", act::VOICE).icon(MenuIcon::Chat),
         MenuItem::separator(),
     ];

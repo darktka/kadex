@@ -355,13 +355,12 @@ fn scrub(s: &str) -> String {
 
 /// What is remembered between runs.
 ///
-/// `kdx_gui.py::DEFAULT_IDENTITY`, minus two keys that are not `key = value`
-/// data here:
+/// `kdx_gui.py::DEFAULT_IDENTITY`, minus the one key that is not
+/// `key = value` data here:
 ///
 /// * `icon`. The Python's `identity.json` can hold a picture because JSON can;
 ///   this file cannot, and the icon lives in [`icon_path`] as the §6.1 block
 ///   itself. That entry's own doc says why at length.
-/// * `upnp` — DCC is not in this crate at all.
 ///
 /// An unknown key is preserved rather than dropped: see [`Settings::save`]. A
 /// settings file written by the Python therefore keeps its `icon = ...` line
@@ -404,6 +403,11 @@ pub struct Settings {
     /// The transmit gate (§9.2, §9.3): the mode by name, the sensitivity 0-100.
     pub voice_mode: Option<String>,
     pub voice_sensitivity: u8,
+    /// Whether to ask the router to forward the DCC port — the original
+    /// client's "Configure UPnP Router for DCC", and on by default there and
+    /// here. Somebody who has forwarded the port by hand, or whose router
+    /// answers UPnP badly, turns it off and it stays off.
+    pub upnp: bool,
     /// Lines the file had that this version does not understand, kept verbatim
     /// and written back out. A newer client's settings must survive being
     /// opened by an older one; the alternative is a save that silently deletes
@@ -430,6 +434,7 @@ impl Default for Settings {
             // The vendor's default, observed in its Voice Controls window
             // (§9.3).
             voice_sensitivity: 100,
+            upnp: true,
             unknown: Vec::new(),
         }
     }
@@ -494,6 +499,7 @@ impl Settings {
                         }
                     }
                 }
+                "upnp" => s.upnp = matches!(v, "yes" | "true" | "on" | "1"),
                 "scale" => {
                     // Refused rather than clamped, and the default kept: a file
                     // saying 30 is a typo for 3.0, and drawing at the maximum
@@ -555,6 +561,7 @@ impl Settings {
             }
         }
         out.push_str(&format!("voice_sensitivity = {}\n", self.voice_sensitivity));
+        out.push_str(&format!("upnp = {}\n", if self.upnp { "yes" } else { "no" }));
         for line in &self.unknown {
             out.push_str(line);
             out.push('\n');

@@ -250,6 +250,12 @@ pub const VOICE_WIN: WidgetId = 0x0022_0000;
 /// Appearance — `.hap` themes from `~/.kdx/appearances`. No opcode.
 pub const APPEARANCE_WIN: WidgetId = 0x0021_0000;
 
+/// The UPnP Journal — the vendor's own name for the window that says what the
+/// router was asked and what it answered. **Not KDX's protocol at all**: it is
+/// the published Internet Gateway Device standard, and it is here because
+/// [`VOICE_WIN`]'s DCC port is unreachable behind a NAT without it.
+pub const UPNP_WIN: WidgetId = 0x0024_0000;
+
 // =============================================================================
 // The sidebar's buttons
 // =============================================================================

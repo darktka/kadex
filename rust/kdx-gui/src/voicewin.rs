@@ -33,7 +33,9 @@
 
 use kdx_ui::app::Ui;
 use kdx_ui::list::{Cell, Column, ListView, RowStyle};
-use kdx_ui::widgets::{find, widget_mut, Button, Event, EventKind, Label, Panel, TextField};
+use kdx_ui::widgets::{
+    find, widget_mut, Button, CheckBox, Event, EventKind, Label, Panel, TextField,
+};
 use kdx_ui::window::Window;
 use kdx_ui::{Point, Rect, Widget, WidgetId};
 
@@ -62,10 +64,16 @@ const V_DEVICES: WidgetId = WIN + 0x09;
 const V_SEND_METER: WidgetId = WIN + 0x0A;
 const V_RECV_METER: WidgetId = WIN + 0x0B;
 const V_STATUS: WidgetId = WIN + 0x0C;
+const V_UPNP: WidgetId = WIN + 0x15;
+const V_JOURNAL: WidgetId = WIN + 0x16;
 const V_LABEL: WidgetId = WIN + 0x40;
 
 const W: i32 = 500;
-const H: i32 = 386;
+/// 416 and not 386: the UPnP row went in **below** the meters, and the Python
+/// records what happens when it does not — *"BELOW the call buttons at y=228,
+/// not across them: the first version of this row sat on top of Answer, and
+/// every click meant for it went to the journal instead."*
+const H: i32 = 416;
 
 pub fn owns(id: WidgetId) -> bool {
     id & !0xFFFF == WIN
@@ -199,6 +207,29 @@ pub fn open(ui: &mut Ui, ev: &mut Vec<Event>) -> WidgetId {
             ));
         }
 
+        // --- the router (the vendor's "Configure UPnP Router for DCC") ----
+        //
+        // In this window and not in Settings, because it is about THIS port:
+        // the listener above says "answering on port 10600", and behind a NAT
+        // that sentence is only true if a rule exists. The two live together
+        // so that the claim and the thing that makes it true are read at once.
+        c.base_mut().add(Box::new(
+            CheckBox::new(
+                V_UPNP,
+                Point::new(10, 312),
+                "Configure UPnP router for DCC",
+                &th,
+            )
+            .width(250),
+        ));
+        c.base_mut().add(Box::new(Button::new(
+            V_JOURNAL,
+            Point::new(W - 150, 308),
+            140,
+            "UPnP Journal…",
+            &th,
+        )));
+
         c.base_mut().add(Box::new(
             Label::new(V_STATUS, Point::new(10, H - 62), "")
                 .color(th.text_dim)
@@ -239,7 +270,7 @@ pub fn open(ui: &mut Ui, ev: &mut Vec<Event>) -> WidgetId {
 
 /// Write the whole window from [`Voice`], which is the only way anything here
 /// is written. Called every tick.
-pub fn refresh(ui: &mut Ui, voice: &Voice) {
+pub fn refresh(ui: &mut Ui, voice: &Voice, router: &crate::upnp::Router) {
     if !is_open(ui) {
         return;
     }
@@ -282,22 +313,37 @@ pub fn refresh(ui: &mut Ui, voice: &Voice) {
     let state = match voice.port() {
         None => "not listening — no DCC port".to_string(),
         Some(port) => {
+            // **A list of true things joined, not a sentence with holes in
+            // it.** Every clause here is independent of the others, and the
+            // version that built one string arm by arm produced "answering ·
+            // answering on port 10600" when there was no call — a stutter the
+            // screenshot showed and the code did not.
+            //
             // **Ringing is said whatever else is true.** It used to be a third
             // arm of one match, so a call arriving while a call was already up
             // said "in a call" and nothing else — invisible, in the one state
             // where a mesh makes it commonest: somebody joining a conference
             // that has started. Three clients found it; two never could.
-            let mut said = match n {
-                0 => "answering".to_string(),
+            let mut parts: Vec<String> = Vec::new();
+            match n {
+                0 => {}
                 // A conference says how many, because "in a call" with four
                 // people in it is what a mesh has to make visible.
-                1 => "in a call".to_string(),
-                n => format!("in a conference of {n}"),
-            };
-            if voice.is_ringing().is_some() {
-                said.push_str(" · a call is ringing");
+                1 => parts.push("in a call".to_string()),
+                n => parts.push(format!("in a conference of {n}")),
             }
-            format!("{said} · answering on port {port}")
+            if voice.is_ringing().is_some() {
+                parts.push("a call is ringing".to_string());
+            }
+            parts.push(format!("answering on port {port}"));
+            // **Whether that port can be reached from outside**, said in the
+            // same breath as the port. "Answering on port 10600" is the
+            // sentence somebody reads before telling a friend to call them,
+            // and behind a NAT it is true and useless at the same time.
+            if let Some(r) = reach(router, port) {
+                parts.push(r.to_string());
+            }
+            parts.join(" · ")
         }
     };
     let devices = format!(
@@ -488,6 +534,48 @@ fn meter(what: &str, level: f32) -> String {
     )
 }
 
+/// What to add after the port: whether the router is forwarding it.
+///
+/// Deliberately says nothing when UPnP is off — somebody who turned it off has
+/// forwarded the port by hand or decided not to, and a client telling them
+/// every tick that it is "not forwarded" would be nagging about a decision they
+/// already made.
+fn reach(router: &crate::upnp::Router, port: u16) -> Option<&'static str> {
+    if !router.can_ask() {
+        return None;
+    }
+    if router.busy() {
+        return Some("asking the router");
+    }
+    match router.mapped_port() {
+        Some(p) if p == port => Some("forwarded"),
+        // Holding a rule for a DIFFERENT port is not "forwarded": the listener
+        // moved (10600 was taken) and the rule has not caught up.
+        Some(_) => Some("not forwarded"),
+        // Nothing has been asked yet, so there is nothing to report — and a
+        // client that said "not forwarded" here would be reporting a search
+        // that has not happened.
+        None if router.lines().is_empty() => None,
+        None => Some("not forwarded"),
+    }
+}
+
+/// Tick or clear the UPnP box, from the setting.
+///
+/// Its own function and not part of [`refresh`]: the box is a **setting**, not
+/// a reading of state, and writing it every tick would fight somebody who has
+/// just clicked it — the click and the redraw are two different frames, and
+/// the redraw would win.
+pub fn set_upnp(ui: &mut Ui, on: bool) {
+    let Some(w) = ui.windows_mut().window_mut(WIN) else {
+        return;
+    };
+    if let Some(cb) = widget_mut::<CheckBox>(w.content_mut(), V_UPNP) {
+        cb.set_checked(on);
+    }
+    ui.windows_mut().mark_dirty();
+}
+
 pub fn set_status(ui: &mut Ui, line: &str) {
     let clipped = gtext::clip(line, gtext::CLIP_PROSE);
     let th = ui.theme().clone();
@@ -529,6 +617,10 @@ pub enum Action {
     /// Move to the next microphone, or the next speaker.
     NextInput,
     NextOutput,
+    /// Turn the router request on or off, and act on it either way.
+    Upnp(bool),
+    /// Open the UPnP Journal.
+    Journal,
     Close,
 }
 
@@ -542,6 +634,8 @@ pub fn on_event(ui: &Ui, voice: &Voice, e: &Event) -> Action {
         }
         (EventKind::Clicked, V_MODE) => Action::NextMode,
         (EventKind::Clicked, V_MUTE) => Action::ToggleMute,
+        (EventKind::Clicked, V_JOURNAL) => Action::Journal,
+        (EventKind::Toggled(on), V_UPNP) => Action::Upnp(*on),
         (EventKind::Clicked, V_MIC) => Action::NextInput,
         (EventKind::Clicked, V_SPK) => Action::NextOutput,
         (EventKind::Clicked, V_LESS) => Action::Sensitivity(-10),

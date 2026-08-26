@@ -31,7 +31,8 @@ Alias, Delete and Search** (below), the transfer list, the news board with
 posting, newsgroup administration (below), the administration windows -
 Accounts, Folder Access, Server Settings, the two monitors, Change Password,
 Empty Trash, Broadcast - user icons, **the community's `.hap` appearances**
-(below), the sidebar and its menus, markdown for chat lines, the settings file
+(below), the sidebar and its menus, markdown for chat lines, **asking the
+router to forward the DCC port** (below), the settings file
 and the conversation logs.**
 
 What is left is a list rather than a paragraph, and it is in the binary rather
@@ -1126,6 +1127,90 @@ its requests `0c75bd81/82/83` and each 701/703 came back carrying the number of
 the request that asked for it". Checked by making it answer with its own
 reference instead: the groups then never arrive, which is exactly the failure a
 client without that correlation would have against a busy tracker.
+
+## Reaching a client behind a router — UPnP
+
+Voice works, and behind a home router nobody can call you. §8's DCC listener
+binds a port, the SKPK advertises it (§9.2), and the whole of that is true and
+useless from the outside: the router has no rule sending that port anywhere. The
+original client has a switch for this — **"Configure UPnP Router for DCC"** —
+and a **UPnP Journal** window to say what happened, and so does this one.
+
+    cargo run -p kdx-gui --example shot_upnp      # captures/rust24/
+    cargo test -p kdx-net  --test upnp            # the protocol, against a stub gateway
+    cargo test -p kdx-gui  --test upnp_window     # the client, against the same
+
+**None of this is KDX and none of it is anybody's secret.** `kdx-net/src/upnp.rs`
+is written against the published UPnP Internet Gateway Device standard; nothing
+in it came out of a binary and nothing in it is in `protocol.md`. The clean-room
+boundary does not apply because there is nothing on the far side of it. What is
+KDX's is the reason: `dcc.rs` cannot be reached from outside a NAT without it.
+
+It lives in `kdx-net` and not in the client because both programs have a use for
+it — a client needs its DCC port reachable, a server needs its listening port
+reachable — and because it costs a binary that never calls it nothing.
+`otool -L target/release/kdxd` still prints one line.
+
+**There is no HTTP client and no XML parser in `std`, and there is not going to
+be a crate for either.** So the module carries the smallest version of each that
+does the job: `get` and `post` speak enough HTTP/1.1 to fetch a description and
+send a SOAP body (no redirects, no HTTPS, no keep-alive, no auth — a gateway is
+a device on the local network answering plain HTTP on a port it advertised), and
+`service_in` scans the description for one element rather than building a tree.
+Chunked bodies *are* decoded, because routers send them.
+
+### Two deliberate differences from the original
+
+* It also accepts **WANPPPConnection**, which is what a router on a PPPoE line
+  offers instead of WANIPConnection. The original ignores those routers.
+* It **removes the mapping** — when Voice Controls closes, when the setting is
+  turned off, and on the way out. The original leaves its rules on the router
+  for ever, which is how a laptop that joins a different network every week
+  becomes somebody else's problem. `Router::unmap_now` is the one thing here
+  that blocks the UI thread, for at most 1.2 s, and its doc says why: at exit
+  there is no thread left to join and a daemon worker would simply die with the
+  process.
+
+### Every failure here is somebody else's router
+
+No router, an old router, UPnP switched off, or a router that refuses because
+another machine already holds the port — all ordinary, none of them a reason to
+stop listening (a peer on the same LAN can still call), and none of them
+something this client can fix. So nothing fails loudly; it writes a stamped line
+into a `Journal` and the window shows it. The one that earns the window is the
+refusal: a taken port comes back as **HTTP 500 with UPnP error 718** buried in
+the body, and a client that only read the status would say "it did not work" and
+nothing more. `tests/upnp.rs` pins that path, and pins the eight `AddPortMapping`
+arguments in the order the standard gives them — including the empty
+`<NewRemoteHost></NewRemoteHost>` a router refuses a body for leaving out.
+
+### A test suite must not multicast onto somebody's network
+
+`upnp::Search` has three states, not a bool and an address. `Network` is the
+SSDP group; `At(addr)` is a stub gateway on loopback, which is the only reason
+`discover` takes a `to` in either implementation; and `Nowhere` is what
+`Client::new_headless` sets — because a test or a screenshot must not send
+discovery packets onto whatever network the machine running it happens to be on,
+and that must not be reachable by flipping the user-facing setting back on.
+`tests/upnp_window.rs` stands a gateway up on loopback that answers SSDP and
+then HTTP, and drives the client at it with real clicks.
+
+What that test pins, beyond "it works": that the port asked for is **the one the
+listener actually bound** and not the one it wanted (10600 is often taken, and a
+rule for a port nothing is on is worse than no rule — the test takes 10600 first
+so the assertion means something); that turning the setting off gives back the
+rule already held rather than merely stopping future asks; and that a client that
+has quit has left nothing behind on the router.
+
+### Two things the picture showed and the code did not
+
+Rendering it is what found both. The state line read *"answering · answering on
+port 10600 · forwarded"* — a stutter, because it was built arm by arm from a
+match whose zero-call arm already said the word; it is a list of independent
+clauses joined now. And the journal read *"Received good discover reply."*
+twice for one router, because two M-SEARCHes go out (one per service) and a
+gateway that offers both answers both. Deduplicating the location was never the
+problem; saying it twice was.
 
 ## Building the client on macOS
 

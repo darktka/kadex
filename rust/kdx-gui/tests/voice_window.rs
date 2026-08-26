@@ -172,10 +172,16 @@ fn open_voice(c: &mut Client, ui: &mut Ui) -> u16 {
 
     // "answering on port N" — read off the window rather than out of the
     // client, so a window that says the wrong port fails here.
+    //
+    // **After "on port ", not the last word on the line.** The line grows
+    // clauses — "in a conference of 2", "· forwarded" — and every version of
+    // this that took the tail broke the next time one was added, five tests
+    // deep in a call that had never started.
     let state = label_text(ui, V_STATE);
     let port: u16 = state
-        .rsplit_once(' ')
-        .and_then(|(_, n)| n.parse().ok())
+        .split_once("on port ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
         .unwrap_or_else(|| panic!("no port in {state:?}"));
     assert!(port != 0, "{state:?}");
     port

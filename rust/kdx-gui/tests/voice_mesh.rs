@@ -157,11 +157,15 @@ impl Node {
         ui.popup_down(Point::new(20, y), MouseButton::Primary, &mut ev);
         client.on_frame(&mut ui, &ev);
 
-        let state = label_text(&ui, V_STATE);
-        let port: u16 = state
-            .rsplit_once(' ')
-            .and_then(|(_, n)| n.parse().ok())
-            .unwrap_or_else(|| panic!("{who}: no port in {state:?}"));
+        // **From the client, not from the label.** Parsing the port off the
+        // end of the state line broke twice — once when the line grew "in a
+        // conference of 2", once when it grew " · forwarded" — and both times
+        // the failure was five tests deep in a mesh that had never started.
+        // The port is a fact the client holds; a sentence about it is not.
+        let port = client
+            .voice_for_test()
+            .port()
+            .unwrap_or_else(|| panic!("{who}: not listening — {:?}", label_text(&ui, V_STATE)));
         Node {
             who,
             ui,

@@ -62,7 +62,7 @@ use crate::{
     accounts, admin, appearance, book, call, chatwin, connect, desktop, fileops, files,
     folderacl, icon, identity, ids, info,
     local, menu, monitors, news, newsgroup, newspost, pm, roomedit, rooms, serverwin, session,
-    text, trackers, trackerwin, voicewin, xferwin, Args,
+    text, trackers, trackerwin, upnp, upnpwin, voicewin, xferwin, Args,
 };
 
 use crate::session::{Inbound, LinkState, NetCmd, NetEvent, ServerId, SessionHandle};
@@ -515,6 +515,14 @@ pub struct Client {
     /// device until the Voice Controls window is opened, because §9.3 makes
     /// that window the precondition for being called at all.
     voice: call::Voice,
+
+    /// The router, for the DCC port §9's calls arrive on.
+    ///
+    /// Beside `voice` and not inside it: a forwarding rule is not KDX and
+    /// `call::Voice` is nothing but KDX. It is also the thing `kdxd` would
+    /// want for its own listening port one day, which is why the protocol half
+    /// of it is in `kdx-net` and only the *when* is here.
+    router: upnp::Router,
 }
 
 /// What a context menu was opened on. See [`Client::context`].
@@ -729,6 +737,7 @@ impl Client {
             placed: HashSet::new(),
             geom_flushed: 0.0,
             voice: call::Voice::new(),
+            router: upnp::Router::new(),
             tracker: None,
             tracker_groups: Vec::new(),
             tracker_servers: Vec::new(),
@@ -786,8 +795,25 @@ impl Client {
     /// right: a wake is never the only way an event is noticed. `on_frame`
     /// drains the receiver on every tick regardless, and that is what makes
     /// correctness independent of the wake.
+    /// It also **searches for no router**. A headless client is a test or a
+    /// screenshot, and neither of those may send SSDP multicast onto whatever
+    /// network the machine running it is on. `upnp::Search` has the rest of the
+    /// reasoning; a test that wants a gateway names one with
+    /// [`Client::set_upnp_search`].
     pub fn new_headless(ui: &mut Ui, args: Args) -> Client {
-        Client::new(ui, args, Waker::default())
+        let mut c = Client::new(ui, args, Waker::default());
+        c.router.set_search(upnp::Search::Nowhere);
+        c
+    }
+
+    /// Point the router at a stub gateway, for a test that has one.
+    pub fn set_upnp_search(&mut self, search: upnp::Search) {
+        self.router.set_search(search);
+    }
+
+    /// What the router has been told and holds, for a test that has to read it.
+    pub fn router_for_test(&self) -> &upnp::Router {
+        &self.router
     }
 
     // -------------------------------------------------------------------------
@@ -824,6 +850,7 @@ impl Client {
         // only thing in the tick that reads a value no event announced.
         any |= self.poll_transfers(ui);
         any |= self.poll_voice(ui);
+        any |= self.poll_router(ui);
         any |= self.poll_tracker(ui);
 
         if any {
@@ -839,6 +866,12 @@ impl Client {
         self.remember_geometry(ui, self.quit);
 
         if self.quit {
+            // **The rule is given back on the way out**, and on this thread:
+            // see `upnp::Router::unmap_now`. The original client leaves its
+            // mappings on the router for ever, and a laptop that joins a
+            // different network every day is how that becomes somebody else's
+            // problem.
+            self.router.unmap_now();
             Next::Exit
         } else {
             Next::Continue
@@ -1388,6 +1421,10 @@ impl Client {
             }
             (_, id) if voicewin::owns(id) => {
                 self.on_voice_event(ui, e);
+                true
+            }
+            (_, id) if upnpwin::owns(id) => {
+                self.on_upnp_event(ui, e);
                 true
             }
             (_, id) if trackerwin::owns(id) => {
@@ -5418,8 +5455,91 @@ impl Client {
                 Err(second) => format!("cannot listen: {first}; {second}"),
             },
         };
-        voicewin::refresh(ui, &self.voice);
+        // **Listening is not the same as being reachable.** The Python says so
+        // at the same point in its own `voice_listen`: behind a router the port
+        // has to be forwarded, which is what the original client's "Configure
+        // UPnP Router for DCC" is for. The port asked about is the one actually
+        // bound, not the one wanted — the fallback above may have moved it.
+        self.router.enabled = self.settings.upnp;
+        voicewin::set_upnp(ui, self.settings.upnp);
+        if let Some(port) = self.voice.port() {
+            self.ask_router(ui, port);
+        }
+        voicewin::refresh(ui, &self.voice, &self.router);
         voicewin::set_status(ui, &said);
+    }
+
+    // -------------------------------------------------------------------------
+    // UPnP — the router, not the protocol
+    // -------------------------------------------------------------------------
+
+    /// Ask the router to forward `port`, and say so in the status bar.
+    fn ask_router(&mut self, ui: &mut Ui, port: u16) {
+        let said = self.router.map(port);
+        self.status(ui, &said);
+        upnpwin::refresh(ui, &self.router);
+    }
+
+    /// Open the UPnP Journal.
+    ///
+    /// It does **not** start a search: somebody opening this window is usually
+    /// looking at why the last one failed, and a fresh attempt would push that
+    /// answer off the end of the log they came to read. `Try Again` is right
+    /// there.
+    fn open_upnp(&mut self, ui: &mut Ui) {
+        let mut ev = Vec::new();
+        upnpwin::open(ui, &mut ev);
+        self.scratch.append(&mut ev);
+        upnpwin::refresh(ui, &self.router);
+    }
+
+    /// One click in the UPnP Journal.
+    fn on_upnp_event(&mut self, ui: &mut Ui, e: &Event) {
+        match upnpwin::on_event(ui, e) {
+            upnpwin::Action::None => return,
+            upnpwin::Action::Close => {
+                let mut ev = Vec::new();
+                ui.windows_mut().close_window(ids::UPNP_WIN, &mut ev);
+                self.scratch.append(&mut ev);
+                return;
+            }
+            upnpwin::Action::Again => {
+                // The port the listener is actually on, and the vendor's
+                // default when there is no listener — the window can be opened
+                // without Voice Controls ever having been.
+                let port = self.voice.port().unwrap_or(kdx_net::voice::DCC_PORT);
+                let said = self.router.map(port);
+                self.status(ui, &said);
+            }
+            upnpwin::Action::Remove => {
+                let said = self.router.unmap();
+                self.status(ui, &said);
+            }
+            upnpwin::Action::Copy => {
+                let text = self.router.lines().join("\n");
+                let said = match desktop::copy(&text) {
+                    Ok(helper) => format!("the journal is on the clipboard (via {helper})"),
+                    Err(why) => why,
+                };
+                self.status(ui, &said);
+            }
+        }
+        upnpwin::refresh(ui, &self.router);
+    }
+
+    /// Whatever the router has answered this tick.
+    fn poll_router(&mut self, ui: &mut Ui) -> bool {
+        let notes = self.router.take();
+        if notes.is_empty() {
+            return false;
+        }
+        for note in &notes {
+            let said = upnp::Router::say(note);
+            self.status(ui, &said);
+        }
+        upnpwin::refresh(ui, &self.router);
+        voicewin::refresh(ui, &self.voice, &self.router);
+        true
     }
 
     /// One click in Voice Controls.
@@ -5434,9 +5554,16 @@ impl Client {
                 // see.
                 self.voice.set_answerable(false);
                 self.voice.stop();
+                // And the forwarding rule with it. Nothing is listening on that
+                // port any more, so a rule left pointing at it sends whoever
+                // calls to a closed socket on this machine — which looks, from
+                // their end, exactly like this client being broken rather than
+                // simply not answering.
+                self.router.unmap();
                 let mut ev = Vec::new();
                 ui.windows_mut().close_window(ids::VOICE_WIN, &mut ev);
                 self.scratch.append(&mut ev);
+                upnpwin::refresh(ui, &self.router);
                 self.status(ui, "voice: no longer answering calls");
                 return;
             }
@@ -5526,12 +5653,37 @@ impl Client {
                 self.save_voice_settings(ui);
                 self.device_note("speaker", &list, next.as_deref())
             }
+            voicewin::Action::Journal => {
+                self.open_upnp(ui);
+                "the UPnP journal says what the router was asked".to_string()
+            }
+            voicewin::Action::Upnp(on) => {
+                self.settings.upnp = on;
+                self.save_voice_settings(ui);
+                self.router.enabled = on;
+                if on {
+                    match self.voice.port() {
+                        Some(port) => self.router.map(port),
+                        None => "UPnP on — the router will be asked when voice starts".to_string(),
+                    }
+                } else {
+                    // Off means give back what is held, not merely stop asking:
+                    // a setting that left the last rule in place would be a
+                    // switch that does nothing until the next restart.
+                    let port = self.router.mapped_port();
+                    self.router.unmap();
+                    match port {
+                        Some(p) => format!("UPnP off — forward TCP {p} yourself"),
+                        None => "UPnP off — forward the DCC port yourself".to_string(),
+                    }
+                }
+            }
             voicewin::Action::Drop(peer) => {
                 self.voice.hang_up(peer, "you hung up on them");
                 "hung up on that peer".to_string()
             }
         };
-        voicewin::refresh(ui, &self.voice);
+        voicewin::refresh(ui, &self.voice, &self.router);
         voicewin::set_status(ui, &said);
     }
 
@@ -5546,6 +5698,27 @@ impl Client {
     #[doc(hidden)]
     pub fn voice_for_test(&self) -> &call::Voice {
         &self.voice
+    }
+
+    /// What `Voice Controls…` on the Commands menu does.
+    ///
+    /// Called directly and not through the popup because the popup road is
+    /// already proved: `tests/voice_mesh.rs` walks the menu, finds the item by
+    /// its label and clicks it, and what it gets is this. A test about the
+    /// **router** repeating that walk would be thirty lines proving something
+    /// another file already proves.
+    #[doc(hidden)]
+    pub fn open_voice_for_test(&mut self, ui: &mut Ui) {
+        self.open_voice(ui);
+    }
+
+    /// What `Exit` on the Commands menu does — the flag, not the tick.
+    ///
+    /// The next `on_frame` is what acts on it, and acting on it is the thing
+    /// under test: `Router::unmap_now` runs there and nowhere else.
+    #[doc(hidden)]
+    pub fn quit_for_test(&mut self) {
+        self.quit = true;
     }
 
     /// Write the voice preferences to `~/.kdx/settings.conf`.
@@ -5627,7 +5800,7 @@ impl Client {
         // rewritten on every tick a call is up rather than on every event.
         let live = self.voice.call_count() > 0;
         if open && (!events.is_empty() || live) {
-            voicewin::refresh(ui, &self.voice);
+            voicewin::refresh(ui, &self.voice, &self.router);
             if let Some(line) = &note {
                 voicewin::set_status(ui, line);
             }
