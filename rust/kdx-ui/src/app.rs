@@ -811,6 +811,7 @@ impl App {
             on_frame,
             by_os: HashMap::new(),
             hosts: HashMap::new(),
+            can_hide: None,
             popup: None,
             popup_was_focused: false,
             events: Vec::new(),
@@ -852,6 +853,24 @@ pub enum Next {
 /// answer about whether to keep going.
 type FrameSink = Box<dyn FnMut(&mut Ui, &[Event]) -> Next>;
 type SbSurface = softbuffer::Surface<PlatformWindow, PlatformWindow>;
+
+/// Should this window have an OS window behind it?
+///
+/// Two answers meet here and the second one is the whole of the Dock bug.
+/// Normally a hidden window keeps its host and is hidden with
+/// `set_visible(false)`, because that is cheap and keeps the window where the
+/// user put it. On a platform that **cannot** hide a window — Wayland, where a
+/// toplevel has no map/unmap and winit's `set_visible` does nothing — a hidden
+/// window must have no host at all, or minimising it puts a button in the Dock
+/// and leaves the window sitting on the screen.
+///
+/// A free function with a test rather than an expression written out twice:
+/// [`Runner::reconcile`] asks it once to decide what to destroy and once to
+/// decide what to create, and the two answering differently is a window that
+/// is created and destroyed on every frame.
+fn wants_host(visible: bool, can_hide: bool) -> bool {
+    visible || can_hide
+}
 
 /// What was last pushed to the platform for one window.
 ///
@@ -908,6 +927,12 @@ struct Runner {
     /// The only place winit's ids are known — this and `popup`.
     by_os: HashMap<winit::window::WindowId, WidgetId>,
     hosts: HashMap<WidgetId, Host>,
+    /// Whether this platform can hide a window without destroying it.
+    ///
+    /// `None` until the first window exists, because the answer comes from
+    /// asking one. See [`Runner::reconcile`]'s step 1 for what it decides and
+    /// why it is not a `cfg`.
+    can_hide: Option<bool>,
     /// The popup menu's own OS window, when one is open.
     popup: Option<(winit::window::WindowId, Host)>,
     /// Whether the popup window has ever actually held focus.
@@ -1005,8 +1030,41 @@ impl Runner {
 
         // 1. Hosts whose Window is gone. Dropping the Host closes the OS
         //    window, which is the whole mechanism — there is no `close()` call.
-        self.hosts.retain(|id, _| live.contains(id));
-        self.by_os.retain(|_, id| live.contains(id));
+        //
+        //    **And hosts whose window is hidden, on a platform that cannot
+        //    hide one.** `Windows::minimize` sets `visible = false` and this
+        //    loop used to mirror that with `set_visible(false)` and nothing
+        //    else — which is correct on macOS and X11 and does *nothing* on
+        //    Wayland, where a toplevel has no map/unmap and winit's
+        //    `set_visible` is a no-op. The symptom was the bug report:
+        //    minimising a window put a button in the Dock and left the window
+        //    sitting on screen.
+        //
+        //    So where a window cannot be hidden it is **closed**, and
+        //    reopened by step 2 when it is restored. Nothing is lost by that:
+        //    the content, the size, the focus and the scroll positions all
+        //    live in the `WindowSet` and never in the `Host`, and the one
+        //    thing a destroyed window forgets — where the compositor put it —
+        //    is a thing Wayland does not let an application choose in the
+        //    first place (see the `set_outer_position` arm below).
+        //
+        //    Asked, not assumed by `cfg`: `is_visible()` returns `None`
+        //    exactly where the platform will not report or control visibility,
+        //    which is the same question in winit's own words, and it answers
+        //    for XWayland and for whatever backend a future build picks
+        //    without this file having to know their names.
+        let can_hide = self.can_hide.unwrap_or(true);
+        self.hosts.retain(|id, _| {
+            live.contains(id)
+                && self
+                    .app
+                    .ui
+                    .windows()
+                    .window(*id)
+                    .is_some_and(|w| wants_host(w.visible(), can_hide))
+        });
+        let kept: Vec<WidgetId> = self.hosts.keys().copied().collect();
+        self.by_os.retain(|_, id| kept.contains(id));
 
         // 2. Windows with no host.
         let guess = el
@@ -1020,6 +1078,12 @@ impl Runner {
             let Some(w) = self.app.ui.windows().window(id) else {
                 continue;
             };
+            // A window that is hidden and cannot be hidden has no host at
+            // all — see step 1. Creating one here and hiding it a moment
+            // later is exactly the no-op that left docked windows on screen.
+            if !wants_host(w.visible(), self.can_hide.unwrap_or(true)) {
+                continue;
+            }
             let want = Applied {
                 title: w.title.clone(),
                 visible: w.visible(),
@@ -1109,6 +1173,13 @@ impl Runner {
                 .os_resized(id, lw, lh, &mut self.events);
             if let Some(w) = self.app.ui.windows().window(id) {
                 host.applied.rect = w.rect();
+            }
+            // The capability probe, taken from the first window there is:
+            // `None` means the platform will neither report nor control
+            // visibility, which is what step 1 turns into "close it instead".
+            // Asked once — it is a property of the backend, not of a window.
+            if self.can_hide.is_none() {
+                self.can_hide = Some(host.win.is_visible().is_some());
             }
             self.by_os.insert(host.win.id(), id);
             self.hosts.insert(id, host);
@@ -1901,6 +1972,38 @@ fn translate_key(k: &winit::keyboard::Key) -> Option<(Key, Option<char>)> {
 
 #[cfg(test)]
 mod tests {
+    /// The Dock bug, as a truth table.
+    ///
+    /// `App::reconcile` used to mirror a docked window with
+    /// `set_visible(false)` and nothing else, which is right on macOS and X11
+    /// and does **nothing** on Wayland — a toplevel there has no map/unmap and
+    /// winit's `set_visible` is a no-op, which `is_visible()` returning `None`
+    /// is winit's own way of saying. So minimising a window put a button in
+    /// the Dock and left the window on the screen.
+    ///
+    /// Measured rather than reasoned about, with
+    /// `cargo run -p kdx-ui --example dock_probe` and the compositor's own
+    /// toplevel list under Hyprland — two probe windows, one minimised two
+    /// seconds in:
+    ///
+    /// | | before the minimise | after |
+    /// |---|---|---|
+    /// | with `can_hide = true` (the old behaviour) | 2 | **2** |
+    /// | with `can_hide` probed (this) | 2 | **1** |
+    ///
+    /// What is testable without a display is the decision, and it is the
+    /// decision that was wrong.
+    #[test]
+    fn a_window_that_cannot_be_hidden_is_closed_instead() {
+        // A platform that can hide: the host stays either way, which is what
+        // keeps a macOS window where the user left it.
+        assert!(wants_host(true, true));
+        assert!(wants_host(false, true), "a hidden window keeps its host");
+        // A platform that cannot: a hidden window has no host at all.
+        assert!(wants_host(true, false));
+        assert!(!wants_host(false, false), "a hidden window is closed instead");
+    }
+
 
     /// Modifier state is a *state*, and losing focus lets go of it.
     ///
@@ -1952,6 +2055,7 @@ mod tests {
             on_frame,
             by_os: HashMap::new(),
             hosts: HashMap::new(),
+            can_hide: None,
             popup: None,
             popup_was_focused: false,
             events: Vec::new(),
