@@ -1662,6 +1662,7 @@ fn dispatch(
         files::op::MOVE => on_407_move(sess, body, r),
         files::op::SET_FILE_INFO => on_411_set_file_info(sess, body, r),
         files::op::FILE_SEARCH => on_452_file_search(sess, body, r),
+        records::op::GET_USER_INFO => on_152_get_user_info(sess, body, r),
         OPEN_CONNECTION_MONITOR => on_140_open_connection_monitor(sess, body, r),
         CLOSE_CONNECTION_MONITOR => on_141_close_connection_monitor(sess, body, r),
         GET_CONNECTION_MONITOR_INFO => on_142_get_connection_monitor_info(sess, body, r),
@@ -3251,6 +3252,40 @@ fn on_1106_get_folder_access_list(
 /// silence after a 140 confirms it subscribes to nothing that pushes — the
 /// client polls with 142 while its window is open
 /// (`captures/accounts/p15-monitor.txt`). 140 is idempotent.
+/// 152 Get User Info (§7.9) → 153 (§6.7b).
+///
+/// # The gate is a choice, and a narrow one
+///
+/// §7.5's measured table gates 140/141/142 — the connection monitor — on byte 5
+/// `0x80`, and names that bit **Can Get User Info**. Nobody has swept 152 one
+/// bit at a time, so which bit a real server checks for *this* request is
+/// unmeasured. Gating on the bit that carries the request's own name is the
+/// narrowest reading available: it cannot grant anything the monitor does not
+/// already grant, and the two are plainly the same capability — the monitor is
+/// this record for every connection at once.
+///
+/// If a sweep ever settles it, this is the line to change.
+fn on_152_get_user_info(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.may(privileges::bit::GET_USER_INFO) {
+        return r.denied();
+    }
+    let Some(id) = messages::parse_get_user_info(body) else {
+        return r.refuse(1, 10);
+    };
+    // A user who has gone between the click and here is `3/103` — the same
+    // "no such thing" a missing file gets — rather than `1/20`, which would
+    // read as a permissions problem to somebody whose only mistake was being
+    // slow (§7.10, and the `1/3` note in §7.9 makes the same point).
+    match sess.state.user_info_payload(id) {
+        Some(payload) => r.reply(records::op::USER_INFO, &payload),
+        None => r.refuse(3, 103),
+    }
+}
+
 fn on_140_open_connection_monitor(
     sess: &mut Session,
     _body: &[u8],

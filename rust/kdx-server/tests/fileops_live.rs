@@ -789,3 +789,109 @@ fn the_same_six_requests_succeed_for_the_owner() {
     }
     println!("  the owner -> all six succeed with the same bodies");
 }
+
+// --- 152 Get User Info ------------------------------------------------------
+
+/// 152 → 153, and the record the vendor's own captures pin.
+///
+/// The gate is §7.5's byte 5 `0x80`, *Can Get User Info* — a **choice**, since
+/// nobody has swept 152 one bit at a time; it is the bit that carries the
+/// request's own name and the one the connection monitor was measured to need,
+/// which is this record for every connection at once. Both directions are
+/// checked here, which is what makes it more than a row order.
+#[test]
+fn get_user_info_answers_a_153_and_is_gated() {
+    let Some(server) = start_with(
+        "userinfo",
+        &[
+            "nosy:nosypw:guest+get_user_info",
+            "quiet:quietpw:guest+-get_user_info",
+        ],
+    ) else {
+        return;
+    };
+
+    // Somebody to ask about, with a nickname that is not the login — so a
+    // record that put the login in string 2 would show up.
+    let mut subject = login_as(&server.addr, "quiet", "quietpw");
+    subject
+        .send_message(
+            messages::op::SET_IDENTITY,
+            &messages::build_set_identity("DaveNick", None, None, None, 0),
+        )
+        .expect("a 100 goes out");
+    // Let the server see it before anybody asks. **A short deadline for the
+    // drain**, because there is nothing more to read once the pushes stop and
+    // the default 10 seconds would be spent waiting for it twice — 20 seconds
+    // in a test suite is how a test comes to be skipped.
+    subject
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .expect("a short deadline");
+    while subject.read_frame().is_ok() {}
+    subject
+        .set_read_timeout(Some(PATIENCE))
+        .expect("the deadline back");
+
+    let mut c = login_as(&server.addr, "nosy", "nosypw");
+    // Find the other session's user id off the user list rather than assuming
+    // it: a fresh server numbers sessions 1, 2, 3… and an id below 256 is the
+    // fixture holding a field still (§1's recurring failure).
+    let mut theirs = None;
+    for _ in 0..24 {
+        let Ok((hdr, body)) = c.read_frame() else {
+            break;
+        };
+        if hdr.msgtype == 101 {
+            for u in messages::parse_user_list(&body).users {
+                if u.name == "DaveNick" {
+                    theirs = Some(u.user_id);
+                }
+            }
+        }
+        if theirs.is_some() {
+            break;
+        }
+    }
+    let Some(uid) = theirs else {
+        panic!("the other session never appeared in a 101");
+    };
+
+    let (t, p) = ask(
+        &mut c,
+        152,
+        &messages::build_get_user_info(uid),
+        153,
+    );
+    assert_eq!(t, 153, "152 is answered by a 153, got a type-1 {:?}", code(&p));
+    let got = messages::parse_user_info(&p).expect("the 153 parses");
+    assert_eq!(got.user_id, uid);
+    assert_eq!(got.nickname, "DaveNick", "string 2 is the Set Identity name");
+    assert_eq!(got.login, "quiet", "string 4 is the login");
+    assert!(
+        got.address.contains(':'),
+        "string 1 is host:port, got {:?}",
+        got.address
+    );
+    // The two a stock server makes identical are distinguishable here because
+    // the class is Guest and the account's real name is its login.
+    assert_eq!(got.class_name, "Guest", "string 5 is the class");
+    println!(
+        "  152 -> 153: {:?} / {:?} / {:?} / {:?}",
+        got.nickname, got.login, got.class_name, got.address
+    );
+
+    // And without the bit, refused.
+    let mut blind = login_as(&server.addr, "quiet", "quietpw");
+    let (t, p) = ask(&mut blind, 152, &messages::build_get_user_info(uid), 153);
+    assert_eq!(t, 1, "152 without the bit must be refused");
+    assert_ne!(code(&p), (0, 0));
+    println!("  152 without 'get_user_info' -> {:?}", code(&p));
+
+    // A user id nobody has is "no such thing" and not a permissions problem —
+    // a client that reported 1/20 here would send somebody hunting for a
+    // privilege when the person had simply left.
+    let (t, p) = ask(&mut c, 152, &messages::build_get_user_info(9999), 153);
+    assert_eq!(t, 1);
+    assert_eq!(code(&p), (3, 103), "a missing user is 3/103, not 1/20");
+    println!("  152 for a user who is not there -> {:?}", code(&p));
+}

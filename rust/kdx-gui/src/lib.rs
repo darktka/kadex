@@ -36,6 +36,7 @@
 //!   serverwin  the server window   connect  the connect box   book  the book
 //!   files news newspost pm transfer xferwin icon identity   slice 7's windows
 //!   fileops    the browser's writes: name, destination, delete, search
+//!   info       Get Info, for an item (409) and for a person (152)
 //!   rooms      the chat-room list and its three boxes   chatwin  one room
 //!   newsgroup  New, Edit and Delete on a newsgroup — §7.6's two masks
 //!   banner     §6.1a's 106, decoded. No widget, no socket.
@@ -56,6 +57,7 @@ pub mod connect;
 pub mod fileops;
 pub mod files;
 pub mod icon;
+pub mod info;
 pub mod identity;
 pub mod ids;
 pub mod markdown;

@@ -152,7 +152,7 @@ pub struct Deferred {
 ///
 /// `static`, not `const`: [`decode`] hands out `&'static Deferred`, and a
 /// `const` has no address to borrow.
-pub static DEFERRED: [&Deferred; 25] = [
+pub static DEFERRED: [&Deferred; 24] = [
     &HISTORY,
     &APPEARANCE,
     &VOICE,
@@ -167,7 +167,6 @@ pub static DEFERRED: [&Deferred; 25] = [
     &EMPTY_TRASH,
     &COPY_ALL,
     &OPEN_URL,
-    &GET_INFO,
     &COPY_DESCRIPTION,
     &KICK_BAN,
     &REFRESH_USERS,
@@ -311,13 +310,6 @@ static OPEN_URL: Deferred = Deferred {
            `open`/`xdg-open` is a process spawn, which is a decision of its own",
 };
 
-static GET_INFO: Deferred = Deferred {
-    action: LATER_BASE + 15,
-    label: "Get Info",
-    name: "Get Info",
-    seam: "152 for a user, 409->410 for a file — and a 410 is what fills in the \
-           file browser's Kind column properly (§5.1)",
-};
 
 static COPY_DESCRIPTION: Deferred = Deferred {
     action: LATER_BASE + 16,
@@ -630,6 +622,11 @@ pub enum Command {
     FileDelete,
     /// Open the search window (452, and the 450 it needs first).
     FileSearch,
+    /// Ask about whatever the menu was opened on — a 409 for an item, a 152
+    /// for a person. **One command, two frames**: which one it is follows from
+    /// `Context`, not from the action number, because it is one entry in the
+    /// vendor's menus too.
+    GetInfo,
     /// A command that is in the menu to say it is not built. Unreachable by
     /// clicking — [`kdx_ui::widgets::Menu`] does not emit a pick for a disabled
     /// item — and decodable anyway, so a sidebar button can share the table and
@@ -694,6 +691,7 @@ pub fn decode(action: u32) -> Option<Command> {
         act::FILE_ALIAS => Some(Command::FileAlias),
         act::FILE_DELETE => Some(Command::FileDelete),
         act::FILE_SEARCH => Some(Command::FileSearch),
+        act::GET_INFO => Some(Command::GetInfo),
         NOTICE => Some(Command::Notice),
         a if (act::SCALE..SCALE_END).contains(&a) => {
             Some(Command::Scale(act::SCALES[(a - act::SCALE) as usize]))
@@ -1129,7 +1127,7 @@ pub fn user_context_menu(row: Option<usize>) -> Vec<MenuItem> {
     let mut items = Vec::new();
     if row.is_some() {
         items.extend([
-            later(&GET_INFO, MenuIcon::Info),
+            MenuItem::new("Get Info", act::GET_INFO).icon(MenuIcon::Info),
             MenuItem::new("Send Message…", act::SEND_MESSAGE).icon(MenuIcon::Chat),
             later(&COPY_DESCRIPTION, MenuIcon::File),
             // The vendor's User List window offers ONE invite command, `Invite
@@ -1199,7 +1197,7 @@ pub fn files_context_menu(on: Option<FileTarget>) -> Vec<MenuItem> {
         // no dependency for (see [`COPY_ALL`]).
         items.extend([
             MenuItem::separator(),
-            later(&GET_INFO, MenuIcon::Info),
+            MenuItem::new("Get Info", act::GET_INFO).icon(MenuIcon::Info),
             later(&COPY_NAME, MenuIcon::File),
             MenuItem::new("Rename\u{2026}", act::FILE_RENAME).icon(MenuIcon::File),
             MenuItem::new("Move\u{2026}", act::FILE_MOVE).icon(MenuIcon::File),
@@ -1857,16 +1855,17 @@ mod tests {
                 "Search Files…",
             ]
         );
-        // **Ten live commands now**, where slice 8 had four. The six that
-        // joined are `fileops`'s, and the two that stayed grey are the two
-        // that are not file writes at all: `Get Info` is a 409 nobody has
-        // built, and `Copy Name` waits on a clipboard.
+        // **Eleven live commands now.** Slice 8 had four, slice 10 added the
+        // six writes, and `Get Info` is slice 11's. The one still grey is
+        // `Copy Name`, which waits on a clipboard this workspace has taken no
+        // dependency for.
         assert_eq!(
             live(&on_file),
             vec![
                 "Download",
                 "Refresh",
                 "Up One Level",
+                "Get Info",
                 "Rename…",
                 "Move…",
                 "Make Alias…",

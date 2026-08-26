@@ -3147,3 +3147,149 @@ mod tests {
         assert!(parse_chat_deleted(&payload[..3]).is_none());
     }
 }
+
+// --- §6.7b the user record, 152 / 153 --------------------------------------
+
+/// The fixed part of a 153 User Info record, before the five string bodies.
+pub const USER_INFO_HEAD: usize = 0x44;
+
+/// Everything the vendor's *User Info* window shows about one connected user
+/// (§6.7b) — the answer to a 152.
+///
+/// # Five strings at four irregular offsets
+///
+/// The lengths sit at `+0x3b`, `+0x3d`, `+0x3f`, `+0x40` and `+0x41`: two gaps
+/// of two and then three bytes in a row. That is not a guess about padding, it
+/// is what four captured records carry, and a port that "tidied" it into five
+/// consecutive bytes would read the address length out of a byte the vendor
+/// leaves zero.
+///
+/// **The five were disambiguated by making each different** (§6.7b). On a stock
+/// server `admin`'s real name and its class name are both `"Administrator"`, so
+/// strings 3 and 5 are identical and a swapped mapping passes unnoticed —
+/// `captures/user-153-uid1.bin` is exactly that trap, and
+/// `captures/user-153-dave.bin` is the one where somebody set the real name to
+/// `"Zed Realname"` and separated them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UserInfo {
+    /// `u32be` at `+0x00`.
+    pub user_id: u32,
+    /// `u64be` at `+0x08` — ms since 1900 (§6.3).
+    pub connected: u64,
+    /// `u64be` at `+0x10`. `??` in the spec; carried so a record can be
+    /// re-encoded exactly rather than guessed at.
+    pub second: u64,
+    /// `u64be` at `+0x18` — changes between reads, so `LIKELY` last activity.
+    pub last_active: u64,
+    /// String 1: `"127.0.0.1:47604"`.
+    pub address: String,
+    /// String 2: the Set Identity name.
+    pub nickname: String,
+    /// String 3: the **account's** real name, which is not the nickname.
+    pub realname: String,
+    /// String 4: the login.
+    pub login: String,
+    /// String 5: the account class's name.
+    pub class_name: String,
+}
+
+/// The five length offsets, in string order. Named once so the parser and the
+/// builder cannot disagree about them.
+const USER_INFO_LENS: [usize; 5] = [0x3b, 0x3d, 0x3f, 0x40, 0x41];
+
+/// Build a 152 Get User Info request: a bare `u32be` user id (§7.9).
+pub fn build_get_user_info(user_id: u32) -> [u8; 4] {
+    user_id.to_be_bytes()
+}
+
+/// Read a 152.
+pub fn parse_get_user_info(payload: &[u8]) -> Option<u32> {
+    be32(payload, 0)
+}
+
+/// Build a 153 (§6.7b), padded to a 4-byte boundary.
+///
+/// Every string is capped at 255 bytes because each length field is a `u8`,
+/// and [`wire_capped`] cuts at the **byte**, splitting a multi-byte character
+/// if that is where 255 falls — which is what the vendor does and why that
+/// function says so.
+///
+/// # Building from a record you decoded is lossy, and nothing does it
+///
+/// A field cut mid-character is invalid UTF-8, and [`text`] falls back to
+/// latin-1 over the **whole** field rather than per character. So the string
+/// that comes back is not a prefix of the one that went in: 255 bytes decode
+/// as 255 latin-1 characters, which re-encode as up to 510 UTF-8 bytes, which
+/// this function cuts to 255 again — **a different 255**. It does not settle;
+/// each round mangles further.
+///
+/// That is a property of the pair and not a defect in either, because the two
+/// directions have different callers and no caller chains them: a **server**
+/// builds a 153 out of its own state, where the strings are valid UTF-8, and a
+/// **client** parses one and displays it. Nothing in this tree re-encodes a
+/// record it decoded. What is guaranteed is the invariant that protects the
+/// wire — no field this function emits is ever longer than its `u8` can
+/// count, whatever it is handed.
+pub fn build_user_info(u: &UserInfo) -> Vec<u8> {
+    let parts = [
+        wire_capped(&u.address, 0xFF),
+        wire_capped(&u.nickname, 0xFF),
+        wire_capped(&u.realname, 0xFF),
+        wire_capped(&u.login, 0xFF),
+        wire_capped(&u.class_name, 0xFF),
+    ];
+    let mut body = vec![0u8; USER_INFO_HEAD];
+    body[0x00..0x04].copy_from_slice(&u.user_id.to_be_bytes());
+    body[0x08..0x10].copy_from_slice(&u.connected.to_be_bytes());
+    body[0x10..0x18].copy_from_slice(&u.second.to_be_bytes());
+    body[0x18..0x20].copy_from_slice(&u.last_active.to_be_bytes());
+    for (off, part) in USER_INFO_LENS.iter().zip(parts.iter()) {
+        // `wire_capped` bounds each to 0xFF, so this cannot truncate.
+        body[*off] = part.len() as u8;
+    }
+    for p in &parts {
+        body.extend_from_slice(p);
+    }
+    body.resize(round4(body.len()), 0);
+    body
+}
+
+/// Read a 153.
+///
+/// `None` for a record that does not add up, rather than a half-read one: the
+/// five lengths and the payload are checked against each other before any of
+/// them is believed, which is the walk-proves-itself rule the evidence standard
+/// asks for.
+pub fn parse_user_info(payload: &[u8]) -> Option<UserInfo> {
+    if payload.len() < USER_INFO_HEAD {
+        return None;
+    }
+    let mut out = UserInfo {
+        user_id: be32(payload, 0x00)?,
+        connected: be64(payload, 0x08)?,
+        second: be64(payload, 0x10)?,
+        last_active: be64(payload, 0x18)?,
+        ..UserInfo::default()
+    };
+    let mut off = USER_INFO_HEAD;
+    let mut got: [String; 5] = Default::default();
+    for (i, at) in USER_INFO_LENS.iter().enumerate() {
+        let len = *payload.get(*at)? as usize;
+        let end = off.checked_add(len)?;
+        got[i] = text(payload.get(off..end)?);
+        off = end;
+    }
+    // The record is padded to 4, so the walk lands on the last string's end and
+    // the payload runs to the next boundary — anything else is a record this
+    // reader does not understand.
+    if round4(off) != round4(payload.len()) || off > payload.len() {
+        return None;
+    }
+    let [address, nickname, realname, login, class_name] = got;
+    out.address = address;
+    out.nickname = nickname;
+    out.realname = realname;
+    out.login = login;
+    out.class_name = class_name;
+    Some(out)
+}

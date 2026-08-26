@@ -878,27 +878,34 @@ pub mod records {
     /// The five were disambiguated by making each different. On a stock server
     /// `admin`'s real name and class name are *both* `"Administrator"`, so a
     /// swapped mapping passes unnoticed.
+    /// 153 User Info (§6.7b) — **`kdx_net`'s encoder**, not a second one here.
+    ///
+    /// This module holds only the records `kdx-net` does not carry, and since
+    /// the client needs to *read* a 153 it now carries this one. What is left
+    /// here is the borrowing shape the server's own call sites want; the bytes
+    /// are one function, checked against four captured vendor records in
+    /// `kdx-net/tests/user_info.rs`.
+    ///
+    /// The copy this replaced had a real defect in it: it wrote `connected` at
+    /// **both** `+0x08` and `+0x10`, where §6.7b's second timestamp is its own
+    /// `??` field. Nothing had noticed, because nothing dispatched a 152 — the
+    /// builder was written in anticipation and its only caller was a test that
+    /// checked the five strings.
     pub fn build_user_info(u: &UserInfo<'_>) -> Vec<u8> {
-        let parts = [
-            wire_capped(u.address, 255),
-            wire_capped(u.nickname, 255),
-            wire_capped(u.realname, 255),
-            wire_capped(u.login, 255),
-            wire_capped(u.class_name, 255),
-        ];
-        let mut body = vec![0u8; 0x44];
-        body[0x00..0x04].copy_from_slice(&u.user_id.to_be_bytes());
-        body[0x08..0x10].copy_from_slice(&u.connected.to_be_bytes());
-        body[0x10..0x18].copy_from_slice(&u.connected.to_be_bytes());
-        body[0x18..0x20].copy_from_slice(&u.last_active.to_be_bytes());
-        for (slot, part) in [0x3b, 0x3d, 0x3f, 0x40, 0x41].iter().zip(parts.iter()) {
-            body[*slot] = u8len(part);
-        }
-        for p in &parts {
-            body.extend_from_slice(p);
-        }
-        pad_to_4(&mut body);
-        body
+        messages::build_user_info(&messages::UserInfo {
+            user_id: u.user_id,
+            connected: u.connected,
+            // §6.7b leaves this one `??`; a real server sends a value a few
+            // milliseconds after the connect time. Echoing the connect time is
+            // what the vendor's own records look closest to.
+            second: u.connected,
+            last_active: u.last_active,
+            address: u.address.to_string(),
+            nickname: u.nickname.to_string(),
+            realname: u.realname.to_string(),
+            login: u.login.to_string(),
+            class_name: u.class_name.to_string(),
+        })
     }
 
     /// 154 Send Broadcast, inbound: a 16-byte header then the text as a tail.

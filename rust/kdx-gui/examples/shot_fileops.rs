@@ -28,7 +28,9 @@
 
 use std::path::{Path, PathBuf};
 
-use kdx_gui::session::{self, Inbound, LinkState, NetEvent};
+use std::sync::mpsc::Receiver;
+
+use kdx_gui::session::{self, Inbound, LinkState, NetCmd, NetEvent};
 use kdx_gui::shell::Client;
 use kdx_gui::state::ServerState;
 use kdx_gui::{files, ids, menu, Args};
@@ -84,7 +86,14 @@ fn file(name: &str, size: u64) -> FileItem {
     }
 }
 
-fn browser(listing: Vec<FileItem>) -> (Ui, Client) {
+/// **The receiver is returned, not dropped.** `session::fake_link` hands back
+/// a `Sender`/`Receiver` pair, and a dropped receiver closes the channel — so
+/// the next `send` fails, the shell marks the link down, and the sidebar says
+/// *"not connected"*. The forms above never noticed because they open on the
+/// menu pick and send later; **Get Info sends first and opens second**, so it
+/// simply did not appear. The picture was of a client that had quietly lost its
+/// connection, and it looked like a command that did nothing.
+fn browser(listing: Vec<FileItem>) -> (Ui, Client, Receiver<NetCmd>) {
     let mut ui = Ui::new(1024, 700);
     ui.set_scale(1.0);
     ui.set_clock(Some(0.0));
@@ -93,7 +102,7 @@ fn browser(listing: Vec<FileItem>) -> (Ui, Client) {
     kdx_gui::connect::close(&mut ui, &mut ev);
     c.on_frame(&mut ui, &ev);
 
-    let (link, _rx) = session::fake_link(1);
+    let (link, rx) = session::fake_link(1);
     let mut st = ServerState::new(1, "kdxd.local", 4000);
     st.name = "Test Board".to_string();
     st.link = LinkState::Up;
@@ -137,7 +146,7 @@ fn browser(listing: Vec<FileItem>) -> (Ui, Client) {
         .position(|s| *s == "File Browser")
         .unwrap();
     click(&mut c, &mut ui, ids::SIDEBAR_WIN, ids::sb_item(i));
-    (ui, c)
+    (ui, c, rx)
 }
 
 fn rect_of(ui: &Ui, win: WidgetId, id: WidgetId) -> Rect {
@@ -251,7 +260,7 @@ fn main() {
     const FILE_ROW: usize = 2;
 
     // --- the menu, with six commands that used to be grey -------------------
-    let (mut ui, mut c) = browser(listing.clone());
+    let (mut ui, mut c, _rx) = browser(listing.clone());
     second_click_row(&mut c, &mut ui, FILE_ROW);
     ui.render_sheet(Some(&out("gui-files-menu")));
     ui.windows_mut().close_menu();
@@ -302,7 +311,7 @@ fn main() {
     // rather than growing to fit.
     {
         let long = "L".repeat(255);
-        let (mut ui, mut c) = browser(vec![file(&long, 1), file("ab.txt", 2)]);
+        let (mut ui, mut c, _rx) = browser(vec![file(&long, 1), file("ab.txt", 2)]);
         // Row 2, not row 1: the listing sorts case-INSENSITIVELY, so "ab.txt"
         // comes before a name of capital Ls and row 1 is the short one. The
         // first version of this shot photographed the wrong file and looked
@@ -325,5 +334,73 @@ fn main() {
         ui.render_sheet(Some(&out("gui-files-long-search")));
     }
 
-    println!("wrote captures/rust22/gui-files-*.png");
+    // --- Get Info, both flavours --------------------------------------------
+    {
+        let (mut ui, mut c, _rx) = browser(listing.clone());
+        command_on(&mut c, &mut ui, FILE_ROW, "Get Info", false);
+        let mut item = file("cdefg.txt", 5_000);
+        // The type tag a 401 leaves blank on a file the server has no extension
+        // rule for — which is the whole reason a 409 exists (§7.3).
+        item.type_tag = "exttype/txt".to_string();
+        item.created = 0x0000_03a2_6135_dce5;
+        item.modified = 0x0000_03a2_6135_e86f;
+        deliver(
+            &mut c,
+            &mut ui,
+            netfiles::op::FILE_INFO,
+            netfiles::build_file_info(&item),
+        );
+        ui.render_sheet(Some(&out("gui-info-file")));
+        close(&mut c, &mut ui, ids::INFO_WIN);
+    }
+    {
+        let (mut ui, mut c, _rx) = browser(listing.clone());
+        // A user to ask about, then the same command on the user list.
+        c.sender()
+            .send(Inbound {
+                server: 1,
+                ev: NetEvent::Users(vec![kdx_net::messages::UserRecord {
+                    user_id: 3,
+                    name: "DaveNick".to_string(),
+                    ..Default::default()
+                }]),
+            })
+            .unwrap();
+        c.on_frame(&mut ui, &[]);
+        let win = ids::server_win(1);
+        let list = ids::user_list(1);
+        let r = rect_of(&ui, win, list);
+        let p = Point::new(r.x + 20, row_y(&ui, win, list, 0));
+        let mut ev: Vec<Event> = Vec::new();
+        ui.mouse_move(win, p, &mut ev);
+        ui.mouse_down(win, p, MouseButton::Secondary, &mut ev);
+        c.on_frame(&mut ui, &ev);
+        let items = menu::user_context_menu(Some(0));
+        ui.measure_popup();
+        let y = menu_y(&items, ui.theme().row_h, "Get Info");
+        let mut ev: Vec<Event> = Vec::new();
+        ui.popup_move(Point::new(20, y), &mut ev);
+        ui.popup_down(Point::new(20, y), MouseButton::Primary, &mut ev);
+        c.on_frame(&mut ui, &ev);
+
+        deliver(
+            &mut c,
+            &mut ui,
+            153,
+            kdx_net::messages::build_user_info(&kdx_net::messages::UserInfo {
+                user_id: 3,
+                connected: 0x0000_03a2_6135_dce5,
+                second: 0,
+                last_active: 0x0000_03a2_6135_e86f,
+                address: "127.0.0.1:47604".to_string(),
+                nickname: "DaveNick".to_string(),
+                realname: "Zed Realname".to_string(),
+                login: "admin".to_string(),
+                class_name: "Guest".to_string(),
+            }),
+        );
+        ui.render_sheet(Some(&out("gui-info-user")));
+    }
+
+    println!("wrote captures/rust22/gui-files-*.png and gui-info-*.png");
 }

@@ -184,6 +184,14 @@ pub const FILE_DELETE_WIN: WidgetId = 0x0011_0000;
 /// which is why it is the one window here that is resizable.
 pub const FILE_SEARCH_WIN: WidgetId = 0x0012_0000;
 
+/// Get Info — **one window for a file and for a user** (409/410, 152/153).
+///
+/// Global for the reason every form above is, and one window for both subjects
+/// because it is one command in the vendor's menus and one question in both:
+/// *tell me about the thing under the pointer*. What differs is which frame
+/// goes out and which rows come back, which is `info::Subject`.
+pub const INFO_WIN: WidgetId = 0x0013_0000;
+
 // =============================================================================
 // The sidebar's buttons
 // =============================================================================
@@ -860,6 +868,12 @@ pub mod act {
     pub const FILE_DELETE: u32 = APP_BASE + 0x64;
     /// Open the search window (452).
     pub const FILE_SEARCH: u32 = APP_BASE + 0x65;
+    /// Ask about the item or the person under the pointer (409 or 152).
+    ///
+    /// **One action for both**, because it is one entry in the vendor's menus
+    /// and one question either way; which frame goes out follows from the
+    /// `Context` the shell is holding, not from this number.
+    pub const GET_INFO: u32 = APP_BASE + 0x66;
 
     /// `PICK_SERVER + n` makes `servers[n]` the active one — an INDEX into the
     /// slice the menu was built from, not a [`crate::session::ServerId`].
@@ -1259,6 +1273,7 @@ mod tests {
             act::FILE_ALIAS,
             act::FILE_DELETE,
             act::FILE_SEARCH,
+            act::GET_INFO,
             act::XFER_RESUME,
             act::XFER_CANCEL,
             act::XFER_CLEAR,

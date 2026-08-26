@@ -32,7 +32,7 @@ posting, newsgroup administration (below), user icons, the sidebar and its
 menus, markdown for chat lines, the settings file and the conversation logs.**
 
 What is left is a list rather than a paragraph, and it is in the binary rather
-than in a comment: `menu::DEFERRED` is twenty-five commands, each carrying the
+than in a comment: `menu::DEFERRED` is twenty-four commands, each carrying the
 seam a later slice hangs it off, and each appears in its own menu **greyed under
 its own label** rather than being absent - because a menu that omits a command
 cannot be told from a server that refused it. Ten of them are the
@@ -41,7 +41,7 @@ monitors, Change Password, Empty Trash, Broadcast, Kick / Ban, Refresh User
 List), and all but one of those is a **write** against a server - which is why
 they are deferred together, since the read-only rule makes a write untestable
 against anything but `kdxd`. The rest are History, Appearance and All Servers;
-Copy All, Copy Name, Copy Description, Open URL and Get Info; Pause and Delete
+Copy All, Copy Name, Copy Description and Open URL; Pause and Delete
 Message; Delete Room, Room Settings and Invite To New Chat; and **voice**, which
 is not in this crate at all.
 
@@ -138,6 +138,44 @@ commands that used to be grey, each form, and every string at the 255 bytes a
 peer can actually send. The long-name sheet was wrong the first time - it
 photographed row 1 where the listing sorts case-insensitively and the long name
 is row 2 - which is the whole argument for looking at the pictures.
+
+## Get Info — one command, two frames
+
+`kdx-gui/src/info.rs` answers the entry that sits on **both** menus: 409 → 410
+for the item under the pointer, 152 → 153 for the person. One window, because
+it is one command in the vendor's own menus and one question either way; which
+frame goes out follows from the `Context` the shell is holding, not from the
+action number.
+
+**§6.7b's 153 was the interesting half.** The record is a fixed header and five
+`u8` string lengths at *irregular* offsets - `+0x3b`, `+0x3d`, `+0x3f`, `+0x40`,
+`+0x41`, two gaps of two and then three in a row - and a port that tidied that
+into five consecutive bytes would read the address length out of a byte the
+vendor leaves zero. `kdx-net` carries the codec now and
+`kdx-net/tests/user_info.rs` checks it against **four real 153 payloads** the
+vendor's server sent, which are in git for exactly this purpose. Each parses,
+and each **re-encodes to the bytes it arrived as** - which can only happen if
+every length was read from the right offset *and* every string landed in the
+right field.
+
+One of those captures is a trap and is there on purpose: on a stock server
+`admin`'s account real name and its class name are both `"Administrator"`, so
+strings 3 and 5 are identical and a swapped mapping passes unnoticed. The
+`dave` capture is the one where somebody set the real name to `"Zed Realname"`
+and separated them.
+
+`kdxd` dispatches 152 now (it had the record builder and no handler - written in
+anticipation), gated on §7.5's byte 5 `0x80`, *Can Get User Info*. **That gate
+is a choice**: nobody has swept 152 one bit at a time, and this is the bit that
+carries the request's own name and the one the connection monitor was measured
+to need - which is this record for every connection at once, so it cannot grant
+anything the monitor does not. A user who has gone is `3/103` and not `1/20`, so
+somebody slow is not sent hunting for a privilege.
+
+Moving the codec into `kdx-net` deleted the server's second copy, and that copy
+had a defect in it: it wrote the connect time at **both** `+0x08` and `+0x10`,
+where §6.7b's second timestamp is its own field. Nothing had noticed, because
+nothing dispatched a 152.
 
 ## The file writes, server side — 402, 403, 405, 407, 411 and 452
 

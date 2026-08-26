@@ -57,8 +57,8 @@ use crate::state::{self, Change, Compose, ServerState};
 use crate::store::{self, LogKind};
 use crate::transfer::{self, Transfer, TransferId, XferMsg};
 use crate::{
-    book, chatwin, connect, fileops, files, icon, identity, ids, menu, news, newsgroup, newspost,
-    pm, rooms, serverwin, session, text, xferwin, Args,
+    book, chatwin, connect, fileops, files, icon, identity, ids, info, menu, news, newsgroup,
+    newspost, pm, rooms, serverwin, session, text, xferwin, Args,
 };
 
 use crate::session::{Inbound, LinkState, NetCmd, NetEvent, ServerId, SessionHandle};
@@ -816,6 +816,7 @@ impl Client {
                 // with no `Ui` in it on purpose.
                 self.apply_newsgroup_frame(ui, msg.server, *msgtype, payload);
                 self.apply_fileops_frame(ui, msg.server, *msgtype, payload);
+                self.apply_info_frame(ui, msg.server, *msgtype, payload);
             }
 
             // A 301 arrived. **Nothing is opened by it** — *"a window appearing
@@ -1238,6 +1239,14 @@ impl Client {
             // for `fileops::on_event`'s reason.
             (_, id) if fileops::owns(id) => {
                 self.on_fileops_event(ui, e);
+                true
+            }
+            (_, id) if info::owns(id) => {
+                if info::on_event(ui, e) == info::Action::Close {
+                    let mut ev = Vec::new();
+                    ui.windows_mut().close_window(ids::INFO_WIN, &mut ev);
+                    self.scratch.append(&mut ev);
+                }
                 true
             }
             (_, id) if pm::owns(id) => {
@@ -1686,6 +1695,7 @@ impl Client {
             Command::FileAlias => self.file_form_from_context(ui, FileForm::Alias),
             Command::FileDelete => self.file_form_from_context(ui, FileForm::Delete),
             Command::FileSearch => self.file_search_from_context(ui),
+            Command::GetInfo => self.get_info_from_context(ui),
             Command::TransferResume => self.transfer_from_context(ui, true),
             Command::TransferCancel => self.transfer_from_context(ui, false),
             Command::TransferClear => self.on_xfer_action(ui, xferwin::Action::Clear),
@@ -4146,6 +4156,115 @@ impl Client {
         let mut ev = Vec::new();
         fileops::open_search(ui, server, &mut ev);
         self.scratch.append(&mut ev);
+    }
+
+    /// `Get Info` from either menu — a 409 for an item, a 152 for a person.
+    ///
+    /// **Which frame goes out follows from `Context` and not from the action**,
+    /// because the vendor has one menu entry for both and so do we. The two
+    /// menus that carry it are the browser's and the user list's, and the shell
+    /// is holding whichever one was opened.
+    fn get_info_from_context(&mut self, ui: &mut Ui) {
+        let subject = match self.context.clone() {
+            Some(Context::File {
+                server,
+                path,
+                item: Some(hit),
+            }) => Some((
+                info::Subject::File {
+                    server,
+                    path: files::child(&path, &hit.name),
+                },
+                format!("asking about {:?}…", text::clip(&hit.name, text::CLIP_CELL)),
+            )),
+            Some(Context::User {
+                server,
+                user: Some(user_id),
+            }) => {
+                let who = self
+                    .server(server)
+                    .map(|st| st.user_name(user_id))
+                    .unwrap_or_else(|| format!("user {user_id}"));
+                Some((
+                    info::Subject::User { server, user_id },
+                    format!("asking about {:?}…", text::clip(&who, text::CLIP_CELL)),
+                ))
+            }
+            // The menus only offer this over a row, so a missing subject is a
+            // list that changed under the menu — said rather than swallowed.
+            _ => None,
+        };
+        let Some((subject, asking)) = subject else {
+            self.status(ui, "that row is no longer there");
+            return;
+        };
+        let server = subject.server();
+        let Some((msgtype, payload)) = subject.request() else {
+            self.status(ui, "that name is too long to ask about");
+            return;
+        };
+        if !self.send_raw(server, msgtype, payload) {
+            self.status(ui, "not connected");
+            return;
+        }
+        let mut ev = Vec::new();
+        info::open(ui, subject, &asking, &mut ev);
+        self.scratch.append(&mut ev);
+    }
+
+    /// The two replies the info window waits for, and the refusal.
+    fn apply_info_frame(&mut self, ui: &mut Ui, s: ServerId, msgtype: u32, payload: &[u8]) {
+        let Some(asked) = info::asked() else {
+            return;
+        };
+        if !info::is_open(ui) || asked.server() != s {
+            return;
+        }
+        match (msgtype, &asked) {
+            (netfiles::op::FILE_INFO, info::Subject::File { path, .. }) => {
+                match netfiles::parse_file_info(payload) {
+                    Some(item) => {
+                        let path = path.clone();
+                        info::show_file(ui, &path, &item)
+                    }
+                    None => info::set_message(ui, "that 410 did not parse"),
+                }
+            }
+            (153, info::Subject::User { .. }) => {
+                match kdx_net::messages::parse_user_info(payload) {
+                    Some(u) => info::show_user(ui, &u),
+                    None => info::set_message(ui, "that 153 did not parse"),
+                }
+            }
+            (1, _) => {
+                let Some(err) = kdx_net::messages::parse_error(payload) else {
+                    return;
+                };
+                let wanted = match &asked {
+                    info::Subject::File { .. } => netfiles::op::GET_FILE_INFO,
+                    info::Subject::User { .. } => 152,
+                };
+                // Somebody else's ack — the 100 at login, or one of the writes
+                // — must not land here. §7.10's `+0x04` is what separates them.
+                if err.opcode != wanted || err.ok() {
+                    return;
+                }
+                info::set_message(
+                    ui,
+                    &match (err.major, err.minor) {
+                        // §7.10: the two "no such thing" codes, which a 409 for
+                        // a file that has gone answers with.
+                        (3, 103) | (3, 104) => "it is not there any more".to_string(),
+                        (1, 20) => fileops::denied_note("look at that"),
+                        (a, b) => format!(
+                            "the server refused: {}",
+                            kdx_net::messages::error_name(a, b).unwrap_or("no reason given")
+                        ),
+                    },
+                );
+            }
+            _ => {}
+        }
     }
 
     /// One event in one of `fileops`'s four windows.
