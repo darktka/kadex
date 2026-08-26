@@ -469,6 +469,50 @@ which is download `0x20` and upload `0x10` both set, so the account that may
 that assumed otherwise would have been asserting the opposite of what it looked
 like it asserted, silently, because the upload would simply have succeeded.
 
+## The four §7.10 requests kdxd answered with "access denied"
+
+113 Get Extra Server Info, 115 Get My Address, 180 Server History Join and 182
+Server History Leave. All four are `CONFIRMED` in §7.10's request table, all
+four are things the vendor's own client sends, and all four fell through to
+`_ => r.denied()`.
+
+**180 is the one worth the paragraph.** The state behind it had been complete
+since the daemon was written: `State::say` appends an audit line and pushes a
+183 to every watcher, `State::watch_history` maintains the set, and `main.rs`
+has been calling `say` for every connection, refusal, login and departure the
+whole time. The set was always empty and could not be anything else, because
+the request that joins it was not in the dispatch table. So the server kept a
+full audit log, pushed it to nobody, and answered the one client that asked to
+see it with Access Denied. The handler is the whole fix; not one line of state
+moved.
+
+**113 is answered with a 114, and `impl/kdxsrv` answers it with a 105.** The
+Python re-sends Server Info and its comment says "the client merges it"; §7.10
+records 114 Extra Server Info as its own message with its own layout — a `u8`
+length at `+0x2c`, three pad bytes, the host's OS description at `+0x30` — and
+`impl/kdx/messages.py::parse_extra_server_info`, the Python's own *reading*
+half, expects exactly that. The two Python halves disagree with each other and
+the parser is the one that matches the capture, so protocol.md wins and the
+server half changes.
+
+What goes in it is the kernel name and release, read out of
+`/proc/sys/kernel/{ostype,osrelease}` because this port has no `libc` to call
+`uname` through, falling back to the target's own name where there is no
+`/proc`. That is a deliberate disclosure and it is the vendor's — a kernel
+release tells a scanner which local escalations to try, and nothing in §7.10
+shows a vendor server gating 113. It is one function, `os_description`, so an
+operator who disagrees has one place to change.
+
+The other two are small and their asymmetry is not. **180 is gated on *Can View
+Server History*** (§7.5 byte 7 `0x01`) because the log carries addresses,
+logins and what each account tried to do; **182 is gated on nothing**, because
+an account that lost the privilege between joining and leaving must still be
+able to stop receiving what it may no longer see — refusing the *unsubscribe*
+would leave it subscribed. A test takes the bit away between the 180 and the
+182 for exactly that reason. And 182 answers with silence rather than `0/0`,
+which is what §7.10's table gives it and what 141 Close Connection Monitor
+already did.
+
 ## Get Info — one command, two frames
 
 `kdx-gui/src/info.rs` answers the entry that sits on **both** menus: 409 → 410

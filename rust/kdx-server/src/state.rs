@@ -943,6 +943,28 @@ pub mod records {
         body
     }
 
+    /// 114 Extra Server Info (§7.10): a `0x30` header whose `u8` at `+0x2c` is
+    /// the length of the host's OS description, three pad bytes, then the
+    /// string.
+    ///
+    /// **Not the 105 record `impl/kdxsrv` answers a 113 with.** The Python
+    /// re-sends Server Info and its comment says "the client merges it";
+    /// §7.10 records a distinct message with its own layout, measured from a
+    /// vendor server answering with something like
+    /// `Linux 6.8.0-117-generic …`. protocol.md is the specification
+    /// (`rust/README.md`), so this is the shape that goes out, and
+    /// `impl/kdx/messages.py::parse_extra_server_info` — the Python's own
+    /// *reading* half — already expects exactly it. The two Python halves
+    /// disagree with each other and the parser is the one that matches the
+    /// capture.
+    pub fn build_extra_server_info(os: &str) -> Vec<u8> {
+        let b = wire_capped(os, 255);
+        let mut body = vec![0u8; 0x30];
+        body[0x2c] = u8len(&b);
+        body.extend_from_slice(&b);
+        body
+    }
+
     /// 116 Your Address: a `u8` length, then the string.
     pub fn build_your_address(addr: &str) -> Vec<u8> {
         let b = wire_capped(addr, 255);

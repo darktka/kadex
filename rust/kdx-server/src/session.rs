@@ -273,6 +273,30 @@ pub const ACCOUNT_DELETED: u32 = 515;
 /// use — and the handlers below are where the push would go.
 pub const ACCOUNT_CHANGED: u32 = 514;
 
+/// 113 Get Extra Server Info → **114**, and 115 Get My Address → **116**
+/// (§7.10's request table, `CONFIRMED` live by `impl/adm_test.py`).
+///
+/// Two of the four §7.10 requests this server did not dispatch, so both fell
+/// through to `1/20`. Named here for [`GET_ACCOUNT_CLASS_LIST`]'s reason:
+/// `records::op` names the replies and not the requests.
+pub const GET_EXTRA_SERVER_INFO: u32 = 113;
+/// See [`GET_EXTRA_SERVER_INFO`].
+pub const EXTRA_SERVER_INFO: u32 = 114;
+/// See [`GET_EXTRA_SERVER_INFO`].
+pub const GET_MY_ADDRESS: u32 = 115;
+
+/// 180 Server History Join → **181**, then a 183 per audit line (§7.10).
+///
+/// The other two. The state behind them has been here since the daemon was
+/// written — [`crate::state::State::say`] appends a line and pushes a 183 to
+/// every watcher, `main.rs` calls it for every connection, refusal, login and
+/// departure — and **nothing could ever become a watcher**, because the
+/// request that subscribes was not in the dispatch table. So the audit log was
+/// kept, and pushed to the empty set, and no client could ask for it.
+pub const SERVER_HISTORY_JOIN: u32 = 180;
+/// See [`SERVER_HISTORY_JOIN`].
+pub const SERVER_HISTORY_LEAVE: u32 = 182;
+
 /// 112 Get Server Greeting, client to server, **empty payload** (§6.7a).
 ///
 /// §1.1 of protocol.md records 112 as "unassigned, a hole in an otherwise
@@ -1657,6 +1681,10 @@ fn dispatch(
         op::SET_IDENTITY => on_100_set_identity(sess, body, r),
         op::PING => on_108_ping(sess, body, r),
         GET_SERVER_GREETING => on_112_get_server_greeting(sess, body, r),
+        GET_EXTRA_SERVER_INFO => on_113_get_extra_server_info(sess, body, r),
+        GET_MY_ADDRESS => on_115_get_my_address(sess, body, r),
+        SERVER_HISTORY_JOIN => on_180_server_history_join(sess, body, r),
+        SERVER_HISTORY_LEAVE => on_182_server_history_leave(sess, body, r),
         records::op::CREATE_PRIVATE_CHAT => on_200_create_private_chat(sess, body, r),
         records::op::DELETE_CHAT => on_201_delete_chat(sess, body, r),
         op::JOIN_CHAT => on_202_join_chat(sess, body, r),
@@ -1808,6 +1836,157 @@ fn on_108_ping(
 /// §8.1's reply rule** in this file. See the comment on the send below: a
 /// reply-framed 107 is dropped by the vendor client without a word; the
 /// byte-identical push opens the window.
+/// The host's operating system, for a 114 (§7.10).
+///
+/// The vendor answers a 113 with something like `Linux 6.8.0-117-generic`, so
+/// that is the shape: kernel name and release, from `/proc/sys/kernel` because
+/// this port has no `libc` to call `uname` through (`rust/README.md`). Anywhere
+/// without a `/proc` — macOS, Windows, a container built without it — falls
+/// back to the target triple's own name, which is true and less specific.
+///
+/// **This is a deliberate disclosure and it is the vendor's.** A kernel release
+/// tells a scanner which local privilege escalations to try, and nothing in
+/// §7.10 shows a vendor server gating 113 behind a privilege. An operator who
+/// disagrees changes this function, which is why it is one function and not an
+/// expression inlined into the handler.
+///
+/// Read once. It cannot change while the process runs, and a peer that can send
+/// a 113 can send a thousand.
+fn os_description() -> &'static str {
+    static OS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OS.get_or_init(|| {
+        let read = |p: &str| {
+            std::fs::read_to_string(p)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        match (
+            read("/proc/sys/kernel/ostype"),
+            read("/proc/sys/kernel/osrelease"),
+        ) {
+            (Some(kind), Some(release)) => format!("{kind} {release}"),
+            (Some(kind), None) => kind,
+            _ => std::env::consts::OS.to_string(),
+        }
+    })
+}
+
+/// 113 Get Extra Server Info (§7.10) → 114, carrying the host's OS.
+///
+/// Empty request, no privilege: §7.10's table lists it beside 108 Ping and 115
+/// with nothing between them and an answer, and `impl/adm_test.py` exercises it
+/// as an ordinary user. See [`os_description`] for what is disclosed and why.
+fn on_113_get_extra_server_info(
+    _sess: &mut Session,
+    _body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    r.reply(
+        EXTRA_SERVER_INFO,
+        &records::build_extra_server_info(os_description()),
+    )
+}
+
+/// 115 Get My Address (§7.10) → 116, the address this connection came from.
+///
+/// The point of it is §8.2: a client behind NAT cannot know the address a peer
+/// would have to dial to reach it, and this is how it finds out — the same
+/// question `kdx-gui`'s UPnP window asks a router. So what goes back is the
+/// **peer's** address as this server sees it, never anything the client sent.
+///
+/// `host:port`, as `impl/kdxsrv` writes it. The port is the source port of
+/// *this* connection and not the peer's DCC port, which is what a 100 Set
+/// Identity carries and what a caller would actually dial; §7.10 does not say
+/// which the vendor sends and no capture in this tree has one. Written the way
+/// the implementation that has been driven against the vendor client writes it,
+/// and flagged here rather than quietly improved.
+fn on_115_get_my_address(
+    sess: &mut Session,
+    _body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    let addr = format!("{}:{}", sess.addr.ip(), sess.addr.port());
+    r.reply(
+        records::op::YOUR_ADDRESS,
+        &records::build_your_address(&addr),
+    )
+}
+
+/// How many audit lines a 180 replays before the live 183s start (§7.10).
+///
+/// `impl/kdxsrv`'s number. It is a **frame count**, not a byte budget: each
+/// line is its own 183 push, so a fresh subscriber costs 40 frames on a busy
+/// server and the fan-out budget in [`Session::spend`] is what stops that being
+/// free.
+const HISTORY_REPLAY: usize = 40;
+
+/// 180 Server History Join (§7.10) → 181, then a 183 for each line already
+/// held.
+///
+/// Gated on *Can View Server History* — §7.5 byte 7 `0x01`, one of the bits
+/// `state.rs` names — because the log carries addresses, logins and what each
+/// account tried to do.
+///
+/// The 181 is a **reply** and the 183s are **pushes**, which is §8's ordinary
+/// division and not a subtlety here: the 181 answers the 180, and a history
+/// line is a thing that happened rather than an answer to anything. That the
+/// replayed ones are pushes is what lets them share a code path with the live
+/// ones [`crate::state::State::say`] sends.
+///
+/// # Nothing could subscribe until now
+///
+/// `State::watch_history` and the 183 fan-out have been here since the daemon
+/// was written and `main.rs` has been calling `say` for every connection,
+/// refusal, login and departure the whole time. The set it pushed to was always
+/// empty, because 180 was not in the dispatch table and fell through to `1/20`.
+/// This handler is the whole of the fix; no state moved.
+fn on_180_server_history_join(
+    sess: &mut Session,
+    _body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.may(privileges::bit::VIEW_SERVER_HISTORY) {
+        return r.denied();
+    }
+    // A fan-out of up to `HISTORY_REPLAY` frames, charged before any of them
+    // go out — the same treatment a 100 with an icon gets.
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    sess.state.watch_history(sess.user_id, true);
+    r.reply(records::op::HISTORY_JOINED, &[])?;
+    // Oldest first, which is the order `State::history` returns and the order a
+    // window appends in.
+    for line in sess.state.history(HISTORY_REPLAY) {
+        sess.peer.push(
+            records::op::HISTORY_ADDED,
+            &records::build_history_entry(&line.line, line.when),
+        )?;
+    }
+    Ok(())
+}
+
+/// 182 Server History Leave (§7.10) — unsubscribe, and **no reply**.
+///
+/// §7.10's table gives 182 a response of `—`, the same as 141 Close Connection
+/// Monitor, so this answers with silence rather than the `0/0` [`pump`] would
+/// otherwise add.
+///
+/// Ungated on purpose, where 180 is gated: an account that has lost *Can View
+/// Server History* between joining and leaving must still be able to stop
+/// receiving what it may no longer see. Refusing the *unsubscribe* would leave
+/// it subscribed.
+fn on_182_server_history_leave(
+    sess: &mut Session,
+    _body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    sess.state.watch_history(sess.user_id, false);
+    r.answered_by_silence();
+    Ok(())
+}
+
 fn on_112_get_server_greeting(
     sess: &mut Session,
     _body: &[u8],
@@ -7641,6 +7820,165 @@ mod tests {
         }
         quiet(&mut rd_a, "a 209 is answered by the push and by no type-1");
         assert_eq!(state.chat(PUBLIC_CHAT).expect("the room").topic, "the topic");
+    }
+
+    // --- §7.10: the four requests that used to fall through to 1/20 --------
+
+    /// 113 → a 114 carrying the host's OS, and **not** a second 105.
+    #[test]
+    fn a_113_is_answered_with_a_114_and_the_hosts_os() {
+        let Two { state, ha, rd_a, uid_a, .. } = two(privileges::STOCK_USER);
+        let mut sess = session(&state, &ha, uid_a);
+        let mut rd_a = rd_a;
+
+        ask(&ha, &mut sess, GET_EXTRA_SERVER_INFO, b"");
+        let (hdr, payload) = rd_a.read_frame().expect("a 114");
+        assert_eq!(hdr.msgtype, EXTRA_SERVER_INFO);
+        assert_eq!(hdr.field0, REF, "§8: a reply echoes the reference");
+        assert_eq!(hdr.counter, 1, "§8: a reply's counter is 1");
+
+        // §7.10's layout, read the way `impl/kdx`'s own parser reads it: a
+        // `u8` at +0x2c and the string at +0x30.
+        let n = payload[0x2c] as usize;
+        assert_eq!(payload.len(), 0x30 + n, "the record is header plus string");
+        let os = messages::text(&payload[0x30..0x30 + n]);
+        assert_eq!(os, os_description());
+        assert!(!os.is_empty(), "a 114 with no OS says nothing at all");
+        // On the machine this port is developed on that is the kernel and its
+        // release, which is the shape the vendor sends. Elsewhere it is the
+        // target's own name, and both are non-empty, so the assertion above is
+        // the portable half and this is the specific one.
+        #[cfg(target_os = "linux")]
+        assert!(os.starts_with("Linux "), "{os:?}");
+
+        // No type-1 beside it: `pump`'s rule is one answer per request.
+        quiet(&mut rd_a, "a 114 is the whole answer to a 113");
+    }
+
+    /// 115 → 116, carrying the address the **connection** came from.
+    #[test]
+    fn a_115_answers_with_the_address_this_connection_came_from() {
+        let Two { state, ha, rd_a, uid_a, .. } = two(privileges::STOCK_USER);
+        let mut sess = session(&state, &ha, uid_a);
+        let mut rd_a = rd_a;
+
+        ask(&ha, &mut sess, GET_MY_ADDRESS, b"");
+        let (hdr, payload) = rd_a.read_frame().expect("a 116");
+        assert_eq!(hdr.msgtype, records::op::YOUR_ADDRESS);
+        assert_eq!(hdr.counter, 1);
+        // `u8` length, then the string (§7.10).
+        let n = payload[0] as usize;
+        assert_eq!(payload.len(), 1 + n);
+        let said = messages::text(&payload[1..1 + n]);
+        assert_eq!(said, format!("{}:{}", sess.addr.ip(), sess.addr.port()));
+        // The point of the message: it is what the *server* sees, so a peer
+        // behind NAT learns something it could not know. A loopback pair is
+        // still 127.0.0.1, which is what makes this checkable at all.
+        assert!(said.starts_with("127.0.0.1:"), "{said}");
+        quiet(&mut rd_a, "a 116 is the whole answer to a 115");
+    }
+
+    /// 180 → 181, then the log so far as 183 pushes, then the live ones.
+    ///
+    /// The last part is the point: `State::say` has been pushing 183s to an
+    /// empty set of watchers since the daemon was written, because 180 was not
+    /// dispatched and nothing could join.
+    #[test]
+    fn a_180_replays_the_log_and_then_receives_it_live() {
+        let perms = plus(privileges::STOCK_USER, privileges::bit::VIEW_SERVER_HISTORY);
+        let Two { state, ha, rd_a, rd_b, uid_a, .. } = two(perms);
+        let mut sess = session(&state, &ha, uid_a);
+        let mut rd_a = rd_a;
+        let mut rd_b = rd_b;
+
+        // Three lines before anybody is watching. Distinct lengths, so a wrong
+        // stride in the record cannot walk correctly by coincidence.
+        for line in ["up", "a login", "a refusal, at length"] {
+            state.say(line);
+        }
+        quiet(&mut rd_a, "nothing is pushed before a 180");
+
+        ask(&ha, &mut sess, SERVER_HISTORY_JOIN, b"");
+        let (hdr, payload) = rd_a.read_frame().expect("a 181");
+        assert_eq!(hdr.msgtype, records::op::HISTORY_JOINED);
+        assert_eq!(hdr.field0, REF, "§8: the 181 answers the 180");
+        assert_eq!(hdr.counter, 1);
+        assert!(payload.is_empty(), "181 is empty");
+
+        // The replay: oldest first, each its own push.
+        for want in ["up", "a login", "a refusal, at length"] {
+            let (h, p) = rd_a.read_frame().expect("a replayed 183");
+            assert_eq!(h.msgtype, records::op::HISTORY_ADDED);
+            assert_eq!(h.counter, 0, "§8: a history line is a push, not a reply");
+            // §7.10's record: a `u64be` at +0x00, a `u16be` length at +0x14,
+            // the text at +0x18. Measured, not assumed — the length is read
+            // and the payload is required to end exactly there.
+            let n = messages::be16(&p, 0x14).expect("the length") as usize;
+            assert_eq!(p.len(), 0x18 + n, "the 183 walk lands on the end");
+            assert_eq!(messages::text(&p[0x18..0x18 + n]), want);
+            assert!(messages::be64(&p, 0).expect("a timestamp") > 0);
+        }
+        quiet(&mut rd_a, "the replay is bounded by what was held");
+
+        // And now live, through the same path every refusal in `main.rs` uses.
+        state.say("something happened afterwards");
+        let (h, p) = rd_a.read_frame().expect("a live 183");
+        assert_eq!(h.msgtype, records::op::HISTORY_ADDED);
+        let n = messages::be16(&p, 0x14).expect("the length") as usize;
+        assert_eq!(messages::text(&p[0x18..0x18 + n]), "something happened afterwards");
+
+        // The other session never asked, and gets none of it.
+        quiet(&mut rd_b, "the history goes to watchers and to nobody else");
+    }
+
+    /// 182 stops it, and needs no privilege to do so.
+    #[test]
+    fn a_182_unsubscribes_in_silence_even_without_the_bit() {
+        let perms = plus(privileges::STOCK_USER, privileges::bit::VIEW_SERVER_HISTORY);
+        let Two { state, ha, rd_a, uid_a, .. } = two(perms);
+        let mut sess = session(&state, &ha, uid_a);
+        let mut rd_a = rd_a;
+
+        ask(&ha, &mut sess, SERVER_HISTORY_JOIN, b"");
+        rd_a.read_frame().expect("the 181");
+        state.say("while watching");
+        rd_a.read_frame().expect("a 183");
+
+        // Take the privilege away *before* the 182, which is the case the
+        // handler is deliberately ungated for: refusing the unsubscribe would
+        // leave the account subscribed to what it may no longer see.
+        state.update_user(uid_a, |u| {
+            u.perms = minus(u.perms, privileges::bit::VIEW_SERVER_HISTORY)
+        });
+        let mut sess = session(&state, &ha, uid_a);
+        ask(&ha, &mut sess, SERVER_HISTORY_LEAVE, b"");
+        quiet(&mut rd_a, "§7.10: a 182 has no response at all, not even 0/0");
+
+        state.say("after leaving");
+        quiet(&mut rd_a, "and nothing more arrives");
+    }
+
+    /// The gate on 180, and the shape of the refusal.
+    #[test]
+    fn a_180_without_view_server_history_is_1_20_and_subscribes_to_nothing() {
+        let perms = minus(privileges::STOCK_USER, privileges::bit::VIEW_SERVER_HISTORY);
+        assert!(
+            !privileges::has_bit(&perms, privileges::bit::VIEW_SERVER_HISTORY),
+            "the stock User class must not already hold the bit, or this \
+             test asserts nothing"
+        );
+        let Two { state, ha, rd_a, uid_a, .. } = two(perms);
+        let mut sess = session(&state, &ha, uid_a);
+        let mut rd_a = rd_a;
+
+        state.say("a line this account may not see");
+        ask(&ha, &mut sess, SERVER_HISTORY_JOIN, b"");
+        assert_eq!(code(&mut rd_a, "a 180 without the bit"), (1, 20));
+        // Refused *before* the subscribe, so the replay never happens and
+        // neither does anything live.
+        quiet(&mut rd_a, "a refused 180 replays nothing");
+        state.say("nor this one");
+        quiet(&mut rd_a, "and subscribes to nothing");
     }
 
     /// The refusals, and they are **not all the same shape**: `1/20` for the
