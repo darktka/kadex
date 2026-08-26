@@ -43,6 +43,7 @@ use std::time::Duration;
 use kdx_net::conn::Conn;
 use kdx_net::files;
 use kdx_net::folder;
+use kdx_net::settings;
 use kdx_net::messages;
 
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -1299,4 +1300,62 @@ fn find_user(c: &mut Conn, name: &str) -> u32 {
         }
     }
     panic!("no user called {name:?} in any user list");
+}
+
+// --- §6.7 Server Settings ---------------------------------------------------
+
+/// 170 → 171 → edit → 172 → 173 → 170, against a live server.
+///
+/// The point is the **round trip**: what a 172 carries is the whole blob, so
+/// the check is that the server takes it back and answers the next 170 with the
+/// edit in it. Nothing about that can be verified from the ack.
+#[test]
+fn server_settings_round_trip_through_170_and_172() {
+    let Some(server) = start_with("settings", &["plain:plainpw:guest"]) else {
+        return;
+    };
+    let mut c = login_as(&server.addr, "admin", "adminpass");
+
+    let (t, p) = ask(&mut c, settings::op::GET, &[], settings::op::INFO);
+    assert_eq!(t, settings::op::INFO, "170 answered {:?}", code(&p));
+    let got = settings::parse_info(&p).expect("a %KDXSSTG blob");
+    assert!(!got.name.is_empty(), "a server has a name");
+    println!(
+        "  170 -> 171: {:?} on port {} ({} bytes)",
+        got.name,
+        got.port,
+        got.blob.len()
+    );
+
+    // Edit two of the three fields. The port is deliberately left alone: this
+    // server stores it and does not rebind, and asserting a rebind would be
+    // asserting something it says it does not do.
+    let mut edited = got.clone();
+    edited.name = "A Renamed Board".to_string();
+    edited.description = "with a description now".to_string();
+    let blob = settings::build_set(&edited).expect("builds a 172");
+
+    let (t, p) = ask(&mut c, settings::op::SET, &blob, settings::op::SAVED);
+    assert_eq!(t, settings::op::SAVED, "172 answered {:?}", code(&p));
+    assert!(p.is_empty(), "§6.7a: a 173 is empty");
+
+    // Read it back rather than trusting the 173.
+    let (_, p) = ask(&mut c, settings::op::GET, &[], settings::op::INFO);
+    let back = settings::parse_info(&p).expect("parses");
+    assert_eq!(back.name, "A Renamed Board");
+    assert_eq!(back.description, "with a description now");
+    assert_eq!(back.port, got.port, "the port was not asked to change");
+    println!("  172 -> 173, and the next 170 has the edit");
+
+    // The blob a 170 answers with must be a READ blob: §6.7a's `+0x28` is 0 in
+    // a 171 and 4 in a 172, and a server that echoed the write blob's value
+    // would be answering a read with a write.
+    assert_eq!(&p[0x28..0x2c], &[0, 0, 0, 0], "a 171 carries 0 at +0x28");
+
+    // And an ordinary account may not.
+    let mut plain = login_as(&server.addr, "plain", "plainpw");
+    let (t, p) = ask(&mut plain, settings::op::GET, &[], settings::op::INFO);
+    assert_eq!(t, 1, "170 without the bit must be refused");
+    assert_eq!(code(&p), (1, 20));
+    println!("  170 without 'modify_server_settings' -> {:?}", code(&p));
 }

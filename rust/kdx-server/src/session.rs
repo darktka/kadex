@@ -83,6 +83,7 @@ use kdx_net::conn::{Conn, ConnError};
 use kdx_net::files::{self, FileItem};
 use kdx_net::messages::{self, op};
 use kdx_net::news;
+use kdx_net::settings;
 use kdx_proto::Header;
 
 use crate::accept::{same_login, Accepted, Identity, OsRandom};
@@ -1679,6 +1680,8 @@ fn dispatch(
         records::op::GET_USER_INFO => on_152_get_user_info(sess, body, r),
         records::op::DISCONNECT_USER => on_150_disconnect_user(sess, body, r),
         records::op::SEND_BROADCAST => on_154_send_broadcast(sess, body, r),
+        settings::op::GET => on_170_get_server_settings(sess, body, r),
+        settings::op::SET => on_172_set_server_settings(sess, body, r),
         EMPTY_TRASH => on_421_empty_trash(sess, body, r),
         OPEN_CONNECTION_MONITOR => on_140_open_connection_monitor(sess, body, r),
         CLOSE_CONNECTION_MONITOR => on_141_close_connection_monitor(sess, body, r),
@@ -3265,6 +3268,86 @@ fn on_1106_get_folder_access_list(
         return r.denied();
     }
     r.reply(FOLDER_ACCESS_LIST, &sess.state.folder_access_payload())
+}
+
+// ===========================================================================
+// §6.7 Server Settings — 170 and 172
+// ===========================================================================
+
+/// 170 Get Server Settings → 171, the whole `%KDXSSTG` blob.
+///
+/// **Built from this server's own configuration**, not from a stored blob:
+/// there is no `.stg` file here yet ([`state::Store`] is in memory), so the
+/// blob is composed each time from name, description and port. Every field
+/// §6.7 has not decoded is left **zero** rather than invented, because a client
+/// edits what it is given and sends it back — inventing values here would put
+/// them in this server's own settings on the next save.
+fn on_170_get_server_settings(
+    sess: &mut Session,
+    _body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    // §7.5's measured table does not cover 170, so this is a CHOICE: the bit
+    // that gates 450 Generate Catalog and is named *Can Modify Server
+    // Settings*. Reading settings behind the bit that is named for changing
+    // them is the narrow direction — it grants nobody a read they could not
+    // already turn into a write.
+    if !sess.may(privileges::bit::MODIFY_SERVER_SETTINGS) {
+        return r.denied();
+    }
+    let cfg = sess.state.config();
+    r.reply(
+        settings::op::INFO,
+        &settings::build_info(&cfg.name, &cfg.description, cfg.port),
+    )
+}
+
+/// 172 Set Server Settings → an empty 173.
+///
+/// # What this applies, and what it cannot
+///
+/// The blob carries the whole of a server's configuration and this one knows
+/// three fields of it. **The port is deliberately not applied**: §6.7 measured
+/// that a real server binds the new port *after a restart*, and this server has
+/// no restart — rebinding a live listener underneath the sessions using it
+/// would drop every one of them to change a number. It is stored and said.
+fn on_172_set_server_settings(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    if !sess.may(privileges::bit::MODIFY_SERVER_SETTINGS) {
+        return r.denied();
+    }
+    let Some(edited) = settings::parse_set(body) else {
+        return r.refuse(1, 10);
+    };
+    let old = sess.state.config();
+    sess.state.set_identity(
+        edited.name.clone(),
+        edited.description.clone(),
+        // The greeting lives in a section of the blob this codec does not
+        // decode, so a 172 cannot change it and must not clear it.
+        old.greeting.clone(),
+    );
+    sess.state.say(format!(
+        "{} changed the server settings: name {:?}{}",
+        log_safe(&sess.login, 32),
+        log_safe(&edited.name, 64),
+        if edited.port != old.port {
+            format!(
+                ", and asked for port {} — which needs a restart and this server                  does not have one, so it is not applied",
+                edited.port
+            )
+        } else {
+            String::new()
+        },
+    ));
+    // §6.7a: an empty 173, and nothing else.
+    r.reply(settings::op::SAVED, &[])
 }
 
 // ===========================================================================

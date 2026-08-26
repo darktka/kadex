@@ -152,10 +152,9 @@ pub struct Deferred {
 ///
 /// `static`, not `const`: [`decode`] hands out `&'static Deferred`, and a
 /// `const` has no address to borrow.
-pub static DEFERRED: [&Deferred; 9] = [
+pub static DEFERRED: [&Deferred; 8] = [
     &APPEARANCE,
     &VOICE,
-    &SERVER_SETTINGS,
     &COPY_ALL,
     &OPEN_URL,
     &COPY_DESCRIPTION,
@@ -209,12 +208,6 @@ static VOICE: Deferred = Deferred {
 
 
 
-static SERVER_SETTINGS: Deferred = Deferred {
-    action: LATER_BASE + 7,
-    label: "Server Settings…",
-    name: "Server Settings",
-    seam: "NetCmd::Raw / NetEvent::Frame",
-};
 
 
 
@@ -565,6 +558,8 @@ pub enum Command {
     AllServers,
     /// Park or resume the transfer the menu was opened on. Local.
     TransferPause,
+    /// Open Server Settings (170, then 172).
+    ServerSettings,
     /// A command that is in the menu to say it is not built. Unreachable by
     /// clicking — [`kdx_ui::widgets::Menu`] does not emit a pick for a disabled
     /// item — and decodable anyway, so a sidebar button can share the table and
@@ -645,6 +640,7 @@ pub fn decode(action: u32) -> Option<Command> {
         act::HISTORY => Some(Command::History),
         act::ALL_SERVERS => Some(Command::AllServers),
         act::XFER_PAUSE => Some(Command::TransferPause),
+        act::SERVER_SETTINGS => Some(Command::ServerSettings),
         NOTICE => Some(Command::Notice),
         a if (act::SCALE..SCALE_END).contains(&a) => {
             Some(Command::Scale(act::SCALES[(a - act::SCALE) as usize]))
@@ -996,7 +992,7 @@ fn server_tail(f: &Facts, hidden: usize) -> Vec<MenuItem> {
         MenuItem::new("Broadcast\u{2026}", act::BROADCAST).icon(MenuIcon::Chat),
         MenuItem::new("Accounts\u{2026}", act::ACCOUNTS).icon(MenuIcon::User),
         MenuItem::new("Folder Access\u{2026}", act::FOLDER_ACCESS).icon(MenuIcon::File),
-        later(&SERVER_SETTINGS, MenuIcon::Gear),
+        MenuItem::new("Server Settings\u{2026}", act::SERVER_SETTINGS).icon(MenuIcon::Gear),
         MenuItem::new("Connection Monitor\u{2026}", act::CONN_MONITOR).icon(MenuIcon::Info),
         MenuItem::new("Process Monitor\u{2026}", act::PROC_MONITOR).icon(MenuIcon::Gear),
         MenuItem::new("Change Password\u{2026}", act::CHANGE_PASSWORD).icon(MenuIcon::Gear),

@@ -11,4 +11,5 @@ pub mod folder;
 pub mod handshake;
 pub mod messages;
 pub mod news;
+pub mod settings;
 pub mod tracker;

@@ -589,6 +589,7 @@ enum AdminForm {
     Broadcast,
     EmptyTrash,
     Password,
+    Settings,
 }
 
 /// Which of `fileops`'s four forms a browser menu pick opens.
@@ -846,6 +847,7 @@ impl Client {
                 self.apply_roomedit_frame(ui, msg.server, *msgtype, payload);
                 self.apply_monitor_frame(ui, msg.server, *msgtype, payload);
                 self.apply_accounts_frame(ui, msg.server, *msgtype, payload);
+                self.apply_admin_frame(ui, msg.server, *msgtype, payload);
             }
 
             // A 301 arrived. **Nothing is opened by it** — *"a window appearing
@@ -1773,6 +1775,12 @@ impl Client {
             Command::ProcMonitor => self.open_monitor(ui, monitors::Which::Processes),
             Command::Accounts => self.open_accounts(ui),
             Command::ChangePassword => self.open_admin_form(ui, AdminForm::Password),
+            Command::ServerSettings => {
+                self.open_admin_form(ui, AdminForm::Settings);
+                if let Some(server) = self.active {
+                    self.send_raw(server, kdx_net::settings::op::GET, Vec::new());
+                }
+            }
             Command::History => {
                 let mut ev = Vec::new();
                 local::open_history(ui, &mut ev);
@@ -4314,6 +4322,7 @@ impl Client {
             AdminForm::Broadcast => admin::open_broadcast(ui, server, &mut ev),
             AdminForm::EmptyTrash => admin::open_empty_trash(ui, server, &mut ev),
             AdminForm::Password => admin::open_password(ui, server, &mut ev),
+            AdminForm::Settings => admin::open_settings(ui, server, &mut ev),
         };
         self.scratch.append(&mut ev);
     }
@@ -4871,6 +4880,77 @@ impl Client {
         let mut ev = Vec::new();
         rooms::open_delete(ui, server, chat_id, &name, &mut ev);
         self.scratch.append(&mut ev);
+    }
+
+    /// The frames `admin`'s two round-trip forms wait for: a 171, a 173, and
+    /// the 551 that says a password change took.
+    fn apply_admin_frame(&mut self, ui: &mut Ui, s: ServerId, msgtype: u32, payload: &[u8]) {
+        match msgtype {
+            kdx_net::settings::op::INFO => {
+                if admin::settings_server() != Some(s) {
+                    return;
+                }
+                match kdx_net::settings::parse_info(payload) {
+                    Some(got) => admin::set_settings(ui, got),
+                    None => admin::set_settings_message(
+                        ui,
+                        "that 171 is not a %KDXSSTG blob this client can read",
+                    ),
+                }
+            }
+            kdx_net::settings::op::SAVED => {
+                if admin::settings_server() == Some(s) {
+                    // §6.7a: an empty 173 and nothing else, so this is the whole
+                    // acknowledgement. Re-read, because the server may have
+                    // normalised what it stored.
+                    admin::set_settings_message(ui, "saved (173) — re-reading");
+                    self.send_raw(s, kdx_net::settings::op::GET, Vec::new());
+                }
+            }
+            // 551 Change Own Password Done — empty, and a reply.
+            551 => {
+                self.status(ui, "the password was changed");
+                let mut ev = Vec::new();
+                ui.windows_mut().close_window(ids::PASSWORD_WIN, &mut ev);
+                self.scratch.append(&mut ev);
+            }
+            1 => {
+                let Some(err) = kdx_net::messages::parse_error(payload) else {
+                    return;
+                };
+                if err.ok() {
+                    return;
+                }
+                match err.opcode {
+                    kdx_net::settings::op::GET | kdx_net::settings::op::SET => {
+                        if admin::settings_server() == Some(s) {
+                            admin::set_settings_message(
+                                ui,
+                                &format!(
+                                    "the server refused: {}",
+                                    kdx_net::messages::error_name(err.major, err.minor)
+                                        .unwrap_or("no reason given")
+                                ),
+                            );
+                        }
+                    }
+                    550 => admin::set_password_message(
+                        ui,
+                        "the server would not change it — §7.5's byte 6 0x04 is                          Can Change Own Password",
+                    ),
+                    150 | 154 | 421 => self.status(
+                        ui,
+                        &format!(
+                            "the server refused: {}",
+                            kdx_net::messages::error_name(err.major, err.minor)
+                                .unwrap_or("no reason given")
+                        ),
+                    ),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Open the Accounts editor, and fill it.

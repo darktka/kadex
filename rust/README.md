@@ -32,7 +32,7 @@ posting, newsgroup administration (below), user icons, the sidebar and its
 menus, markdown for chat lines, the settings file and the conversation logs.**
 
 What is left is a list rather than a paragraph, and it is in the binary rather
-than in a comment: `menu::DEFERRED` is twelve commands, each carrying the
+than in a comment: `menu::DEFERRED` is eight commands, each carrying the
 seam a later slice hangs it off, and each appears in its own menu **greyed under
 its own label** rather than being absent - because a menu that omits a command
 cannot be told from a server that refused it. Ten of them are the
@@ -138,6 +138,39 @@ commands that used to be grey, each form, and every string at the 255 bytes a
 peer can actually send. The long-name sheet was wrong the first time - it
 photographed row 1 where the listing sorts case-insensitively and the long name
 is row 2 - which is the whole argument for looking at the pictures.
+
+## Server Settings — the strictest fetch-modify-send in the protocol
+
+170 → 171 → edit → 172 → 173. `kdxd` grew the two handlers and the client grew
+a three-field form, and the interesting part is what the form does **not** show.
+
+**Settings are written whole.** There is no per-field update message: a 172
+carries the entire `%KDXSSTG` blob, which is byte-for-byte the server's own
+`KDXServer.stg`. So everything this codec cannot read — the greeting, the allow
+and deny lists, the trackers, the history settings — has to survive the round
+trip, and a form that composed a fresh blob out of its own three controls would
+wipe the rest of that server's configuration.
+
+**It refuses rather than guesses.** A blob with anything after the string area
+is refused, because editing the strings moves them and the length words have to
+be rewritten — and rewriting them while dropping what follows corrupts that
+server's settings silently. Refusing costs a client the ability to edit such a
+server; guessing costs the server its configuration. The client says which it
+is when it happens.
+
+**The decisive test is that our 172 is the vendor client's 172.**
+`captures/settings-rx-171.bin` is what a real server sent and
+`settings-172-client.bin` is what the vendor's own client sent back after
+pressing Save with nothing changed. Building the second from the first, byte for
+byte, says that all five of §6.7a's transformed bytes are in the right place and
+that everything else came through untouched — which is a stronger statement than
+every other test in that file put together, because the others only say our
+transform is self-consistent.
+
+`kdxd` stores what it is given and does **not** rebind: §6.7 measured that a
+real server applies a port change after a restart, and this one has no restart —
+rebinding a live listener underneath the sessions using it would drop every one
+of them to change a number. It says so in its log rather than pretending.
 
 ## Accounts, and the privilege with three states
 

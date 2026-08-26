@@ -52,6 +52,15 @@ const T_NOTE: WidgetId = TRASH + 0x02;
 const T_OK: WidgetId = TRASH + 0x03;
 const T_CANCEL: WidgetId = TRASH + 0x04;
 
+const SET: WidgetId = ids::SETTINGS_WIN;
+const G_NAME: WidgetId = SET + 0x01;
+const G_DESC: WidgetId = SET + 0x02;
+const G_PORT: WidgetId = SET + 0x03;
+const G_SAVE: WidgetId = SET + 0x04;
+const G_CANCEL: WidgetId = SET + 0x05;
+const G_MSG: WidgetId = SET + 0x06;
+const G_LABEL: WidgetId = SET + 0x10;
+
 const PW: WidgetId = ids::PASSWORD_WIN;
 const P_NEW: WidgetId = PW + 0x01;
 const P_AGAIN: WidgetId = PW + 0x02;
@@ -65,7 +74,7 @@ const BUTTON_W: i32 = 90;
 
 pub fn owns(id: WidgetId) -> bool {
     let base = id & !0xFFFF;
-    base == KICK || base == CAST || base == TRASH || base == PW
+    base == KICK || base == CAST || base == TRASH || base == PW || base == SET
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +89,9 @@ thread_local! {
     static CASTING: RefCell<Option<ServerId>> = const { RefCell::new(None) };
     static EMPTYING: RefCell<Option<ServerId>> = const { RefCell::new(None) };
     static REPASSING: RefCell<Option<ServerId>> = const { RefCell::new(None) };
+    /// The 171 this window is editing, whole. See `open_settings`.
+    static SETTINGS: RefCell<Option<(ServerId, kdx_net::settings::Settings)>> =
+        const { RefCell::new(None) };
 }
 
 pub fn forget() {
@@ -87,6 +99,134 @@ pub fn forget() {
     CASTING.with(|t| *t.borrow_mut() = None);
     EMPTYING.with(|t| *t.borrow_mut() = None);
     REPASSING.with(|t| *t.borrow_mut() = None);
+    SETTINGS.with(|t| *t.borrow_mut() = None);
+}
+
+/// Which server the settings window is editing, if it is open.
+pub fn settings_server() -> Option<ServerId> {
+    SETTINGS.with(|t| t.borrow().as_ref().map(|(s, _)| *s))
+}
+
+/// §6.7 Server Settings — three fields over a blob this client mostly cannot
+/// read.
+///
+/// # The window edits a blob it was given
+///
+/// Settings are written **whole**: there is no per-field update message, so
+/// what a 172 carries is the entire `%KDXSSTG` blob with three fields replaced.
+/// Everything else in it — the greeting, the allow and deny lists, the
+/// trackers, the history settings — is carried through untouched, and this
+/// window shows three fields precisely because those are the three it can name.
+/// A form that composed a fresh blob out of its own controls would wipe the
+/// rest.
+///
+/// The window opens empty and fills when the 171 lands, for `info.rs`'s reason:
+/// a form that appeared only once the reply arrived would look like a command
+/// that did nothing.
+pub fn open_settings(ui: &mut Ui, server: ServerId, ev: &mut Vec<Event>) -> WidgetId {
+    let th = ui.theme().clone();
+    SETTINGS.with(|t| *t.borrow_mut() = None);
+    const H: i32 = 210;
+    let mut win = form(ui, SET, "KDX Server Settings", H, ev);
+    {
+        let c: &mut Panel = win.content_mut();
+        for (i, (t, id)) in [("Name", G_NAME), ("Description", G_DESC), ("Port", G_PORT)]
+            .into_iter()
+            .enumerate()
+        {
+            let y = 18 + i as i32 * 30;
+            c.base_mut().add(Box::new(
+                Label::new(G_LABEL + i as WidgetId, Point::new(16, y + 4), t)
+                    .color(th.text_dim)
+                    .font(th.font_small)
+                    .max_w(96),
+            ));
+            c.base_mut().add(Box::new(
+                TextField::new(
+                    id,
+                    Point::new(120, y),
+                    if id == G_PORT { 80 } else { W - 136 },
+                    &th,
+                )
+                .submit_on_enter(true),
+            ));
+        }
+        c.base_mut().add(Box::new(
+            Label::new(G_MSG, Point::new(16, 116), "asking (170)…")
+                .color(th.text_dim)
+                .font(th.font_small)
+                .max_w(W - 32),
+        ));
+        c.base_mut().add(Box::new(Button::new(
+            G_SAVE,
+            Point::new(W - 2 * BUTTON_W - 22, H - 44),
+            BUTTON_W,
+            "Save",
+            &th,
+        )));
+        c.base_mut().add(Box::new(
+            Button::new(
+                G_CANCEL,
+                Point::new(W - BUTTON_W - 16, H - 44),
+                BUTTON_W,
+                "Close",
+                &th,
+            )
+            .default(true),
+        ));
+    }
+    let id = ui.windows_mut().add_window(win);
+    SETTINGS.with(|t| {
+        *t.borrow_mut() = Some((
+            server,
+            kdx_net::settings::Settings {
+                blob: Vec::new(),
+                name: String::new(),
+                description: String::new(),
+                port: 0,
+            },
+        ))
+    });
+    ui.windows_mut().set_focus(Some(G_NAME));
+    id
+}
+
+/// A 171 landed.
+pub fn set_settings(ui: &mut Ui, s: kdx_net::settings::Settings) {
+    let (name, desc, port) = (s.name.clone(), s.description.clone(), s.port);
+    let len = s.blob.len();
+    SETTINGS.with(|t| {
+        if let Some((_, slot)) = t.borrow_mut().as_mut() {
+            *slot = s;
+        }
+    });
+    for (id, v) in [
+        (G_NAME, gtext::clip(&name, gtext::CLIP_CELL)),
+        (G_DESC, gtext::clip(&desc, gtext::CLIP_CELL)),
+        (G_PORT, port.to_string()),
+    ] {
+        if let Some(w) = ui.windows_mut().window_mut(SET) {
+            if let Some(f) = widget_mut::<TextField>(w.content_mut(), id) {
+                f.set_value(v);
+            }
+        }
+    }
+    set_settings_message(
+        ui,
+        &format!("171 — a {len}-byte %KDXSSTG blob; three fields of it are editable here"),
+    );
+}
+
+/// Put a line on the settings window.
+pub fn set_settings_message(ui: &mut Ui, line: &str) {
+    let clipped = gtext::clip(line, gtext::CLIP_PROSE);
+    let Some(w) = ui.windows_mut().window_mut(SET) else {
+        return;
+    };
+    if let Some(l) = widget_mut::<Label>(w.content_mut(), G_MSG) {
+        l.set_text(clipped);
+    }
+    ui.windows_mut().mark_dirty();
 }
 
 /// 550 Change Own Password.
@@ -383,6 +523,12 @@ pub enum Action {
     Broadcast { server: ServerId, text: String },
     /// 421.
     EmptyTrash { server: ServerId },
+    /// 172 Set Server Settings — the whole blob, edited.
+    SaveSettings {
+        server: ServerId,
+        /// Boxed: a blob is a few hundred bytes.
+        blob: Box<Vec<u8>>,
+    },
     /// 550 Change Own Password — the **key**, never the password.
     ChangePassword {
         server: ServerId,
@@ -399,7 +545,8 @@ impl Action {
             Action::Kick { server, .. }
             | Action::Broadcast { server, .. }
             | Action::EmptyTrash { server }
-            | Action::ChangePassword { server, .. } => Some(*server),
+            | Action::ChangePassword { server, .. }
+            | Action::SaveSettings { server, .. } => Some(*server),
             _ => None,
         }
     }
@@ -414,6 +561,9 @@ impl Action {
             }
             Action::EmptyTrash { .. } => Some((421, Vec::new())),
             Action::ChangePassword { master, .. } => Some((550, master.to_vec())),
+            Action::SaveSettings { blob, .. } => {
+                Some((kdx_net::settings::op::SET, (**blob).clone()))
+            }
             _ => None,
         }
     }
@@ -436,6 +586,11 @@ pub fn on_event(ui: &mut Ui, e: &Event) -> Action {
             password(ui)
         }
         (EventKind::Clicked, P_CANCEL) => Action::Close(PW),
+        (EventKind::Clicked, G_CANCEL) => Action::Close(SET),
+        (EventKind::Clicked, G_SAVE)
+        | (EventKind::Submitted, G_NAME)
+        | (EventKind::Submitted, G_DESC)
+        | (EventKind::Submitted, G_PORT) => save_settings(ui),
         _ => Action::None,
     }
 }
@@ -471,6 +626,57 @@ fn kick(ui: &mut Ui) -> Action {
             message,
         }),
         name: t.name,
+    }
+}
+
+fn save_settings(ui: &mut Ui) -> Action {
+    let name = field(ui, SET, G_NAME);
+    let description = field(ui, SET, G_DESC);
+    let port_text = field(ui, SET, G_PORT);
+    let Some((server, mut s)) = SETTINGS.with(|t| t.borrow().clone()) else {
+        return Action::Close(SET);
+    };
+    if s.blob.is_empty() {
+        set_settings_message(ui, "the 171 has not arrived yet");
+        return Action::None;
+    }
+    // A port that is not a number keeps the one the server sent, rather than
+    // becoming 0 — which would ask a server to bind port zero.
+    let port: u16 = port_text.parse().unwrap_or(s.port);
+    // **Refused only if the person typed it.** A server started on an ephemeral
+    // port reports 0 here, and refusing that outright would make this window
+    // unable to change a NAME on such a server — which is how a guard against
+    // one mistake becomes a wall in front of everything else.
+    if port == 0 && port != s.port {
+        set_settings_message(ui, "a port of 0 is not a port");
+        return Action::None;
+    }
+    s.name = name;
+    s.description = description;
+    s.port = port;
+    match kdx_net::settings::build_set(&s) {
+        Ok(blob) => Action::SaveSettings {
+            server,
+            blob: Box::new(blob),
+        },
+        // §6.7a's refusal, reported as what it is: this client will not rewrite
+        // a blob whose trailing section it cannot carry, because dropping it
+        // would corrupt that server's settings silently.
+        Err(kdx_net::settings::SetError::TrailingSection(n)) => {
+            set_settings_message(
+                ui,
+                &format!(
+                    "this server's settings carry {n} bytes after the strings — a \
+                     greeting or an address list — and this client will not \
+                     rewrite a blob it would have to drop them from"
+                ),
+            );
+            Action::None
+        }
+        Err(other) => {
+            set_settings_message(ui, &format!("cannot build the 172: {other:?}"));
+            Action::None
+        }
     }
 }
 
