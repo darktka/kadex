@@ -391,6 +391,19 @@ pub struct Settings {
     /// resolving is **kept**, not quietly dropped: a theme on a volume that is
     /// not mounted today is still the theme somebody chose.
     pub appearance: Option<String>,
+    /// Which sound devices voice opens, by **UID** (§9).
+    ///
+    /// The UID and not the name: two identical headsets give two devices called
+    /// the same thing, and a name changes with the system language, so a
+    /// setting written against one stops meaning anything. `None` is "whatever
+    /// the system calls the default", which is also what an unreadable value
+    /// falls back to — a device that is not plugged in today may be tomorrow,
+    /// so the setting is kept either way.
+    pub voice_input: Option<String>,
+    pub voice_output: Option<String>,
+    /// The transmit gate (§9.2, §9.3): the mode by name, the sensitivity 0-100.
+    pub voice_mode: Option<String>,
+    pub voice_sensitivity: u8,
     /// Lines the file had that this version does not understand, kept verbatim
     /// and written back out. A newer client's settings must survive being
     /// opened by an older one; the alternative is a save that silently deletes
@@ -411,6 +424,12 @@ impl Default for Settings {
             history: true,
             scale: 1.0,
             appearance: None,
+            voice_input: None,
+            voice_output: None,
+            voice_mode: None,
+            // The vendor's default, observed in its Voice Controls window
+            // (§9.3).
+            voice_sensitivity: 100,
             unknown: Vec::new(),
         }
     }
@@ -462,6 +481,19 @@ impl Settings {
                 // nothing, so `appearance =` with nothing after it reads back
                 // as "no theme" instead of as a file that will never open.
                 "appearance" => s.appearance = (!v.is_empty()).then(|| v.to_string()),
+                "voice_input" => s.voice_input = (!v.is_empty()).then(|| v.to_string()),
+                "voice_output" => s.voice_output = (!v.is_empty()).then(|| v.to_string()),
+                "voice_mode" => s.voice_mode = (!v.is_empty()).then(|| v.to_string()),
+                "voice_sensitivity" => {
+                    // Out of range is refused and the default kept, which is
+                    // `scale`'s rule and for its reason: a file saying 500 is a
+                    // mistake, and clamping it hides the mistake.
+                    if let Ok(n) = v.parse::<u8>() {
+                        if n <= 100 {
+                            s.voice_sensitivity = n;
+                        }
+                    }
+                }
                 "scale" => {
                     // Refused rather than clamped, and the default kept: a file
                     // saying 30 is a typo for 3.0, and drawing at the maximum
@@ -513,6 +545,16 @@ impl Settings {
         if let Some(a) = &self.appearance {
             out.push_str(&format!("appearance = {a}\n"));
         }
+        for (key, value) in [
+            ("voice_input", &self.voice_input),
+            ("voice_output", &self.voice_output),
+            ("voice_mode", &self.voice_mode),
+        ] {
+            if let Some(v) = value {
+                out.push_str(&format!("{key} = {v}\n"));
+            }
+        }
+        out.push_str(&format!("voice_sensitivity = {}\n", self.voice_sensitivity));
         for line in &self.unknown {
             out.push_str(line);
             out.push('\n');

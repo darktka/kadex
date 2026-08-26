@@ -121,32 +121,89 @@ pub fn silenced() -> bool {
 }
 
 /// Open the best playback device this host has.
-pub fn open_sink() -> Result<Box<dyn Sink>, String> {
+pub fn open_sink(device: Option<&str>) -> Result<Box<dyn Sink>, String> {
     if silenced() {
         return Err("KDX_NO_AUDIO is set".to_string());
     }
     #[cfg(target_os = "macos")]
     {
-        crate::audio_mac::open_sink()
+        crate::audio_mac::open_sink(device)
     }
     #[cfg(not(target_os = "macos"))]
     {
+        // The pipe backends take whatever the host's own default is. Naming a
+        // device would mean a flag per helper (`paplay --device=`,
+        // `aplay -D`), and this machine cannot test one of them — see
+        // `PipeSink`.
+        let _ = device;
         PipeSink::open()
     }
 }
 
 /// Open the best capture device this host has.
-pub fn open_source() -> Result<Box<dyn Source>, String> {
+pub fn open_source(device: Option<&str>) -> Result<Box<dyn Source>, String> {
     if silenced() {
         return Err("KDX_NO_AUDIO is set".to_string());
     }
     #[cfg(target_os = "macos")]
     {
-        crate::audio_mac::open_source()
+        crate::audio_mac::open_source(device)
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = device;
         PipeSource::open()
+    }
+}
+
+/// One device somebody can pick, on a platform that can list them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    pub name: String,
+    /// Stable and unique, where the name is neither. `None` for "whatever the
+    /// system calls the default", which is what an empty setting means.
+    pub uid: String,
+}
+
+/// The microphones this host has, or **empty when they cannot be listed**.
+///
+/// Empty is not "no microphone": the pipe backends hand audio to a program that
+/// picks its own device, so there is nothing here to choose between and the
+/// window says the system default is in use. §9 records the vendor's own *Voice
+/// Settings* panel doing the same thing the other way round — reporting
+/// "(no devices)" for both, greyed out, on a machine with no audio at all.
+pub fn input_devices() -> Vec<Device> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::audio_mac::input_devices()
+            .into_iter()
+            .map(|d| Device {
+                name: d.name,
+                uid: d.uid,
+            })
+            .collect()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
+/// The speakers, likewise.
+pub fn output_devices() -> Vec<Device> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::audio_mac::output_devices()
+            .into_iter()
+            .map(|d| Device {
+                name: d.name,
+                uid: d.uid,
+            })
+            .collect()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
     }
 }
 
@@ -525,12 +582,40 @@ mod tests {
         assert!(!silenced(), "KDX_NO_AUDIO was already set");
         unsafe { std::env::set_var("KDX_NO_AUDIO", "1") };
         assert!(silenced());
-        let why = open_sink().err().expect("no sink");
+        let why = open_sink(None).err().expect("no sink");
         assert!(why.contains("KDX_NO_AUDIO"), "{why}");
-        let why = open_source().err().expect("no source");
+        let why = open_source(None).err().expect("no source");
         assert!(why.contains("KDX_NO_AUDIO"), "{why}");
         unsafe { std::env::remove_var("KDX_NO_AUDIO") };
         assert!(!silenced());
+    }
+
+    /// Enumeration is honest about what it does not know.
+    ///
+    /// Empty is not "no microphone" — it is "this platform cannot list them",
+    /// which the pipe backends cannot, because they hand audio to a program
+    /// that picks its own device. On macOS there is always at least a built-in
+    /// speaker, so an empty list there would be a bug in the FFI.
+    #[test]
+    fn devices_are_listed_where_they_can_be() {
+        let ins = input_devices();
+        let outs = output_devices();
+        if cfg!(target_os = "macos") {
+            assert!(!outs.is_empty(), "a Mac has a speaker");
+            for d in ins.iter().chain(&outs) {
+                assert!(!d.uid.is_empty(), "a device with no UID: {d:?}");
+                assert!(!d.name.is_empty(), "a device with no name: {d:?}");
+            }
+            // UIDs are what a setting is written against, so they have to be
+            // unique — the names are not, and that is the whole reason.
+            let mut uids: Vec<&str> = outs.iter().map(|d| d.uid.as_str()).collect();
+            uids.sort_unstable();
+            let before = uids.len();
+            uids.dedup();
+            assert_eq!(uids.len(), before, "two speakers share a UID");
+        } else {
+            assert!(ins.is_empty() && outs.is_empty());
+        }
     }
 
     #[test]

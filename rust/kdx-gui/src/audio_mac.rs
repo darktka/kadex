@@ -142,6 +142,271 @@ unsafe extern "C" {
     fn AudioQueueStart(queue: AudioQueueRef, start_time: *const c_void) -> OSStatus;
     fn AudioQueueStop(queue: AudioQueueRef, immediate: u8) -> OSStatus;
     fn AudioQueueDispose(queue: AudioQueueRef, immediate: u8) -> OSStatus;
+
+    fn AudioQueueSetProperty(
+        queue: AudioQueueRef,
+        property: u32,
+        data: *const c_void,
+        size: u32,
+    ) -> OSStatus;
+}
+
+// --- picking a device ------------------------------------------------------
+//
+// §9 says the vendor has this: its *Voice Settings* panel "reports '(no
+// devices)' for both input and output, greyed out" in a container with no
+// audio — so it lists both, and somebody with a headset plugged in expects to
+// choose it. Neither `impl/kdx/audio_mac.py` nor `audio.py` enumerates
+// anything; this is the one place this port goes past its reference, and it
+// goes there because a client that can only use whatever macOS calls the
+// default is a client an external microphone is invisible to.
+
+// Device enumeration lives in CoreAudio rather than AudioToolbox, and the
+// names come back as `CFString`s, so this pulls in two more system frameworks.
+// Still no package: all three ship with macOS.
+#[link(name = "CoreAudio", kind = "framework")]
+unsafe extern "C" {
+    fn AudioObjectGetPropertyDataSize(
+        object: u32,
+        address: *const AudioObjectPropertyAddress,
+        qualifier_size: u32,
+        qualifier: *const c_void,
+        out_size: *mut u32,
+    ) -> OSStatus;
+
+    fn AudioObjectGetPropertyData(
+        object: u32,
+        address: *const AudioObjectPropertyAddress,
+        qualifier_size: u32,
+        qualifier: *const c_void,
+        io_size: *mut u32,
+        out_data: *mut c_void,
+    ) -> OSStatus;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFStringGetCString(s: *const c_void, buf: *mut u8, size: isize, encoding: u32) -> u8;
+    fn CFStringCreateWithBytes(
+        allocator: *const c_void,
+        bytes: *const u8,
+        len: isize,
+        encoding: u32,
+        external: u8,
+    ) -> *const c_void;
+    fn CFRelease(cf: *const c_void);
+}
+
+#[repr(C)]
+struct AudioObjectPropertyAddress {
+    selector: u32,
+    scope: u32,
+    element: u32,
+}
+
+/// A four-character code, as CoreAudio spells its selectors.
+const fn fourcc(s: &[u8; 4]) -> u32 {
+    ((s[0] as u32) << 24) | ((s[1] as u32) << 16) | ((s[2] as u32) << 8) | (s[3] as u32)
+}
+
+const SYSTEM_OBJECT: u32 = 1;
+const PROP_DEVICES: u32 = fourcc(b"dev#");
+const PROP_DEVICE_UID: u32 = fourcc(b"uid ");
+const PROP_NAME: u32 = fourcc(b"lnam");
+const PROP_STREAM_CONFIG: u32 = fourcc(b"slay");
+const SCOPE_GLOBAL: u32 = fourcc(b"glob");
+const SCOPE_INPUT: u32 = fourcc(b"inpt");
+const SCOPE_OUTPUT: u32 = fourcc(b"outp");
+const ELEMENT_MAIN: u32 = 0;
+/// `kAudioQueueProperty_CurrentDevice`. Its value is a `CFStringRef` holding
+/// the device's **UID**, not its name and not its id.
+const QUEUE_CURRENT_DEVICE: u32 = fourcc(b"aqcd");
+const CF_UTF8: u32 = 0x0800_0100;
+
+/// One device somebody can pick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    /// What macOS calls it, for a person to read.
+    pub name: String,
+    /// The stable identifier, which is what gets stored and what the queue is
+    /// set to. **Names are not unique** — two identical USB headsets give two
+    /// devices called the same thing — and they change with the system
+    /// language, so a setting written against a name stops meaning anything.
+    pub uid: String,
+}
+
+/// Every device with input channels.
+pub fn input_devices() -> Vec<Device> {
+    devices(SCOPE_INPUT)
+}
+
+/// Every device with output channels.
+pub fn output_devices() -> Vec<Device> {
+    devices(SCOPE_OUTPUT)
+}
+
+fn devices(scope: u32) -> Vec<Device> {
+    let addr = AudioObjectPropertyAddress {
+        selector: PROP_DEVICES,
+        scope: SCOPE_GLOBAL,
+        element: ELEMENT_MAIN,
+    };
+    let mut size = 0u32;
+    // SAFETY: `addr` is a live local of the layout CoreAudio documents, and the
+    // call only writes `size`.
+    let status = unsafe {
+        AudioObjectGetPropertyDataSize(SYSTEM_OBJECT, &addr, 0, std::ptr::null(), &mut size)
+    };
+    if status != 0 || size == 0 {
+        return Vec::new();
+    }
+    let count = size as usize / std::mem::size_of::<u32>();
+    let mut ids = vec![0u32; count];
+    let mut io = size;
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            SYSTEM_OBJECT,
+            &addr,
+            0,
+            std::ptr::null(),
+            &mut io,
+            ids.as_mut_ptr() as *mut c_void,
+        )
+    };
+    if status != 0 {
+        return Vec::new();
+    }
+    ids.truncate(io as usize / std::mem::size_of::<u32>());
+    ids.into_iter()
+        .filter(|id| channels(*id, scope) > 0)
+        .filter_map(|id| {
+            Some(Device {
+                name: cfstring_property(id, PROP_NAME, SCOPE_GLOBAL)?,
+                uid: cfstring_property(id, PROP_DEVICE_UID, SCOPE_GLOBAL)?,
+            })
+        })
+        .collect()
+}
+
+/// How many channels a device has in one scope — which is what tells an input
+/// from an output, since a device is both when it is both.
+fn channels(device: u32, scope: u32) -> u32 {
+    let addr = AudioObjectPropertyAddress {
+        selector: PROP_STREAM_CONFIG,
+        scope,
+        element: ELEMENT_MAIN,
+    };
+    let mut size = 0u32;
+    let status =
+        unsafe { AudioObjectGetPropertyDataSize(device, &addr, 0, std::ptr::null(), &mut size) };
+    if status != 0 || size < 4 {
+        return 0;
+    }
+    // An `AudioBufferList`: a count, then that many `AudioBuffer`s of
+    // `{ u32 channels, u32 size, ptr }`. Read as bytes and walked by hand,
+    // because the only field wanted is a channel count and the struct's tail is
+    // variable-length.
+    let mut buf = vec![0u8; size as usize];
+    let mut io = size;
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            device,
+            &addr,
+            0,
+            std::ptr::null(),
+            &mut io,
+            buf.as_mut_ptr() as *mut c_void,
+        )
+    };
+    if status != 0 {
+        return 0;
+    }
+    let n = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    // Each `AudioBuffer` is a u32, a u32 and a pointer, aligned to the pointer
+    // — 16 bytes on a 64-bit machine — and the list starts after the count,
+    // padded the same way.
+    let stride = std::mem::size_of::<u32>() * 2 + std::mem::size_of::<*const c_void>();
+    let head = std::mem::size_of::<*const c_void>();
+    let mut total = 0u32;
+    for i in 0..n {
+        let at = head + i * stride;
+        if at + 4 > buf.len() {
+            break;
+        }
+        total += u32::from_ne_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
+    }
+    total
+}
+
+/// A `CFString` property, as a Rust string.
+fn cfstring_property(object: u32, selector: u32, scope: u32) -> Option<String> {
+    let addr = AudioObjectPropertyAddress {
+        selector,
+        scope,
+        element: ELEMENT_MAIN,
+    };
+    let mut cf: *const c_void = std::ptr::null();
+    let mut size = std::mem::size_of::<*const c_void>() as u32;
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            object,
+            &addr,
+            0,
+            std::ptr::null(),
+            &mut size,
+            &mut cf as *mut *const c_void as *mut c_void,
+        )
+    };
+    if status != 0 || cf.is_null() {
+        return None;
+    }
+    // 1024 bytes: a device name is a few words, and CoreFoundation says whether
+    // it fitted rather than leaving it to be guessed.
+    let mut buf = [0u8; 1024];
+    let ok = unsafe { CFStringGetCString(cf, buf.as_mut_ptr(), buf.len() as isize, CF_UTF8) };
+    // The property was copied to us, so it is ours to release.
+    unsafe { CFRelease(cf) };
+    if ok == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+}
+
+/// Is this UID a device that is here **now**?
+///
+/// Checked before the queue is told about it, because
+/// `AudioQueueSetProperty(CurrentDevice)` accepts a UID that names nothing and
+/// the failure only appears at `AudioQueueStart`, as
+/// `kAudioQueueErr_InvalidDevice` — status `-66680`, which prints as a number
+/// and four dots. "That microphone is not connected" is the sentence somebody
+/// needs, and this is the only place that can produce it.
+///
+/// It is the commonest failure there is: a person picks their headset, quits,
+/// unplugs it, and comes back.
+fn device_is_present(uid: &str, scope: u32) -> bool {
+    devices(scope).iter().any(|d| d.uid == uid)
+}
+
+/// Point a queue at one device by UID.
+fn set_device(queue: AudioQueueRef, uid: &str) -> Result<(), String> {
+    let cf = unsafe {
+        CFStringCreateWithBytes(std::ptr::null(), uid.as_ptr(), uid.len() as isize, CF_UTF8, 0)
+    };
+    if cf.is_null() {
+        return Err(format!("{uid}: could not be made into a CFString"));
+    }
+    let status = unsafe {
+        AudioQueueSetProperty(
+            queue,
+            QUEUE_CURRENT_DEVICE,
+            &cf as *const *const c_void as *const c_void,
+            std::mem::size_of::<*const c_void>() as u32,
+        )
+    };
+    unsafe { CFRelease(cf) };
+    check(status, "AudioQueueSetProperty(CurrentDevice)")
+        .map_err(|e| format!("{e} — is {uid} still plugged in?"))
 }
 
 fn format() -> AudioStreamBasicDescription {
@@ -247,7 +512,7 @@ fn fill(state: &OutState, queue: AudioQueueRef, buffer: AudioQueueBufferRef) {
     }
 }
 
-pub fn open_sink() -> Result<Box<dyn Sink>, String> {
+pub fn open_sink(device: Option<&str>) -> Result<Box<dyn Sink>, String> {
     let state = Arc::new(OutState {
         queued: Mutex::new(VecDeque::new()),
         closed: AtomicBool::new(false),
@@ -273,6 +538,25 @@ pub fn open_sink() -> Result<Box<dyn Sink>, String> {
         // Nothing holds the pointer, so it is reclaimed here rather than leaked.
         unsafe { drop(Arc::from_raw(raw)) };
         return Err(e);
+    }
+    // **Before the buffers and before Start.** A queue's device can only be
+    // set while it is stopped, and a buffer allocated for one device is not a
+    // buffer for another.
+    if let Some(uid) = device {
+        if !device_is_present(uid, SCOPE_OUTPUT) {
+            unsafe {
+                AudioQueueDispose(queue, 1);
+                drop(Arc::from_raw(raw));
+            }
+            return Err(format!("{uid}: that speaker is not connected"));
+        }
+        if let Err(e) = set_device(queue, uid) {
+            unsafe {
+                AudioQueueDispose(queue, 1);
+                drop(Arc::from_raw(raw));
+            }
+            return Err(e);
+        }
     }
 
     let size = BUFFER_FRAMES * BYTES_PER_FRAME;
@@ -390,7 +674,7 @@ extern "C" fn input_callback(
     unsafe { AudioQueueEnqueueBuffer(queue, buffer, 0, std::ptr::null()) };
 }
 
-pub fn open_source() -> Result<Box<dyn Source>, String> {
+pub fn open_source(device: Option<&str>) -> Result<Box<dyn Source>, String> {
     let state = Arc::new(InState {
         ready: Mutex::new(VecDeque::new()),
         closed: AtomicBool::new(false),
@@ -419,6 +703,24 @@ pub fn open_source() -> Result<Box<dyn Source>, String> {
             "{e} — macOS may be refusing the microphone: an app has to declare \
              NSMicrophoneUsageDescription to be allowed to ask for it"
         ));
+    }
+    // See the output side: the device is set while the queue is stopped and
+    // before any buffer is allocated for it.
+    if let Some(uid) = device {
+        if !device_is_present(uid, SCOPE_INPUT) {
+            unsafe {
+                AudioQueueDispose(queue, 1);
+                drop(Arc::from_raw(raw));
+            }
+            return Err(format!("{uid}: that microphone is not connected"));
+        }
+        if let Err(e) = set_device(queue, uid) {
+            unsafe {
+                AudioQueueDispose(queue, 1);
+                drop(Arc::from_raw(raw));
+            }
+            return Err(e);
+        }
     }
 
     let size = BUFFER_FRAMES * BYTES_PER_FRAME;

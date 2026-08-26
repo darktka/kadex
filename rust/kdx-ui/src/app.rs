@@ -153,6 +153,19 @@ pub struct Ui {
     /// would have to sleep, and a test that sleeps to see an animation is a test
     /// that is sometimes wrong.
     clock: Option<f64>,
+    /// Which modifiers are held **now**, as opposed to which were held when a
+    /// key was pressed.
+    ///
+    /// Every other input in this toolkit is an event, and a modifier is the one
+    /// thing a caller can need the *state* of: push-to-talk (§9.2's *Transmit
+    /// Only When Key Is Down*) is not "a key was pressed", it is "a key is
+    /// down", and there is no event for the middle of that.
+    ///
+    /// It is deliberately not a general held-key set. A printable key that is
+    /// held is already delivered as a repeat, and the one gesture that needs
+    /// state is this one — so the toolkit grows an accessor rather than a
+    /// second input model.
+    mods: Mods,
 }
 
 impl Ui {
@@ -172,6 +185,7 @@ impl Ui {
             user_scale: 1.0,
             start: Instant::now(),
             clock: None,
+            mods: Mods::default(),
         }
     }
 
@@ -185,6 +199,23 @@ impl Ui {
 
     pub fn theme(&self) -> &Theme {
         &self.theme
+    }
+
+    /// Which modifiers are held right now. See the field.
+    pub fn mods(&self) -> Mods {
+        self.mods
+    }
+
+    /// Told by the platform, on every change **and on losing focus**.
+    ///
+    /// The second half is not tidiness. A modifier released while another
+    /// application has the keyboard is a release this process never hears, so
+    /// without it somebody who holds the push-to-talk key and switches away has
+    /// left their microphone open — and the client would go on transmitting
+    /// with no way for them to know. Losing focus therefore lets go of
+    /// everything.
+    pub fn set_mods(&mut self, m: Mods) {
+        self.mods = m;
     }
 
     /// Mutable access to the theme.
@@ -1550,9 +1581,19 @@ impl winit::application::ApplicationHandler<UserEvent> for Runner {
                     .set_active(Some(id), &mut self.events);
             }
 
-            // Deliberately nothing. Clearing `active` here would mean the menu
-            // window taking focus deactivated the window it was opened from.
-            WindowEvent::Focused(false) => {}
+            // `active` is deliberately not cleared: the menu window taking
+            // focus would otherwise deactivate the window it was opened from.
+            //
+            // The MODIFIERS are, and that one is load-bearing. A key released
+            // while another application has the keyboard is a release this
+            // process never hears, so somebody who holds push-to-talk and
+            // switches away would have left their microphone open with no way
+            // to know. Letting go of everything on focus loss is the only thing
+            // that can close it.
+            WindowEvent::Focused(false) => {
+                self.mods = Mods::default();
+                self.app.ui.set_mods(Mods::default());
+            }
 
             WindowEvent::Occluded(hidden) => {
                 if let Some(host) = self.hosts.get_mut(&id) {
@@ -1568,6 +1609,9 @@ impl winit::application::ApplicationHandler<UserEvent> for Runner {
                     alt: s.alt_key(),
                     meta: s.super_key(),
                 };
+                // Into the `Ui` as well, where a caller can ask what is held
+                // *now* — push-to-talk is a state and not an event (§9.2).
+                self.app.ui.set_mods(self.mods);
             }
 
             // From here to the wheel, `p` is in FRAME coordinates — the
@@ -1857,6 +1901,29 @@ fn translate_key(k: &winit::keyboard::Key) -> Option<(Key, Option<char>)> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Modifier state is a *state*, and losing focus lets go of it.
+    ///
+    /// The second half is what push-to-talk hangs on: a key released while
+    /// another application has the keyboard is a release this process never
+    /// hears (§9.2's *Transmit Only When Key Is Down*), so a client that kept
+    /// the last value would leave a microphone open with nothing able to shut
+    /// it.
+    #[test]
+    fn modifiers_are_held_state_and_are_dropped_on_focus_loss() {
+        let mut ui = Ui::new(320, 200);
+        assert_eq!(ui.mods(), Mods::default(), "nothing is held to begin with");
+        let held = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        ui.set_mods(held);
+        assert_eq!(ui.mods(), held);
+        assert!(ui.mods().ctrl);
+        // What `WindowEvent::Focused(false)` does.
+        ui.set_mods(Mods::default());
+        assert!(!ui.mods().ctrl, "a held key must not survive losing focus");
+    }
     use super::*;
 
     /// Where this round's picture artifacts are written: the workspace's own

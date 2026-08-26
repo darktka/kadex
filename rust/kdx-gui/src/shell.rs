@@ -618,6 +618,32 @@ enum FileForm {
     Delete,
 }
 
+/// The push-to-talk key, and why it is a modifier.
+///
+/// §9.2 records the vendor's option as *Transmit Only When Key Is Down* and
+/// does not say which key. This port picks **Control**, and the reason is what
+/// the toolkit can honestly offer:
+///
+/// * A printable key is contested. `Key::Space` activates a focused button
+///   (`kdx_ui::widgets`) and types into the Dial field, so push-to-talk on it
+///   would press whatever the keyboard was on.
+/// * A modifier is not. Nothing in this client acts on Control alone, and
+///   `ModifiersChanged` reports it going **down and up**, where the toolkit
+///   drops key releases outright.
+/// * And it is already cleared on focus loss, which is the one failure that
+///   matters: a key released while another application has the keyboard is a
+///   release this process never hears.
+///
+/// It is deliberately not a *global* hotkey. That is a platform API per
+/// platform, and this workspace has taken one dependency; talking while another
+/// application is in front is the thing it cannot do, and the window says so.
+pub const PTT_KEY_NAME: &str = "Control";
+
+/// Whether the push-to-talk key is held.
+fn ptt_held(m: kdx_ui::widgets::Mods) -> bool {
+    m.ctrl
+}
+
 impl Client {
     /// Build the client and put its first windows on the window set.
     ///
@@ -5209,6 +5235,17 @@ impl Client {
         voicewin::open(ui, &mut ev);
         self.scratch.append(&mut ev);
         self.voice.set_answerable(true);
+        // The preferences, from the file. Applied here rather than in
+        // `Client::new` because nothing voice-related exists until this window
+        // is opened — §9.3 makes the window the precondition for any of it.
+        self.voice.source_device = self.settings.voice_input.clone();
+        self.voice.sink_device = self.settings.voice_output.clone();
+        self.voice.set_sensitivity(self.settings.voice_sensitivity);
+        if let Some(want) = &self.settings.voice_mode {
+            if let Some(m) = crate::gate::Mode::ALL.iter().find(|m| m.label() == want) {
+                self.voice.set_mode(*m);
+            }
+        }
         let name = self.settings.name.clone();
         // The vendor's default port, and **the kernel's if it is taken**: two
         // clients on one machine is exactly the case somebody trying this out
@@ -5280,6 +5317,55 @@ impl Client {
                 self.voice.end_all("you hung up");
                 "hung up".to_string()
             }
+            voicewin::Action::NextMode => {
+                let next = self.voice.mode().next();
+                self.voice.set_mode(next);
+                self.settings.voice_mode = Some(next.label().to_string());
+                self.save_voice_settings(ui);
+                match next {
+                    crate::gate::Mode::PushToTalk => format!(
+                        "push to talk: hold {} while this window has the keyboard",
+                        PTT_KEY_NAME
+                    ),
+                    other => other.label().to_string(),
+                }
+            }
+            voicewin::Action::ToggleMute => {
+                let on = !self.voice.muted();
+                self.voice.set_muted(on);
+                if on {
+                    // The meter goes on moving, and saying so is the point:
+                    // `voice.py`'s "measured but not transmitted".
+                    "muted — the meter still moves, so you can see the                      microphone is working"
+                        .to_string()
+                } else {
+                    "unmuted".to_string()
+                }
+            }
+            voicewin::Action::Sensitivity(by) => {
+                let now = self.voice.sensitivity().0 as i16;
+                let next = (now + by).clamp(0, 100) as u8;
+                self.voice.set_sensitivity(next);
+                self.settings.voice_sensitivity = next;
+                self.save_voice_settings(ui);
+                format!("sensitivity {next}")
+            }
+            voicewin::Action::NextInput => {
+                let list = crate::audio::input_devices();
+                let next = voicewin::next_device(&list, self.voice.source_device.as_deref());
+                self.voice.source_device = next.clone();
+                self.settings.voice_input = next.clone();
+                self.save_voice_settings(ui);
+                self.device_note("microphone", &list, next.as_deref())
+            }
+            voicewin::Action::NextOutput => {
+                let list = crate::audio::output_devices();
+                let next = voicewin::next_device(&list, self.voice.sink_device.as_deref());
+                self.voice.sink_device = next.clone();
+                self.settings.voice_output = next.clone();
+                self.save_voice_settings(ui);
+                self.device_note("speaker", &list, next.as_deref())
+            }
             voicewin::Action::Drop(peer) => {
                 self.voice.hang_up(peer, "you hung up on them");
                 "hung up on that peer".to_string()
@@ -5302,6 +5388,43 @@ impl Client {
         &self.voice
     }
 
+    /// Write the voice preferences to `~/.kdx/settings.conf`.
+    ///
+    /// On change and not at exit — `set_scale`'s reason, and it matters more
+    /// here: a person who has just picked their headset and muted themselves
+    /// has said two things they will be annoyed to have to say again.
+    fn save_voice_settings(&mut self, ui: &mut Ui) {
+        if let Err(e) = self.settings.save() {
+            self.status(ui, &format!("settings save failed: {e}"));
+        }
+    }
+
+    /// What to say about a device somebody just picked.
+    fn device_note(
+        &self,
+        what: &str,
+        list: &[crate::audio::Device],
+        uid: Option<&str>,
+    ) -> String {
+        let name = match uid {
+            None => "the system default".to_string(),
+            Some(u) => list
+                .iter()
+                .find(|d| d.uid == u)
+                .map(|d| text::clip(&d.name, text::CLIP_CELL))
+                .unwrap_or_else(|| u.to_string()),
+        };
+        if self.voice.call_count() > 0 {
+            // An AudioQueue's device can only be set while the queue is
+            // stopped, so changing it under a live call would mean tearing both
+            // queues down mid-conversation. Saying so beats doing it, and beats
+            // letting somebody think it took effect.
+            format!("{what}: {name} — from the next call; this one keeps the device it opened")
+        } else {
+            format!("{what}: {name}")
+        }
+    }
+
     /// Everything voice has to say this tick. Called from `on_frame`.
     fn poll_voice(&mut self, ui: &mut Ui) -> bool {
         // Nothing is running until the window has been opened, and this is on
@@ -5309,6 +5432,18 @@ impl Client {
         if self.voice.port().is_none() {
             return false;
         }
+        // **Push to talk, once per tick.** `Ui::mods` is state and not an
+        // event — there is no event for the middle of a key being held — and
+        // the platform clears it when a window loses focus, which is what stops
+        // a microphone being left open by somebody who held the key and
+        // switched away.
+        //
+        // Only while the Voice Controls window is the active one: a modifier
+        // held over some other window is that window's business, and a client
+        // that transmitted on it would be listening whenever somebody copied
+        // something.
+        let ours = ui.windows().active_window() == Some(ids::VOICE_WIN);
+        self.voice.set_key_down(ours && ptt_held(ui.mods()));
         let events = self.voice.drain();
         let open = voicewin::is_open(ui);
         let mut note = None;

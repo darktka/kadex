@@ -40,9 +40,22 @@ fn tone(hz: f64, n: usize, amplitude: f64) -> Vec<i16> {
 fn main() {
     let audible = std::env::args().any(|a| a == "--tone");
     println!("backends this build would try: {:?}", audio::backends());
+    for (what, list) in [
+        ("microphones", audio::input_devices()),
+        ("speakers", audio::output_devices()),
+    ] {
+        if list.is_empty() {
+            println!("{what}: cannot be listed on this platform — the system default is used");
+        } else {
+            println!("{what}:");
+            for d in list {
+                println!("  {}  [{}]", d.name, d.uid);
+            }
+        }
+    }
 
     // --- playback ----------------------------------------------------------
-    match audio::open_sink() {
+    match audio::open_sink(std::env::var("KDX_SPEAKER").ok().as_deref()) {
         Err(why) => println!("no playback device: {why}"),
         Ok(sink) => {
             println!("playback: {}", sink.name());
@@ -91,7 +104,7 @@ fn main() {
     }
 
     // --- capture -----------------------------------------------------------
-    match audio::open_source() {
+    match audio::open_source(std::env::var("KDX_MIC").ok().as_deref()) {
         Err(why) => println!("no capture device: {why}"),
         Ok(src) => {
             println!("capture: {}", src.name());

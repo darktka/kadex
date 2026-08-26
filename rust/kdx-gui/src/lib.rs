@@ -66,6 +66,7 @@ pub mod desktop;
 pub mod fileops;
 pub mod files;
 pub mod folderacl;
+pub mod gate;
 pub mod icon;
 pub mod info;
 pub mod identity;

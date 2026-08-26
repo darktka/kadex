@@ -48,6 +48,13 @@ const V_ADDR: WidgetId = WIN + 0x03;
 const V_DIAL: WidgetId = WIN + 0x04;
 const V_CALL: WidgetId = WIN + 0x05;
 const V_CONF: WidgetId = WIN + 0x0D;
+const V_MODE: WidgetId = WIN + 0x0E;
+const V_MUTE: WidgetId = WIN + 0x0F;
+const V_LESS: WidgetId = WIN + 0x10;
+const V_MORE: WidgetId = WIN + 0x11;
+const V_SENS: WidgetId = WIN + 0x12;
+const V_MIC: WidgetId = WIN + 0x13;
+const V_SPK: WidgetId = WIN + 0x14;
 const V_ANSWER: WidgetId = WIN + 0x06;
 const V_HANGUP: WidgetId = WIN + 0x07;
 const V_CLOSE: WidgetId = WIN + 0x08;
@@ -58,7 +65,7 @@ const V_STATUS: WidgetId = WIN + 0x0C;
 const V_LABEL: WidgetId = WIN + 0x40;
 
 const W: i32 = 500;
-const H: i32 = 320;
+const H: i32 = 386;
 
 pub fn owns(id: WidgetId) -> bool {
     id & !0xFFFF == WIN
@@ -123,10 +130,67 @@ pub fn open(ui: &mut Ui, ev: &mut Vec<Event>) -> WidgetId {
             &th,
         )));
 
+        // --- the transmit gate (§9.2, §9.3) ------------------------------
+        //
+        // A row of controls rather than a settings window: the vendor puts
+        // Sensitivity in Voice Controls, and a gate somebody cannot see is a
+        // gate they will think is a broken microphone.
+        c.base_mut().add(Box::new(Button::new(
+            V_MODE,
+            Point::new(10, 190),
+            132,
+            "Voice activated",
+            &th,
+        )));
+        c.base_mut().add(Box::new(Button::new(
+            V_MUTE,
+            Point::new(148, 190),
+            72,
+            "Mute",
+            &th,
+        )));
+        c.base_mut().add(Box::new(Button::new(
+            V_LESS,
+            Point::new(226, 190),
+            26,
+            "-",
+            &th,
+        )));
+        c.base_mut().add(Box::new(
+            Label::new(V_SENS, Point::new(258, 195), "sensitivity 100")
+                .color(th.text_dim)
+                .font(th.font_small)
+                .max_w(110),
+        ));
+        c.base_mut().add(Box::new(Button::new(
+            V_MORE,
+            Point::new(368, 190),
+            26,
+            "+",
+            &th,
+        )));
+
+        // --- the devices (§9's Voice Settings panel) ----------------------
+        //
+        // Two buttons that cycle rather than two popup lists: this toolkit has
+        // no combo box, a device list is two or three entries on any real
+        // machine, and a button that shows what is chosen and picks the next
+        // one needs no new widget. The label carries the name because that is
+        // what somebody recognises; the UID is what is stored.
+        for (id, y, what) in [(V_MIC, 220, "Mic"), (V_SPK, 244, "Out")] {
+            c.base_mut().add(Box::new(Button::new(
+                id,
+                Point::new(10, y),
+                W - 20,
+                format!("{what}: system default"),
+                &th,
+            )));
+        }
+
         // The meters. Two `Label`s and not a widget of their own: a level is a
         // number that changes forty times a second, and a bar drawn out of
         // block characters costs nothing to redraw and nothing to invent.
-        for (id, y, what) in [(V_SEND_METER, 196, "Mic"), (V_RECV_METER, 214, "Them")] {
+        for (id, y, what) in [(V_SEND_METER, 274, "Mic"), (V_RECV_METER, 292, "Them")] {
             c.base_mut().add(Box::new(
                 Label::new(id, Point::new(10, y), format!("{what}  "))
                     .color(th.text_dim)
@@ -258,14 +322,26 @@ pub fn refresh(ui: &mut Ui, voice: &Voice) {
     }
     gtext::relabel(c, V_STATE, &state, th.text, th.font, W - 20);
     gtext::relabel(c, V_DEVICES, &devices, th.text_dim, th.font_small, W - 20);
-    gtext::relabel(
-        c,
-        V_SEND_METER,
-        &meter("Mic ", voice.meters.send_level()),
-        th.text_dim,
-        th.font_mono,
-        W - 20,
+    // **The mic meter says both things**: how loud you are, and whether any of
+    // it is leaving. A meter that moved while the gate was shut would be a
+    // client telling somebody they are being heard when they are not — and one
+    // that went dead while muted would look like a broken microphone, which is
+    // why the level is measured before the gate and not after.
+    let mic = format!(
+        "{}  {}",
+        meter("Mic ", voice.meters.send_level()),
+        match voice.why_quiet() {
+            None if n > 0 => "sending".to_string(),
+            None => String::new(),
+            Some(why) => format!("not sending: {why}"),
+        }
     );
+    // **`relabel` and not `set_text` for a Label, `set_text` for a Button.**
+    // `text::relabel` replaces the widget with a fresh `Label` — that is what it
+    // is for, since a Label's elision width is fixed when it is built — so
+    // calling it on the mode BUTTON deleted the button. It was there for one
+    // render and the picture showed it missing.
+    gtext::relabel(c, V_SEND_METER, &mic, th.text_dim, th.font_mono, W - 20);
     // "Them" in a call, "Mix" in a conference: what comes out of the speaker
     // is everybody summed (§9 has no server-side mixing), and calling that one
     // person's level would be a lie the moment a third joins.
@@ -303,7 +379,85 @@ pub fn refresh(ui: &mut Ui, voice: &Voice) {
             b.base_mut().enabled = on;
         }
     }
+    // The three gate controls, written from state like everything else.
+    let mode = voice.mode();
+    if let Some(b) = widget_mut::<Button>(c, V_MODE) {
+        b.set_text(mode.label());
+    }
+    if let Some(b) = widget_mut::<Button>(c, V_MUTE) {
+        b.set_text(if voice.muted() { "Unmute" } else { "Mute" });
+    }
+    let sens = voice.sensitivity().0;
+    gtext::relabel(
+        c,
+        V_SENS,
+        &match mode {
+            // The dial only does anything in one mode, and a control that
+            // cannot do anything says so rather than sitting there looking
+            // adjustable.
+            crate::gate::Mode::Voice => format!("sensitivity {sens}"),
+            other => format!("sensitivity {sens} (unused in {})", other.label()),
+        },
+        th.text_dim,
+        th.font_small,
+        140,
+    );
+    for (id, on) in [
+        (V_LESS, mode == crate::gate::Mode::Voice && sens > 0),
+        (V_MORE, mode == crate::gate::Mode::Voice && sens < 100),
+    ] {
+        if let Some(b) = kdx_ui::widgets::find_mut(c, id) {
+            b.base_mut().enabled = on;
+        }
+    }
+
+    // The two device buttons. A device that is chosen and **not here** is said
+    // so on the button rather than left reading like everything is fine: it is
+    // the commonest state there is, because a headset gets unplugged.
+    for (id, chosen, list, what) in [
+        (V_MIC, &voice.source_device, crate::audio::input_devices(), "Mic"),
+        (V_SPK, &voice.sink_device, crate::audio::output_devices(), "Out"),
+    ] {
+        let text = match chosen {
+            None => format!("{what}: system default"),
+            Some(uid) => match list.iter().find(|d| &d.uid == uid) {
+                Some(d) => format!("{what}: {}", gtext::clip(&d.name, gtext::CLIP_CELL)),
+                None => format!("{what}: {uid} — not connected"),
+            },
+        };
+        if let Some(b) = widget_mut::<Button>(c, id) {
+            b.set_text(text);
+        }
+        if let Some(b) = kdx_ui::widgets::find_mut(c, id) {
+            // Nothing to cycle through where a platform cannot list devices —
+            // the pipe backends hand audio to a program that picks its own.
+            b.base_mut().enabled = !list.is_empty();
+        }
+    }
     ui.windows_mut().mark_dirty();
+}
+
+/// The device after `chosen` in `list`, wrapping through **"system default"**.
+///
+/// The default is a real position in the cycle and not a special case at one
+/// end: it is what most people want, it is what an unplugged device falls back
+/// to, and a cycle that could not reach it would strand somebody on a device
+/// that is no longer there.
+pub fn next_device(list: &[crate::audio::Device], chosen: Option<&str>) -> Option<String> {
+    if list.is_empty() {
+        return None;
+    }
+    match chosen {
+        None => Some(list[0].uid.clone()),
+        Some(uid) => match list.iter().position(|d| d.uid == uid) {
+            // Past the end is back to the default.
+            Some(i) if i + 1 < list.len() => Some(list[i + 1].uid.clone()),
+            Some(_) => None,
+            // Chosen but not in the list: it has been unplugged, so the next
+            // press starts the cycle again rather than going nowhere.
+            None => Some(list[0].uid.clone()),
+        },
+    }
 }
 
 /// A level as a bar of `cells` cells, for a list column.
@@ -366,6 +520,15 @@ pub enum Action {
     HangUp,
     /// Hang up on one peer, leaving the rest of the mesh alone.
     Drop(PeerId),
+    /// Cycle the transmit mode (§9.2).
+    NextMode,
+    /// Mute or unmute the microphone.
+    ToggleMute,
+    /// Nudge the sensitivity by this much, clamped to 0..=100 (§9.3).
+    Sensitivity(i16),
+    /// Move to the next microphone, or the next speaker.
+    NextInput,
+    NextOutput,
     Close,
 }
 
@@ -377,6 +540,12 @@ pub fn on_event(ui: &Ui, voice: &Voice, e: &Event) -> Action {
         (EventKind::Clicked, V_DIAL) | (EventKind::Submitted, V_ADDR) => {
             Action::Dial(typed(ui).unwrap_or_default())
         }
+        (EventKind::Clicked, V_MODE) => Action::NextMode,
+        (EventKind::Clicked, V_MUTE) => Action::ToggleMute,
+        (EventKind::Clicked, V_MIC) => Action::NextInput,
+        (EventKind::Clicked, V_SPK) => Action::NextOutput,
+        (EventKind::Clicked, V_LESS) => Action::Sensitivity(-10),
+        (EventKind::Clicked, V_MORE) => Action::Sensitivity(10),
         (EventKind::Clicked, V_CONF) => Action::Conference,
         (EventKind::Clicked, V_CALL) => selected(ui, voice)
             .map(Action::Call)
@@ -500,6 +669,35 @@ mod tests {
         assert!(split_addr("[]:1").is_err());
         // 70000 does not fit a u16, and saying so beats wrapping to 4464.
         assert!(split_addr("host:70000").is_err());
+    }
+
+    fn dev(uid: &str) -> crate::audio::Device {
+        crate::audio::Device {
+            name: format!("{uid} the device"),
+            uid: uid.to_string(),
+        }
+    }
+
+    /// The device cycle passes through "system default" and comes back.
+    #[test]
+    fn the_device_cycle_includes_the_default() {
+        let list = [dev("a"), dev("b")];
+        // Default -> first -> second -> default -> first ...
+        assert_eq!(next_device(&list, None).as_deref(), Some("a"));
+        assert_eq!(next_device(&list, Some("a")).as_deref(), Some("b"));
+        assert_eq!(next_device(&list, Some("b")), None, "past the end is the default");
+        assert_eq!(next_device(&list, None).as_deref(), Some("a"));
+    }
+
+    /// A chosen device that has been unplugged does not strand the cycle.
+    #[test]
+    fn an_unplugged_device_starts_the_cycle_again() {
+        let list = [dev("a"), dev("b")];
+        // "c" was chosen and is no longer in the list.
+        assert_eq!(next_device(&list, Some("c")).as_deref(), Some("a"));
+        // And with nothing to pick from, there is nothing to pick.
+        assert_eq!(next_device(&[], Some("c")), None);
+        assert_eq!(next_device(&[], None), None);
     }
 
     #[test]

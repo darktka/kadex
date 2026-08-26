@@ -43,6 +43,7 @@ use kdx_net::dcc::{self, Incoming, Listener};
 use kdx_net::voice::{self, op, Format};
 
 use crate::audio::{self, level};
+use crate::gate::{Gate, Mode, Sensitivity};
 use crate::mixer::Mixer;
 
 /// How often a pump thread looks for work when there is none.
@@ -173,10 +174,22 @@ pub struct Voice {
     /// **all** the calls. `None` when nothing is up.
     audio: Option<Audio>,
     pub meters: Arc<Meters>,
+    /// What the gate is set to. Survives a call ending, because it is a
+    /// preference and not a property of one conversation.
+    pub gate: Arc<GateControls>,
     /// What the devices said when they were last opened. Kept so a window can
     /// say "no microphone" rather than nothing.
     pub sink_name: Result<&'static str, String>,
     pub source_name: Result<&'static str, String>,
+    /// Which devices to open, by UID, or `None` for whatever the system calls
+    /// the default. Set from the settings file and by the window.
+    ///
+    /// Taken when a call starts, not while one is up: an AudioQueue's device
+    /// can only be set while the queue is stopped, so changing it mid-call
+    /// would mean tearing both queues down under a live conversation. The
+    /// window says the change applies to the next call.
+    pub sink_device: Option<String>,
+    pub source_device: Option<String>,
 }
 
 struct Call {
@@ -191,6 +204,42 @@ struct Call {
     /// How loud this peer is, on its own — which is what a conference window
     /// needs to show who is talking. The mixed level is in [`Meters::recv`].
     level: Arc<AtomicU32>,
+}
+
+/// The transmit gate as the capture thread sees it.
+///
+/// Three atomics rather than a `Mutex<Gate>`: the thread reads them once per
+/// frame and the window writes them when somebody presses something, so a lock
+/// would be a lock held across an ADPCM encode for no reason. The `Gate` itself
+/// lives on the capture thread, which is the only place its hysteresis means
+/// anything.
+#[derive(Default)]
+pub struct GateControls {
+    /// [`Mode`] as an index into [`Mode::ALL`].
+    mode: AtomicU32,
+    sensitivity: AtomicU32,
+    muted: AtomicBool,
+    /// Whether the push-to-talk key is held **now**. Written every tick from
+    /// `Ui::mods`, which the platform clears when the window loses focus.
+    key_down: AtomicBool,
+    /// Written by the capture thread, read by the window: is anything actually
+    /// going out?
+    open: AtomicBool,
+}
+
+impl GateControls {
+    fn snapshot(&self) -> (Mode, Sensitivity, bool, bool) {
+        let mode = Mode::ALL
+            .get(self.mode.load(Ordering::Relaxed) as usize)
+            .copied()
+            .unwrap_or(Mode::Voice);
+        (
+            mode,
+            Sensitivity(self.sensitivity.load(Ordering::Relaxed).min(100) as u8),
+            self.muted.load(Ordering::Relaxed),
+            self.key_down.load(Ordering::Relaxed),
+        )
+    }
 }
 
 /// One peer's outbound half, for the shared microphone thread to write into.
@@ -230,8 +279,24 @@ impl Voice {
             calls: Vec::new(),
             audio: None,
             meters: Arc::new(Meters::default()),
+            gate: {
+                let g = Arc::new(GateControls::default());
+                // The vendor's defaults (§9.2, §9.3), written through the same
+                // setters the window uses so there is one place that knows the
+                // encoding.
+                let d = Gate::default();
+                g.mode.store(
+                    Mode::ALL.iter().position(|m| *m == d.mode).unwrap_or(0) as u32,
+                    Ordering::Relaxed,
+                );
+                g.sensitivity
+                    .store(d.sensitivity.0 as u32, Ordering::Relaxed);
+                g
+            },
             sink_name: Err("not opened".to_string()),
             source_name: Err("not opened".to_string()),
+            sink_device: None,
+            source_device: None,
         }
     }
 
@@ -503,6 +568,7 @@ impl Voice {
     #[doc(hidden)]
     pub fn speak_for_test(&self, pcm: &[i16]) {
         if let Some(audio) = &self.audio {
+            Meters::set(&self.meters.send, pcm);
             fan_out(&audio.outbound, &self.meters, pcm);
         }
     }
@@ -520,6 +586,61 @@ impl Voice {
             .as_ref()
             .map(|a| a.mixer.take(n))
             .unwrap_or_else(|| vec![0; n])
+    }
+
+    // --- the gate (§9.2, §9.3) ---------------------------------------------
+
+    pub fn mode(&self) -> Mode {
+        self.gate.snapshot().0
+    }
+
+    pub fn set_mode(&self, m: Mode) {
+        self.gate.mode.store(
+            Mode::ALL.iter().position(|x| *x == m).unwrap_or(0) as u32,
+            Ordering::Relaxed,
+        );
+    }
+
+    pub fn sensitivity(&self) -> Sensitivity {
+        self.gate.snapshot().1
+    }
+
+    pub fn set_sensitivity(&self, s: u8) {
+        self.gate.sensitivity.store(s.min(100) as u32, Ordering::Relaxed);
+    }
+
+    pub fn muted(&self) -> bool {
+        self.gate.muted.load(Ordering::Relaxed)
+    }
+
+    pub fn set_muted(&self, on: bool) {
+        self.gate.muted.store(on, Ordering::Relaxed);
+    }
+
+    /// Told every tick from `Ui::mods`, which the platform clears when the
+    /// window loses focus — see `kdx_ui::app::Ui::set_mods`.
+    pub fn set_key_down(&self, on: bool) {
+        self.gate.key_down.store(on, Ordering::Relaxed);
+    }
+
+    pub fn key_down(&self) -> bool {
+        self.gate.key_down.load(Ordering::Relaxed)
+    }
+
+    /// Is anything actually going out right now?
+    pub fn transmitting(&self) -> bool {
+        self.gate.open.load(Ordering::Relaxed)
+    }
+
+    /// Why not, in a few words, or `None` when it is.
+    ///
+    /// Asked of the state the capture thread **published**, not of a fresh
+    /// decision: the answer has to match the meter beside it, and a gate
+    /// re-evaluated a moment later would sometimes disagree with what a person
+    /// can see.
+    pub fn why_quiet(&self) -> Option<&'static str> {
+        let (mode, _, muted, key_down) = self.gate.snapshot();
+        crate::gate::why_quiet(mode, muted, self.transmitting(), key_down)
     }
 
     /// How many peers the mixer is summing.
@@ -804,10 +925,20 @@ impl Voice {
             return;
         }
         let tx = self.events_tx.clone();
-        let sink = audio::open_sink();
-        let source = audio::open_source();
+        // **Fall back to the default, and say so.** The commonest failure is a
+        // headset that was chosen and has since been unplugged, and neither
+        // extreme is right: refusing to open anything leaves somebody mute in a
+        // call they have already answered, and quietly using the laptop
+        // microphone instead sends the room to people who think they are on a
+        // headset. So: use the default, and put the swap where it can be read.
+        let (sink, sink_note) = open_or_default(self.sink_device.as_deref(), audio::open_sink);
+        let (source, source_note) =
+            open_or_default(self.source_device.as_deref(), audio::open_source);
         self.sink_name = sink.as_ref().map(|s| s.name()).map_err(|e| e.clone());
         self.source_name = source.as_ref().map(|s| s.name()).map_err(|e| e.clone());
+        for note in [sink_note, source_note].into_iter().flatten() {
+            let _ = tx.send(Event::Note(note));
+        }
         if let Err(why) = &self.sink_name {
             let _ = tx.send(Event::Note(format!("no playback device: {why}")));
         }
@@ -825,6 +956,7 @@ impl Voice {
             let stop = Arc::clone(&stop);
             let meters = Arc::clone(&self.meters);
             let outbound = Arc::clone(&outbound);
+            let controls = Arc::clone(&self.gate);
             let source = source.ok();
             let fmt = Format::default();
             if let Ok(t) = thread::Builder::new()
@@ -832,6 +964,7 @@ impl Voice {
                 .spawn(move || {
                     let want = fmt.frame_samples();
                     let mut held: Vec<i16> = Vec::with_capacity(want);
+                    let mut gate = Gate::default();
                     while !stop.load(Ordering::Relaxed) {
                         let Some(src) = &source else {
                             thread::sleep(TICK);
@@ -842,9 +975,25 @@ impl Voice {
                             thread::sleep(TICK);
                             continue;
                         }
-                        fan_out(&outbound, &meters, &held);
+                        // **Measured first, gated second.** `voice.py` says it
+                        // in three words — "measured but not transmitted" — and
+                        // it is the difference between a client that can be
+                        // debugged and one that cannot: a meter that goes dead
+                        // when somebody mutes themselves looks exactly like a
+                        // microphone that has stopped working.
+                        Meters::set(&meters.send, &held);
+                        let (mode, sensitivity, muted, key_down) = controls.snapshot();
+                        gate.mode = mode;
+                        gate.sensitivity = sensitivity;
+                        gate.muted = muted;
+                        let send = gate.allows(level(&held), key_down);
+                        controls.open.store(send, Ordering::Relaxed);
+                        if send {
+                            fan_out(&outbound, &meters, &held);
+                        }
                         held.clear();
                     }
+                    controls.open.store(false, Ordering::Relaxed);
                 })
             {
                 threads.push(t);
@@ -1041,6 +1190,27 @@ impl Drop for Voice {
     }
 }
 
+/// Open the device somebody chose, or the system's own, saying which.
+///
+/// Generic over the opener so the two sides share it: the argument and the
+/// failure are the same shape for a speaker and a microphone, and the sentence
+/// this returns is the only difference a caller cares about.
+fn open_or_default<T>(
+    chosen: Option<&str>,
+    open: fn(Option<&str>) -> Result<T, String>,
+) -> (Result<T, String>, Option<String>) {
+    let Some(uid) = chosen else {
+        return (open(None), None);
+    };
+    match open(Some(uid)) {
+        Ok(dev) => (Ok(dev), None),
+        Err(why) => {
+            let note = format!("{why} — using the system default instead");
+            (open(None), Some(note))
+        }
+    }
+}
+
 /// One frame of microphone, to **everybody at once**.
 ///
 /// The defining act of a mesh, and the reason it is a function rather than four
@@ -1051,7 +1221,6 @@ impl Drop for Voice {
 /// resets every frame and carries no per-peer state — so encoding per peer
 /// would cost N times the work to produce N copies of one buffer.
 fn fan_out(outbound: &Outbound, meters: &Meters, pcm: &[i16]) {
-    Meters::set(&meters.send, pcm);
     let coded = adpcm::encode_frame(pcm);
     let Ok(wires) = outbound.lock() else { return };
     for w in wires.iter() {

@@ -40,6 +40,11 @@ const V_HANGUP: WidgetId = WIN + 0x07;
 const V_CLOSE: WidgetId = WIN + 0x08;
 const V_STATE: WidgetId = WIN + 0x01;
 const V_STATUS: WidgetId = WIN + 0x0C;
+const V_MODE: WidgetId = WIN + 0x0E;
+const V_MUTE: WidgetId = WIN + 0x0F;
+const V_LESS: WidgetId = WIN + 0x10;
+const V_MORE: WidgetId = WIN + 0x11;
+const V_MIC: WidgetId = WIN + 0x13;
 
 fn home(name: &str) -> PathBuf {
     let d = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -387,4 +392,144 @@ fn a_bad_address_is_refused_and_says_so() {
     click(&mut c, &mut ui, V_DIAL);
     assert!(label_text(&ui, V_STATUS).contains("127.0.0.1:1"));
     assert!(rows(&ui).is_empty());
+}
+
+/// The transmit gate's controls reach the machinery, and survive a restart.
+///
+/// The gate's own decisions are `gate.rs`'s unit tests, where a clock can be
+/// held still; what cannot be tested there is the path from a button to the
+/// capture thread's atomics and out to `~/.kdx/settings.conf`. Somebody who has
+/// picked push-to-talk and muted themselves has said two things they will be
+/// annoyed to have to say again.
+#[test]
+fn the_gate_controls_reach_the_machinery_and_are_remembered() {
+    use kdx_gui::gate::Mode;
+
+    let (mut ui, mut c) = client("voice-gate");
+    open_voice(&mut c, &mut ui);
+
+    // The vendor's defaults (§9.2, §9.3).
+    assert_eq!(c.voice_for_test().mode(), Mode::Voice);
+    assert_eq!(c.voice_for_test().sensitivity().0, 100);
+    assert!(!c.voice_for_test().muted());
+
+    // Mute, and the meter is deliberately still live — "measured but not
+    // transmitted". The window says so rather than going blank.
+    click(&mut c, &mut ui, V_MUTE);
+    assert!(c.voice_for_test().muted());
+    assert_eq!(c.voice_for_test().why_quiet(), Some("muted"));
+    assert!(
+        label_text(&ui, V_STATUS).contains("meter still moves"),
+        "status was {:?}",
+        label_text(&ui, V_STATUS)
+    );
+
+    // The mode cycles through all three and comes back.
+    click(&mut c, &mut ui, V_MODE);
+    assert_eq!(c.voice_for_test().mode(), Mode::Open);
+    click(&mut c, &mut ui, V_MODE);
+    assert_eq!(c.voice_for_test().mode(), Mode::PushToTalk);
+    assert!(
+        label_text(&ui, V_STATUS).contains("hold"),
+        "push to talk should say which key: {:?}",
+        label_text(&ui, V_STATUS)
+    );
+    click(&mut c, &mut ui, V_MODE);
+    assert_eq!(c.voice_for_test().mode(), Mode::Voice);
+
+    // Sensitivity, and its ends.
+    click(&mut c, &mut ui, V_LESS);
+    assert_eq!(c.voice_for_test().sensitivity().0, 90);
+    for _ in 0..20 {
+        click(&mut c, &mut ui, V_LESS);
+    }
+    assert_eq!(c.voice_for_test().sensitivity().0, 0, "it should stop at 0");
+    assert!(!enabled(&ui, V_LESS), "and say so by going grey");
+    for _ in 0..20 {
+        click(&mut c, &mut ui, V_MORE);
+    }
+    assert_eq!(c.voice_for_test().sensitivity().0, 100);
+    assert!(!enabled(&ui, V_MORE));
+
+    // Now set something worth remembering and start again over the same home.
+    click(&mut c, &mut ui, V_LESS);
+    click(&mut c, &mut ui, V_MODE);
+    assert_eq!(c.voice_for_test().mode(), Mode::Open);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../target/test-home")
+        .join("voice-gate");
+    let conf = std::fs::read_to_string(root.join("settings.conf")).expect("settings");
+    assert!(conf.contains("voice_sensitivity = 90"), "{conf}");
+    assert!(conf.contains("voice_mode = Open mic"), "{conf}");
+    drop((ui, c));
+
+    kdx_gui::store::set_root(Some(root));
+    let mut ui2 = {
+        let mut u = Ui::new(1024, 768);
+        u.set_scale(1.0);
+        u.set_clock(Some(0.0));
+        u
+    };
+    let mut c2 = Client::new_headless(&mut ui2, Args::default());
+    let mut ev = Vec::new();
+    kdx_gui::connect::close(&mut ui2, &mut ev);
+    c2.on_frame(&mut ui2, &ev);
+    open_voice(&mut c2, &mut ui2);
+    assert_eq!(c2.voice_for_test().mode(), Mode::Open, "the mode was forgotten");
+    assert_eq!(c2.voice_for_test().sensitivity().0, 90, "the sensitivity was forgotten");
+}
+
+/// Choosing a microphone: the button cycles, the choice is written down, and a
+/// device that is not there is said to be missing rather than looking chosen.
+#[test]
+fn a_microphone_can_be_chosen_and_is_remembered() {
+    let (mut ui, mut c) = client("voice-device");
+    open_voice(&mut c, &mut ui);
+    let mics = kdx_gui::audio::input_devices();
+    if mics.is_empty() {
+        // A platform that cannot list devices offers nothing to cycle, and the
+        // button says so by being grey rather than by doing nothing.
+        assert!(!enabled(&ui, V_MIC), "nothing to pick, so nothing to press");
+        println!("SKIP: this platform cannot list devices");
+        return;
+    }
+    assert!(c.voice_for_test().source_device.is_none(), "default to begin with");
+    click(&mut c, &mut ui, V_MIC);
+    assert_eq!(
+        c.voice_for_test().source_device.as_deref(),
+        Some(mics[0].uid.as_str())
+    );
+    // The button names the device, not the UID: the name is what somebody
+    // recognises and the UID is what is stored.
+    let shown = {
+        let w = ui.windows().window(WIN).expect("window");
+        find(&w.content, V_MIC)
+            .expect("the mic button")
+            .as_any()
+            .downcast_ref::<kdx_ui::widgets::Button>()
+            .expect("a Button")
+            .text()
+            .to_string()
+    };
+    assert!(shown.contains(&mics[0].name), "the button says {shown:?}");
+
+    // Round the cycle and back to the default.
+    for _ in 0..mics.len() {
+        click(&mut c, &mut ui, V_MIC);
+    }
+    assert!(
+        c.voice_for_test().source_device.is_none(),
+        "the cycle should pass through the system default"
+    );
+
+    // And a choice is remembered.
+    click(&mut c, &mut ui, V_MIC);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../target/test-home")
+        .join("voice-device");
+    let conf = std::fs::read_to_string(root.join("settings.conf")).expect("settings");
+    assert!(
+        conf.contains(&format!("voice_input = {}", mics[0].uid)),
+        "{conf}"
+    );
 }

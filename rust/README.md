@@ -978,6 +978,99 @@ error `0x14` because DCC is peer to peer. Nobody has captured two clients
 exchanging it. Meanwhile the same conference is a few clicks away in Voice
 Controls, which is where §8.2 says the vendor puts outbound DCC anyway.
 
+## When to transmit, and which microphone
+
+An always-on microphone is a **divergence from the vendor**, not a missing
+nicety. §9.2 says so while explaining why a whole capture session recorded no
+audio: *"neither client had a real microphone: PulseAudio's virtual source
+produces silence, and **the clients transmit only when there is input** (the*
+Transmit Only When Key Is Down *option implies a gate)."* And §9.3 names the
+other half - a **Sensitivity** field in Voice Controls, which "does default to
+100".
+
+`kdx-gui/src/gate.rs` is that gate. Three modes: **voice-activated** (the
+default, because it is the vendor's), **open mic**, and **push to talk**. Mute
+beats all three, because it is the control somebody reaches for in a hurry.
+
+**None of it is on the wire.** 1003 is a bare stream of ADPCM frames - no "I
+have stopped talking" message, no flag in 1002 - so a gate is simply *not
+sending*, and the peer sees a gap. That makes this the one part of voice
+buildable from what is already known rather than from a capture, and it also
+means nothing here can be checked against the vendor's bytes: the *number* is
+theirs, the curve is ours, and `Sensitivity`'s doc comment says which is which.
+100 is read as the **most** sensitive, since that is the only reading under
+which their own default transmits anything.
+
+**The level is measured before the gate, always.** `impl/kdx/voice.py` puts it
+in three words - *"measured but not transmitted"* - and it is the difference
+between a client that can be debugged and one that cannot: a meter that goes
+dead when you mute yourself looks exactly like a microphone that has stopped
+working. So the meter moves while muted, and the line beside it says *not
+sending: muted*.
+
+Two details worth their comments. The gate has **hysteresis** - it lets go lower
+than it took hold - because a voice hovering at one threshold chatters the gate
+every frame, and at 500 ms a frame is half a word. And it **holds open for
+600 ms** after the level drops, because the tail of a word is quieter than its
+middle.
+
+### Push to talk is Control, and only while the window is focused
+
+`kdx_ui` drops key releases at the platform layer (`app.rs`: `if event.state !=
+ElementState::Pressed { return }`), so "is a key down" was not a question the
+toolkit could answer. A printable key is contested anyway - `Key::Space`
+activates a focused button and types into the Dial field.
+
+Modifiers are neither. `ModifiersChanged` reports them going **down and up**,
+nothing in this client acts on Control alone, and `Ui::mods()` now carries the
+live state - the one place this toolkit exposes an input as state rather than as
+an event, which its doc comment argues for rather than assumes.
+
+**Losing focus lets go of everything**, and that line is load-bearing: a key
+released while another application has the keyboard is a release this process
+never hears, so without it somebody who holds the key and switches away has left
+their microphone open with no way to know. It is deliberately not a *global*
+hotkey; that is a platform API per platform, and this workspace has taken one
+dependency.
+
+### Choosing a device
+
+§9 records the vendor's *Voice Settings* panel reporting "(no devices)" for both
+input and output on a machine with no audio - so it lists both, and somebody
+with a headset expects to pick it. **Neither `impl/kdx/audio_mac.py` nor
+`audio.py` enumerates anything**; this is the one place this port goes past its
+reference, and it goes there because a client that can only use whatever macOS
+calls the default is a client an external microphone is invisible to.
+
+`audio_mac.rs` asks CoreAudio directly - two more system frameworks
+(`CoreAudio`, `CoreFoundation`) and still no package. On the machine this was
+written on:
+
+    microphones:
+      MacBook Pro-Mikrofon  [BuiltInMicrophoneDevice]
+      BoomAudio  [GDAudioDevice_UID]
+      ...
+
+**Stored by UID and not by name.** Two identical USB headsets give two devices
+called the same thing, and a name changes with the system language, so a setting
+written against one stops meaning anything.
+
+**A device that has been unplugged is the commonest failure there is**, and it
+used to fail late and uselessly: `AudioQueueSetProperty(CurrentDevice)` accepts
+a UID that names nothing, and the complaint only arrives at `AudioQueueStart` as
+`-66680`, which prints as a number and four dots. The UID is checked against the
+live list first, so the sentence is *"that microphone is not connected"*. Then
+the client **falls back to the system default and says which** - because
+refusing to open anything leaves somebody mute in a call they have answered, and
+quietly using the laptop microphone sends the room to people who think they are
+on a headset.
+
+Changing a device applies to the **next** call: an AudioQueue's device can only
+be set while the queue is stopped, so doing it under a live conversation would
+mean tearing both queues down. The window says so rather than pretending.
+
+    cargo run -p kdx-gui --example audio_check     # lists devices; KDX_MIC=<uid> picks one
+
 ## Building the client on macOS
 
     ./build-macos-app.sh            # from rust/. Compiles AND packages.
