@@ -237,6 +237,11 @@ pub const ALL_SERVERS_WIN: WidgetId = 0x001F_0000;
 /// Server Settings — 170 to read the `%KDXSSTG` blob, 172 to write it back.
 pub const SETTINGS_WIN: WidgetId = 0x0020_0000;
 
+/// The server browser — a tracker's directory (§7.9a). No server session:
+/// a tracker is a third program on port 10800 and the link is keyed with the
+/// guest key.
+pub const TRACKER_WIN: WidgetId = 0x0023_0000;
+
 /// Voice Controls (§9). **Opening it is the protocol's precondition**: a peer
 /// refuses a call with `(100, 7)` unless its Voice Controls window is open, so
 /// this window is what makes this client answerable at all.

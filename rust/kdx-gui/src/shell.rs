@@ -62,7 +62,7 @@ use crate::{
     accounts, admin, appearance, book, call, chatwin, connect, desktop, fileops, files,
     folderacl, icon, identity, ids, info,
     local, menu, monitors, news, newsgroup, newspost, pm, roomedit, rooms, serverwin, session,
-    text, voicewin, xferwin, Args,
+    text, trackers, trackerwin, voicewin, xferwin, Args,
 };
 
 use crate::session::{Inbound, LinkState, NetCmd, NetEvent, ServerId, SessionHandle};
@@ -498,6 +498,17 @@ pub struct Client {
     /// of a drag, so the flush is debounced to [`GEOM_FLUSH_S`]; a write per
     /// pixel is a write per pixel.
     geom_flushed: f64,
+    /// The tracker being browsed, if any (§7.9a).
+    ///
+    /// One at a time, and not a `Vec` like `servers`: a tracker is a directory
+    /// somebody opens, reads and closes, not a place they stay. Opening a
+    /// second replaces the first, which is what the one window can show.
+    tracker: Option<trackers::Tracker>,
+    /// The last group list, so a click on a row knows which group it named.
+    tracker_groups: Vec<kdx_net::tracker::TrackerGroup>,
+    /// And the servers on screen, so a double-click knows which to connect to.
+    tracker_servers: Vec<kdx_net::tracker::TrackerServer>,
+
     /// Voice: the DCC listener, the peers, and at most one call (§9).
     ///
     /// Always present and almost always idle — it binds no port and opens no
@@ -718,6 +729,9 @@ impl Client {
             placed: HashSet::new(),
             geom_flushed: 0.0,
             voice: call::Voice::new(),
+            tracker: None,
+            tracker_groups: Vec::new(),
+            tracker_servers: Vec::new(),
         };
 
         c.build_sidebar(ui);
@@ -810,6 +824,7 @@ impl Client {
         // only thing in the tick that reads a value no event announced.
         any |= self.poll_transfers(ui);
         any |= self.poll_voice(ui);
+        any |= self.poll_tracker(ui);
 
         if any {
             ui.windows_mut().mark_dirty();
@@ -1373,6 +1388,10 @@ impl Client {
             }
             (_, id) if voicewin::owns(id) => {
                 self.on_voice_event(ui, e);
+                true
+            }
+            (_, id) if trackerwin::owns(id) => {
+                self.on_tracker_event(ui, e);
                 true
             }
             (_, id) if info::owns(id) => {
@@ -1952,6 +1971,7 @@ impl Client {
                 self.scratch.append(&mut ev);
             }
             connect::Action::Connect(dial) => self.dial(ui, *dial),
+            connect::Action::Tracker { host, port } => self.open_tracker(ui, &host, port),
         }
     }
 
@@ -5217,6 +5237,146 @@ impl Client {
         self.scratch.append(&mut ev);
         self.send_raw(server, netacct::op::GET_LIST, Vec::new());
         self.send_raw(server, netacct::op::GET_CLASS_LIST, Vec::new());
+    }
+
+    // -------------------------------------------------------------------------
+    // The server browser (§7.9a)
+    // -------------------------------------------------------------------------
+
+    /// Open the browser on a tracker and ask it for its groups.
+    ///
+    /// **Not a server session.** A tracker is a third program on its own port
+    /// with its own two messages; `trackers::Tracker` holds the link and this
+    /// holds the window, and neither goes near `self.servers`.
+    fn open_tracker(&mut self, ui: &mut Ui, host: &str, port: u16) {
+        let mut ev = Vec::new();
+        trackerwin::open(ui, &format!("{host}:{port}"), &mut ev);
+        self.scratch.append(&mut ev);
+        self.tracker_groups.clear();
+        self.tracker_servers.clear();
+        trackerwin::set_groups(ui, &[]);
+        trackerwin::set_servers(ui, &[]);
+        // Dropping the old one closes its link, which is what should happen to
+        // a directory nobody is looking at any more.
+        let mut t = trackers::Tracker::dial(host, port);
+        t.groups();
+        self.tracker = Some(t);
+        trackerwin::set_status(ui, &format!("asking {host}:{port} for its groups\u{2026}"));
+    }
+
+    /// One click in the browser.
+    fn on_tracker_event(&mut self, ui: &mut Ui, e: &Event) {
+        match trackerwin::on_event(ui, e) {
+            trackerwin::Action::None => {}
+            trackerwin::Action::Close => {
+                let mut ev = Vec::new();
+                ui.windows_mut().close_window(ids::TRACKER_WIN, &mut ev);
+                self.scratch.append(&mut ev);
+                // The link goes with the window: a tracker is not something to
+                // hold open behind a closed door.
+                self.tracker = None;
+                self.tracker_groups.clear();
+                self.tracker_servers.clear();
+            }
+            trackerwin::Action::Refresh => {
+                if let Some(t) = &mut self.tracker {
+                    t.groups();
+                    trackerwin::set_status(ui, "asking again\u{2026}");
+                }
+            }
+            trackerwin::Action::Group(row) => {
+                // By NAME and not by row: 702 names the group in its payload
+                // (§7.9a), and a row number means nothing to a tracker.
+                let Some(g) = self.tracker_groups.get(row).cloned() else {
+                    return;
+                };
+                self.tracker_servers.clear();
+                trackerwin::set_servers(ui, &[]);
+                if let Some(t) = &mut self.tracker {
+                    t.servers(&g.name);
+                    trackerwin::set_status(ui, &format!("asking about {}\u{2026}", g.name));
+                }
+            }
+            trackerwin::Action::Connect(row) => {
+                let Some(s) = self.tracker_servers.get(row).cloned() else {
+                    return;
+                };
+                // **Through the connect box**, as the address book goes: one
+                // place knows how to turn an address into a session, and the
+                // login and password boxes belong in front of somebody before
+                // they dial a server they have never seen.
+                let ident = self.identity();
+                let pre = connect::Prefill {
+                    address: s.addr().to_string(),
+                    ..connect::Prefill::default()
+                };
+                let mut ev = Vec::new();
+                connect::open(ui, &ident, Some(&pre), &mut ev);
+                self.scratch.append(&mut ev);
+                connect::set_message(
+                    ui,
+                    &format!(
+                        "{} — from the tracker; type a login if it needs one",
+                        text::clip(&s.name, text::CLIP_CELL)
+                    ),
+                    connect::Tone::Info,
+                );
+            }
+        }
+    }
+
+    /// Whatever the tracker's worker has said this tick.
+    fn poll_tracker(&mut self, ui: &mut Ui) -> bool {
+        let Some(t) = &mut self.tracker else {
+            return false;
+        };
+        let events = t.drain();
+        if events.is_empty() {
+            return false;
+        }
+        let where_from = format!("{}:{}", t.host, t.port);
+        for ev in events {
+            match ev {
+                trackers::Event::Open => {
+                    trackerwin::set_status(ui, &format!("connected to {where_from}"));
+                }
+                trackers::Event::Failed(why) | trackers::Event::Closed(why) => {
+                    trackerwin::set_status(ui, &why);
+                    self.status(ui, &format!("tracker {where_from}: {why}"));
+                }
+                trackers::Event::Note(what) => trackerwin::set_status(ui, &what),
+                trackers::Event::Groups(list) => {
+                    // A walk that did not land on the end is said out loud
+                    // rather than swallowed: a short list looks like a small
+                    // tracker, and this is the one thing that tells them apart.
+                    let n = list.groups.len();
+                    let many = if n == 1 { "group" } else { "groups" };
+                    let note = match &list.desync {
+                        Some(why) => {
+                            format!("{n} {many}, and the list is not whole: {why}")
+                        }
+                        None => format!("{n} {many}"),
+                    };
+                    self.tracker_groups = list.groups;
+                    trackerwin::set_groups(ui, &self.tracker_groups);
+                    trackerwin::set_status(ui, &note);
+                }
+                trackers::Event::Servers { group, list } => {
+                    let n = list.servers.len();
+                    let many = if n == 1 { "server" } else { "servers" };
+                    let note = match &list.desync {
+                        Some(why) => {
+                            format!("{group}: {n} {many}, and the list is not whole: {why}")
+                        }
+                        None => format!("{group}: {n} {many}"),
+                    };
+                    self.tracker_servers = list.servers;
+                    trackerwin::set_servers(ui, &self.tracker_servers);
+                    trackerwin::set_status(ui, &note);
+                }
+            }
+        }
+        true
     }
 
     // -------------------------------------------------------------------------

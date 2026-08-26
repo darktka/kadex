@@ -32,10 +32,12 @@
 //!   a client somebody runs. Named in the slice-6 contract, §5.
 //! * **An empty Login means the server's `guest` ACCOUNT**, not an empty login.
 //!   See [`resolve_login`] — this is a correction, not a port.
-//! * **No Tracker checkbox.** A tracker is a directory of servers rather than a
-//!   server (protocol.md §7.9a) and is deferred to a later slice; the label
-//!   that stands where the checkbox was says so, and the space is kept so the
-//!   layout does not move when it arrives.
+//! * **The Tracker checkbox.** A tracker is a directory of servers rather than
+//!   a server (§7.9a), so ticking it opens the browser instead of a session —
+//!   the vendor reaches the same thing through this window's `Type` selector
+//!   (§8.2: "Auto-Detect, Server, **Client/DCC**, Tracker, GConsole"). It stood
+//!   here as a label reading "a later slice" for six slices, with the space
+//!   kept so the layout would not move when it arrived. It has arrived.
 //! * **The address is parsed, not `int(port or 10700)`-ed.** The Python turns
 //!   `"h:xyz"` into a `ValueError` on a worker thread, where it surfaces as a
 //!   traceback and no message in the window. Ported from
@@ -55,7 +57,9 @@
 use kdx_net::messages::Icon;
 use kdx_ui::app::Ui;
 use kdx_ui::theme::{Color, Theme};
-use kdx_ui::widgets::{widget_mut, Button, Event, EventKind, Label, Panel, TextField, WidgetId};
+use kdx_ui::widgets::{
+    find, widget_mut, Button, CheckBox, Event, EventKind, Label, Panel, TextField, WidgetId,
+};
 use kdx_ui::window::Window;
 use kdx_ui::{Point, Rect, Widget};
 
@@ -87,7 +91,7 @@ const F_LOGIN: WidgetId = WIN + 0x12;
 const F_PASSWORD: WidgetId = WIN + 0x13;
 const F_NAME: WidgetId = WIN + 0x14;
 
-const TRACKER_NOTE: WidgetId = WIN + 0x21;
+const TRACKER_BOX: WidgetId = WIN + 0x21;
 const MESSAGE: WidgetId = WIN + 0x22;
 const BTN_CANCEL: WidgetId = WIN + 0x31;
 const BTN_CONNECT: WidgetId = WIN + 0x32;
@@ -194,6 +198,9 @@ pub enum Action {
     /// Dial this. The window has already disabled its button and said what it
     /// is doing, so the shell's whole job is `session::dial`.
     Connect(Box<Dial>),
+    /// **Not a server.** Open the browser on this tracker (§7.9a). It carries
+    /// no login because a tracker takes none.
+    Tracker { host: String, port: u16 },
 }
 
 // =============================================================================
@@ -289,14 +296,16 @@ fn build(th: &Theme, ident: &Identity) -> Window {
     }
 
     c.base_mut().add(Box::new(
-        Label::new(
-            TRACKER_NOTE,
+        CheckBox::new(
+            TRACKER_BOX,
             Point::new(18, 138),
-            "A tracker is a directory of servers — a later slice.",
+            "This address is a tracker — a directory of servers",
+            th,
         )
-        .color(th.text_dim)
-        .font(th.font_small)
-        .max_w(360),
+        // `CheckBox::new` is 170 wide, which is the width of a tick and two
+        // words; this label is a sentence. The golden showed it as "This
+        // address is a tracker ...".
+        .width(GEOM.w - 36),
     ));
 
     // `max_w` is not decoration. A `ConnError` sentence is long — the refusal
@@ -348,6 +357,15 @@ fn field_text(ui: &mut Ui, id: WidgetId) -> String {
     }
 }
 
+/// Whether the Tracker box is ticked.
+pub fn is_tracker(ui: &Ui) -> bool {
+    ui.windows()
+        .window(WIN)
+        .and_then(|w| find(&w.content, TRACKER_BOX))
+        .and_then(|w| w.as_any().downcast_ref::<CheckBox>())
+        .is_some_and(|c| c.is_checked())
+}
+
 /// Type an address book entry into the window. `_addrbook_connect`, ported.
 pub fn fill(ui: &mut Ui, p: &Prefill) {
     let pairs = [
@@ -363,11 +381,17 @@ pub fn fill(ui: &mut Ui, p: &Prefill) {
             f.set_value(value);
         }
     }
+    // The box follows the entry, so an address book row marked `tracker` opens
+    // the browser when Connect is pressed and an ordinary one does not. It used
+    // to put an error in the message line saying trackers were a later slice.
+    if let Some(b) = content(ui).and_then(|c| widget_mut::<CheckBox>(c, TRACKER_BOX)) {
+        b.set_checked(p.tracker);
+    }
     if p.tracker {
         set_message(
             ui,
-            "that entry is a tracker; trackers are a later slice",
-            Tone::Error,
+            "a tracker: Connect opens the list of servers it knows about",
+            Tone::Info,
         );
     }
     ui.windows_mut().mark_dirty();
@@ -445,6 +469,26 @@ pub fn on_event(ui: &mut Ui, e: &Event, ident: &Identity) -> Action {
 /// window and presses Connect"*, and synthesising an `Event` to do that would
 /// be a second path through the same decision.
 pub fn submit(ui: &mut Ui, ident: &Identity) -> Action {
+    // **A tracker is answered before a dial is even built.** It takes no
+    // login, no password and no nickname — §7.9a: the link is keyed with the
+    // guest key and "the manual's instruction to leave login and password empty
+    // is literal" — so running those fields through `read_dial` would refuse an
+    // address for a login it does not need.
+    if is_tracker(ui) {
+        let address = field_text(ui, F_ADDRESS);
+        let address = address.trim();
+        let address = if address.is_empty() { "127.0.0.1" } else { address };
+        return match parse_address(address, kdx_net::tracker::TRACKER_PORT) {
+            Ok((host, port)) => {
+                set_message(ui, &format!("asking the tracker at {host}:{port} ..."), Tone::Info);
+                Action::Tracker { host, port }
+            }
+            Err(why) => {
+                set_message(ui, &why, Tone::Error);
+                Action::None
+            }
+        };
+    }
     let d = match read_dial(ui, ident) {
         Ok(d) => d,
         Err(why) => {
@@ -950,8 +994,13 @@ mod tests {
         assert_eq!((d.login.as_str(), d.nick.as_str()), ("guest", "Tim"));
     }
 
+    /// A tracker entry ticks the box, and says what Connect will do.
+    ///
+    /// It used to be an **error** — "trackers are a later slice" in
+    /// `accent_hi` — because there was nothing behind it. There is now, so the
+    /// same entry is an ordinary thing to open and the line is `Info`.
     #[test]
-    fn a_tracker_entry_says_so_rather_than_dialling_a_server() {
+    fn a_tracker_entry_ticks_the_box_and_says_what_connect_will_do() {
         let mut ui = opened();
         fill(
             &mut ui,
@@ -961,8 +1010,59 @@ mod tests {
                 ..Prefill::default()
             },
         );
-        assert!(message_text(&mut ui).contains("tracker"));
-        assert_eq!(message_color(&mut ui), Some(ui.theme().accent_hi));
+        assert!(is_tracker(&ui), "the box should follow the entry");
+        assert!(message_text(&mut ui).contains("servers"));
+        assert_eq!(message_color(&mut ui), Some(ui.theme().text_dim));
+
+        // And an ordinary entry clears it again, or the next Connect would open
+        // a browser on a server.
+        fill(
+            &mut ui,
+            &Prefill {
+                address: "board.example".to_string(),
+                ..Prefill::default()
+            },
+        );
+        assert!(!is_tracker(&ui));
+    }
+
+    /// Ticking the box makes Connect ask a tracker, with **no login**: §7.9a's
+    /// link is keyed with the guest key and takes none, so running the fields
+    /// through `read_dial` would refuse an address for a login it does not want.
+    #[test]
+    fn a_ticked_box_submits_a_tracker_and_not_a_dial() {
+        let mut ui = opened();
+        fill(
+            &mut ui,
+            &Prefill {
+                address: "tracker.example:10800".to_string(),
+                tracker: true,
+                ..Prefill::default()
+            },
+        );
+        match submit(&mut ui, &ident()) {
+            Action::Tracker { host, port } => {
+                assert_eq!((host.as_str(), port), ("tracker.example", 10800));
+            }
+            other => panic!("expected a tracker, got {other:?}"),
+        }
+
+        // The port defaults to the TRACKER's, not to a server's.
+        fill(
+            &mut ui,
+            &Prefill {
+                address: "tracker.example".to_string(),
+                tracker: true,
+                ..Prefill::default()
+            },
+        );
+        match submit(&mut ui, &ident()) {
+            Action::Tracker { port, .. } => {
+                assert_eq!(port, kdx_net::tracker::TRACKER_PORT);
+                assert_ne!(port, DEFAULT_PORT, "10800 and not 10700");
+            }
+            other => panic!("expected a tracker, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1010,7 +1110,7 @@ mod tests {
         for id in [
             L_ADDRESS,
             F_NAME,
-            TRACKER_NOTE,
+            TRACKER_BOX,
             MESSAGE,
             BTN_CANCEL,
             BTN_CONNECT,
@@ -1025,7 +1125,7 @@ mod tests {
     #[test]
     fn an_event_this_window_does_not_own_is_not_its_business() {
         let mut ui = opened();
-        let e = Event::new(TRACKER_NOTE, EventKind::Clicked);
+        let e = Event::new(WIN + 0x2f, EventKind::Clicked);
         assert!(matches!(on_event(&mut ui, &e, &ident()), Action::None));
         let e = Event::new(WIN, EventKind::WindowClosed);
         assert!(matches!(on_event(&mut ui, &e, &ident()), Action::None));

@@ -22,8 +22,8 @@ it is showing users, a `Window` does not know it belongs to a server. The client
 `impl/kdx_gui.py` and **is** `kdx-gui`. The two names are deliberately different
 so neither can quietly absorb the other, and the dependency runs one way only.
 
-`kdx-gui` is most of the client and not yet all of it. Live: **connect and the
-address book, the session on a worker thread, one top-level window per KDX
+`kdx-gui` is most of the client and not yet all of it. Live: **connect, the
+address book and the server browser (below), the session on a worker thread, one top-level window per KDX
 window, the user list and the public chat both ways, the chat rooms with their
 list and topics, private messages, the file browser with uploads, with
 downloads that are byte-exact by md5, and with **New Folder, Rename, Move, Make
@@ -1070,6 +1070,62 @@ be set while the queue is stopped, so doing it under a live conversation would
 mean tearing both queues down. The window says so rather than pretending.
 
     cargo run -p kdx-gui --example audio_check     # lists devices; KDX_MIC=<uid> picks one
+
+## The server browser — finding a server you do not know about
+
+§7.9a is `CONFIRMED`, recovered by running a **tracker**, a server and the
+original client together and tapping the client: a tracker is a third Haxial
+program, `KDXTrackerServ`, that keeps a directory of servers on TCP 10800.
+`kdx-net/src/tracker.rs` has had the codecs and their tests since that slice,
+and `kdx-cli` has been able to read one - but the connect box has carried a
+label reading *"A tracker is a directory of servers — a later slice"* ever
+since, with the layout space kept so nothing would move when it arrived.
+
+    cargo run -p kdx-gui --example shot_tracker   # captures/rust23/
+    cargo test -p kdx-gui --test tracker_window
+
+**It is not a session.** A tracker takes no login - the link is the 36-byte
+no-login opener of §8 keyed with the **guest key**, because "the manual's
+instruction to leave login and password empty is literal" - and it answers
+exactly two questions: 700 *what groups are there* and 702 *what is in this
+one*. So `trackers.rs` is a request/response worker holding one connection,
+closer to `transfer.rs` than to `session.rs`, and `connect::submit` answers a
+ticked Tracker box **before** it builds a dial, since running the fields through
+`read_dial` would refuse an address for a login it does not need.
+
+**Two lists, because that is the shape the directory has.** A flat list would
+have to ask for every group up front and could not show the Count column the
+vendor's client has. Clicking a group asks for its servers - by NAME, because a
+702 names the group in its payload and a row number means nothing to a tracker.
+
+**Two columns say what they are worth.** *Users ~* carries a tilde because the
+count follows the server's UDP registration, which repeats about every seven
+minutes: "a listing showing the wrong number of users is the protocol working as
+designed". And the date column is headed *Online since* rather than being called
+a fact, because which time that stamp is remains `TrackerServer::timestamp`'s
+reading of the evidence rather than something §7.9a states.
+
+**Connecting goes through the connect box**, as the address book does: one place
+knows how to turn an address into a session, and a tracker lists servers that
+want an account, so the login boxes belong in front of somebody first.
+
+### Tested against the vendor's own tracker
+
+`tests/tracker_window.rs` stands up a listener that answers the §8.1 handshake
+with `kdx_net::accept` on the guest key and replies with
+`captures/tracker/trk-701-populated.bin` and `trk-703-oneserver.bin` - two of
+the handful of files in `captures/` committed on purpose, off a real
+`KDXTrackerServ` with a real server registered in it. The client is driven at it
+through the connect box with real clicks, and what comes out is the stock
+tracker's eight groups with General's single server, that server's address, and
+its stamp reading 2026 under the 1900 epoch.
+
+The fake tracker **echoes the request's frame reference**, which is the thing
+§7.9a marks `CONFIRMED` and the Python does not do - "the vendor client numbered
+its requests `0c75bd81/82/83` and each 701/703 came back carrying the number of
+the request that asked for it". Checked by making it answer with its own
+reference instead: the groups then never arrive, which is exactly the failure a
+client without that correlation would have against a busy tracker.
 
 ## Building the client on macOS
 

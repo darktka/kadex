@@ -936,7 +936,11 @@ fn golden_connect() {
     let mut ui = ui();
     let _c = client(&mut ui);
     let buf = ui.render_sheet(None);
-    assert_golden("gui-connect", &buf, 0x8bf530a841b96cd8);
+    // Updated deliberately, having looked at the picture: the line that read
+    // "A tracker is a directory of servers — a later slice" is a **checkbox**
+    // now, and the slice arrived. The layout did not move, which is what the
+    // space was kept for.
+    assert_golden("gui-connect", &buf, 0x85a14f011b3a11f3);
 }
 
 #[test]
