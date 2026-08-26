@@ -192,6 +192,14 @@ pub const FILE_SEARCH_WIN: WidgetId = 0x0012_0000;
 /// goes out and which rows come back, which is `info::Subject`.
 pub const INFO_WIN: WidgetId = 0x0013_0000;
 
+/// Folder Access — the §7.8 ACL editor (1100/1101/1103/1104/1105/1106/1107).
+///
+/// One window, as `impl/kdx_gui.py::fa_window` is: the items on the left, the
+/// account classes and the fifteen privileges of whichever class is selected on
+/// the right, and the name and description underneath. Its widget block is
+/// larger than the forms above because the checkbox grid is fifteen ids.
+pub const FOLDER_ACL_WIN: WidgetId = 0x0014_0000;
+
 // =============================================================================
 // The sidebar's buttons
 // =============================================================================
@@ -874,6 +882,8 @@ pub mod act {
     /// and one question either way; which frame goes out follows from the
     /// `Context` the shell is holding, not from this number.
     pub const GET_INFO: u32 = APP_BASE + 0x66;
+    /// Open the §7.8 Folder Access editor.
+    pub const FOLDER_ACCESS: u32 = APP_BASE + 0x67;
 
     /// `PICK_SERVER + n` makes `servers[n]` the active one — an INDEX into the
     /// slice the menu was built from, not a [`crate::session::ServerId`].
@@ -1274,6 +1284,7 @@ mod tests {
             act::FILE_DELETE,
             act::FILE_SEARCH,
             act::GET_INFO,
+            act::FOLDER_ACCESS,
             act::XFER_RESUME,
             act::XFER_CANCEL,
             act::XFER_CLEAR,

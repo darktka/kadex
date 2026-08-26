@@ -152,14 +152,13 @@ pub struct Deferred {
 ///
 /// `static`, not `const`: [`decode`] hands out `&'static Deferred`, and a
 /// `const` has no address to borrow.
-pub static DEFERRED: [&Deferred; 24] = [
+pub static DEFERRED: [&Deferred; 23] = [
     &HISTORY,
     &APPEARANCE,
     &VOICE,
     &ALL_SERVERS,
     &BROADCAST,
     &ACCOUNTS,
-    &FOLDER_ACCESS,
     &SERVER_SETTINGS,
     &CONN_MONITOR,
     &PROC_MONITOR,
@@ -250,13 +249,6 @@ static ACCOUNTS: Deferred = Deferred {
            a different audience, and a later slice",
 };
 
-static FOLDER_ACCESS: Deferred = Deferred {
-    action: LATER_BASE + 6,
-    label: "Folder Access…",
-    name: "Folder Access",
-    seam: "§7.8's ACL over NetCmd::Raw; the grid is CheckBoxes, which the \
-           toolkit already has",
-};
 
 static SERVER_SETTINGS: Deferred = Deferred {
     action: LATER_BASE + 7,
@@ -297,9 +289,23 @@ static COPY_ALL: Deferred = Deferred {
     action: LATER_BASE + 12,
     label: "Copy All",
     name: "Copy All",
-    seam: "no clipboard reaches this tree — winit's is behind a feature this \
-           workspace has not taken. shell::copy_line's \"put it in the entry \
-           box\" stands in, and is the seam all three will use",
+    // **Corrected.** This said winit's clipboard was "behind a feature this
+    // workspace has not taken", which is not true: winit 0.30.13 has **no
+    // clipboard API at all** — `event_loop.rs:622` carries the maintainer's own
+    // `TODO(kchibisov): Remove cfg when the clipboard will be added`. So there
+    // is no feature to take, and these three are not one flag away.
+    //
+    // What they are away from is a DECISION: a new dependency (`arboard` or
+    // `copypasta`, each of which pulls a per-platform stack), or hand-written
+    // FFI per platform, against a project whose §"No dependencies, on purpose"
+    // has taken exactly one crate and argued it at length. That is the user's
+    // call and not this table's, which is why the seam now names the choice
+    // rather than a flag that does not exist.
+    seam: "there is NO clipboard in winit 0.30 — event_loop.rs:622 is the \
+           maintainer's own TODO, so this is a new dependency (arboard, \
+           copypasta) or per-platform FFI, and therefore a decision rather \
+           than a task. shell::copy_line's \"put it in the entry box\" stands \
+           in, and is the seam all three will use",
 };
 
 static OPEN_URL: Deferred = Deferred {
@@ -329,8 +335,27 @@ static REFRESH_USERS: Deferred = Deferred {
     action: LATER_BASE + 18,
     label: "Refresh User List",
     name: "Refresh User List",
-    seam: "108 over NetCmd::Raw; 101 comes back through the arm that already \
-           exists",
+    // **This seam was wrong twice over**, and it is the kind of wrong this
+    // table exists to prevent: a promise with the wrong thing behind it.
+    //
+    // It said "108 over NetCmd::Raw; 101 comes back". protocol.md's §7.9 table
+    // makes **108 Ping, answered by 109 Pong** — a client following that seam
+    // would send a Ping and wait for a user list that never arrives. And
+    // `impl/kdx_gui.py::refresh_users` (line 2999) sends **nothing at all**: it
+    // re-renders the rows it already holds. There is no "refresh the user list"
+    // request in this protocol.
+    //
+    // Which leaves the command with nothing to do HERE in particular. This port
+    // updates state for every event from every server and writes widgets only
+    // from state (`state.rs`'s opening argument), so the list cannot be stale
+    // in the way a redraw would fix. It stays in the menu because the vendor's
+    // menu has it and an absent command cannot be told from a refused one — but
+    // what it is waiting for is a person's decision about a command that is
+    // already true, not an opcode.
+    seam: "NOTHING on the wire: 108 is Ping/109 Pong (§7.9) and the Python's \
+           refresh_users is a local redraw. In a client whose widgets are \
+           written only from state this command is already satisfied; it is \
+           here for menu parity",
 };
 
 static COPY_NAME: Deferred = Deferred {
@@ -627,6 +652,8 @@ pub enum Command {
     /// `Context`, not from the action number, because it is one entry in the
     /// vendor's menus too.
     GetInfo,
+    /// Open the §7.8 Folder Access editor (1106, and a 1103 per item).
+    FolderAccess,
     /// A command that is in the menu to say it is not built. Unreachable by
     /// clicking — [`kdx_ui::widgets::Menu`] does not emit a pick for a disabled
     /// item — and decodable anyway, so a sidebar button can share the table and
@@ -692,6 +719,7 @@ pub fn decode(action: u32) -> Option<Command> {
         act::FILE_DELETE => Some(Command::FileDelete),
         act::FILE_SEARCH => Some(Command::FileSearch),
         act::GET_INFO => Some(Command::GetInfo),
+        act::FOLDER_ACCESS => Some(Command::FolderAccess),
         NOTICE => Some(Command::Notice),
         a if (act::SCALE..SCALE_END).contains(&a) => {
             Some(Command::Scale(act::SCALES[(a - act::SCALE) as usize]))
@@ -1038,7 +1066,7 @@ fn server_tail(f: &Facts, hidden: usize) -> Vec<MenuItem> {
         // people, then what an administrator does to the server.
         later(&BROADCAST, MenuIcon::Chat),
         later(&ACCOUNTS, MenuIcon::User),
-        later(&FOLDER_ACCESS, MenuIcon::File),
+        MenuItem::new("Folder Access\u{2026}", act::FOLDER_ACCESS).icon(MenuIcon::File),
         later(&SERVER_SETTINGS, MenuIcon::Gear),
         later(&CONN_MONITOR, MenuIcon::Info),
         later(&PROC_MONITOR, MenuIcon::Gear),

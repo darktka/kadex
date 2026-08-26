@@ -80,6 +80,7 @@ use std::thread;
 use std::time::Duration;
 
 use kdx_net::messages::{self, kdx_now, round4, wire_capped, Icon, UserRecord};
+use kdx_net::folder as netfolder;
 use kdx_net::news::{self, NewsMessage, NewsgroupInfo};
 use kdx_proto::frame;
 use kdx_proto::ExpandedKey;
@@ -698,8 +699,19 @@ pub mod records {
         pub const PASSWORD_CHANGED: u32 = 551;
         pub const NEWS_MESSAGE_POSTED: u32 = 613;
         pub const NEWS_MESSAGE_DELETED: u32 = 614;
+        /// 1100 Create Folder Access — the 0xb8 record (§7.8).
+        pub const CREATE_FOLDER_ACCESS: u32 = 1100;
+        /// 1101 Delete Folder Access — the item's **raw name**, no length
+        /// prefix and no path block (§7.8's table says so in as many words).
+        pub const DELETE_FOLDER_ACCESS: u32 = 1101;
         pub const FOLDER_ACCESS_DELETED: u32 = 1102;
+        /// 1103 Get Folder Access — the item's raw name, as 1101.
+        pub const GET_FOLDER_ACCESS: u32 = 1103;
         pub const FOLDER_ACCESS_INFO: u32 = 1104;
+        /// 1105 Set Folder Access — a 1104 record with a **third** string, the
+        /// identifying name at `+0xb1`, which says which item is being edited
+        /// and so lets the first string rename it.
+        pub const SET_FOLDER_ACCESS: u32 = 1105;
         pub const FOLDER_ACCESS_LIST: u32 = 1107;
     }
 
@@ -1106,7 +1118,7 @@ pub mod records {
 
     /// 1102 Folder Access Deleted: the item id.
     pub fn build_folder_access_deleted(item_id: u32) -> [u8; 4] {
-        item_id.to_be_bytes()
+        netfolder::build_folder_access_deleted(item_id)
     }
 
     /// A decoded 150 Disconnect User (§7.10).
@@ -1610,52 +1622,46 @@ pub mod records {
     /// id at `+0x00`, linked folder id at `+0x04`, **`u16be`** name and
     /// description lengths at `+0x10` and `+0x12` — then both strings, `round4`.
     pub fn build_folder_access_list(items: &[FolderAccessItem]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + items.len() * 0x20);
-        out.extend_from_slice(&u32sat(items.len()).to_be_bytes());
-        for it in items {
-            let name = wire_capped(&it.name, 0xffff);
-            let desc = wire_capped(&it.description, 0xffff);
-            let mut rec = vec![0u8; 0x14];
-            rec[0x00..0x04].copy_from_slice(&it.id.to_be_bytes());
-            rec[0x04..0x08].copy_from_slice(&it.folder_id.to_be_bytes());
-            rec[0x10..0x12].copy_from_slice(&u16sat(name.len()).to_be_bytes());
-            rec[0x12..0x14].copy_from_slice(&u16sat(desc.len()).to_be_bytes());
-            rec.extend_from_slice(&name);
-            rec.extend_from_slice(&desc);
-            pad_to_4(&mut rec);
-            out.extend_from_slice(&rec);
-        }
-        out
+        let wire: Vec<netfolder::FolderAccess> = items.iter().map(|i| i.to_wire()).collect();
+        netfolder::build_folder_access_list(&wire)
     }
 
     /// 1104 Folder Access Info — the 0xb8-byte record 1100 and 1105 also carry.
     ///
-    /// | `+0x00` | `u32be` | item id |
+    /// | `+0x00` | `u32be` | `??` — **zero in all three captures** |
+    /// | `+0x04` | `u32be` | **item id** |
     /// | `+0x08` | `u32be` | linked folder id |
     /// | `+0x0c` | 32 × `u32be` | the per-class privilege masks, class 0 first |
     /// | `+0x8c` | `u32be` | the `[Owner]` entry |
     /// | `+0xad` | `u8` | name length |
     /// | `+0xaf` | `u8` | description length |
-    /// | `+0xb8` | | name, then description |
+    /// | `+0xb8` | | name, then description, then `round4` padding |
     ///
     /// The masks are §7.8's 32-bit folder privileges — bits 31..17, a different
     /// convention again from both the chat masks and the news bitmaps.
+    ///
+    /// # The id is at `+0x04` here and at `+0x00` in a 1107
+    ///
+    /// This entry said `+0x00` for both, and the vendor's own frames say
+    /// otherwise: `captures/rust21`'s three 1104s carry **0** at `+0x00` and
+    /// **1, 0 and 2** at `+0x04`, which are exactly the ids the same server's
+    /// 1107 gives `[Default]`, `UL` and `DB`. Two records of the same subject
+    /// with the field in different places is unusual enough to look like a
+    /// misreading, which is why it is stated with the numbers.
+    ///
+    /// What it cost, before it was found: a 1104 built here carried id 0 for
+    /// every item, so a vendor client would have seen three items that all
+    /// claim to be item 0 — and a 1104 PARSED here returned 0 as well, which is
+    /// what an 1105 handler matching on id would have used to pick which item
+    /// to overwrite. `on_1105_set_folder_access` resolves the identifying name
+    /// to an id before it edits, so the damage was latent rather than live, but
+    /// it was one client-without-an-identifier away.
+    ///
+    /// `impl/kdx/messages.py::build_set_folder_access` is accidentally right
+    /// about this: it copies `info_record[:0xb8]` wholesale, so it preserves
+    /// whatever the 1104 had without ever knowing what is in it.
     pub fn build_folder_access_info(it: &FolderAccessItem) -> Vec<u8> {
-        let name = wire_capped(&it.name, 255);
-        let desc = wire_capped(&it.description, 255);
-        let mut body = vec![0u8; 0xb8];
-        body[0x00..0x04].copy_from_slice(&it.id.to_be_bytes());
-        body[0x08..0x0c].copy_from_slice(&it.folder_id.to_be_bytes());
-        for (i, mask) in it.class_privileges.iter().enumerate() {
-            let off = 0x0c + 4 * i;
-            body[off..off + 4].copy_from_slice(&mask.to_be_bytes());
-        }
-        body[0x8c..0x90].copy_from_slice(&it.owner_privileges.to_be_bytes());
-        body[0xad] = u8len(&name);
-        body[0xaf] = u8len(&desc);
-        body.extend_from_slice(&name);
-        body.extend_from_slice(&desc);
-        body
+        netfolder::build_folder_access_info(&it.to_wire())
     }
 
     /// Parse the 0xb8-byte record 1100 Create and 1105 Set share.
@@ -1666,29 +1672,22 @@ pub mod records {
     /// slicing anywhere in this module (§6.5). Only the two lengths this
     /// implementation models are read, so the check here is the weaker
     /// "declared strings fit".
+    /// An 1105 Set Folder Access: the record, plus the **identifying name**
+    /// that says which item it edits.
+    ///
+    /// `+0xb1` is a third `u8` length after the name's at `+0xad` and the
+    /// description's at `+0xaf`, and the three bodies follow in that order from
+    /// `+0xb8`. Without it an 1105 could not rename anything — the record's own
+    /// name field is the NEW name, so matching on it would create a second item
+    /// rather than edit the one in hand (`impl/kdx/messages.py`'s
+    /// `build_set_folder_access` builds exactly this shape).
+    pub fn parse_set_folder_access(payload: &[u8]) -> Option<(FolderAccessItem, String)> {
+        let (w, ident) = netfolder::parse_set_folder_access(payload)?;
+        Some((FolderAccessItem::from_wire(&w), ident))
+    }
+
     pub fn parse_folder_access_record(payload: &[u8]) -> Option<FolderAccessItem> {
-        if payload.len() < 0xb8 {
-            return None;
-        }
-        let nl = *payload.get(0xad)? as usize;
-        let dl = *payload.get(0xaf)? as usize;
-        let a = 0xb8usize.checked_add(nl)?;
-        let b = a.checked_add(dl)?;
-        if b > payload.len() {
-            return None;
-        }
-        let mut class_privileges = [0u32; 32];
-        for (i, slot) in class_privileges.iter_mut().enumerate() {
-            *slot = messages::be32(payload, 0x0c + 4 * i)?;
-        }
-        Some(FolderAccessItem {
-            id: messages::be32(payload, 0x00)?,
-            folder_id: messages::be32(payload, 0x08)?,
-            class_privileges,
-            owner_privileges: messages::be32(payload, 0x8c)?,
-            name: messages::text(payload.get(0xb8..a)?),
-            description: messages::text(payload.get(a..b)?),
-        })
+        netfolder::parse_folder_access_info(payload).map(|w| FolderAccessItem::from_wire(&w))
     }
 }
 
@@ -3528,6 +3527,35 @@ pub struct FolderAccessItem {
 }
 
 impl FolderAccessItem {
+    /// The wire shape of this item ([`kdx_net::folder::FolderAccess`]).
+    ///
+    /// The two types are the same six fields; this one is the server's state
+    /// and that one is the record. Converting rather than sharing keeps
+    /// `kdx-net` free of anything about how a server stores things, and keeps
+    /// exactly one encoder for the bytes.
+    pub fn to_wire(&self) -> netfolder::FolderAccess {
+        netfolder::FolderAccess {
+            id: self.id,
+            folder_id: self.folder_id,
+            class_privileges: self.class_privileges,
+            owner_privileges: self.owner_privileges,
+            name: self.name.clone(),
+            description: self.description.clone(),
+        }
+    }
+
+    /// The inverse.
+    pub fn from_wire(w: &netfolder::FolderAccess) -> FolderAccessItem {
+        FolderAccessItem {
+            id: w.id,
+            folder_id: w.folder_id,
+            class_privileges: w.class_privileges,
+            owner_privileges: w.owner_privileges,
+            name: w.name.clone(),
+            description: w.description.clone(),
+        }
+    }
+
     /// The mask governing one class. A class past the 32 slots gets nothing.
     pub fn mask_for_class(&self, class_id: ClassId) -> u32 {
         self.class_privileges
@@ -6754,6 +6782,17 @@ mod tests {
             };
             let got = records::parse_folder_access_record(&raw)
                 .unwrap_or_else(|| panic!("{} is a 1104 record", item.name));
+            // **Re-encode and compare, not just parse.** Reading a record back
+            // through its own length fields cannot notice anything AFTER them,
+            // and what was after them was the 4-byte padding the vendor writes
+            // and this builder did not. A parse-only check passed for a whole
+            // slice with every 1104 two or three bytes short.
+            assert_eq!(
+                records::build_folder_access_info(&got),
+                raw,
+                "{}: our 1104 is not the vendor's byte for byte",
+                item.name
+            );
             assert_eq!(got.folder_id, item.folder_id, "{}: linked folder id", item.name);
             assert_eq!(got.description, item.description, "{}: description", item.name);
             for class in 0..32u8 {

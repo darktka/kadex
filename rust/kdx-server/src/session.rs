@@ -1674,6 +1674,10 @@ fn dispatch(
         OPEN_PROCESS_MONITOR | GET_PROCESS_LIST => on_802_get_process_list(sess, body, r),
         CLOSE_PROCESS_MONITOR => on_801_close_process_monitor(sess, body, r),
         GET_FOLDER_ACCESS_LIST => on_1106_get_folder_access_list(sess, body, r),
+        records::op::CREATE_FOLDER_ACCESS => on_1100_create_folder_access(sess, body, r),
+        records::op::DELETE_FOLDER_ACCESS => on_1101_delete_folder_access(sess, body, r),
+        records::op::GET_FOLDER_ACCESS => on_1103_get_folder_access(sess, body, r),
+        records::op::SET_FOLDER_ACCESS => on_1105_set_folder_access(sess, body, r),
         records::op::CREATE_ACCOUNT => on_507_create_account(sess, body, r),
         records::op::DELETE_ACCOUNT => on_508_delete_account(sess, body, r),
         records::op::GET_ACCOUNT => on_509_get_account(sess, body, r),
@@ -3244,6 +3248,175 @@ fn on_1106_get_folder_access_list(
         return r.denied();
     }
     r.reply(FOLDER_ACCESS_LIST, &sess.state.folder_access_payload())
+}
+
+// ===========================================================================
+// §7.8 Folder Access — the write side
+// ===========================================================================
+//
+// # One gate for all five, and the stock bitmaps make it administrator-only
+//
+// §7.8 measured **byte 3 `0x10`** as the gate on 1106 Get Folder Access List,
+// and that bit is the only one anybody has shown a real server checks for this
+// area at all. Its label is unrecovered — §7.8 carries an `OPEN` asking for a
+// capture of the vendor's account-class editor with one row ticked at a time.
+//
+// Gating the WRITES on it too is a **choice**, and the narrow one: an account
+// that cannot list the table has nothing to edit, so this cannot let anybody
+// reach the table who could not already read it. What makes it safe rather than
+// merely narrow is what the stock class bitmaps hold — §7.8: *"byte 3 is `0x5b`
+// in Administrator, which sets `0x10`, and `0x03` in User and Guest, which do
+// not."* So on a stock server this is administrator-only, which is what an ACL
+// editor should be.
+//
+// # Why these five matter more than their size suggests
+//
+// Slice 10 gave the file browser five writes and slice 11's capture then showed
+// that on a stock share **no ordinary class holds `delete_items`,
+// `rename_items` or `move_out` in any folder item** — so for everybody but the
+// owner, four of those five writes are refused however the §7.5 account bitmap
+// is set. Until this table can be edited there is no way to grant them. These
+// handlers are what make the last two slices usable by anybody but an
+// administrator.
+
+/// 1100 Create Folder Access (§7.8).
+fn on_1100_create_folder_access(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    if !sess.may(privileges::bit::VIEW_FOLDER_ACCESS) {
+        return r.denied();
+    }
+    let Some(item) = records::parse_folder_access_record(body) else {
+        return r.refuse(1, 10);
+    };
+    // The id in the record is the CLIENT's and is ignored: `add_folder_access`
+    // assigns the next one, because an id is this server's handle and a client
+    // that chose its own could collide with an item it cannot see.
+    match sess.state.add_folder_access(item.clone()) {
+        Some(id) => {
+            sess.state.say(format!(
+                "{} created folder-access item {:?} (id {id})",
+                log_safe(&sess.login, 32),
+                log_safe(&item.name, 64),
+            ));
+            nudge_folder_access(sess);
+            Ok(())
+        }
+        // An empty name, or a name that is taken. §7.10 has no code for
+        // "already exists"; `1/20` is the least informative true thing, which
+        // is this file's rule elsewhere.
+        None => r.denied(),
+    }
+}
+
+/// 1101 Delete Folder Access (§7.8) → a **pushed** 1102.
+fn on_1101_delete_folder_access(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    if !sess.may(privileges::bit::VIEW_FOLDER_ACCESS) {
+        return r.denied();
+    }
+    // A raw name, not a length-prefixed string and not a path block (§7.8).
+    let name = messages::text(body);
+    if name.is_empty() {
+        return r.refuse(1, 10);
+    }
+    match sess.state.delete_folder_access(&name) {
+        Some(id) => {
+            sess.state.say(format!(
+                "{} deleted folder-access item {:?}",
+                log_safe(&sess.login, 32),
+                log_safe(&name, 64),
+            ));
+            // §7.8's table: 1101 is answered by a 1102 Folder Access Deleted.
+            r.reply(
+                records::op::FOLDER_ACCESS_DELETED,
+                &records::build_folder_access_deleted(id),
+            )
+        }
+        None => r.refuse(3, 103),
+    }
+}
+
+/// 1103 Get Folder Access (§7.8) → 1104.
+fn on_1103_get_folder_access(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.may(privileges::bit::VIEW_FOLDER_ACCESS) {
+        return r.denied();
+    }
+    let name = messages::text(body);
+    match sess.state.folder_access_by_name(&name) {
+        Some(item) => r.reply(
+            records::op::FOLDER_ACCESS_INFO,
+            &records::build_folder_access_info(&item),
+        ),
+        None => r.refuse(3, 103),
+    }
+}
+
+/// 1105 Set Folder Access (§7.8).
+fn on_1105_set_folder_access(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    if !sess.may(privileges::bit::VIEW_FOLDER_ACCESS) {
+        return r.denied();
+    }
+    let Some((mut edited, ident)) = records::parse_set_folder_access(body) else {
+        return r.refuse(1, 10);
+    };
+    // **The identifying name says WHICH item; the record's own name is the new
+    // one.** Resolving the identifier to an id here is what lets an 1105
+    // rename: `set_folder_access` matches on id first and on name second, and
+    // matching on the record's name alone would look for the new name and find
+    // nothing.
+    if !ident.is_empty() {
+        match sess.state.folder_access_by_name(&ident) {
+            Some(existing) => edited.id = existing.id,
+            None => return r.refuse(3, 103),
+        }
+    }
+    if sess.state.set_folder_access(&edited) {
+        sess.state.say(format!(
+            "{} edited folder-access item {:?}",
+            log_safe(&sess.login, 32),
+            log_safe(if ident.is_empty() { &edited.name } else { &ident }, 64),
+        ));
+        nudge_folder_access(sess);
+        Ok(())
+    } else {
+        r.refuse(3, 103)
+    }
+}
+
+/// Push a refreshed 1107 after a change.
+///
+/// §7.8's table says a 1100 is answered by *"success, list refresh"* — which is
+/// the one place in that section that describes a behaviour rather than a
+/// frame, so what "refresh" means on the wire is **not measured**. This sends
+/// the list the caller would have asked for, which is what `impl/kdxsrv` does
+/// after a file write and what this server already does with a 401; a client
+/// that re-lists anyway sees the same thing twice and is none the worse.
+fn nudge_folder_access(sess: &mut Session) {
+    let payload = sess.state.folder_access_payload();
+    let _ = sess.peer.push(FOLDER_ACCESS_LIST, &payload);
 }
 
 /// 140 / 141 Open and Close Connection Monitor (§7.9) — **no reply at all**.

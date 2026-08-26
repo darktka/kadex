@@ -44,6 +44,7 @@ use kdx_net::news as wirenews;
 // wire. Two modules called `files` in one file is how a 400 comes to be built
 // by the thing that draws it.
 use kdx_net::files::{self as netfiles, SearchHit};
+use kdx_net::folder as netfolder;
 use kdx_ui::app::{Next, Ui, Waker};
 use kdx_ui::list::{Cell, RowStyle};
 use kdx_ui::theme::Theme;
@@ -57,8 +58,8 @@ use crate::state::{self, Change, Compose, ServerState};
 use crate::store::{self, LogKind};
 use crate::transfer::{self, Transfer, TransferId, XferMsg};
 use crate::{
-    book, chatwin, connect, fileops, files, icon, identity, ids, info, menu, news, newsgroup,
-    newspost, pm, rooms, serverwin, session, text, xferwin, Args,
+    book, chatwin, connect, fileops, files, folderacl, icon, identity, ids, info, menu, news,
+    newsgroup, newspost, pm, rooms, serverwin, session, text, xferwin, Args,
 };
 
 use crate::session::{Inbound, LinkState, NetCmd, NetEvent, ServerId, SessionHandle};
@@ -817,6 +818,7 @@ impl Client {
                 self.apply_newsgroup_frame(ui, msg.server, *msgtype, payload);
                 self.apply_fileops_frame(ui, msg.server, *msgtype, payload);
                 self.apply_info_frame(ui, msg.server, *msgtype, payload);
+                self.apply_folderacl_frame(ui, msg.server, *msgtype, payload);
             }
 
             // A 301 arrived. **Nothing is opened by it** — *"a window appearing
@@ -1239,6 +1241,10 @@ impl Client {
             // for `fileops::on_event`'s reason.
             (_, id) if fileops::owns(id) => {
                 self.on_fileops_event(ui, e);
+                true
+            }
+            (_, id) if folderacl::owns(id) => {
+                self.on_folderacl_event(ui, e);
                 true
             }
             (_, id) if info::owns(id) => {
@@ -1696,6 +1702,7 @@ impl Client {
             Command::FileDelete => self.file_form_from_context(ui, FileForm::Delete),
             Command::FileSearch => self.file_search_from_context(ui),
             Command::GetInfo => self.get_info_from_context(ui),
+            Command::FolderAccess => self.open_folder_access(ui),
             Command::TransferResume => self.transfer_from_context(ui, true),
             Command::TransferCancel => self.transfer_from_context(ui, false),
             Command::TransferClear => self.on_xfer_action(ui, xferwin::Action::Clear),
@@ -4156,6 +4163,130 @@ impl Client {
         let mut ev = Vec::new();
         fileops::open_search(ui, server, &mut ev);
         self.scratch.append(&mut ev);
+    }
+
+    /// Open the §7.8 Folder Access editor, and fill it.
+    ///
+    /// Two requests go out at once: a **1106** for the items and a **505** for
+    /// the account class names, because the grid is indexed by class and a
+    /// window that showed fifteen check boxes over "class 3" with no name for
+    /// class 3 would be asking somebody to grant privileges to a number.
+    /// `newsgroup.rs` sends the same pair for the same reason, and both are
+    /// gated on bits only an administrator holds — so an account that cannot
+    /// have this window cannot half-open it either.
+    fn open_folder_access(&mut self, ui: &mut Ui) {
+        let Some(server) = self.active else {
+            self.status(ui, "connect to a server first");
+            return;
+        };
+        let mut ev = Vec::new();
+        folderacl::open(ui, server, &mut ev);
+        self.scratch.append(&mut ev);
+        self.send_raw(server, netfolder::op::GET_LIST, Vec::new());
+        self.send_raw(server, Client::GET_ACCOUNT_CLASS_LIST, Vec::new());
+    }
+
+    /// One event in the Folder Access editor.
+    fn on_folderacl_event(&mut self, ui: &mut Ui, e: &Event) {
+        let action = folderacl::on_event(ui, e);
+        if action == folderacl::Action::Close {
+            let mut ev = Vec::new();
+            ui.windows_mut().close_window(ids::FOLDER_ACL_WIN, &mut ev);
+            self.scratch.append(&mut ev);
+            return;
+        }
+        let (Some(server), Some((msgtype, payload))) = (action.server(), action.request()) else {
+            return;
+        };
+        if !self.send_raw(server, msgtype, payload) {
+            folderacl::set_status(ui, "not connected");
+        }
+    }
+
+    /// The frames the Folder Access editor waits for.
+    fn apply_folderacl_frame(&mut self, ui: &mut Ui, s: ServerId, msgtype: u32, payload: &[u8]) {
+        if folderacl::server() != Some(s) || !folderacl::is_open(ui) {
+            return;
+        }
+        match msgtype {
+            netfolder::op::LIST => match netfolder::parse_folder_access_list(payload) {
+                Some((count, items)) => {
+                    if count as usize != items.len() {
+                        // The count and the walk disagreeing is a desynchronised
+                        // record stride, and showing the prefix as if it were
+                        // the whole table would hide half the ACL.
+                        folderacl::set_status(
+                            ui,
+                            &format!(
+                                "{} of the {count} items the reply claims — the walk stopped early",
+                                items.len()
+                            ),
+                        );
+                    }
+                    folderacl::set_items(ui, items);
+                }
+                None => folderacl::set_status(ui, "that 1107 did not parse"),
+            },
+            netfolder::op::INFO => match netfolder::parse_folder_access_info(payload) {
+                Some(item) => folderacl::set_record(ui, item),
+                None => folderacl::set_status(ui, "that 1104 did not parse"),
+            },
+            netfolder::op::DELETED => {
+                // §7.8: 1101 is answered by a 1102 carrying the id that went.
+                // Re-list rather than guessing at the table's new shape.
+                self.send_raw(s, netfolder::op::GET_LIST, Vec::new());
+                folderacl::set_status(ui, "deleted");
+            }
+            // The 506 that names the classes — the same reply `newsgroup.rs`
+            // reads, parsed by the same function, because two parsers for one
+            // record is how they drift.
+            Client::GET_ACCOUNT_CLASS_LIST_REPLY => {
+                let names = newsgroup::parse_class_names(payload);
+                folderacl::set_classes(ui, names);
+            }
+            1 => {
+                let Some(err) = kdx_net::messages::parse_error(payload) else {
+                    return;
+                };
+                let what = match err.opcode {
+                    netfolder::op::GET_LIST => "list the folder-access table",
+                    netfolder::op::GET => "read that item",
+                    netfolder::op::CREATE => "create that item",
+                    netfolder::op::SET => "save that item",
+                    netfolder::op::DELETE => "delete that item",
+                    _ => return,
+                };
+                if err.ok() {
+                    // A 1100 or an 1105 is acked and answered by nothing else,
+                    // so the ack is when to re-list: §7.8's table calls it
+                    // "success, list refresh".
+                    if matches!(err.opcode, netfolder::op::CREATE | netfolder::op::SET) {
+                        self.send_raw(s, netfolder::op::GET_LIST, Vec::new());
+                        folderacl::set_status(ui, "saved");
+                    }
+                    return;
+                }
+                folderacl::set_status(
+                    ui,
+                    &match (err.major, err.minor) {
+                        (3, 103) => "there is no item by that name".to_string(),
+                        // §7.8 measured byte 3 `0x10` as the gate, and the stock
+                        // bitmaps set it in Administrator only — so this is
+                        // "you are not an administrator" far more often than it
+                        // is anything else, and saying which bit is more use
+                        // than "access denied".
+                        (1, 20) => format!(
+                            "the server would not let you {what}: the folder-access                              privilege is §7.5's byte 3 0x10, which only the                              Administrator class holds on a stock server"
+                        ),
+                        (a, b) => format!(
+                            "the server would not let you {what}: {}",
+                            kdx_net::messages::error_name(a, b).unwrap_or("no reason given")
+                        ),
+                    },
+                );
+            }
+            _ => {}
+        }
     }
 
     /// `Get Info` from either menu — a 409 for an item, a 152 for a person.

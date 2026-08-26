@@ -6,6 +6,7 @@
 
 pub mod conn;
 pub mod files;
+pub mod folder;
 pub mod handshake;
 pub mod messages;
 pub mod news;

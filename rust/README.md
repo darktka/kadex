@@ -32,13 +32,13 @@ posting, newsgroup administration (below), user icons, the sidebar and its
 menus, markdown for chat lines, the settings file and the conversation logs.**
 
 What is left is a list rather than a paragraph, and it is in the binary rather
-than in a comment: `menu::DEFERRED` is twenty-four commands, each carrying the
+than in a comment: `menu::DEFERRED` is twenty-three commands, each carrying the
 seam a later slice hangs it off, and each appears in its own menu **greyed under
 its own label** rather than being absent - because a menu that omits a command
 cannot be told from a server that refused it. Ten of them are the
-administration windows (Accounts, Folder Access, Server Settings, the two
-monitors, Change Password, Empty Trash, Broadcast, Kick / Ban, Refresh User
-List), and all but one of those is a **write** against a server - which is why
+administration windows (Accounts, Server Settings, the two monitors, Change
+Password, Empty Trash, Broadcast, Kick / Ban, Refresh User List), and most of
+those are a **write** against a server - which is why
 they are deferred together, since the read-only rule makes a write untestable
 against anything but `kdxd`. The rest are History, Appearance and All Servers;
 Copy All, Copy Name, Copy Description and Open URL; Pause and Delete
@@ -138,6 +138,64 @@ commands that used to be grey, each form, and every string at the 255 bytes a
 peer can actually send. The long-name sheet was wrong the first time - it
 photographed row 1 where the listing sorts case-insensitively and the long name
 is row 2 - which is the whole argument for looking at the pictures.
+
+## Folder Access — the table that gates the file writes
+
+`kdx-gui/src/folderacl.rs` and four new `kdxd` handlers: 1100 Create, 1101
+Delete → 1102, 1103 Get → 1104, 1105 Set, beside the 1106 → 1107 the server
+already served. The codecs moved into `kdx-net` (`folder.rs`) because both
+sides need them now, and the server's copies are gone rather than duplicated.
+
+**This is what makes the last two slices usable by anybody but the owner.**
+Slice 10 gave the browser five writes; slice 11 measured that no ordinary class
+holds `delete_items`, `rename_items` or `move_out` in any stock folder item — so
+four of the five were refused for everyone but the owner, and nothing could
+grant them. `granting_delete_items_through_1105_makes_a_405_work` is the test
+that closes it: an account with every §7.5 file bit is refused a delete, an
+administrator ticks one box, and the same account's same request then works,
+with the file in `.trash` afterwards.
+
+### Two corrections the captures forced
+
+**The item id is at `+0x04` in a 1104**, not `+0x00`. `captures/rust21`'s three
+frames carry 0 at `+0x00` and 1, 0 and 2 at `+0x04` — exactly the ids the same
+server's 1107 gives `[Default]`, `UL` and `DB`. A 1107 record really does put it
+at `+0x00`; two records of one subject with the field in different places is
+unusual enough to look like a misreading, which is why §7.8 now states it with
+the numbers. Under the old reading every item parsed as id 0, and an 1105
+matching on id would have overwritten whichever item happened to be first.
+
+**A 1104 is padded to 4.** Those three frames are 196, 204 and 284 bytes where
+`0xb8 + name + description` is 194, 201 and 281. Our builder did not pad, so
+every 1104 it sent was two or three bytes short of a real one.
+
+Both survived slice 11 because that slice's capture test only **parsed** the
+frames. A reader driven by the length fields cannot notice a trailing
+difference, and it reads a field from wherever it is told to. The test
+re-encodes and compares now, which is the walk-proves-itself rule applied to a
+record instead of a list — and our 1104 is byte-identical to the vendor's for
+all three stock items.
+
+### The window
+
+One panel, as `impl/kdx_gui.py::fa_window` is: the items, the account classes,
+the fifteen privileges of whichever class is selected, and the name and
+description underneath. Unlike the newsgroup grid these fifteen are
+**independent** — a drop box is `see_folder` *without* `see_folder_content`, and
+that combination is what makes it one — so the grid is fifteen check boxes and
+the mask is exactly what they say.
+
+Two things it would be easy to get wrong, and both are tested:
+
+* **A rename identifies the item by the name it was loaded under.** An 1105
+  carries a third string at `+0xb1` saying which item it edits, so the record's
+  own name can be the *new* one. Sending the Name box as the identifier would
+  look for a name that does not exist yet and rename nothing — and would look
+  correct in any test that never renames.
+* **The boxes are folded back into the record on every change.** They show one
+  class's mask, and switching class redraws them; without the write-back,
+  ticking class 1's boxes and then glancing at class 2 throws class 1's edits
+  away silently.
 
 ## Get Info — one command, two frames
 

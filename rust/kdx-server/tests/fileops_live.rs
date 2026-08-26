@@ -42,6 +42,7 @@ use std::time::Duration;
 
 use kdx_net::conn::Conn;
 use kdx_net::files;
+use kdx_net::folder;
 use kdx_net::messages;
 
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -894,4 +895,203 @@ fn get_user_info_answers_a_153_and_is_gated() {
     assert_eq!(t, 1);
     assert_eq!(code(&p), (3, 103), "a missing user is 3/103, not 1/20");
     println!("  152 for a user who is not there -> {:?}", code(&p));
+}
+
+// --- §7.8 Folder Access, the write side -------------------------------------
+
+/// **Editing the folder table is what makes the file writes usable.**
+///
+/// This is the test the last three slices were building towards. Slice 10 gave
+/// the browser five writes; slice 11's capture then measured that no ordinary
+/// class holds `delete_items` in any stock folder item, so for everybody but
+/// the owner a Delete is refused however the §7.5 account bitmap is set. There
+/// was no way to grant it, because nothing could edit the §7.8 table.
+///
+/// So: an account with every §7.5 file bit is refused a delete, an
+/// administrator grants `delete_items` to its class through 1103 → 1105, and
+/// the same account's same request then works — and the file is in `.trash`.
+/// Nothing about the account changed between the two attempts.
+#[test]
+fn granting_delete_items_through_1105_makes_a_405_work() {
+    let Some(server) = start_with(
+        "acl-write",
+        &["power:powerpw:user+upload,delete,rename,move"],
+    ) else {
+        return;
+    };
+    let root = server.root.clone();
+    let mut power = login_as(&server.addr, "power", "powerpw");
+
+    // Before: refused by the folder table, not by the account.
+    assert!(
+        !attempt_in(&mut power, "405", &uploads()),
+        "the stock UL item grants no delete_items to any ordinary class"
+    );
+    assert!(
+        root.join("Uploads [UL]").join("up.txt").is_file(),
+        "and nothing was deleted"
+    );
+    println!("  before: 405 in Uploads [UL] refused, file still there");
+
+    // The administrator reads the UL item, adds one bit for the User class,
+    // and writes it back.
+    let mut admin = login_as(&server.addr, "admin", "adminpass");
+    let (t, p) = ask(&mut admin, folder::op::GET, b"UL", folder::op::INFO);
+    assert_eq!(t, folder::op::INFO, "1103 answered {:?}", code(&p));
+    let (mut item, _) = folder::parse_set_folder_access(&p).expect("a 1104 parses");
+    assert_eq!(item.name, "UL");
+    assert_eq!(item.id, 0, "the vendor ships UL as item 0, and the id is at +0x04");
+
+    const USER_CLASS: u8 = 1;
+    let before = item.mask_for_class(USER_CLASS);
+    assert!(
+        !folder::folder_allows(before, "delete_items"),
+        "the fixture must start without it, or this test proves nothing"
+    );
+    item.set_mask_for_class(
+        USER_CLASS,
+        before | folder::folder_privilege_mask(&["delete_items"]),
+    );
+    let (t, p) = ask(
+        &mut admin,
+        folder::op::SET,
+        // The identifying name says WHICH item; the record's name is the new
+        // one, and here they are the same because nothing is being renamed.
+        &folder::build_set_folder_access(&item, "UL"),
+        1,
+    );
+    assert_eq!((t, code(&p)), (1, (0, 0)), "1105 was refused");
+    println!("  granted 'delete_items' to class {USER_CLASS} on UL");
+
+    // Read it back off the server rather than trusting the ack.
+    let (_, p) = ask(&mut admin, folder::op::GET, b"UL", folder::op::INFO);
+    let (again, _) = folder::parse_set_folder_access(&p).expect("parses");
+    assert!(
+        folder::folder_allows(again.mask_for_class(USER_CLASS), "delete_items"),
+        "the server did not keep the bit"
+    );
+    assert_eq!(again.id, item.id, "and it edited the item, it did not add one");
+
+    // After: the same account, the same request.
+    assert!(
+        attempt_in(&mut power, "405", &uploads()),
+        "the account bitmap has not changed; the folder table has"
+    );
+    assert!(
+        !root.join("Uploads [UL]").join("up.txt").exists(),
+        "gone from the folder"
+    );
+    assert!(
+        root.join(".trash").join("up.txt").symlink_metadata().is_ok(),
+        "and in the trash, because 405 is a move and not an unlink"
+    );
+    println!("  after: 405 allowed, up.txt is in .trash");
+}
+
+/// Create, list, rename through the identifying name, and delete.
+#[test]
+fn the_folder_access_table_round_trips_through_1100_1105_and_1101() {
+    let Some(server) = start_with("acl-crud", &[]) else {
+        return;
+    };
+    let mut c = login_as(&server.addr, "admin", "adminpass");
+
+    // A stock server ships three, and this one ships the vendor's three.
+    let (t, p) = ask(&mut c, folder::op::GET_LIST, &[], folder::op::LIST);
+    assert_eq!(t, folder::op::LIST);
+    let (n, items) = folder::parse_folder_access_list(&p).expect("a 1107 parses");
+    assert_eq!(n as usize, items.len(), "the walk landed on every record");
+    assert_eq!(items.len(), 3, "the three stock items");
+    let mut names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, vec!["DB", "UL", "[Default]"]);
+    println!("  1106 -> 1107: {names:?}");
+
+    // Create one.
+    let made = folder::FolderAccess {
+        name: "TEAM".to_string(),
+        description: "the team's folder".to_string(),
+        class_privileges: {
+            let mut m = [0u32; folder::CLASS_SLOTS];
+            m[0] = folder::FOLDER_ALL;
+            m[1] = folder::folder_privilege_mask(&["see_folder", "read_files"]);
+            m
+        },
+        ..Default::default()
+    };
+    let (_, p) = ask(
+        &mut c,
+        folder::op::CREATE,
+        &folder::build_create_folder_access(&made),
+        1,
+    );
+    assert_eq!(code(&p), (0, 0), "1100 was refused");
+
+    let (_, p) = ask(&mut c, folder::op::GET, b"TEAM", folder::op::INFO);
+    let (got, _) = folder::parse_set_folder_access(&p).expect("parses");
+    assert_ne!(got.id, 0, "the server assigns the id, not the client");
+    assert_eq!(got.description, "the team's folder");
+    assert_eq!(
+        folder::decode_folder_privileges(got.mask_for_class(1)),
+        vec!["see_folder", "read_files"],
+        "the masks survived the round trip"
+    );
+    println!("  1100 -> created {:?} as item {}", got.name, got.id);
+
+    // **Rename it**, which is the whole point of the identifying name: the
+    // record's own name field is the NEW one.
+    let mut renamed = got.clone();
+    renamed.name = "SQUAD".to_string();
+    let (_, p) = ask(
+        &mut c,
+        folder::op::SET,
+        &folder::build_set_folder_access(&renamed, "TEAM"),
+        1,
+    );
+    assert_eq!(code(&p), (0, 0));
+    let (t, _) = ask(&mut c, folder::op::GET, b"TEAM", folder::op::INFO);
+    assert_eq!(t, 1, "the old name is gone");
+    let (_, p) = ask(&mut c, folder::op::GET, b"SQUAD", folder::op::INFO);
+    let (after, _) = folder::parse_set_folder_access(&p).expect("parses");
+    assert_eq!(after.id, got.id, "a rename edits the item, it does not add one");
+    println!("  1105 renamed TEAM -> SQUAD, still item {}", after.id);
+
+    // Delete it: §7.8's table says 1101 is answered by a 1102.
+    let (t, p) = ask(&mut c, folder::op::DELETE, b"SQUAD", folder::op::DELETED);
+    assert_eq!(t, folder::op::DELETED, "1101 answered {:?}", code(&p));
+    assert_eq!(
+        folder::parse_folder_access_deleted(&p),
+        Some(after.id),
+        "the 1102 names the item that went"
+    );
+    let (_, p) = ask(&mut c, folder::op::GET_LIST, &[], folder::op::LIST);
+    let (_, left) = folder::parse_folder_access_list(&p).expect("parses");
+    assert_eq!(left.len(), 3, "back to the three stock items");
+    println!("  1101 -> 1102, three items left");
+}
+
+/// An ordinary class cannot read the table, let alone write it.
+#[test]
+fn the_folder_access_table_is_administrator_only_on_a_stock_server() {
+    let Some(server) = start_with("acl-gate", &["plain:plainpw:user"]) else {
+        return;
+    };
+    let mut c = login_as(&server.addr, "plain", "plainpw");
+    for (op, body) in [
+        (folder::op::GET_LIST, &[][..]),
+        (folder::op::GET, b"UL"),
+        (folder::op::CREATE, b"UL"),
+        (folder::op::SET, b"UL"),
+        (folder::op::DELETE, b"UL"),
+    ] {
+        let (t, p) = ask(&mut c, op, body, 0xFFFF);
+        assert_eq!(t, 1, "{op} answered something other than a refusal");
+        assert_eq!(
+            code(&p),
+            (1, 20),
+            "{op} must be denied: §7.8's byte 3 0x10 is set in Administrator \
+             and clear in User and Guest"
+        );
+    }
+    println!("  1100/1101/1103/1105/1106 all denied to the User class");
 }

@@ -4048,6 +4048,39 @@ The one residual assumption is the ordering *within* the pair {19, 18}; a single
 capture ticking only "Can Rename Items" would settle it, though it would have to
 contradict the ordering rule the other thirteen bits follow.
 
+`CONFIRMED` — **the 1104 record's layout, and the item id is at `+0x04`.**
+
+| Offset | Type | Field |
+|---|---|---|
+| `+0x00` | `u32be` | `??` — **zero in all three captures** |
+| `+0x04` | `u32be` | **item id** |
+| `+0x08` | `u32be` | linked folder id |
+| `+0x0c` | 32 × `u32be` | per-class privilege masks, class 0 first |
+| `+0x8c` | `u32be` | the `[Owner]` entry |
+| `+0xad` | `u8` | name length |
+| `+0xaf` | `u8` | description length |
+| `+0xb1` | `u8` | **identifying name** length — 1105 only (below) |
+| `+0xb8` | | the strings in order, then padding to a 4-byte boundary |
+
+**The id is at `+0x04` in a 1104 and at `+0x00` in a 1107 record**, which is
+worth stating with the numbers because two records of the same subject with a
+field in different places reads like a misreading. `captures/rust21`'s three
+1104s carry 0 at `+0x00` and **1, 0 and 2** at `+0x04` — exactly the ids the
+same server's 1107 gives `[Default]`, `UL` and `DB`.
+
+**The record is padded to 4.** Those three are 196, 204 and 284 bytes where
+`0xb8 + name + description` is 194, 201 and 281 — pads of 2, 3 and 3. A reader
+driven by the length fields cannot notice, which is how an implementation comes
+to omit it; re-encoding a captured record and comparing is what finds it.
+
+**1105 Set Folder Access adds a third string**, the *identifying name*, whose
+length is the `u8` at `+0xb1` and whose body follows the description. It says
+**which** item is being edited, which is what lets the record's own name field
+be the *new* name — an 1105 matched on the record's name alone would look for a
+name that does not exist yet. `impl/kdx/messages.py::build_set_folder_access`
+builds this shape, and it preserves the header wholesale (`info_record[:0xb8]`),
+which is why it carries the id correctly without knowing where it is.
+
 `CONFIRMED` — **the three stock items in full**, read off a fresh 1.620 server
 with a 1106 → 1107 and then a 1103 → 1104 per item (`captures/rust21/`, with the
 four frames saved beside the log):

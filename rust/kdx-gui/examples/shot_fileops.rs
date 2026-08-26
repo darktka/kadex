@@ -402,5 +402,90 @@ fn main() {
         ui.render_sheet(Some(&out("gui-info-user")));
     }
 
-    println!("wrote captures/rust22/gui-files-*.png and gui-info-*.png");
+    // --- the §7.8 Folder Access editor --------------------------------------
+    {
+        let (mut ui, mut c, _rx) = browser(listing.clone());
+        let mut ev: Vec<Event> = Vec::new();
+        kdx_gui::folderacl::open(&mut ui, 1, &mut ev);
+        c.on_frame(&mut ui, &ev);
+        deliver(
+            &mut c,
+            &mut ui,
+            506,
+            class_list(&["Administrator", "User", "Guest", "Custom Class 1"]),
+        );
+        let mut ul = kdx_net::folder::FolderAccess {
+            id: 0,
+            folder_id: 43,
+            name: "UL".to_string(),
+            description: "Uploads folder.".to_string(),
+            ..Default::default()
+        };
+        // The vendor's own numbers (captures/rust21): everything for class 0,
+        // and ten of the fifteen for the rest.
+        ul.set_mask_for_class(0, kdx_net::folder::FOLDER_ALL);
+        for cls in 1..32u8 {
+            ul.set_mask_for_class(cls, 0xfde0_0000);
+        }
+        deliver(
+            &mut c,
+            &mut ui,
+            kdx_net::folder::op::LIST,
+            kdx_net::folder::build_folder_access_list(&[
+                kdx_net::folder::FolderAccess {
+                    id: 1,
+                    folder_id: 0,
+                    name: "[Default]".to_string(),
+                    description: "If a folder and its parents do not specify an access item, this item is used by default.".to_string(),
+                    ..Default::default()
+                },
+                ul.clone(),
+                kdx_net::folder::FolderAccess {
+                    id: 2,
+                    folder_id: 44,
+                    name: "DB".to_string(),
+                    description: "Dropbox.".to_string(),
+                    ..Default::default()
+                },
+            ]),
+        );
+        deliver(
+            &mut c,
+            &mut ui,
+            kdx_net::folder::op::INFO,
+            kdx_net::folder::build_folder_access_info(&ul),
+        );
+        // Class 1, which is where the interesting mask is: ten ticked and the
+        // five an ordinary class never holds on a stock server left clear.
+        let list = ids::FOLDER_ACL_WIN + 0x02;
+        let r = rect_of(&ui, ids::FOLDER_ACL_WIN, list);
+        let h = ui.theme().row_h;
+        let p = Point::new(r.x + 20, r.y + h + 1 + h + h / 2);
+        for _ in 0..2 {
+            let mut ev: Vec<Event> = Vec::new();
+            ui.mouse_move(ids::FOLDER_ACL_WIN, p, &mut ev);
+            ui.mouse_down(ids::FOLDER_ACL_WIN, p, MouseButton::Primary, &mut ev);
+            ui.mouse_up(ids::FOLDER_ACL_WIN, p, MouseButton::Primary, &mut ev);
+            c.on_frame(&mut ui, &ev);
+        }
+        ui.render_sheet(Some(&out("gui-folder-access")));
+    }
+
+    println!("wrote captures/rust22/gui-files-*.png, gui-info-*.png and gui-folder-access.png");
+}
+
+/// A 506 payload — the shape `kdx-server`'s `build_account_class_list` writes.
+fn class_list(names: &[&str]) -> Vec<u8> {
+    let mut out = (names.len() as u32).to_be_bytes().to_vec();
+    for n in names {
+        let b = n.as_bytes();
+        let mut rec = vec![0u8; 0x30];
+        rec[0x2c] = b.len() as u8;
+        rec.extend_from_slice(b);
+        while rec.len() % 4 != 0 {
+            rec.push(0);
+        }
+        out.extend_from_slice(&rec);
+    }
+    out
 }
