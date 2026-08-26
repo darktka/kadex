@@ -1858,6 +1858,20 @@ impl session::FileService for Share {
         self.tree.rename(path, new_name).map_err(fault)
     }
 
+    /// 421 Empty Trash.
+    ///
+    /// **No §7.8 check**, and that is deliberate rather than an omission: the
+    /// trash is not a folder anybody can name, so there is no ACL entry
+    /// governing it and no path to judge. What gates this is §7.5's *Can Empty
+    /// Trash*, which `session.rs` has already checked — and which the stock
+    /// class bitmaps give to Administrator alone.
+    fn empty_trash(&self, state: &State, user_id: UserId) -> Result<usize, session::FileFault> {
+        // Still resolved through `who`, so an account that has been deleted or
+        // kicked between the request and here is refused rather than served.
+        let _ = Share::who(state, user_id)?;
+        self.tree.empty_trash().map_err(fault)
+    }
+
     fn search(
         &self,
         state: &State,

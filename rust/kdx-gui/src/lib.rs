@@ -38,6 +38,7 @@
 //!   fileops    the browser's writes: name, destination, delete, search
 //!   info       Get Info, for an item (409) and for a person (152)
 //!   folderacl  §7.8 Folder Access — the per-folder ACL editor
+//!   admin      kick and ban (150), broadcast (154), empty trash (421)
 //!   rooms      the chat-room list and its three boxes   chatwin  one room
 //!   newsgroup  New, Edit and Delete on a newsgroup — §7.6's two masks
 //!   banner     §6.1a's 106, decoded. No widget, no socket.
@@ -51,6 +52,7 @@
 
 use std::path::PathBuf;
 
+pub mod admin;
 pub mod banner;
 pub mod book;
 pub mod chatwin;

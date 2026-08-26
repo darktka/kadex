@@ -152,22 +152,19 @@ pub struct Deferred {
 ///
 /// `static`, not `const`: [`decode`] hands out `&'static Deferred`, and a
 /// `const` has no address to borrow.
-pub static DEFERRED: [&Deferred; 23] = [
+pub static DEFERRED: [&Deferred; 20] = [
     &HISTORY,
     &APPEARANCE,
     &VOICE,
     &ALL_SERVERS,
-    &BROADCAST,
     &ACCOUNTS,
     &SERVER_SETTINGS,
     &CONN_MONITOR,
     &PROC_MONITOR,
     &CHANGE_PASSWORD,
-    &EMPTY_TRASH,
     &COPY_ALL,
     &OPEN_URL,
     &COPY_DESCRIPTION,
-    &KICK_BAN,
     &REFRESH_USERS,
     // Slice 8 named twelve commands here; **nine are left**, and the three that
     // went are the newsgroup ones — 600 Create, 604 Set and 601 Delete, which
@@ -234,12 +231,6 @@ static ALL_SERVERS: Deferred = Deferred {
            the switching",
 };
 
-static BROADCAST: Deferred = Deferred {
-    action: LATER_BASE + 4,
-    label: "Broadcast…",
-    name: "Broadcast",
-    seam: "155 over NetCmd::Raw",
-};
 
 static ACCOUNTS: Deferred = Deferred {
     action: LATER_BASE + 5,
@@ -278,12 +269,6 @@ static CHANGE_PASSWORD: Deferred = Deferred {
     seam: "NetCmd::Raw",
 };
 
-static EMPTY_TRASH: Deferred = Deferred {
-    action: LATER_BASE + 11,
-    label: "Empty Trash",
-    name: "Empty Trash",
-    seam: "NetCmd::Raw",
-};
 
 static COPY_ALL: Deferred = Deferred {
     action: LATER_BASE + 12,
@@ -324,12 +309,6 @@ static COPY_DESCRIPTION: Deferred = Deferred {
     seam: "the clipboard seam, as Copy All",
 };
 
-static KICK_BAN: Deferred = Deferred {
-    action: LATER_BASE + 17,
-    label: "Kick / Ban…",
-    name: "Kick / Ban",
-    seam: "150 over NetCmd::Raw",
-};
 
 static REFRESH_USERS: Deferred = Deferred {
     action: LATER_BASE + 18,
@@ -654,6 +633,12 @@ pub enum Command {
     GetInfo,
     /// Open the §7.8 Folder Access editor (1106, and a 1103 per item).
     FolderAccess,
+    /// Open the kick dialog on the user the menu was opened over (150).
+    KickBan,
+    /// Open the broadcast box (154).
+    Broadcast,
+    /// Ask, then 421 Empty Trash.
+    EmptyTrash,
     /// A command that is in the menu to say it is not built. Unreachable by
     /// clicking — [`kdx_ui::widgets::Menu`] does not emit a pick for a disabled
     /// item — and decodable anyway, so a sidebar button can share the table and
@@ -720,6 +705,9 @@ pub fn decode(action: u32) -> Option<Command> {
         act::FILE_SEARCH => Some(Command::FileSearch),
         act::GET_INFO => Some(Command::GetInfo),
         act::FOLDER_ACCESS => Some(Command::FolderAccess),
+        act::KICK_BAN => Some(Command::KickBan),
+        act::BROADCAST => Some(Command::Broadcast),
+        act::EMPTY_TRASH => Some(Command::EmptyTrash),
         NOTICE => Some(Command::Notice),
         a if (act::SCALE..SCALE_END).contains(&a) => {
             Some(Command::Scale(act::SCALES[(a - act::SCALE) as usize]))
@@ -1064,14 +1052,14 @@ fn server_tail(f: &Facts, hidden: usize) -> Vec<MenuItem> {
         MenuItem::separator(),
         // The vendor's per-server submenu, in its own order: what you do to
         // people, then what an administrator does to the server.
-        later(&BROADCAST, MenuIcon::Chat),
+        MenuItem::new("Broadcast\u{2026}", act::BROADCAST).icon(MenuIcon::Chat),
         later(&ACCOUNTS, MenuIcon::User),
         MenuItem::new("Folder Access\u{2026}", act::FOLDER_ACCESS).icon(MenuIcon::File),
         later(&SERVER_SETTINGS, MenuIcon::Gear),
         later(&CONN_MONITOR, MenuIcon::Info),
         later(&PROC_MONITOR, MenuIcon::Gear),
         later(&CHANGE_PASSWORD, MenuIcon::Gear),
-        later(&EMPTY_TRASH, MenuIcon::Delete),
+        MenuItem::new("Empty Trash\u{2026}", act::EMPTY_TRASH).icon(MenuIcon::Delete),
         MenuItem::separator(),
         // Last, because wanting another server is the usual reason for opening
         // this menu — `kdx_gui.py::server_menu`'s own docstring.
@@ -1166,7 +1154,7 @@ pub fn user_context_menu(row: Option<usize>) -> Vec<MenuItem> {
             MenuItem::new("Invite To Chat…", act::CHAT_INVITE).icon(MenuIcon::User),
             later(&PRIVATE_CHAT, MenuIcon::User),
             MenuItem::separator(),
-            later(&KICK_BAN, MenuIcon::Delete),
+            MenuItem::new("Kick / Ban\u{2026}", act::KICK_BAN).icon(MenuIcon::Delete),
             MenuItem::separator(),
         ]);
     }

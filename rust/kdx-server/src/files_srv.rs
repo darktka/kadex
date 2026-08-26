@@ -847,6 +847,45 @@ impl Tree {
         Ok(())
     }
 
+    /// 421 Empty Trash — the one file operation that really deletes.
+    ///
+    /// Built from the root directly and never through [`Tree::resolve`], for
+    /// the reason [`check_component`] gives: the resolver refuses a leading
+    /// dot, so `.trash` has no resolvable path and a caller could not name it
+    /// even to empty it. That is the same rule that keeps a deleted file from
+    /// being read back, and this is the one place inside it.
+    ///
+    /// A trash that is not there is **not** an error: it means nothing has been
+    /// deleted yet, and "emptied 0 items" is the truth.
+    ///
+    /// One entry that will not go does not fail the rest. An unlink can lose to
+    /// a permission or a race, and refusing the whole request because of one
+    /// leftover would leave an operator unable to clear a trash they can see.
+    pub fn empty_trash(&self) -> Result<usize, TreeError> {
+        let trash = self.root.join(TRASH_DIR);
+        let Ok(entries) = fs::read_dir(&trash) else {
+            return Ok(0);
+        };
+        let mut gone = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            // `symlink_metadata`, so an alias somebody deleted is unlinked as
+            // the link it is and never followed out of the share.
+            let Ok(md) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let removed = if md.is_dir() {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+            if removed.is_ok() {
+                gone += 1;
+            }
+        }
+        Ok(gone)
+    }
+
     /// 452 File Search: every item whose name contains `term`, case-folded.
     ///
     /// Returns each hit with its **full path from the share root**, which is

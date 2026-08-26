@@ -12,14 +12,35 @@
 //! of one record is how they drift. `kdx-server` now converts its own state
 //! type and calls these.
 //!
-//! # Two records, and the item id is not in the same place
+//! # The handle is the NAME, and the number is not a handle
 //!
-//! A 1107 record puts the id at `+0x00`; a **1104 puts it at `+0x04`** and
-//! leaves `+0x00` zero. That is not a misreading — `captures/rust21`'s three
-//! 1104s carry 1, 0 and 2 at `+0x04`, exactly the ids the same server's 1107
-//! gives `[Default]`, `UL` and `DB`. Getting it wrong is quiet: every item
-//! reads as id 0, and an 1105 that matches on id then edits whichever item
-//! happens to be first.
+//! 1101, 1103 and 1105's identifying string all take the item's **raw name**,
+//! and that is the only thing the protocol addresses an item by.
+//!
+//! There is a `u32be` in each record that looks like an id — at `+0x00` in a
+//! 1107 record and at `+0x04` in a 1104, which is itself worth stating because
+//! the same field in two places reads like a misreading. But the vendor's own
+//! frames say it is **not unique**: across seven captured 1107s it is 1 for
+//! `[Default]`, 2 for `DB`, and **0 for `UL` and for every item the server
+//! created** (`captures/fa-1107-multi.bin` has six such items, all 0). Nothing
+//! may key on it, and this port does not: `kdx-server` matches an edit by name.
+//!
+//! It is carried because a record has to round-trip, and it is called `id`
+//! because that is what it looks like. What it means is `OPEN`.
+//!
+//! # The reply's lengths are `u16be`, the request's are `u8`
+//!
+//! `+0xac` name, `+0xae` description, `+0xb0` identifying name — each a `u16be`
+//! whose high byte is zero in every capture, so a `u8` at `+0xad`/`+0xaf`/`+0xb1`
+//! reads the same value and cannot be told apart by any observed frame.
+//! `fa-1104-B255.bin` is the one that shows the shape: `0004 00ff 0000` for a
+//! four-byte name and a **255**-byte description.
+//!
+//! §7.8 measured the asymmetry directly — a size-consistent `u16be` description
+//! in a **1100** was refused while the `u8` form stored 44 characters, and the
+//! reply side round-trips 255. Since the request caps at 255, the two readings
+//! can never disagree on a value that got in; this writes and reads the `u16be`
+//! because that is what the vendor's records are.
 //!
 //! # What the fifteen bits are
 //!
@@ -113,7 +134,10 @@ pub fn folder_allows(mask: u32, name: &str) -> bool {
 /// One Folder Access item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderAccess {
-    /// The item handle. `+0x04` in a 1104, `+0x00` in a 1107 record.
+    /// The number at `+0x04` (1104) or `+0x00` (1107 record).
+    ///
+    /// **Not a handle** — see this module's header. Carried so a record
+    /// round-trips; never keyed on.
     pub id: u32,
     /// §7.8's *linked folder id*, which §6.3 confirms a 401 carries at `+0x30`
     /// and which the vendor client uses as a **direct icon selector**.
@@ -199,11 +223,13 @@ fn build_record(it: &FolderAccess, identifies: Option<&str>) -> Vec<u8> {
         body[off..off + 4].copy_from_slice(&mask.to_be_bytes());
     }
     body[0x8c..0x90].copy_from_slice(&it.owner_privileges.to_be_bytes());
-    // `wire_capped` bounds each to 0xFF, so none of these can truncate.
-    body[0xad] = name.len() as u8;
-    body[0xaf] = desc.len() as u8;
+    // **`u16be`, not `u8`** — see the header. `wire_capped` bounds each to
+    // 0xFF, so the high byte is always zero and this is byte-identical to
+    // writing the low one; it is written as the vendor writes it.
+    body[0xac..0xae].copy_from_slice(&(name.len() as u16).to_be_bytes());
+    body[0xae..0xb0].copy_from_slice(&(desc.len() as u16).to_be_bytes());
     if !ident.is_empty() {
-        body[0xb1] = ident.len() as u8;
+        body[0xb0..0xb2].copy_from_slice(&(ident.len() as u16).to_be_bytes());
     }
     body.extend_from_slice(&name);
     body.extend_from_slice(&desc);
@@ -226,9 +252,9 @@ pub fn parse_set_folder_access(payload: &[u8]) -> Option<(FolderAccess, String)>
     if payload.len() < RECORD_HEAD {
         return None;
     }
-    let nl = *payload.get(0xad)? as usize;
-    let dl = *payload.get(0xaf)? as usize;
-    let il = *payload.get(0xb1)? as usize;
+    let nl = be16(payload, 0xac)? as usize;
+    let dl = be16(payload, 0xae)? as usize;
+    let il = be16(payload, 0xb0)? as usize;
     let a = RECORD_HEAD.checked_add(nl)?;
     let b = a.checked_add(dl)?;
     let c = b.checked_add(il)?;
@@ -319,6 +345,13 @@ pub fn parse_folder_access_list(payload: &[u8]) -> Option<(u32, Vec<FolderAccess
 }
 
 /// Build a 1102 Folder Access Deleted.
+///
+/// **This payload is invented.** §7.8's table names the opcode and describes
+/// nothing, and no 1102 has been captured. A `u32be` item id is what
+/// `impl/kdxsrv` chose and what this reproduces so the two agree; nothing may
+/// depend on it, and the number it carries is not a handle anyway (see the
+/// header). A client that wants to know what the table looks like afterwards
+/// should send a 1106.
 pub fn build_folder_access_deleted(item_id: u32) -> [u8; 4] {
     item_id.to_be_bytes()
 }

@@ -3293,3 +3293,144 @@ pub fn parse_user_info(payload: &[u8]) -> Option<UserInfo> {
     out.class_name = class_name;
     Some(out)
 }
+
+// --- §7.10 disconnect, ban and broadcast — 150 / 151 / 154 / 155 -----------
+
+/// The longest ban a real server keeps: `0x80000` seconds, a little over six
+/// days. §7.10, read out of the vendor's own 150 handler and then measured.
+pub const BAN_MAX: u32 = 0x80000;
+
+/// The fixed part of a 150 Disconnect User.
+pub const DISCONNECT_HEAD: usize = 0x18;
+
+/// The fixed part of a 155 Rcv Broadcast — **28 bytes, not the 16 a 154 uses**.
+pub const BROADCAST_PUSH_HEAD: usize = 28;
+
+/// The fixed part of a 154 Send Broadcast.
+pub const BROADCAST_HEAD: usize = 16;
+
+/// 150 Disconnect User, decoded (§7.10).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DisconnectUser {
+    /// `u32be` at `+0x00`.
+    pub user_id: u32,
+    /// `u32be` at `+0x08` — **seconds**, not a flag.
+    ///
+    /// 0 disconnects and nothing more; anything else bans the target's
+    /// **address** until that many seconds from now. Two things to know before
+    /// testing one, both from §7.10: the ban is by address and not by account,
+    /// so a second account on the same machine goes with it — and a real server
+    /// exempts loopback outright, so a ban tried over `127.0.0.1` appears to do
+    /// nothing at all.
+    pub ban_seconds: u32,
+    /// `+0x11` bit `0x01`: the target is cut off **without being told why**.
+    pub quiet: bool,
+    /// The `u8` length at `+0x14`, three pad bytes, and the text from `+0x18`.
+    pub message: String,
+}
+
+/// Build a 150.
+///
+/// The duration is clamped to [`BAN_MAX`] here rather than left to the server,
+/// because a client that sends more has asked for something no server will do
+/// and should not be told it worked.
+pub fn build_disconnect_user(d: &DisconnectUser) -> Vec<u8> {
+    let msg = wire_capped(&d.message, 0xFF);
+    let mut out = vec![0u8; DISCONNECT_HEAD];
+    out[0x00..0x04].copy_from_slice(&d.user_id.to_be_bytes());
+    if d.ban_seconds != 0 {
+        out[0x08..0x0c].copy_from_slice(&d.ban_seconds.min(BAN_MAX).to_be_bytes());
+    }
+    if d.quiet {
+        out[0x11] = 0x01;
+    }
+    // `wire_capped` bounds it to 0xFF, so this cannot truncate.
+    out[0x14] = msg.len() as u8;
+    out.extend_from_slice(&msg);
+    out
+}
+
+/// Read a 150.
+///
+/// **A bare user id is refused**, which is the shape §7.10 records as the reason
+/// the first probe of this opcode was answered with silence: the vendor wants
+/// the whole `0x18` header.
+pub fn parse_disconnect_user(payload: &[u8]) -> Option<DisconnectUser> {
+    if payload.len() < DISCONNECT_HEAD {
+        return None;
+    }
+    let len = *payload.get(0x14)? as usize;
+    let end = DISCONNECT_HEAD.checked_add(len)?;
+    Some(DisconnectUser {
+        user_id: be32(payload, 0x00)?,
+        ban_seconds: be32(payload, 0x08)?.min(BAN_MAX),
+        quiet: payload.get(0x11).is_some_and(|b| b & 0x01 != 0),
+        message: text(payload.get(DISCONNECT_HEAD..end)?),
+    })
+}
+
+/// Build a 151 Disconnect Message — what the target is told before the socket
+/// goes.
+///
+/// §7.10 has it *"carrying the text and the admin's name"* and nothing more
+/// precise, so this is the 150's own shape with the two strings appended, which
+/// is what `impl/kdxsrv` sends. `LIKELY`, and said so at the call site.
+pub fn build_disconnect_message(by: &str, message: &str) -> Vec<u8> {
+    let who = wire_capped(by, 0xFF);
+    let msg = wire_capped(message, 0xFF);
+    let mut out = vec![0u8; DISCONNECT_HEAD];
+    out[0x14] = msg.len() as u8;
+    out[0x15] = who.len() as u8;
+    out.extend_from_slice(&msg);
+    out.extend_from_slice(&who);
+    out
+}
+
+/// Read a 151: the message, then who sent it.
+pub fn parse_disconnect_message(payload: &[u8]) -> Option<(String, String)> {
+    if payload.len() < DISCONNECT_HEAD {
+        return None;
+    }
+    let ml = *payload.get(0x14)? as usize;
+    let wl = *payload.get(0x15)? as usize;
+    let a = DISCONNECT_HEAD.checked_add(ml)?;
+    let b = a.checked_add(wl)?;
+    Some((
+        text(payload.get(DISCONNECT_HEAD..a)?),
+        payload.get(a..b).map(text).unwrap_or_default(),
+    ))
+}
+
+/// Build a 154 Send Broadcast Message: a 16-byte header then the text.
+pub fn build_broadcast_request(text: &str) -> Vec<u8> {
+    let mut out = vec![0u8; BROADCAST_HEAD];
+    out.extend_from_slice(&wire_capped(text, 0x4000));
+    out
+}
+
+/// Read a 154.
+pub fn parse_broadcast_request(payload: &[u8]) -> Option<String> {
+    Some(text(payload.get(BROADCAST_HEAD..)?))
+}
+
+/// Build a 155 Rcv Broadcast Message.
+///
+/// **28 bytes of header, not 16.** §7.10 is `CONFIRMED` on this and on how it
+/// was found: broadcasting `"ABCDEFGH"` produced a 36-byte payload with the
+/// text at offset 28, and reading it with the 154's header leaves twelve NUL
+/// bytes in front of the message. Two shapes for one message is exactly the
+/// kind of thing a port carries over by assuming symmetry.
+pub fn build_broadcast_push(from: u32, text: &str) -> Vec<u8> {
+    let mut out = vec![0u8; BROADCAST_PUSH_HEAD];
+    out[0x00..0x04].copy_from_slice(&from.to_be_bytes());
+    out.extend_from_slice(&wire_capped(text, 0x4000));
+    out
+}
+
+/// Read a 155: the sender's user id and the text.
+pub fn parse_broadcast_push(payload: &[u8]) -> Option<(u32, String)> {
+    Some((
+        be32(payload, 0)?,
+        text(payload.get(BROADCAST_PUSH_HEAD..)?),
+    ))
+}

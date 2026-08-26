@@ -1095,3 +1095,208 @@ fn the_folder_access_table_is_administrator_only_on_a_stock_server() {
     }
     println!("  1100/1101/1103/1105/1106 all denied to the User class");
 }
+
+// --- §7.10 kick, ban and broadcast, and §7.3's 421 --------------------------
+
+/// 421 really deletes what 405 moved aside.
+#[test]
+fn empty_trash_clears_what_delete_put_there() {
+    let Some(server) = start_with("trash", &["plain:plainpw:guest+-upload,-download"]) else {
+        return;
+    };
+    let root = server.root.clone();
+    let mut c = login_as(&server.addr, "admin", "adminpass");
+
+    assert!(attempt_in(&mut c, "405", &root_folder()), "the owner may delete");
+    let trashed = root.join(".trash").join("target.txt");
+    assert!(trashed.symlink_metadata().is_ok(), "405 put it in .trash");
+
+    let (t, p) = ask(&mut c, 421, &[], 1);
+    assert_eq!((t, code(&p)), (1, (0, 0)), "421 was refused");
+    assert!(
+        trashed.symlink_metadata().is_err(),
+        "421 did not empty the trash"
+    );
+    println!("  405 -> .trash, then 421 -> gone");
+
+    // Twice is not an error: an empty trash means nothing has been deleted.
+    let (_, p) = ask(&mut c, 421, &[], 1);
+    assert_eq!(code(&p), (0, 0), "421 on an empty trash must not be an error");
+
+    // And an ordinary class may not.
+    let mut plain = login_as(&server.addr, "plain", "plainpw");
+    let (_, p) = ask(&mut plain, 421, &[], 1);
+    assert_eq!(code(&p), (1, 20), "Can Empty Trash is byte 1 0x04");
+    println!("  421 twice -> ok; 421 without the bit -> {:?}", code(&p));
+}
+
+/// 150 kicks, tells the target why, and refuses the two cases it must.
+#[test]
+fn disconnect_user_kicks_and_is_gated_both_ways() {
+    let Some(server) = start_with(
+        "kick",
+        &[
+            "kicker:kickerpw:guest+disconnect_users",
+            "victim:victimpw:guest",
+            "armoured:armourpw:guest+cannot_be_disconnected",
+        ],
+    ) else {
+        return;
+    };
+
+    let mut victim = login_as(&server.addr, "victim", "victimpw");
+    victim
+        .send_message(
+            messages::op::SET_IDENTITY,
+            &messages::build_set_identity("Victim", None, None, None, 0),
+        )
+        .expect("a 100");
+    victim
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .expect("a short deadline");
+    while victim.read_frame().is_ok() {}
+    victim.set_read_timeout(Some(PATIENCE)).expect("back");
+
+    let mut c = login_as(&server.addr, "kicker", "kickerpw");
+    let uid = find_user(&mut c, "Victim");
+
+    // A session cannot kick itself.
+    let mine = find_user(&mut c, "fileops");
+    let (_, p) = ask(
+        &mut c,
+        150,
+        &messages::build_disconnect_user(&messages::DisconnectUser {
+            user_id: mine,
+            ..Default::default()
+        }),
+        1,
+    );
+    assert_eq!(code(&p), (1, 20), "a session kicked itself");
+
+    // The kick.
+    let (t, p) = ask(
+        &mut c,
+        150,
+        &messages::build_disconnect_user(&messages::DisconnectUser {
+            user_id: uid,
+            message: "off you go".to_string(),
+            ..Default::default()
+        }),
+        1,
+    );
+    assert_eq!((t, code(&p)), (1, (0, 0)), "150 was refused");
+
+    // The target is told why, and then the socket goes.
+    let mut told = None;
+    for _ in 0..16 {
+        let Ok((hdr, body)) = victim.read_frame() else {
+            break;
+        };
+        if hdr.msgtype == 151 {
+            told = messages::parse_disconnect_message(&body);
+            break;
+        }
+    }
+    let (why, by) = told.expect("no 151 reached the target");
+    assert_eq!(why, "off you go");
+    assert_eq!(by, "kicker", "the 151 names who did it");
+    println!("  150 -> 151 {why:?} by {by:?}, then the socket");
+
+    // *Cannot Be Disconnected* is a bit whose whole job is this refusal.
+    let mut armoured = login_as(&server.addr, "armoured", "armourpw");
+    armoured
+        .send_message(
+            messages::op::SET_IDENTITY,
+            &messages::build_set_identity("Armoured", None, None, None, 0),
+        )
+        .expect("a 100");
+    let armoured_id = find_user(&mut c, "Armoured");
+    let (_, p) = ask(
+        &mut c,
+        150,
+        &messages::build_disconnect_user(&messages::DisconnectUser {
+            user_id: armoured_id,
+            ..Default::default()
+        }),
+        1,
+    );
+    assert_eq!(code(&p), (1, 20), "byte 5 0x20 did not protect the target");
+    println!("  150 against 'cannot_be_disconnected' -> {:?}", code(&p));
+
+    // And without the privilege at all.
+    let mut nobody = login_as(&server.addr, "armoured", "armourpw");
+    let (_, p) = ask(
+        &mut nobody,
+        150,
+        &messages::build_disconnect_user(&messages::DisconnectUser {
+            user_id: armoured_id,
+            ..Default::default()
+        }),
+        1,
+    );
+    assert_eq!(code(&p), (1, 20), "byte 5 0x40 is the caller's gate");
+}
+
+/// 154 reaches everybody as a 155, and the two frames are different shapes.
+#[test]
+fn a_broadcast_reaches_every_session_as_a_155() {
+    let Some(server) = start_with(
+        "broadcast",
+        &["shouter:shoutpw:guest+disconnect_users", "ear:earpw:guest"],
+    ) else {
+        return;
+    };
+    let mut ear = login_as(&server.addr, "ear", "earpw");
+    ear.set_read_timeout(Some(Duration::from_millis(250)))
+        .expect("short");
+    while ear.read_frame().is_ok() {}
+    ear.set_read_timeout(Some(PATIENCE)).expect("back");
+
+    let mut c = login_as(&server.addr, "shouter", "shoutpw");
+    let (_, p) = ask(&mut c, 154, &messages::build_broadcast_request("ABCDEFGH"), 1);
+    assert_eq!(code(&p), (0, 0), "154 was refused");
+
+    let mut heard = None;
+    for _ in 0..16 {
+        let Ok((hdr, body)) = ear.read_frame() else {
+            break;
+        };
+        if hdr.msgtype == 155 {
+            // §7.10's own measurement: "ABCDEFGH" arrives as a 36-byte payload
+            // with the text at offset 28. If this is 24 the header is being
+            // built with the 154's 16 bytes.
+            assert_eq!(body.len(), 36, "a 155 has a 28-byte header, not 16");
+            heard = messages::parse_broadcast_push(&body);
+            break;
+        }
+    }
+    let (from, text) = heard.expect("no 155 reached the other session");
+    assert_eq!(text, "ABCDEFGH");
+    assert_ne!(from, 0, "the 155 names the sender");
+    println!("  154 -> 155 from {from}: {text:?}, 36 bytes");
+
+    // An ordinary class may not broadcast.
+    let mut quiet = login_as(&server.addr, "ear", "earpw");
+    let (_, p) = ask(&mut quiet, 154, &messages::build_broadcast_request("hello"), 1);
+    assert_eq!(code(&p), (1, 20));
+    println!("  154 without the bit -> {:?}", code(&p));
+}
+
+/// The user id of a nickname, off the user list rather than assumed — a fresh
+/// server numbers sessions 1, 2, 3… and an id below 256 is a fixture holding a
+/// field still (§1's recurring failure).
+fn find_user(c: &mut Conn, name: &str) -> u32 {
+    for _ in 0..32 {
+        let Ok((hdr, body)) = c.read_frame() else {
+            break;
+        };
+        if hdr.msgtype == 101 || hdr.msgtype == 102 || hdr.msgtype == 103 {
+            for u in messages::parse_user_list(&body).users {
+                if u.name == name {
+                    return u.user_id;
+                }
+            }
+        }
+    }
+    panic!("no user called {name:?} in any user list");
+}

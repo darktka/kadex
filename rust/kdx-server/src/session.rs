@@ -218,6 +218,9 @@ pub const GET_PROCESS_LIST: u32 = 802;
 /// See [`on_802_get_process_list`].
 pub const PROCESS_LIST: u32 = 803;
 /// See [`on_1106_get_folder_access_list`].
+/// 421 Empty Trash (§7.3) — empty request, and the one file operation
+/// that is not reversible.
+pub const EMPTY_TRASH: u32 = 421;
 pub const GET_FOLDER_ACCESS_LIST: u32 = 1106;
 /// See [`on_1106_get_folder_access_list`].
 pub const FOLDER_ACCESS_LIST: u32 = 1107;
@@ -775,6 +778,17 @@ pub trait FileService: Send + Sync {
         _path: &[String],
         _new_name: &str,
     ) -> Result<(), FileFault> {
+        Err(FileFault::NoShare)
+    }
+
+    /// 421 Empty Trash — really deletes what 405 moved aside. Returns how many
+    /// items went.
+    ///
+    /// **Not a path operation**, which is why it is its own method rather than
+    /// a `delete` with a path: the trash is a dotfile at the share root and the
+    /// resolver refuses a leading dot, so there is no path that names it and
+    /// there must not be.
+    fn empty_trash(&self, _state: &State, _user_id: UserId) -> Result<usize, FileFault> {
         Err(FileFault::NoShare)
     }
 
@@ -1663,6 +1677,9 @@ fn dispatch(
         files::op::SET_FILE_INFO => on_411_set_file_info(sess, body, r),
         files::op::FILE_SEARCH => on_452_file_search(sess, body, r),
         records::op::GET_USER_INFO => on_152_get_user_info(sess, body, r),
+        records::op::DISCONNECT_USER => on_150_disconnect_user(sess, body, r),
+        records::op::SEND_BROADCAST => on_154_send_broadcast(sess, body, r),
+        EMPTY_TRASH => on_421_empty_trash(sess, body, r),
         OPEN_CONNECTION_MONITOR => on_140_open_connection_monitor(sess, body, r),
         CLOSE_CONNECTION_MONITOR => on_141_close_connection_monitor(sess, body, r),
         GET_CONNECTION_MONITOR_INFO => on_142_get_connection_monitor_info(sess, body, r),
@@ -3251,6 +3268,173 @@ fn on_1106_get_folder_access_list(
 }
 
 // ===========================================================================
+// §7.10 kick, ban and broadcast — 150, 154, and §7.3's 421
+// ===========================================================================
+
+/// 150 Disconnect User (§7.10) — a kick, and a ban when the duration is not 0.
+///
+/// # Three checks, and the middle one is the interesting one
+///
+/// The caller needs *Can Disconnect Users* (byte 5 `0x40`), which §7.5 lists as
+/// **confirmed by behaviour**. The target must not hold *Cannot Be
+/// Disconnected* (byte 5 `0x20`) — a bit whose whole job is this refusal, and
+/// which would be pointless if the server did not check it. And a session
+/// cannot kick itself: not because anything measured says so, but because the
+/// alternative is an administrator hanging up on themselves by clicking a row
+/// they had selected, and the vendor's own client greys the command there.
+///
+/// # The ban is by ADDRESS
+///
+/// §7.10 measured that, and it is worth repeating where the code is: a second
+/// account on the same machine is banned with the first, and a real server
+/// exempts loopback outright — so a ban tried over `127.0.0.1` looks like it
+/// did nothing. `State::ban` has the same exemption for the same reason.
+fn on_150_disconnect_user(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    if !sess.may(privileges::bit::DISCONNECT_USERS) {
+        return r.denied();
+    }
+    let Some(req) = messages::parse_disconnect_user(body) else {
+        return r.refuse(1, 10);
+    };
+    if req.user_id == sess.user_id {
+        return r.denied();
+    }
+    let Some(handle) = sess.state.handle(req.user_id) else {
+        return r.refuse(3, 103);
+    };
+    let protected = sess
+        .state
+        .with_user(req.user_id, |u| {
+            sess.state
+                .may(u, privileges::bit::CANNOT_BE_DISCONNECTED)
+        })
+        .unwrap_or(false);
+    if protected {
+        return r.denied();
+    }
+
+    // The 151 goes FIRST and the ban and the socket close follow, because the
+    // point of the message is that the target reads it. `quiet` is §7.10's
+    // `+0x11` bit 0: cut off without being told why.
+    if !req.quiet {
+        // `LIKELY`: §7.10 has the 151 "carrying the text and the admin's name"
+        // and no byte layout, so this shape is `messages::build_disconnect_message`'s
+        // and is what `impl/kdxsrv` sends.
+        let _ = handle.push(
+            records::op::DISCONNECT_MESSAGE,
+            &messages::build_disconnect_message(&sess.login, &req.message),
+        );
+    }
+    if req.ban_seconds != 0 {
+        // The host, not the `host:port` — a ban on a port bans nothing, since
+        // the next connection gets a different one.
+        let host = handle.addr.ip().to_string();
+        sess.state.ban(&host, req.ban_seconds, &sess.login);
+    }
+    sess.state.say(format!(
+        "{} disconnected user {}{}",
+        log_safe(&sess.login, 32),
+        req.user_id,
+        if req.ban_seconds != 0 {
+            format!(" and banned the address for {}s", req.ban_seconds)
+        } else {
+            String::new()
+        },
+    ));
+    // **`hang_up`, not `shutdown`.** The latter clears the outbound queue, so
+    // it would throw away the 151 pushed four lines up — which is what the
+    // first version of this handler did, and what the live test caught by
+    // reading the target's socket rather than trusting the ack. `hang_up`
+    // drains first and then closes, and the close is what makes the session
+    // thread's blocking read return; `reap_dead` and the *User Departed* push
+    // follow from that as they do for any other disconnection.
+    handle.hang_up();
+    Ok(())
+}
+
+/// 154 Send Broadcast Message (§7.10) → a 155 to everybody.
+///
+/// **The two frames are different shapes**: a 154 has a 16-byte header and a
+/// 155 has 28. §7.10 is `CONFIRMED` on that, and on how it was found —
+/// broadcasting `"ABCDEFGH"` produced a 36-byte payload with the text at offset
+/// 28. Symmetry is the assumption to avoid here.
+///
+/// The privilege is **unmeasured**. §7.5's editor list has *Can Broadcast
+/// Messages* among the rows whose bit nobody has mapped, so this gates on *Can
+/// Disconnect Users* — the neighbouring administrative bit in the same byte,
+/// held by Administrator and by neither User nor Guest on a stock server. A
+/// choice, and the narrow one: it grants nobody anything they could not already
+/// do to a session.
+fn on_154_send_broadcast(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    if !sess.may(privileges::bit::DISCONNECT_USERS) {
+        return r.denied();
+    }
+    let Some(text) = messages::parse_broadcast_request(body) else {
+        return r.refuse(1, 10);
+    };
+    if text.is_empty() {
+        return r.refuse(1, 10);
+    }
+    let payload = messages::build_broadcast_push(sess.user_id, &text);
+    let n = sess
+        .state
+        .push(Audience::All, records::op::RCV_BROADCAST, &payload);
+    // The text is **not** logged: it came from a client, and a broadcast box is
+    // the easiest place on a server to type a fake log line into.
+    sess.state.say(format!(
+        "{} broadcast to {n} session(s)",
+        log_safe(&sess.login, 32),
+    ));
+    Ok(())
+}
+
+/// 421 Empty Trash (§7.3) — the one that really deletes.
+///
+/// Slice 9 built the trash and left this unimplemented on purpose, which meant
+/// a `kdxd` accumulated every deletion with no way to clear it but a shell.
+/// `files_srv::TRASH_DIR` is a dotfile inside the share, so it is unreachable
+/// through a listing and through a path both — which is why this cannot go
+/// through the [`FileService`] path seam and takes its own method.
+fn on_421_empty_trash(
+    sess: &mut Session,
+    _body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    if !sess.spend(r)? {
+        return Ok(());
+    }
+    // §7.5's measured table has *Can Empty Trash* at byte 1 `0x04`, which is
+    // one of the bits corroborated both ways in the vendor's own class editor.
+    if !sess.may(privileges::bit::EMPTY_TRASH) {
+        return r.denied();
+    }
+    match sess.files.empty_trash(&sess.state, sess.user_id) {
+        Ok(n) => {
+            sess.state.say(format!(
+                "{} emptied the trash ({n} item(s))",
+                log_safe(&sess.login, 32),
+            ));
+            Ok(())
+        }
+        Err(f) => refuse_file(r, f),
+    }
+}
+
+// ===========================================================================
 // §7.8 Folder Access — the write side
 // ===========================================================================
 //
@@ -3379,21 +3563,16 @@ fn on_1105_set_folder_access(
     if !sess.may(privileges::bit::VIEW_FOLDER_ACCESS) {
         return r.denied();
     }
-    let Some((mut edited, ident)) = records::parse_set_folder_access(body) else {
+    let Some((edited, ident)) = records::parse_set_folder_access(body) else {
         return r.refuse(1, 10);
     };
     // **The identifying name says WHICH item; the record's own name is the new
-    // one.** Resolving the identifier to an id here is what lets an 1105
-    // rename: `set_folder_access` matches on id first and on name second, and
-    // matching on the record's name alone would look for the new name and find
-    // nothing.
-    if !ident.is_empty() {
-        match sess.state.folder_access_by_name(&ident) {
-            Some(existing) => edited.id = existing.id,
-            None => return r.refuse(3, 103),
-        }
-    }
-    if sess.state.set_folder_access(&edited) {
+    // one**, which is what lets an 1105 rename. It is handed straight to
+    // `set_folder_access`, which matches on it: the record's number is not a
+    // usable key — the vendor gives every item its own server created a 0 —
+    // and matching on the record's *name* alone would look for the new name
+    // and find nothing.
+    if sess.state.set_folder_access(&ident, &edited) {
         sess.state.say(format!(
             "{} edited folder-access item {:?}",
             log_safe(&sess.login, 32),

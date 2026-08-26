@@ -4062,11 +4062,35 @@ contradict the ordering rule the other thirteen bits follow.
 | `+0xb1` | `u8` | **identifying name** length — 1105 only (below) |
 | `+0xb8` | | the strings in order, then padding to a 4-byte boundary |
 
-**The id is at `+0x04` in a 1104 and at `+0x00` in a 1107 record**, which is
-worth stating with the numbers because two records of the same subject with a
-field in different places reads like a misreading. `captures/rust21`'s three
-1104s carry 0 at `+0x00` and **1, 0 and 2** at `+0x04` — exactly the ids the
-same server's 1107 gives `[Default]`, `UL` and `DB`.
+**The number is at `+0x04` in a 1104 and at `+0x00` in a 1107 record**, which
+is worth stating because the same field in two places reads like a misreading.
+`captures/rust21`'s three 1104s carry 0 at `+0x00` and **1, 0 and 2** at
+`+0x04` — exactly what the same server's 1107 gives `[Default]`, `UL` and `DB`.
+
+`OPEN` — **what that number means.** It is not an item handle. Across
+`captures/fa-1107-multi.bin`'s seven items — six of them created through 1100 —
+**every created item carries 0**, and so does the stock `UL`. Only `[Default]`
+(1) and `DB` (2) differ. So it cannot address an item, and nothing may key on
+it: an edit keyed on it would match whichever zero came first, which on a stock
+share is `UL`.
+
+**Items are addressed by NAME.** 1101, 1103 and 1105's identifying string all
+take the item's raw name, with no length prefix and no path block, and the names
+in every captured list are unique. *Experiment:* create two items through 1100
+in a known order and read the 1107; if the number stays 0 for both it is not a
+counter at all, and the class of thing it could be narrows to a type or a flag.
+
+**A 1107 is sorted by name.** `[Default]`, `DB`, `UL` on a fresh server —
+alphabetical, not creation order — and `fa-1107-boundary.bin`'s nine items are
+in the same order, so it is not a coincidence of three.
+
+**The reply's lengths are `u16be`; the request's are `u8`.** `+0xac` name,
+`+0xae` description, `+0xb0` identifying name. Every value a request can carry
+has a zero high byte, so a `u8` at `+0xad`/`+0xaf`/`+0xb1` reads the same number
+and no captured frame can tell the two apart — `fa-1104-B255.bin` shows the
+shape as `0004 00ff` for a 4-byte name and a 255-byte description. §7.5's own
+note above measured the asymmetry from the other side: a size-consistent `u16be`
+description in a **1100** was refused while the `u8` form stored 44 characters.
 
 **The record is padded to 4.** Those three are 196, 204 and 284 bytes where
 `0xb8 + name + description` is 194, 201 and 281 — pads of 2, 3 and 3. A reader

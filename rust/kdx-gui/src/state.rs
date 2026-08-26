@@ -58,7 +58,15 @@ use kdx_ui::theme::Color;
 use kdx_ui::IndexedImage;
 
 use crate::banner::{self, Banner, SERVER_ICON};
+
+/// 155 Rcv Broadcast Message (§7.10) — a **push**, and the reason this file
+/// decodes it: `session::decode` turns the frames it knows into `NetEvent`s,
+/// and this one has no event of its own.
+const RCV_BROADCAST: u32 = 155;
+/// 151 Disconnect Message (§7.10) — why the socket is about to go.
+const DISCONNECT_MESSAGE: u32 = 151;
 use crate::files;
+use crate::text as gtext;
 use crate::session::{LinkState, NetEvent, Secret32, ServerId};
 use crate::store::LogKind;
 
@@ -1268,6 +1276,78 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
                 status: true,
                 ..Change::default()
             }
+        }
+
+        // 155 Rcv Broadcast Message (§7.10): one line from an administrator to
+        // every session, and it goes into **every room** rather than only the
+        // one on screen — the §4 rule this file applies to its own notices, and
+        // the whole point of a broadcast is that it is not missed.
+        //
+        // It is a NOTE and not a chat line: nobody said it in a room, and
+        // drawing it as though somebody had would put an administrator's words
+        // in a room's transcript under a name that is not in that room.
+        NetEvent::Frame {
+            msgtype: RCV_BROADCAST,
+            payload,
+        } => {
+            let Some((from, text)) = kdx_net::messages::parse_broadcast_push(payload) else {
+                return Change::default();
+            };
+            // A peer string, clipped before anything measures it (§4).
+            let who = st.user_name(from);
+            let note = format!("* broadcast from {who}: {} *", gtext::clip(&text, gtext::CLIP_PROSE));
+            let rooms: Vec<u32> = st.chats.keys().copied().collect();
+            let rooms = if rooms.is_empty() {
+                vec![PUBLIC_CHAT]
+            } else {
+                rooms
+            };
+            for cid in rooms {
+                let name = st.room_log_name(cid);
+                c.log(&name, LogKind::Note, "", &note);
+                let rows = c.rows(cid, &note, "", false);
+                st.push_rows(cid, rows);
+            }
+            st.status = note;
+            Change::all()
+        }
+
+        // 151 Disconnect Message (§7.10): why this session is about to end.
+        //
+        // **The socket closes immediately afterwards**, so the note has to be
+        // recorded now — the `Closed` arm's own line follows a moment later and
+        // says only that the link went. Without this, being kicked and being
+        // unplugged look identical.
+        NetEvent::Frame {
+            msgtype: DISCONNECT_MESSAGE,
+            payload,
+        } => {
+            let Some((why, by)) = kdx_net::messages::parse_disconnect_message(payload) else {
+                return Change::default();
+            };
+            let note = if why.is_empty() {
+                format!("* disconnected by {} *", gtext::clip(&by, gtext::CLIP_CELL))
+            } else {
+                format!(
+                    "* disconnected by {}: {} *",
+                    gtext::clip(&by, gtext::CLIP_CELL),
+                    gtext::clip(&why, gtext::CLIP_PROSE)
+                )
+            };
+            let rooms: Vec<u32> = st.chats.keys().copied().collect();
+            let rooms = if rooms.is_empty() {
+                vec![PUBLIC_CHAT]
+            } else {
+                rooms
+            };
+            for cid in rooms {
+                let name = st.room_log_name(cid);
+                c.log(&name, LogKind::Note, "", &note);
+                let rows = c.rows(cid, &note, "", false);
+                st.push_rows(cid, rows);
+            }
+            st.status = note;
+            Change::all()
         }
 
         // 106 Server Icon (§6.1a): the banner a board shows its clients, which

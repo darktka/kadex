@@ -58,8 +58,8 @@ use crate::state::{self, Change, Compose, ServerState};
 use crate::store::{self, LogKind};
 use crate::transfer::{self, Transfer, TransferId, XferMsg};
 use crate::{
-    book, chatwin, connect, fileops, files, folderacl, icon, identity, ids, info, menu, news,
-    newsgroup, newspost, pm, rooms, serverwin, session, text, xferwin, Args,
+    admin, book, chatwin, connect, fileops, files, folderacl, icon, identity, ids, info, menu,
+    news, newsgroup, newspost, pm, rooms, serverwin, session, text, xferwin, Args,
 };
 
 use crate::session::{Inbound, LinkState, NetCmd, NetEvent, ServerId, SessionHandle};
@@ -567,6 +567,16 @@ impl Context {
             _ => None,
         }
     }
+}
+
+/// Which of `admin`'s two server-wide forms a menu pick opens.
+///
+/// The kick is not here because it needs the row the menu was opened over; a
+/// broadcast and an empty-trash act on the whole server and need nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdminForm {
+    Broadcast,
+    EmptyTrash,
 }
 
 /// Which of `fileops`'s four forms a browser menu pick opens.
@@ -1243,6 +1253,10 @@ impl Client {
                 self.on_fileops_event(ui, e);
                 true
             }
+            (_, id) if admin::owns(id) => {
+                self.on_admin_event(ui, e);
+                true
+            }
             (_, id) if folderacl::owns(id) => {
                 self.on_folderacl_event(ui, e);
                 true
@@ -1703,6 +1717,9 @@ impl Client {
             Command::FileSearch => self.file_search_from_context(ui),
             Command::GetInfo => self.get_info_from_context(ui),
             Command::FolderAccess => self.open_folder_access(ui),
+            Command::KickBan => self.open_kick_from_context(ui),
+            Command::Broadcast => self.open_admin_form(ui, AdminForm::Broadcast),
+            Command::EmptyTrash => self.open_admin_form(ui, AdminForm::EmptyTrash),
             Command::TransferResume => self.transfer_from_context(ui, true),
             Command::TransferCancel => self.transfer_from_context(ui, false),
             Command::TransferClear => self.on_xfer_action(ui, xferwin::Action::Clear),
@@ -4163,6 +4180,80 @@ impl Client {
         let mut ev = Vec::new();
         fileops::open_search(ui, server, &mut ev);
         self.scratch.append(&mut ev);
+    }
+
+    /// `Kick / Ban…` on the user the menu was opened over.
+    fn open_kick_from_context(&mut self, ui: &mut Ui) {
+        let Some(Context::User {
+            server,
+            user: Some(user_id),
+        }) = self.context.clone()
+        else {
+            self.status(ui, "that row is no longer there");
+            return;
+        };
+        let name = self
+            .server(server)
+            .map(|st| st.user_name(user_id))
+            .unwrap_or_else(|| format!("user {user_id}"));
+        let mut ev = Vec::new();
+        admin::open_kick(ui, server, user_id, &name, &mut ev);
+        self.scratch.append(&mut ev);
+    }
+
+    /// The two administrative forms that act on the server rather than on a
+    /// row, so neither needs a `Context`.
+    fn open_admin_form(&mut self, ui: &mut Ui, which: AdminForm) {
+        let Some(server) = self.active else {
+            self.status(ui, "connect to a server first");
+            return;
+        };
+        let mut ev = Vec::new();
+        match which {
+            AdminForm::Broadcast => admin::open_broadcast(ui, server, &mut ev),
+            AdminForm::EmptyTrash => admin::open_empty_trash(ui, server, &mut ev),
+        };
+        self.scratch.append(&mut ev);
+    }
+
+    /// One event in one of `admin`'s three forms.
+    fn on_admin_event(&mut self, ui: &mut Ui, e: &Event) {
+        let action = admin::on_event(ui, e);
+        if let admin::Action::Close(win) = action {
+            let mut ev = Vec::new();
+            ui.windows_mut().close_window(win, &mut ev);
+            self.scratch.append(&mut ev);
+            return;
+        }
+        let (Some(server), Some((msgtype, payload))) = (action.server(), action.request()) else {
+            return;
+        };
+        // What to say, worked out before the action is consumed.
+        let note = match &action {
+            admin::Action::Kick { req, name, .. } => Some(if req.ban_seconds != 0 {
+                format!(
+                    "disconnecting {name:?} and banning the address for {}s",
+                    req.ban_seconds
+                )
+            } else {
+                format!("disconnecting {name:?}")
+            }),
+            admin::Action::Broadcast { .. } => Some("broadcast sent".to_string()),
+            admin::Action::EmptyTrash { .. } => Some("emptying the trash…".to_string()),
+            _ => None,
+        };
+        if !self.send_raw(server, msgtype, payload) {
+            self.status(ui, "not connected");
+            return;
+        }
+        let mut ev = Vec::new();
+        for win in [ids::KICK_WIN, ids::BROADCAST_WIN, ids::EMPTY_TRASH_WIN] {
+            ui.windows_mut().close_window(win, &mut ev);
+        }
+        self.scratch.append(&mut ev);
+        if let Some(note) = note {
+            self.status(ui, &note);
+        }
     }
 
     /// Open the §7.8 Folder Access editor, and fill it.

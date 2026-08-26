@@ -200,6 +200,16 @@ pub const INFO_WIN: WidgetId = 0x0013_0000;
 /// larger than the forms above because the checkbox grid is fifteen ids.
 pub const FOLDER_ACL_WIN: WidgetId = 0x0014_0000;
 
+/// Kick / Ban — 150 Disconnect User, with the ban duration and the quiet flag.
+pub const KICK_WIN: WidgetId = 0x0015_0000;
+
+/// Broadcast — 154, one line to every session.
+pub const BROADCAST_WIN: WidgetId = 0x0016_0000;
+
+/// "Empty the trash?" — the confirmation in front of a 421, which is the one
+/// file operation that cannot be undone.
+pub const EMPTY_TRASH_WIN: WidgetId = 0x0017_0000;
+
 // =============================================================================
 // The sidebar's buttons
 // =============================================================================
@@ -884,6 +894,12 @@ pub mod act {
     pub const GET_INFO: u32 = APP_BASE + 0x66;
     /// Open the §7.8 Folder Access editor.
     pub const FOLDER_ACCESS: u32 = APP_BASE + 0x67;
+    /// Open the Kick / Ban dialog on the user the menu was opened over (150).
+    pub const KICK_BAN: u32 = APP_BASE + 0x68;
+    /// Open the broadcast box (154).
+    pub const BROADCAST: u32 = APP_BASE + 0x69;
+    /// Ask, then 421 Empty Trash.
+    pub const EMPTY_TRASH: u32 = APP_BASE + 0x6a;
 
     /// `PICK_SERVER + n` makes `servers[n]` the active one — an INDEX into the
     /// slice the menu was built from, not a [`crate::session::ServerId`].
@@ -1285,6 +1301,9 @@ mod tests {
             act::FILE_SEARCH,
             act::GET_INFO,
             act::FOLDER_ACCESS,
+            act::KICK_BAN,
+            act::BROADCAST,
+            act::EMPTY_TRASH,
             act::XFER_RESUME,
             act::XFER_CANCEL,
             act::XFER_CLEAR,

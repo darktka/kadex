@@ -1117,6 +1117,12 @@ pub mod records {
     }
 
     /// 1102 Folder Access Deleted: the item id.
+    /// 1102 Folder Access Deleted — **the payload is ours, not the vendor's.**
+    ///
+    /// §7.8's table names the opcode and says nothing about what it carries,
+    /// and no 1102 has ever been captured. A `u32be` item id is what
+    /// `impl/kdxsrv` invented and what this sends; a client must not depend on
+    /// it, and `kdx-gui` does not — it re-lists with a 1106 instead.
     pub fn build_folder_access_deleted(item_id: u32) -> [u8; 4] {
         netfolder::build_folder_access_deleted(item_id)
     }
@@ -2429,6 +2435,28 @@ impl Handle {
         let _ = self.sock.shutdown(Shutdown::Both);
     }
 
+    /// **Flush what is queued, then close** — the polite end of a session.
+    ///
+    /// [`Handle::shutdown`] is the abrupt one and it **clears the queue**, so a
+    /// caller that pushes a message and then shuts down delivers nothing. That
+    /// is exactly what a kick does: 150 pushes a 151 saying why and then ends
+    /// the session, and the first version of that handler threw the 151 away
+    /// between the two lines. The live test caught it because it read the
+    /// target's socket instead of trusting the ack.
+    ///
+    /// This marks the queue [`Fate::Draining`], which is what dropping the
+    /// handle does — the writer writes what is left and then shuts the socket
+    /// down, which is what makes the session thread's blocking read return.
+    pub fn hang_up(&self) {
+        {
+            let mut q = recover(self.out.q.lock());
+            if q.fate == Fate::Open {
+                q.fate = Fate::Draining;
+            }
+        }
+        self.out.wake.notify_all();
+    }
+
     /// Has this connection failed a write, overrun its queue, or been shut
     /// down? What [`State::reap_dead`] and the janitor sweep on.
     pub fn is_dead(&self) -> bool {
@@ -2521,9 +2549,19 @@ fn writer_loop(out: &Outbox, mut sock: TcpStream) {
                     q.bytes = q.bytes.saturating_sub(f.len());
                     break f;
                 }
-                // Empty. `Draining` means the handle is gone and there will
-                // never be another frame, so this is the end of the work.
+                // Empty. `Draining` means no further frame will ever be
+                // appended, so this is the end of the work — and the socket
+                // goes with it.
+                //
+                // **The shutdown is what makes `Handle::hang_up` possible.**
+                // Without it a drained queue left the peer connected and the
+                // session thread blocked on a read that would never return, so
+                // the only way to end a session was `shutdown`, which discards
+                // whatever is queued. A kick has to do both: deliver the 151
+                // that says why, and then close.
                 if q.fate == Fate::Draining {
+                    drop(q);
+                    let _ = sock.shutdown(Shutdown::Both);
                     return;
                 }
                 q = recover(out.wake.wait(q));
@@ -3628,12 +3666,22 @@ pub const VENDOR_DB_FOLDER_ID: u32 = 0x2c;
 /// — so no 401 record ever carries its id, and §6.3's 0 already means "this
 /// folder has no §7.8 item".
 ///
-/// The item `id` field is the item handle at `+0x00` of a 1107 record, and the
-/// same capture pins it: the vendor ships `[Default]` **1**, `DB` **2** and
-/// `UL` **0**. Ours were 1, 3 and 2 — invented, because they were the first,
-/// second and third item. Nothing is known to be drawn from this number, so
-/// the cost of having had it wrong was nil; it is corrected because a captured
-/// value has no reason to stay a guess.
+/// The `id` field is `1` for `[Default]`, `2` for `DB` and **`0` for `UL`** —
+/// captured, and ours were 1, 3 and 2, invented because they were the first,
+/// second and third item.
+///
+/// **It is not a handle**, which is the more important half. Across
+/// `captures/fa-1107-multi.bin`'s seven items, six of them created, every
+/// created item carries 0 — and so does the stock `UL`. Anything keyed on this
+/// number collides on a stock share the moment somebody adds an item, which is
+/// why [`State::set_folder_access`] matches an edit by NAME and why 1101, 1103
+/// and 1105's identifying string all take a raw name. What the number means is
+/// `OPEN`.
+///
+/// This server does assign its own ids from 1 up, which diverges from the
+/// vendor's 0 for a created item. That is safe precisely because nothing may
+/// key on the field: a client that tried would already be broken against the
+/// vendor.
 pub fn stock_folder_access() -> Vec<FolderAccessItem> {
     /// Every §7.8 bit — what the Administrator class holds in all three items.
     const ALL: u32 = privileges::FOLDER_ALL;
@@ -3653,6 +3701,11 @@ pub fn stock_folder_access() -> Vec<FolderAccessItem> {
         m
     }
 
+    // **The vendor's own order**, which is alphabetical by name and therefore
+    // `[Default]`, `DB`, `UL` — not the `[Default]`, `UL`, `DB` this shipped
+    // with. `captures/fa-1107-fresh.bin` is a fresh server's list and
+    // `fa-1107-boundary.bin` has nine items in the same order, so the sort is
+    // not a coincidence of three.
     vec![
         FolderAccessItem {
             id: 1,
@@ -3665,14 +3718,6 @@ pub fn stock_folder_access() -> Vec<FolderAccessItem> {
             owner_privileges: 0,
         },
         FolderAccessItem {
-            id: 0,
-            folder_id: VENDOR_UL_FOLDER_ID,
-            name: "UL".to_string(),
-            description: "Uploads folder.".to_string(),
-            class_privileges: per_class(UL_OTHERS),
-            owner_privileges: 0,
-        },
-        FolderAccessItem {
             id: 2,
             folder_id: VENDOR_DB_FOLDER_ID,
             name: "DB".to_string(),
@@ -3681,6 +3726,14 @@ pub fn stock_folder_access() -> Vec<FolderAccessItem> {
             // The owner of a drop box may read back what is in it. The other
             // two items carry no owner privileges at all.
             owner_privileges: ALL,
+        },
+        FolderAccessItem {
+            id: 0,
+            folder_id: VENDOR_UL_FOLDER_ID,
+            name: "UL".to_string(),
+            description: "Uploads folder.".to_string(),
+            class_privileges: per_class(UL_OTHERS),
+            owner_privileges: 0,
         },
     ]
 }
@@ -5380,15 +5433,27 @@ impl State {
         Some(id)
     }
 
-    /// Apply an 1105 Set Folder Access, matching on id and then on name.
-    pub fn set_folder_access(&self, edited: &FolderAccessItem) -> bool {
+    /// Apply an 1105 Set Folder Access, matching on the **identifying name**.
+    ///
+    /// **Not on the id**, which looked like the obvious key and is not one: the
+    /// vendor's own 1107s carry 1 for `[Default]`, 2 for `DB` and **0 for `UL`
+    /// and for every item its server created** (`captures/fa-1107-multi.bin`
+    /// has six such items, all 0). An edit keyed on that number would match
+    /// whichever zero-id item came first — `UL`, on a stock share. The protocol
+    /// addresses an item by name in 1101, 1103 and 1105 alike, and so does this.
+    ///
+    /// `identifies` empty means "the record's own name", which is what an 1105
+    /// without a third string asks for.
+    pub fn set_folder_access(&self, identifies: &str, edited: &FolderAccessItem) -> bool {
+        let key = if identifies.is_empty() {
+            &edited.name
+        } else {
+            identifies
+        };
         let mut inner = self.inner();
-        let pos = inner
-            .folder_access
-            .iter()
-            .position(|i| i.id == edited.id)
-            .or_else(|| inner.folder_access.iter().position(|i| i.name == edited.name));
-        let Some(pos) = pos else { return false };
+        let Some(pos) = inner.folder_access.iter().position(|i| i.name == *key) else {
+            return false;
+        };
         let Some(item) = inner.folder_access.get_mut(pos) else {
             return false;
         };
