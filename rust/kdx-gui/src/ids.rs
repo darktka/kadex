@@ -210,6 +210,12 @@ pub const BROADCAST_WIN: WidgetId = 0x0016_0000;
 /// file operation that cannot be undone.
 pub const EMPTY_TRASH_WIN: WidgetId = 0x0017_0000;
 
+/// "Delete room X?" — the confirmation in front of a 201.
+pub const ROOM_DELETE_WIN: WidgetId = 0x0018_0000;
+
+/// Room Settings — 218 Get Chat, then 220 Set Chat over the 219 it answers.
+pub const ROOM_EDIT_WIN: WidgetId = 0x0019_0000;
+
 // =============================================================================
 // The sidebar's buttons
 // =============================================================================
@@ -864,6 +870,8 @@ pub mod act {
     pub const NEWSGROUP_EDIT: u32 = APP_BASE + 0x51;
     /// Open the confirmation in front of a 601.
     pub const NEWSGROUP_DELETE: u32 = APP_BASE + 0x52;
+    /// Delete the post the menu was opened on (612).
+    pub const NEWS_DELETE: u32 = APP_BASE + 0x53;
 
     // -- slice 10: the file browser's writes (§7.3) --------------------------
     //
@@ -900,6 +908,12 @@ pub mod act {
     pub const BROADCAST: u32 = APP_BASE + 0x69;
     /// Ask, then 421 Empty Trash.
     pub const EMPTY_TRASH: u32 = APP_BASE + 0x6a;
+    /// Ask, then 201 Delete Chat, on the room the menu was opened over.
+    pub const ROOM_DELETE: u32 = APP_BASE + 0x6b;
+    /// Open Room Settings on it: 218 to read, 220 to write back.
+    pub const ROOM_SETTINGS: u32 = APP_BASE + 0x6c;
+    /// 200 Create Private Chat, then a 211 into the id its 216 carries.
+    pub const PRIVATE_CHAT: u32 = APP_BASE + 0x6d;
 
     /// `PICK_SERVER + n` makes `servers[n]` the active one — an INDEX into the
     /// slice the menu was built from, not a [`crate::session::ServerId`].
@@ -1304,6 +1318,9 @@ mod tests {
             act::KICK_BAN,
             act::BROADCAST,
             act::EMPTY_TRASH,
+            act::ROOM_DELETE,
+            act::ROOM_SETTINGS,
+            act::PRIVATE_CHAT,
             act::XFER_RESUME,
             act::XFER_CANCEL,
             act::XFER_CLEAR,
@@ -1314,6 +1331,7 @@ mod tests {
             act::NEWS_POST,
             act::NEWS_REFRESH,
             act::NEWS_REPLY,
+            act::NEWS_DELETE,
         ];
         let older = [
             act::CONNECT,

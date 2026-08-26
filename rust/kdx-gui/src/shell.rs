@@ -59,7 +59,7 @@ use crate::store::{self, LogKind};
 use crate::transfer::{self, Transfer, TransferId, XferMsg};
 use crate::{
     admin, book, chatwin, connect, fileops, files, folderacl, icon, identity, ids, info, menu,
-    news, newsgroup, newspost, pm, rooms, serverwin, session, text, xferwin, Args,
+    news, newsgroup, newspost, pm, roomedit, rooms, serverwin, session, text, xferwin, Args,
 };
 
 use crate::session::{Inbound, LinkState, NetCmd, NetEvent, ServerId, SessionHandle};
@@ -462,6 +462,15 @@ pub struct Client {
     /// somebody else.
     context: Option<Context>,
 
+    /// Who a 200 Create Private Chat was sent for, until its 216 comes back.
+    ///
+    /// **A 200 carries no payload at all** (§7.6), so the request says nothing
+    /// about who it is for; the 216 names the room and this names the person.
+    /// One at a time, because a second 200 before the first 216 would leave two
+    /// replies and no way to tell which is which — the reply carries no
+    /// reference to the request beyond the frame's own.
+    pending_invite: Option<(ServerId, u32)>,
+
     /// The hits the last 453 carried, for the search window's own list.
     ///
     /// **Held here rather than in a `ServerState`** because the search window
@@ -644,6 +653,7 @@ impl Client {
             xfer_rx,
             xfer_shown: Vec::new(),
             context: None,
+            pending_invite: None,
             search_hits: Vec::new(),
             geometry: store::Geometry::load(),
             geom_pending: false,
@@ -829,6 +839,8 @@ impl Client {
                 self.apply_fileops_frame(ui, msg.server, *msgtype, payload);
                 self.apply_info_frame(ui, msg.server, *msgtype, payload);
                 self.apply_folderacl_frame(ui, msg.server, *msgtype, payload);
+                self.apply_private_chat_frame(ui, msg.server, *msgtype, payload);
+                self.apply_roomedit_frame(ui, msg.server, *msgtype, payload);
             }
 
             // A 301 arrived. **Nothing is opened by it** — *"a window appearing
@@ -1251,6 +1263,10 @@ impl Client {
             // for `fileops::on_event`'s reason.
             (_, id) if fileops::owns(id) => {
                 self.on_fileops_event(ui, e);
+                true
+            }
+            (_, id) if roomedit::owns(id) => {
+                self.on_roomedit_event(ui, e);
                 true
             }
             (_, id) if admin::owns(id) => {
@@ -1720,6 +1736,10 @@ impl Client {
             Command::KickBan => self.open_kick_from_context(ui),
             Command::Broadcast => self.open_admin_form(ui, AdminForm::Broadcast),
             Command::EmptyTrash => self.open_admin_form(ui, AdminForm::EmptyTrash),
+            Command::NewsDelete => self.news_delete_from_context(ui),
+            Command::RoomDelete => self.room_delete_from_context(ui),
+            Command::PrivateChat => self.private_chat_from_context(ui),
+            Command::RoomSettings => self.room_settings_from_context(ui),
             Command::TransferResume => self.transfer_from_context(ui, true),
             Command::TransferCancel => self.transfer_from_context(ui, false),
             Command::TransferClear => self.on_xfer_action(ui, xferwin::Action::Clear),
@@ -2587,6 +2607,12 @@ impl Client {
                 group,
                 message,
             } => self.open_compose(ui, server, group, Some(message)),
+            // The 612 goes out through `req` below like every other request;
+            // what is left here is the line, because a delete whose 614 has not
+            // arrived yet shows nothing at all otherwise.
+            news::Action::Delete { message, .. } => {
+                note = Some(format!("deleting message {message}…"));
+            }
         }
         // The window first and the line afterwards, because `news::refresh`
         // writes that same label from state and would overwrite this.
@@ -3740,6 +3766,35 @@ impl Client {
                 // race — a stock server assigns the id before it answers.
                 self.ask_chat_list(ui, server);
             }
+            // 201, and then a 214: a 221 Chat Deleted goes to the room's
+            // MEMBERS and to nobody else (§7.6), so a client that was not in it
+            // learns nothing from the wire and would go on listing a room that
+            // is gone.
+            rooms::DialogAction::DeleteRoom { server, chat_id } => {
+                let Some((op, payload)) = request else { return };
+                if !self.send_raw(server, op, payload) {
+                    self.status(ui, "not connected");
+                    return;
+                }
+                self.close_window(ui, ids::ROOM_DELETE_WIN);
+                self.status(ui, &format!("deleting room {chat_id}…"));
+                self.ask_chat_list(ui, server);
+            }
+            // A 200 is empty and the room it makes is named by the token in its
+            // 216, so the person to invite is remembered until that lands.
+            rooms::DialogAction::PrivateChat { server, user_id } => {
+                let Some((op, payload)) = request else { return };
+                if !self.send_raw(server, op, payload) {
+                    self.status(ui, "not connected");
+                    return;
+                }
+                self.pending_invite = Some((server, user_id));
+                let who = self
+                    .server(server)
+                    .map(|st| st.user_name(user_id))
+                    .unwrap_or_else(|| format!("user {user_id}"));
+                self.status(ui, &format!("making a private room for {who}…"));
+            }
             rooms::DialogAction::SetTopic { server, chat_id, .. } => {
                 let Some((op, payload)) = request else { return };
                 if !self.send_raw(server, op, payload) {
@@ -4294,6 +4349,50 @@ impl Client {
         }
     }
 
+    /// The 216 that finishes a `Invite To New Chat`.
+    ///
+    /// # Why this needs a pending slot at all
+    ///
+    /// §7.6's 200 Create Private Chat carries **no payload**, so the request
+    /// says nothing about who it was for; the 216 that answers it names the
+    /// room and nothing else. The two are joined by the fact that this client
+    /// sent one and is waiting — which is why only one may be in flight.
+    ///
+    /// The room reference for the 211 is the `u32be` at `+0x08` of the 216 —
+    /// the first word of the chat's 8-byte token, which is what
+    /// `ChatWindowInfo::chat_id` carries and **not** a chat id from a 215.
+    fn apply_private_chat_frame(&mut self, ui: &mut Ui, s: ServerId, msgtype: u32, payload: &[u8]) {
+        if msgtype != session::PRIVATE_CHAT {
+            return;
+        }
+        let Some((server, user_id)) = self.pending_invite else {
+            // A 216 nobody asked for: somebody else made a private room and
+            // invited us, which `state::apply` handles as an ordinary room.
+            return;
+        };
+        if server != s {
+            return;
+        }
+        self.pending_invite = None;
+        let Some(info) = kdx_net::messages::parse_private_chat(payload) else {
+            self.status(ui, "that 216 did not parse");
+            return;
+        };
+        let who = self
+            .server(s)
+            .map(|st| st.user_name(user_id))
+            .unwrap_or_else(|| format!("user {user_id}"));
+        if !self.send_raw(
+            s,
+            session::CHAT_INVITE,
+            kdx_net::messages::build_chat_invite(info.chat_id, &[user_id]),
+        ) {
+            self.status(ui, "not connected");
+            return;
+        }
+        self.status(ui, &format!("asked {who} into a private room"));
+    }
+
     /// The frames the Folder Access editor waits for.
     fn apply_folderacl_frame(&mut self, ui: &mut Ui, s: ServerId, msgtype: u32, payload: &[u8]) {
         if folderacl::server() != Some(s) || !folderacl::is_open(ui) {
@@ -4675,6 +4774,168 @@ impl Client {
     }
 
     /// `Reply…` from the post list's menu.
+    /// `Delete Room…` from the room list's menu (201).
+    fn room_delete_from_context(&mut self, ui: &mut Ui) {
+        let Some(Context::Room {
+            server,
+            room: Some(chat_id),
+        }) = self.context.clone()
+        else {
+            self.status(ui, "that room is no longer in the list");
+            return;
+        };
+        let name = self
+            .server(server)
+            .and_then(|st| st.chats.get(&chat_id).map(|c| c.name.clone()))
+            .unwrap_or_else(|| format!("room {chat_id}"));
+        let mut ev = Vec::new();
+        rooms::open_delete(ui, server, chat_id, &name, &mut ev);
+        self.scratch.append(&mut ev);
+    }
+
+    /// `Room Settings…` from the room list's menu (218 → 219 → 220).
+    ///
+    /// Two requests, as the Folder Access editor makes: a **218** for the
+    /// record and a **505** for the class names, because the three masks are
+    /// indexed by class and a grid over "class 3" with no name for class 3 is
+    /// asking somebody to grant a privilege to a number.
+    fn room_settings_from_context(&mut self, ui: &mut Ui) {
+        let Some(Context::Room {
+            server,
+            room: Some(chat_id),
+        }) = self.context.clone()
+        else {
+            self.status(ui, "that room is no longer in the list");
+            return;
+        };
+        let name = self
+            .server(server)
+            .and_then(|st| st.chats.get(&chat_id).map(|c| c.name.clone()))
+            .unwrap_or_else(|| format!("room {chat_id}"));
+        let mut ev = Vec::new();
+        roomedit::open(ui, server, chat_id, &name, &mut ev);
+        self.scratch.append(&mut ev);
+        self.send_raw(
+            server,
+            session::GET_CHAT,
+            kdx_net::messages::build_get_chat(chat_id).to_vec(),
+        );
+        self.send_raw(server, Client::GET_ACCOUNT_CLASS_LIST, Vec::new());
+    }
+
+    /// One event in Room Settings.
+    fn on_roomedit_event(&mut self, ui: &mut Ui, e: &Event) {
+        let action = roomedit::on_event(ui, e);
+        if action == roomedit::Action::Close {
+            let mut ev = Vec::new();
+            ui.windows_mut().close_window(ids::ROOM_EDIT_WIN, &mut ev);
+            self.scratch.append(&mut ev);
+            return;
+        }
+        let (Some(server), Some((msgtype, payload))) = (action.server(), action.request()) else {
+            return;
+        };
+        if !self.send_raw(server, msgtype, payload) {
+            roomedit::set_status(ui, "not connected");
+            return;
+        }
+        roomedit::set_status(ui, "saved (220)");
+        // A 220 produces no push, so the room list would go on showing the old
+        // name until something else asked. `ask_chat_list` is that something.
+        self.ask_chat_list(ui, server);
+    }
+
+    /// The frames Room Settings waits for.
+    fn apply_roomedit_frame(&mut self, ui: &mut Ui, s: ServerId, msgtype: u32, payload: &[u8]) {
+        let Some((server, chat_id)) = roomedit::editing() else {
+            return;
+        };
+        if server != s || !roomedit::is_open(ui) {
+            return;
+        }
+        match msgtype {
+            session::CHAT_INFO => {
+                let Some(info) = kdx_net::messages::parse_chat_info(payload) else {
+                    roomedit::set_status(ui, "that 219 did not parse");
+                    return;
+                };
+                // A 219 for another room — somebody else's 218, or a stale
+                // one — must not fill this form in.
+                if info.chat_id != chat_id {
+                    return;
+                }
+                roomedit::set_info(ui, info);
+            }
+            Client::GET_ACCOUNT_CLASS_LIST_REPLY => {
+                let names = newsgroup::parse_class_names(payload);
+                roomedit::set_classes(ui, names);
+            }
+            1 => {
+                let Some(err) = kdx_net::messages::parse_error(payload) else {
+                    return;
+                };
+                let what = match err.opcode {
+                    session::GET_CHAT => "read that room's settings",
+                    220 => "save them",
+                    _ => return,
+                };
+                if !err.ok() {
+                    roomedit::set_status(
+                        ui,
+                        &format!(
+                            "the server would not let you {what}: {}",
+                            kdx_net::messages::error_name(err.major, err.minor)
+                                .unwrap_or("no reason given")
+                        ),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `Invite To New Chat…` from the user list's menu (200 → 216 → 211).
+    fn private_chat_from_context(&mut self, ui: &mut Ui) {
+        let Some(Context::User {
+            server,
+            user: Some(user_id),
+        }) = self.context.clone()
+        else {
+            self.status(ui, "that row is no longer there");
+            return;
+        };
+        if self.pending_invite.is_some() {
+            // Two 200s in flight would leave two 216s and no way to tell which
+            // answered which — the reply carries no reference to the request.
+            self.status(ui, "one private room at a time; the last one is still coming");
+            return;
+        }
+        self.on_dialog_action(ui, rooms::DialogAction::PrivateChat { server, user_id });
+    }
+
+    /// `Delete Message` from the post list's menu (612).
+    ///
+    /// The post is a [`news::PostKey`] the menu resolved when it opened, never
+    /// a row: a 607 answering somebody else's Refresh renumbers a board, and a
+    /// delete keyed on a row would take whatever moved into it.
+    fn news_delete_from_context(&mut self, ui: &mut Ui) {
+        let post = match self.context {
+            Some(Context::NewsPost { post }) => post,
+            _ => None,
+        };
+        match post {
+            Some((server, group, message)) => self.on_news_action(
+                ui,
+                news::Action::Delete {
+                    server,
+                    group,
+                    message,
+                },
+            ),
+            None => news::set_status(ui, news::WIN, "select a post to delete"),
+        }
+    }
+
     fn news_reply_from_context(&mut self, ui: &mut Ui) {
         let post = match self.context {
             Some(Context::NewsPost { post }) => post,

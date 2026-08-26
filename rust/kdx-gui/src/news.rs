@@ -1102,6 +1102,19 @@ pub enum Action {
         group: u32,
         message: u32,
     },
+    /// 612 Delete News Message.
+    ///
+    /// **No confirmation window**, unlike a newsgroup's 601. A newsgroup takes
+    /// every post in it with it; one post is one post, the 614 that follows
+    /// updates the board on its own, and a box in front of every delete is the
+    /// kind of friction that makes a moderator stop moderating. The command's
+    /// label carries no ellipsis for the same reason — `menu.rs` treats that as
+    /// the promise that a window opens.
+    Delete {
+        server: ServerId,
+        group: u32,
+        message: u32,
+    },
     /// A second-click on the tree asked for commands.
     ///
     /// `node` is a [`TreeRow`] and therefore an identity — which server, which
@@ -1138,6 +1151,12 @@ impl Action {
             Action::Load { group, .. } => Some((
                 news::op::GET_NEWS_MESSAGES,
                 news::build_get_news_messages(group).to_vec(),
+            )),
+            // The 614 that follows is already parsed and already applied —
+            // `notice_action` and `drop_post` — so this sends and nothing else.
+            Action::Delete { group, message, .. } => Some((
+                news::op::DELETE_NEWS_MESSAGE,
+                news::build_delete_news_message(group, message).to_vec(),
             )),
             _ => None,
         }

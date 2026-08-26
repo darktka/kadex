@@ -152,7 +152,7 @@ pub struct Deferred {
 ///
 /// `static`, not `const`: [`decode`] hands out `&'static Deferred`, and a
 /// `const` has no address to borrow.
-pub static DEFERRED: [&Deferred; 20] = [
+pub static DEFERRED: [&Deferred; 16] = [
     &HISTORY,
     &APPEARANCE,
     &VOICE,
@@ -185,7 +185,6 @@ pub static DEFERRED: [&Deferred; 20] = [
     // the news window rather than the browser.
     &COPY_NAME,
     &PAUSE_TRANSFER,
-    &DELETE_MESSAGE,
     // Slice 9: the four parts of §6.8/§7.6 the chat-room UI still cannot do.
     //
     // **This entry is the whole reason the slice exists.** Rooms were missing
@@ -193,9 +192,6 @@ pub static DEFERRED: [&Deferred; 20] = [
     // would have concluded that chat was finished. Three of the four below are
     // writes whose privilege gate has been measured (`captures/rust16`), and
     // the fourth is a peer-to-peer feature that is not in this crate at all.
-    &DELETE_ROOM,
-    &ROOM_SETTINGS,
-    &PRIVATE_CHAT,
     &VOICE_CONFERENCE,
 ];
 
@@ -361,47 +357,8 @@ static PAUSE_TRANSFER: Deferred = Deferred {
            in, plus a word for `xferwin::status_of` to draw",
 };
 
-static DELETE_ROOM: Deferred = Deferred {
-    action: LATER_BASE + 31,
-    label: "Delete Room\u{2026}",
-    name: "Delete Room",
-    seam: "201 Delete Chat over NetCmd::Raw — a bare u32be chat id, and \
-           `messages::build_delete_chat` is written and measured. What it \
-           needs is the confirmation box: 201 is not undoable, the stock \
-           Public Chat is refused 1/20, and the 221 push that follows goes to \
-           the room's MEMBERS and not to the session that sent the 201 \
-           (captures/rust15/c3-layout.txt §6), so the deleter's own room list \
-           is stale until it sends another 214. `state::apply` already \
-           handles the 221",
-};
 
-static ROOM_SETTINGS: Deferred = Deferred {
-    action: LATER_BASE + 32,
-    label: "Room Settings\u{2026}",
-    name: "Room Settings",
-    seam: "218 Get Chat -> 219 to read the record and 220 Set Chat to write \
-           it back — the fetch-modify-send idiom §7.11 names, and \
-           `messages::ChatInfo` is that record. The window is the three §7.6 \
-           access masks (see and join / send text / set topic, bit 31 = class \
-           0) plus the private and voice flags, so the grid is CheckBoxes over \
-           the account classes — the same grid Folder Access wants, and worth \
-           building once for both. Measured caution: the masks are THREE \
-           u32be and not the newsgroups' two",
-};
 
-static PRIVATE_CHAT: Deferred = Deferred {
-    action: LATER_BASE + 33,
-    label: "Invite To New Chat\u{2026}",
-    name: "Invite To New Chat",
-    seam: "200 Create Private Chat -> 216, then a 211 into the id the 216 \
-           carries — `kdx_gui.py::private_chat_with` and \
-           `on_private_chat_created` are the two halves, and the second one \
-           notes that 211 takes its reference from the 216 reply. Both codecs \
-           exist (`build_create_private_chat`, `parse_private_chat`); what is \
-           missing is the 216 arm in `session::decode` and the pending-invite \
-           slot to remember who asked for it. Note that kdxd deliberately \
-           keeps a private chat OUT of its 215 while a stock server lists it",
-};
 
 static VOICE_CONFERENCE: Deferred = Deferred {
     action: LATER_BASE + 34,
@@ -414,14 +371,6 @@ static VOICE_CONFERENCE: Deferred = Deferred {
            which is the honest part of this deferral",
 };
 
-static DELETE_MESSAGE: Deferred = Deferred {
-    action: LATER_BASE + 30,
-    label: "Delete Message",
-    name: "Delete Message",
-    seam: "612 Delete News Message. The 614 push that follows is ALREADY \
-           parsed (kdx_net::news::parse_news_notice) and `news::drop_post` \
-           already applies it, so this is the request and nothing more",
-};
 
 /// A deferred command, greyed, under its own label.
 fn later(d: &Deferred, icon: MenuIcon) -> MenuItem {
@@ -639,6 +588,14 @@ pub enum Command {
     Broadcast,
     /// Ask, then 421 Empty Trash.
     EmptyTrash,
+    /// 612 Delete News Message, on the post the menu was opened over.
+    NewsDelete,
+    /// Ask, then 201 Delete Chat, on the room the menu was opened over.
+    RoomDelete,
+    /// 200 Create Private Chat, then a 211 into the id its 216 carries.
+    PrivateChat,
+    /// 218 Get Chat, then 220 Set Chat over the 219 it answers.
+    RoomSettings,
     /// A command that is in the menu to say it is not built. Unreachable by
     /// clicking — [`kdx_ui::widgets::Menu`] does not emit a pick for a disabled
     /// item — and decodable anyway, so a sidebar button can share the table and
@@ -708,6 +665,10 @@ pub fn decode(action: u32) -> Option<Command> {
         act::KICK_BAN => Some(Command::KickBan),
         act::BROADCAST => Some(Command::Broadcast),
         act::EMPTY_TRASH => Some(Command::EmptyTrash),
+        act::NEWS_DELETE => Some(Command::NewsDelete),
+        act::ROOM_DELETE => Some(Command::RoomDelete),
+        act::PRIVATE_CHAT => Some(Command::PrivateChat),
+        act::ROOM_SETTINGS => Some(Command::RoomSettings),
         NOTICE => Some(Command::Notice),
         a if (act::SCALE..SCALE_END).contains(&a) => {
             Some(Command::Scale(act::SCALES[(a - act::SCALE) as usize]))
@@ -1152,7 +1113,7 @@ pub fn user_context_menu(row: Option<usize>) -> Vec<MenuItem> {
             // inviting somebody into a room that already exists is 211 alone
             // and is built; making the room first is 200, which is not.
             MenuItem::new("Invite To Chat…", act::CHAT_INVITE).icon(MenuIcon::User),
-            later(&PRIVATE_CHAT, MenuIcon::User),
+            MenuItem::new("Invite To New Chat\u{2026}", act::PRIVATE_CHAT).icon(MenuIcon::User),
             MenuItem::separator(),
             MenuItem::new("Kick / Ban\u{2026}", act::KICK_BAN).icon(MenuIcon::Delete),
             MenuItem::separator(),
@@ -1345,7 +1306,10 @@ pub fn news_posts_context_menu(row: Option<usize>) -> Vec<MenuItem> {
         ),
         MenuItem::new("Post Message\u{2026}", act::NEWS_POST).icon(MenuIcon::News),
         MenuItem::separator(),
-        later(&DELETE_MESSAGE, MenuIcon::Delete),
+        live_if(
+            row.is_some(),
+            MenuItem::new("Delete Message", act::NEWS_DELETE).icon(MenuIcon::Delete),
+        ),
     ]
 }
 
@@ -1424,8 +1388,11 @@ pub fn rooms_context_menu(room: Option<usize>, joined: bool, public: bool) -> Ve
             MenuItem::new("Set Topic…", act::CHAT_TOPIC).icon(MenuIcon::Info),
         ),
         MenuItem::separator(),
-        later(&ROOM_SETTINGS, MenuIcon::Gear),
-        live_if(on, later(&DELETE_ROOM, MenuIcon::Delete)),
+        MenuItem::new("Room Settings\u{2026}", act::ROOM_SETTINGS).icon(MenuIcon::Gear),
+        live_if(
+            on,
+            MenuItem::new("Delete Room\u{2026}", act::ROOM_DELETE).icon(MenuIcon::Delete),
+        ),
         MenuItem::separator(),
         MenuItem::new("New Room…", act::CHAT_NEW).icon(MenuIcon::Chat),
         MenuItem::new("Refresh", act::CHAT_REFRESH).icon(MenuIcon::Gear),
@@ -1978,7 +1945,12 @@ mod tests {
             labels(&on),
             vec!["Reply…", "Post Message…", "-", "Delete Message"]
         );
-        assert_eq!(live(&on), vec!["Reply…", "Post Message…"]);
+        // **Delete Message is live now** and, like Reply…, only over a row:
+        // both act on the post, and `Post Message…` is about the group.
+        assert_eq!(
+            live(&on),
+            vec!["Reply…", "Post Message…", "Delete Message"]
+        );
         assert_eq!(live(&news_posts_context_menu(None)), vec!["Post Message…"]);
     }
 
@@ -2028,11 +2000,10 @@ mod tests {
         // Six of the nine this list used to name are live now and their
         // `static`s are gone; three are left and none of them opens a window.
         // The rule they are checked against is unchanged.
-        for (d, opens) in [
-            (&COPY_NAME, false),
-            (&PAUSE_TRANSFER, false),
-            (&DELETE_MESSAGE, false),
-        ] {
+        // Two left of the nine this list once named, and neither opens a
+        // window. Delete Message was the third and is `news::Action::Delete`
+        // now — deliberately without an ellipsis, because it asks nothing.
+        for (d, opens) in [(&COPY_NAME, false), (&PAUSE_TRANSFER, false)] {
             assert_eq!(
                 d.label.ends_with('\u{2026}'),
                 opens,

@@ -32,7 +32,7 @@ posting, newsgroup administration (below), user icons, the sidebar and its
 menus, markdown for chat lines, the settings file and the conversation logs.**
 
 What is left is a list rather than a paragraph, and it is in the binary rather
-than in a comment: `menu::DEFERRED` is twenty-three commands, each carrying the
+than in a comment: `menu::DEFERRED` is sixteen commands, each carrying the
 seam a later slice hangs it off, and each appears in its own menu **greyed under
 its own label** rather than being absent - because a menu that omits a command
 cannot be told from a server that refused it. Ten of them are the
@@ -138,6 +138,53 @@ commands that used to be grey, each form, and every string at the 255 bytes a
 peer can actually send. The long-name sheet was wrong the first time - it
 photographed row 1 where the listing sorts case-insensitively and the long name
 is row 2 - which is the whole argument for looking at the pictures.
+
+## The chat trio, and Delete Message
+
+Four commands, all of whose opcodes `kdxd` already served — so this is client
+work only. `menu::DEFERRED` is down to sixteen.
+
+**Delete Message (612)** has no confirmation, unlike a newsgroup's 601: a
+newsgroup takes every post in it with it, one post is one post, and a box in
+front of every delete is the kind of friction that makes a moderator stop
+moderating. Its label carries no ellipsis for the same reason.
+
+**Delete Room (201)** does ask. A 221 Chat Deleted goes to the room's *members*
+and to nobody else, so a client that was not in it learns nothing from the wire
+— the ack is what triggers a re-list.
+
+**Invite To New Chat (200 → 216 → 211)** is two steps and the first one carries
+**no payload at all**, so the request says nothing about who it is for. The
+person is remembered until the 216 lands, and only one may be in flight: two
+200s would leave two 216s and no way to tell which answered which. The 211 is
+addressed by the `u32be` at `+0x08` of the 216 — the first word of the chat's
+token, and not a chat id from a 215.
+
+### Room Settings, and the two traps in it
+
+218 → 219 → 220, fetch-modify-send: the record that goes out is the record that
+came back with the edited fields replaced, which is what keeps the fields nobody
+has decoded.
+
+**The flags word at `+0x28` is the trap.** Both the Python and `kdx-net`'s
+`build_create_chat` leave it 0, because a room being *made* is neither private
+nor a voice room. A **Set** is different: a 220 that rebuilds its record from
+the controls zeroes it and silently un-voices a voice room. The form
+round-trips it, and there is a test that saves without touching anything and
+requires the voice bit to survive.
+
+**Three masks, and they are not the newsgroup's three levels.** `newsgroup.rs`
+collapses two masks into `No access / Read only / Read and post` precisely to
+make post-without-read unreachable. A room's three — see-and-join, send,
+set-topic — are independent, and §7.6 says in as many words that three here is a
+real difference and not the same mistake twice. Join-without-send is a lecture
+and send-without-topic is every ordinary room on the server; carrying the
+newsgroup's control across would have made both unreachable. So the grid is
+three check boxes per class and the masks are what they say.
+
+What is deliberately *not* carried: the eight bytes at `+0x20` and the word at
+`+0x2c`. `deadbeef` and `cafebabe` went in and zeros came back
+(`captures/rust15/c1-ops.txt`), so a field for them would preserve nothing.
 
 ## Folder Access — the table that gates the file writes
 

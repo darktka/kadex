@@ -938,6 +938,9 @@ pub fn open_invite(
 /// Which of the three dialogs an id belongs to, so the shell can route the
 /// whole block here beside `connect::owns` and `pm::owns`.
 pub fn owns_dialog(id: WidgetId) -> bool {
+    if id & !0xFFFF == DEL_WIN {
+        return true;
+    }
     [ids::NEW_ROOM_WIN, ids::TOPIC_WIN, ids::INVITE_WIN]
         .iter()
         .any(|base| (*base..*base + 0x1000).contains(&id))
@@ -966,6 +969,20 @@ pub enum DialogAction {
         chat_id: u32,
         users: Vec<u32>,
     },
+    /// 201 Delete Chat — a bare `u32be` chat id, after a confirmation.
+    ///
+    /// The room's **members** get a 221 Chat Deleted and nobody else does, so a
+    /// client that is not in the room learns nothing from the wire and has to
+    /// re-list. That is what the shell does with the ack.
+    DeleteRoom { server: ServerId, chat_id: u32 },
+    /// 200 Create Private Chat, with somebody to invite once the 216 comes
+    /// back.
+    ///
+    /// **Two steps, and the second one cannot be sent yet**: a 200 is empty and
+    /// the room it makes is named by the token in its 216 reply, so the person
+    /// being invited has to be remembered until then. The shell holds that, not
+    /// this module — it is the only thing that sees a 216.
+    PrivateChat { server: ServerId, user_id: u32 },
     /// Shut this window.
     Close(WidgetId),
 }
@@ -990,14 +1007,107 @@ impl DialogAction {
                 session::CHAT_INVITE,
                 messages::build_chat_invite(*chat_id, users),
             )),
+            DialogAction::DeleteRoom { chat_id, .. } => Some((
+                session::DELETE_CHAT,
+                messages::build_delete_chat(*chat_id).to_vec(),
+            )),
+            // Empty, and that is the whole request: §7.6's table gives 200 no
+            // payload at all. Who to invite is remembered by the shell.
+            DialogAction::PrivateChat { .. } => {
+                Some((session::CREATE_PRIVATE_CHAT, Vec::new()))
+            }
             DialogAction::None | DialogAction::Close(_) => None,
         }
     }
 }
 
+// --- the delete confirmation ------------------------------------------------
+
+const DEL_WIN: WidgetId = ids::ROOM_DELETE_WIN;
+const DEL_ASK: WidgetId = DEL_WIN + 0x01;
+const DEL_NOTE: WidgetId = DEL_WIN + 0x02;
+const DEL_OK: WidgetId = DEL_WIN + 0x03;
+const DEL_CANCEL: WidgetId = DEL_WIN + 0x04;
+
+thread_local! {
+    /// Which room a 201 would delete. A chat **id**, not a row: a 215 answering
+    /// somebody else's Refresh rewrites the list, and this box outlives a menu.
+    static DELETING: RefCell<Option<(ServerId, u32, String)>> = const { RefCell::new(None) };
+}
+
+/// "Delete room X?"
+///
+/// **Cancel is the default**, as it is on every other irreversible box here.
+/// §7.6 measured what a 201 does: the members get a 221 and the room is gone.
+pub fn open_delete(
+    ui: &mut Ui,
+    server: ServerId,
+    chat_id: u32,
+    name: &str,
+    ev: &mut Vec<Event>,
+) -> WidgetId {
+    ui.windows_mut().close_window(DEL_WIN, ev);
+    let th = ui.theme().clone();
+    let shown = text::clip(name, CLIP_CELL);
+    DELETING.with(|d| *d.borrow_mut() = Some((server, chat_id, shown.clone())));
+
+    const W: i32 = 380;
+    const H: i32 = 128;
+    let mut win = Window::new(DEL_WIN, Rect::new(340, 210, W, H), "KDX Delete Room");
+    win.resizable = false;
+    win.maximizable = false;
+    {
+        let c = win.content_mut().base_mut();
+        c.add(Box::new(
+            Label::new(
+                DEL_ASK,
+                Point::new(16, 16),
+                // The id as well as the name: two rooms may share a name and
+                // the 201 carries only the id.
+                format!("Delete room {shown:?} (id {chat_id})?"),
+            )
+            .color(th.text)
+            .font(th.font)
+            .max_w(W - 32),
+        ));
+        c.add(Box::new(
+            Label::new(
+                DEL_NOTE,
+                Point::new(16, 42),
+                "Everyone in it is told, and a 201 cannot be undone.",
+            )
+            .color(th.text_dim)
+            .font(th.font_small)
+            .max_w(W - 32),
+        ));
+        c.add(Box::new(Button::new(
+            DEL_OK,
+            Point::new(W - 2 * 90 - 22, H - 40),
+            90,
+            "Delete",
+            &th,
+        )));
+        c.add(Box::new(
+            Button::new(DEL_CANCEL, Point::new(W - 90 - 16, H - 40), 90, "Cancel", &th)
+                .default(true),
+        ));
+    }
+    let id = ui.windows_mut().add_window(win);
+    ui.windows_mut().set_focus(Some(DEL_CANCEL));
+    id
+}
+
 /// One event that belongs to one of the three boxes.
 pub fn on_dialog_event(ui: &mut Ui, e: &Event) -> DialogAction {
     match (&e.kind, e.id) {
+        (EventKind::Clicked, DEL_OK) => DELETING.with(|d| match d.borrow().as_ref() {
+            Some((server, chat_id, _)) => DialogAction::DeleteRoom {
+                server: *server,
+                chat_id: *chat_id,
+            },
+            None => DialogAction::Close(DEL_WIN),
+        }),
+        (EventKind::Clicked, DEL_CANCEL) => DialogAction::Close(DEL_WIN),
         (EventKind::Clicked, NEW_OK) | (EventKind::Submitted, NEW_NAME)
         | (EventKind::Submitted, NEW_DESC) => submit_new(ui),
         (EventKind::Clicked, NEW_CANCEL) => DialogAction::Close(ids::NEW_ROOM_WIN),

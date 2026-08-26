@@ -70,6 +70,7 @@ pub mod news;
 pub mod newsgroup;
 pub mod newspost;
 pub mod pm;
+pub mod roomedit;
 pub mod rooms;
 pub mod serverwin;
 pub mod session;

@@ -735,36 +735,31 @@ fn a_rooms_lines_are_wrapped_to_its_own_window() {
     assert!(chatwin::log_width(&ui, 1, 0) < kdx_gui::serverwin::log_width(&ui, 1));
 }
 
-/// The four commands this slice does not build are in the deferred table.
+/// **Three of the four are built now; the fourth is voice.**
 ///
-/// **This is the hole the round was called to fix.** Rooms were missing from
-/// the client AND from `menu::DEFERRED`, so a reader of the deferred list would
-/// have concluded that chat was finished.
+/// Slice 9 wrote this test because rooms were missing from the client AND from
+/// `menu::DEFERRED`, so a reader of the deferred list would have concluded that
+/// chat was finished. The hole it was guarding is closed from the other end
+/// now: Delete Room, Room Settings and Invite To New Chat are commands, and
+/// what is left in the table is the one that is not in this crate at all.
 #[test]
-fn the_deferred_table_names_the_four_room_commands() {
+fn the_room_commands_have_left_the_deferred_table() {
     let names: Vec<&str> = menu::DEFERRED.iter().map(|d| d.name).collect();
-    for want in [
-        "Delete Room",
-        "Room Settings",
-        "Invite To New Chat",
-        "Voice Conference",
-    ] {
-        assert!(names.contains(&want), "{want} is not in the deferred table");
+    for gone in ["Delete Room", "Room Settings", "Invite To New Chat", "Invite To Chat"] {
+        assert!(!names.contains(&gone), "{gone} is still deferred");
     }
-    // And `Invite To Chat` has LEFT it, because it is built.
-    assert!(!names.contains(&"Invite To Chat"));
-    // Every one of them names a seam with an opcode in it, which is what makes
-    // the entry worth having.
-    for d in menu::DEFERRED.iter().filter(|d| {
-        ["Delete Room", "Room Settings", "Invite To New Chat"].contains(&d.name)
-    }) {
-        assert!(
-            d.seam.chars().any(|c| c.is_ascii_digit()),
-            "{} names no opcode: {}",
-            d.name,
-            d.seam
-        );
-    }
+    // Voice stays, and its seam still says why: a peer connection per member,
+    // which is not a session and not in this crate.
+    assert!(names.contains(&"Voice Conference"));
+    let voice = menu::DEFERRED
+        .iter()
+        .find(|d| d.name == "Voice Conference")
+        .expect("the voice entry");
+    assert!(
+        voice.seam.contains("crate") || voice.seam.contains("DCC"),
+        "the voice seam stopped saying why: {:?}",
+        voice.seam
+    );
 }
 
 /// Every window this slice adds is titled the way this client titles windows:
