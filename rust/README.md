@@ -28,22 +28,32 @@ window, the user list and the public chat both ways, the chat rooms with their
 list and topics, private messages, the file browser with uploads, with
 downloads that are byte-exact by md5, and with **New Folder, Rename, Move, Make
 Alias, Delete and Search** (below), the transfer list, the news board with
-posting, newsgroup administration (below), user icons, the sidebar and its
-menus, markdown for chat lines, the settings file and the conversation logs.**
+posting, newsgroup administration (below), the administration windows -
+Accounts, Folder Access, Server Settings, the two monitors, Change Password,
+Empty Trash, Broadcast - user icons, **the community's `.hap` appearances**
+(below), the sidebar and its menus, markdown for chat lines, the settings file
+and the conversation logs.**
 
 What is left is a list rather than a paragraph, and it is in the binary rather
-than in a comment: `menu::DEFERRED` is eight commands, each carrying the
+than in a comment: `menu::DEFERRED` is **seven** commands, each carrying the
 seam a later slice hangs it off, and each appears in its own menu **greyed under
 its own label** rather than being absent - because a menu that omits a command
-cannot be told from a server that refused it. Ten of them are the
-administration windows (Accounts, Server Settings, the two monitors, Change
-Password, Empty Trash, Broadcast, Kick / Ban, Refresh User List), and most of
-those are a **write** against a server - which is why
-they are deferred together, since the read-only rule makes a write untestable
-against anything but `kdxd`. The rest are History, Appearance and All Servers;
-Copy All, Copy Name, Copy Description and Open URL; Pause and Delete
-Message; Delete Room, Room Settings and Invite To New Chat; and **voice**, which
-is not in this crate at all.
+cannot be told from a server that refused it. What is in it now is nothing to do
+with the wire:
+
+* **Copy All, Copy Name, Copy Description** and **Open URL** want a clipboard
+  and a way to hand a URL to the desktop. `winit` 0.30 has neither - its own
+  `event_loop.rs` carries the maintainer's TODO where a clipboard API would go -
+  so these four are a decision about a dependency rather than a slice of
+  protocol work.
+* **Refresh User List** has nothing to send. 108 is Ping and 109 is Pong; the
+  Python's own command re-renders the list it already has.
+* **Voice Controls** and **Voice Conference** are peer-to-peer audio and are not
+  in this crate at all. The Python's voice has no audio backend either.
+
+Everything that was deferred for being a *write* is now live, and so is
+Appearance - the last of the deferred commands that was finished work waiting
+for a caller.
 
 More than one server at a time, which the Python defers, because per-server
 state and per-server windows make it nearly free - and because it deletes a
@@ -593,6 +603,89 @@ create before any 506 has arrived, an edit over the twelve classes a stock
 server ships with three of them at three different levels, every string at the
 255 bytes a peer can actually send, an archive size past the cap, and the delete
 confirmation - whose default button is Cancel.
+
+## Appearance - a hundred themes from 2004, worn
+
+KDX let people theme the client, and a community made about a hundred `.hap`
+files between 2003 and 2005; the Wineskin bundle in `vendor/` still carries 108.
+`kdx-ui::hap` has read them since the toolkit slice - `parse`, `to_theme`,
+`list_appearances` - and `theme::retheme` has been able to move a live widget
+tree from one palette to another for just as long. **Neither had a caller.**
+This slice is the window, and `Client::set_theme`, which is the one function the
+seam in `menu::DEFERRED` said was missing.
+
+    cargo run -p kdx-gui --example shot_appearance   # captures/rust23/
+
+**Retheming is not repainting.** A widget copies the colours it needs out of the
+theme when it is BUILT, so replacing `Ui`'s theme changes nothing that is
+already on screen. `set_theme` therefore holds both themes at once: it installs
+the new one and then walks every open window rewriting the values that still
+match the old one's, which is what leaves a colour a caller chose by hand - a
+person's own §6.1 foreground in the chat log - alone.
+
+**The folder is typed, not fixed.** `~/.kdx/appearances` is the default, and the
+window has a folder field because the hundred themes worth wearing live inside
+the vendor's install rather than anywhere this client owns.
+
+**A theme that will not load must not leave a black window.** Half a `.hap` is a
+palette with no colours in it. `list_appearances` skips what it cannot read, an
+unreadable file leaves the current theme on and says so, and a remembered path
+that has stopped resolving is *kept* rather than deleted - the volume may be
+mounted tomorrow - while the client comes up in the default and puts that on the
+status line.
+
+### Three things the pictures corrected
+
+None of these was found by reading the code. The first two were found by looking
+at `captures/rust23/`, and the third by measuring its pixels.
+
+**`hap.rs` had the metadata layout wrong, and so did `hap.py`.** Both read a
+`u16be` name length at `+0x21` and a `u16be` author length at `+0x24`. The
+picker they fed showed authors reading `1.0Max Rudber` and `1.0Jason Toffale` -
+the `1.0` is a **version** string sitting between the name and the author, so
+the slice ran the right distance from the wrong place. The metadata carries
+**four** strings, not two: name, version, author, description, with a `u8`
+length each at `+0x22..+0x26`. Measured across all 108 files, where those four
+bytes sum to within 0-3 of the tail's length in every one and `+0x21` is zero in
+every one - which is why the name always came out right and the error sat
+entirely in the author. `Alternate Romp` is the file that shows the shape: its
+lengths are `0e 00 00 09`, so it has a name, no version, **no author**, and a
+nine-byte description reading `by Haxial`, which the old code reported as its
+author. 71 of the 108 name no author at all, which is why the picker has an
+**About** column: most of those put the credit in the description instead.
+
+**A caption a theme's author never chose.** `paint_chrome` drew the title with
+`title_text` whatever bar it was on. An inactive window draws its bar in
+`chrome`, and no `.hap` author ever paired their caption colour with that - so
+the first dark theme photographed had an unreadable title on every window that
+was not in front. The caption is now picked for the bar it sits on, and falls
+back to black or white only when the theme's own colour cannot be read there.
+Before appearances could be worn this could never fire: `title_text` is white in
+the theme the client ships and every bar in it is dark.
+
+**`color_swap` let an unchanged role have its colour stolen.** This is the one
+worth reading twice. The map from old value to new skipped a role whose colour
+did not change - and then let the *next* role holding the same old value claim
+it. The default theme draws both `text` and `title_text` white. Wearing a theme
+whose text is also white but whose caption text is navy left `text` contributing
+nothing and `title_text` taking white, so every label built from `text` was
+repainted in the **caption** colour: navy on a navy window. Wearing a light
+theme after that moved the navy on to the next theme's caption white, and the
+chat window's topic line went white on near-white - invisible, and found by
+decoding the PNG and discovering that twelve rows of it were uniform
+background. A role now claims its value by being first whether or not it moves,
+which is exactly right: if the first role keeps the colour, nothing built from
+it should move either. `theme.py` is corrected the same way.
+
+`tests/appearance_window.rs` drives the window through the real input path -
+the Commands menu, the folder field, a double-click on a row - and reads the
+colour off a label in the **connect box**, a window the picker did not build and
+nothing rebuilds, because that is the only witness that can tell a walk from an
+assignment. It was checked against a build with the walk removed: two of its
+twelve fail. The tests that need `vendor/` print a line and return when it is
+absent; the four that matter most - the unreadable file, the missing folder, the
+KDX default, the setting that no longer resolves - need nothing but this
+repository.
 
 ## Building the client on macOS
 

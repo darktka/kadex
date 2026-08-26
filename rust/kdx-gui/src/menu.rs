@@ -152,8 +152,7 @@ pub struct Deferred {
 ///
 /// `static`, not `const`: [`decode`] hands out `&'static Deferred`, and a
 /// `const` has no address to borrow.
-pub static DEFERRED: [&Deferred; 8] = [
-    &APPEARANCE,
+pub static DEFERRED: [&Deferred; 7] = [
     &VOICE,
     &COPY_ALL,
     &OPEN_URL,
@@ -188,13 +187,12 @@ pub static DEFERRED: [&Deferred; 8] = [
 ];
 
 
-static APPEARANCE: Deferred = Deferred {
-    action: LATER_BASE + 1,
-    label: "Appearance…",
-    name: "Appearance",
-    seam: "hap::list_appearances + hap::to_theme + retheme over every window; \
-           Client::set_theme is the one function to add",
-};
+// `APPEARANCE` used to be here, holding `LATER_BASE + 1`. Its seam read
+// "hap::list_appearances + hap::to_theme + retheme over every window;
+// Client::set_theme is the one function to add" — and slice 19 adds exactly
+// that one function. **`LATER_BASE + 1` is not reused**: the numbers below keep
+// the values they had, because an action number that changes meaning is the
+// trap the doc comment above `DEFERRED` describes.
 
 static VOICE: Deferred = Deferred {
     action: LATER_BASE + 2,
@@ -560,6 +558,9 @@ pub enum Command {
     TransferPause,
     /// Open Server Settings (170, then 172).
     ServerSettings,
+    /// Open the Appearance picker. **Nothing goes on the wire**: a `.hap` is a
+    /// file on this disk and wearing one repaints this client only.
+    Appearance,
     /// A command that is in the menu to say it is not built. Unreachable by
     /// clicking — [`kdx_ui::widgets::Menu`] does not emit a pick for a disabled
     /// item — and decodable anyway, so a sidebar button can share the table and
@@ -641,6 +642,7 @@ pub fn decode(action: u32) -> Option<Command> {
         act::ALL_SERVERS => Some(Command::AllServers),
         act::XFER_PAUSE => Some(Command::TransferPause),
         act::SERVER_SETTINGS => Some(Command::ServerSettings),
+        act::APPEARANCE => Some(Command::Appearance),
         NOTICE => Some(Command::Notice),
         a if (act::SCALE..SCALE_END).contains(&a) => {
             Some(Command::Scale(act::SCALES[(a - act::SCALE) as usize]))
@@ -811,7 +813,7 @@ pub fn commands_menu(f: &Facts) -> Vec<MenuItem> {
         // The vendor's own wording for the window that edits the identity —
         // name, colours, icon — which is what `Role::Identity` is.
         MenuItem::new("Settings…", act::IDENTITY).icon(MenuIcon::Gear),
-        later(&APPEARANCE, MenuIcon::Gear),
+        MenuItem::new("Appearance\u{2026}", act::APPEARANCE).icon(MenuIcon::Gear),
         later(&VOICE, MenuIcon::Chat),
         MenuItem::separator(),
     ];

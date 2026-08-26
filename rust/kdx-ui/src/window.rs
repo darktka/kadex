@@ -93,7 +93,7 @@
 //! [`WindowSet::set_active`].
 
 use crate::surface::{Anchor, Point, Rect, Surface};
-use crate::theme::Theme;
+use crate::theme::{Color, Theme};
 use crate::widgets::{
     any_stale, draw_tree, find, fit_text, largest_of_role, locate_mut, route_wheel, Button, Ctx,
     Event, EventKind, Key, Menu, MenuIcon, MenuItem, Mods, MouseButton, Panel, Role, Widget,
@@ -759,7 +759,7 @@ impl Window {
         s.text(
             Point::new(x + (left + right).div_euclid(2), y + 1 + th.title_h / 2),
             &fitted,
-            th.title_text,
+            caption_on(bar, th.title_text),
             th.font,
             Anchor::Center,
         );
@@ -902,6 +902,36 @@ impl Window {
 /// platform turns it into `winit::Window::drag_window` or
 /// `drag_resize_window`. See [`WindowSet::take_drag`] for why that is better
 /// than computing positions ourselves.
+/// The caption colour to draw on a title bar of colour `bar`.
+///
+/// A theme's `title_text` is the colour its author chose to sit on its title
+/// bar, and it is used as given wherever it can be read there. But an INACTIVE
+/// window draws its bar in `chrome`, and one asking for attention draws it in
+/// `flash` — two colours no appearance's author ever paired that caption with.
+/// On those, a caption too close to its bar is replaced by black or white,
+/// whichever the bar can carry.
+///
+/// Before `.hap` files could be worn this could never fire: `title_text` is
+/// white in the theme the client ships and every bar in it is dark. The first
+/// picture taken of a wearable appearance — `captures/rust23` — had a title
+/// nobody could read on every window that was not in front, which is why this
+/// exists.
+fn caption_on(bar: Color, title_text: Color) -> Color {
+    // Perceptual luminance, the same measure `hap::to_theme` decides light from
+    // dark with. A WCAG contrast ratio would be more principled and wants a
+    // gamma curve this toolkit has nowhere else; the question here is only
+    // whether eleven pixels of text can be read, and a difference answers it.
+    const MIN: f32 = 0.22;
+    if (bar.luminance() - title_text.luminance()).abs() >= MIN {
+        return title_text;
+    }
+    if bar.luminance() < 0.5 {
+        Color::WHITE
+    } else {
+        Color::BLACK
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DragKind {
     /// The title bar was pressed: move the window with the pointer.

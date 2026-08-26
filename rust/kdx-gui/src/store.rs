@@ -139,6 +139,16 @@ pub fn icon_path() -> PathBuf {
     kdx_dir().join("icon.blk")
 }
 
+/// `~/.kdx/appearances` — where `.hap` theme files live.
+///
+/// The Python uses `~/.kdxui/appearances`, under the toolkit's own directory
+/// rather than the client's. This puts it under `~/.kdx` with everything else,
+/// because `kdx-ui` knows nothing about KDX and a toolkit that owned a
+/// directory in somebody's home would be the one place it did.
+pub fn appearances_dir() -> PathBuf {
+    kdx_dir().join("appearances")
+}
+
 /// `~/.kdx/history`.
 pub fn history_dir() -> PathBuf {
     kdx_dir().join("history")
@@ -371,6 +381,16 @@ pub struct Settings {
     /// How large to draw everything. The layouts are fixed pixels, so this
     /// scales the whole coordinate space rather than only the text.
     pub scale: f32,
+    /// The `.hap` being worn, as the path it was picked from — `identity`'s
+    /// `appearance` key in the Python, which stores the path for the same
+    /// reason: the themes worth wearing are the hundred the KDX community made,
+    /// and those live wherever the vendor's install put them rather than in any
+    /// directory this client owns.
+    ///
+    /// `None` is the theme the client ships with. A path that has stopped
+    /// resolving is **kept**, not quietly dropped: a theme on a volume that is
+    /// not mounted today is still the theme somebody chose.
+    pub appearance: Option<String>,
     /// Lines the file had that this version does not understand, kept verbatim
     /// and written back out. A newer client's settings must survive being
     /// opened by an older one; the alternative is a save that silently deletes
@@ -390,6 +410,7 @@ impl Default for Settings {
             background: Color(0x00FF_CC00),
             history: true,
             scale: 1.0,
+            appearance: None,
             unknown: Vec::new(),
         }
     }
@@ -437,6 +458,10 @@ impl Settings {
                     }
                 }
                 "history" => s.history = matches!(v, "yes" | "true" | "on" | "1"),
+                // An empty value is the KDX default rather than a path of
+                // nothing, so `appearance =` with nothing after it reads back
+                // as "no theme" instead of as a file that will never open.
+                "appearance" => s.appearance = (!v.is_empty()).then(|| v.to_string()),
                 "scale" => {
                     // Refused rather than clamped, and the default kept: a file
                     // saying 30 is a typo for 3.0, and drawing at the maximum
@@ -482,6 +507,12 @@ impl Settings {
             if self.history { "yes" } else { "no" }
         ));
         out.push_str(&format!("scale = {}\n", self.scale));
+        // Written only when there is one: clearing a theme should leave a file
+        // that looks like one that never had a theme, not one with an empty key
+        // in it for a reader to wonder about.
+        if let Some(a) = &self.appearance {
+            out.push_str(&format!("appearance = {a}\n"));
+        }
         for line in &self.unknown {
             out.push_str(line);
             out.push('\n');

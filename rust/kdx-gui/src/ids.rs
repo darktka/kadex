@@ -237,6 +237,9 @@ pub const ALL_SERVERS_WIN: WidgetId = 0x001F_0000;
 /// Server Settings — 170 to read the `%KDXSSTG` blob, 172 to write it back.
 pub const SETTINGS_WIN: WidgetId = 0x0020_0000;
 
+/// Appearance — `.hap` themes from `~/.kdx/appearances`. No opcode.
+pub const APPEARANCE_WIN: WidgetId = 0x0021_0000;
+
 // =============================================================================
 // The sidebar's buttons
 // =============================================================================
@@ -953,6 +956,8 @@ pub mod act {
     pub const XFER_PAUSE: u32 = APP_BASE + 0x74;
     /// Open Server Settings (170, then 172).
     pub const SERVER_SETTINGS: u32 = APP_BASE + 0x75;
+    /// Open the Appearance picker. **Local**: a `.hap` is a file on this disk.
+    pub const APPEARANCE: u32 = APP_BASE + 0x76;
 
     /// `PICK_SERVER + n` makes `servers[n]` the active one — an INDEX into the
     /// slice the menu was built from, not a [`crate::session::ServerId`].
@@ -1368,6 +1373,7 @@ mod tests {
             act::ALL_SERVERS,
             act::XFER_PAUSE,
             act::SERVER_SETTINGS,
+            act::APPEARANCE,
             act::XFER_RESUME,
             act::XFER_CANCEL,
             act::XFER_CLEAR,

@@ -22,9 +22,28 @@
 //!
 //!     metadata  +0x00  u64be  created,  ms since 1900 (the protocol's epoch)
 //!               +0x08  u64be  modified
-//!               +0x21  u16be  name length
-//!               +0x24  u16be  author length
-//!               +0x34  the name, then the author
+//!               +0x22  u8     name length
+//!               +0x23  u8     version length
+//!               +0x24  u8     author length
+//!               +0x25  u8     description length
+//!               +0x34  the four strings, in that order, then 0-3 bytes of
+//!                      padding to a multiple of four
+//!
+//! **Four strings, not two.** `hap.py` read a `u16be` name length at `+0x21`
+//! and a `u16be` author length at `+0x24`, and the picker it fed showed authors
+//! like `1.0Max Rudber` and `1.0Jason Toffale`. The `1.0` is the version string
+//! sitting between the name and the author, and the length at `+0x24` is the
+//! author's — so the slice started in the wrong place and ran the right
+//! distance. It survived because byte `+0x21` is zero in every file (a name is
+//! never longer than 255), which made the name come out right and left the
+//! error entirely in the author.
+//!
+//! Measured, not guessed: across all 108 files in the bundle, the four bytes at
+//! `+0x22..+0x26` sum to within 0-3 of the tail's length in EVERY one, and every
+//! byte at `+0x21` is zero. `Alternate Romp` is the case that shows the shape —
+//! its lengths are `0e 00 00 09`, so it has a name, no version, no author, and
+//! a nine-byte description reading `by Haxial`, which the old code reported as
+//! its author.
 //!
 //!     colours   204 x  00 RR GG BB
 //! ```
@@ -83,10 +102,10 @@ pub const ACCENT_MIN_VALUE: u8 = 64;
 const MIN_HEADER: usize = 0x48;
 const OFF_META_PTR: usize = 0x2c;
 const OFF_COLOUR_PTR: usize = 0x3c;
-/// Fixed part of the metadata section, before the name and author bytes.
+/// Fixed part of the metadata section, before the four strings.
 const META_FIXED: usize = 0x34;
-const META_NAME_LEN: usize = 0x21;
-const META_AUTHOR_LEN: usize = 0x24;
+/// The four string lengths, one byte each, in the order the strings appear.
+const META_LENGTHS: usize = 0x22;
 
 #[derive(Debug)]
 pub enum HapError {
@@ -124,14 +143,16 @@ pub struct Appearance {
     /// `kdx-proto` uses on the wire.
     pub created: u64,
     pub modified: u64,
+    /// The theme's own version string — `"1.0"` in most of them, empty in
+    /// plenty. Not the file format's version, which is the `1` at `+0x04`.
+    pub version: String,
+    /// What its author wrote about it. Often several lines, and sometimes a URL
+    /// that stopped resolving fifteen years ago.
+    pub description: String,
     /// Exactly [`PALETTE_ENTRIES`] long.
     pub palette: Vec<Color>,
     /// Empty when the appearance came from [`parse_bytes`] rather than a file.
     pub path: PathBuf,
-}
-
-fn be_u16(d: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_be_bytes(d.get(at..at + 2)?.try_into().ok()?))
 }
 
 fn be_u32(d: &[u8], at: usize) -> Option<u32> {
@@ -201,8 +222,7 @@ pub fn parse_bytes(data: &[u8], fallback_name: &str) -> Result<Appearance, HapEr
         palette.push(Color::rgb(data[o + 1], data[o + 2], data[o + 3]));
     }
 
-    let mut name = String::new();
-    let mut author = String::new();
+    let mut strings = [String::new(), String::new(), String::new(), String::new()];
     let mut created = 0u64;
     let mut modified = 0u64;
     let meta_end = meta_off.checked_add(meta_len);
@@ -210,19 +230,22 @@ pub fn parse_bytes(data: &[u8], fallback_name: &str) -> Result<Appearance, HapEr
         let m = &data[meta_off..meta_end.unwrap()];
         created = be_u64(m, 0).unwrap_or(0);
         modified = be_u64(m, 8).unwrap_or(0);
-        let nlen = be_u16(m, META_NAME_LEN).unwrap_or(0) as usize;
-        let alen = be_u16(m, META_AUTHOR_LEN).unwrap_or(0) as usize;
         let tail = &m[META_FIXED..];
-        // Python's slices clamp; these do it by hand. A .hap whose declared
-        // name is longer than the section holding it yields the bytes that are
-        // there, which is what the Python did and is better than an error for a
-        // file whose palette is perfectly readable.
-        let n_end = nlen.min(tail.len());
-        let a_start = n_end;
-        let a_end = nlen.saturating_add(alen).min(tail.len());
-        name = latin1(&tail[..n_end]);
-        author = latin1(&tail[a_start..a_end]);
+        // Name, version, author, description — one byte of length each, and the
+        // strings laid end to end in the same order. Clamped by hand at every
+        // step: a file whose declared lengths run past the section it is in
+        // yields the bytes that ARE there rather than an error, because its
+        // palette is perfectly readable and the palette is what a theme is.
+        let mut at = 0usize;
+        for (i, out) in strings.iter_mut().enumerate() {
+            let len = m[META_LENGTHS + i] as usize;
+            let start = at.min(tail.len());
+            let end = at.saturating_add(len).min(tail.len());
+            *out = latin1(&tail[start..end]);
+            at = end;
+        }
     }
+    let [mut name, version, author, description] = strings;
     if name.is_empty() {
         name = fallback_name.to_string();
     }
@@ -230,6 +253,8 @@ pub fn parse_bytes(data: &[u8], fallback_name: &str) -> Result<Appearance, HapEr
     Ok(Appearance {
         name,
         author,
+        version,
+        description,
         created,
         modified,
         palette,
@@ -358,9 +383,25 @@ mod tests {
     /// Build a `.hap` from the layout in this module's doc comment, so the
     /// parser is checked against what is WRITTEN DOWN rather than against one
     /// file that happens to exist.
+    ///
+    /// Two of the four strings are empty here so that most tests can go on
+    /// naming a name and an author; `synth4` writes all four, which is what the
+    /// vendor's files carry and what the four-length layout has to be tested
+    /// against.
     fn synth(name: &str, author: &str, palette: &[Color]) -> Vec<u8> {
+        synth4(name, "", author, "", palette)
+    }
+
+    fn synth4(
+        name: &str,
+        version: &str,
+        author: &str,
+        description: &str,
+        palette: &[Color],
+    ) -> Vec<u8> {
+        let strings = [name, version, author, description];
         let meta_off = 0x80usize;
-        let meta_len = META_FIXED + name.len() + author.len();
+        let meta_len = META_FIXED + strings.iter().map(|s| s.len()).sum::<usize>();
         let col_off = meta_off + meta_len;
         let col_len = PALETTE_ENTRIES * 4;
 
@@ -375,13 +416,12 @@ mod tests {
         let m = meta_off;
         d[m..m + 8].copy_from_slice(&3_268_000_000_000u64.to_be_bytes());
         d[m + 8..m + 16].copy_from_slice(&3_269_000_000_000u64.to_be_bytes());
-        d[m + META_NAME_LEN..m + META_NAME_LEN + 2]
-            .copy_from_slice(&(name.len() as u16).to_be_bytes());
-        d[m + META_AUTHOR_LEN..m + META_AUTHOR_LEN + 2]
-            .copy_from_slice(&(author.len() as u16).to_be_bytes());
-        d[m + META_FIXED..m + META_FIXED + name.len()].copy_from_slice(name.as_bytes());
-        d[m + META_FIXED + name.len()..m + META_FIXED + name.len() + author.len()]
-            .copy_from_slice(author.as_bytes());
+        let mut at = m + META_FIXED;
+        for (i, part) in strings.iter().enumerate() {
+            d[m + META_LENGTHS + i] = part.len() as u8;
+            d[at..at + part.len()].copy_from_slice(part.as_bytes());
+            at += part.len();
+        }
 
         for (i, c) in palette.iter().enumerate().take(PALETTE_ENTRIES) {
             let o = col_off + i * 4;
@@ -469,11 +509,52 @@ mod tests {
     fn a_name_longer_than_its_section_yields_what_is_there() {
         let mut d = synth("Tron", "Bit", &windows_classic());
         let m = 0x80usize;
-        d[m + META_NAME_LEN..m + META_NAME_LEN + 2].copy_from_slice(&999u16.to_be_bytes());
+        d[m + META_LENGTHS] = 255;
         let hap = parse_bytes(&d, "x").unwrap();
-        assert_eq!(hap.name, "TronBit"); // the clamp, exactly as Python slices
+        // The clamp: the name swallows what is there and the strings after it
+        // start where it stopped, which is at the end. A palette that is
+        // perfectly readable is still read.
+        assert_eq!(hap.name, "TronBit");
         assert_eq!(hap.author, "");
         assert_eq!(hap.palette[SLOT_FACE], Color(0xD4D0C8));
+    }
+
+    /// The four strings, in the order the vendor's files carry them.
+    ///
+    /// This is the case `hap.py` got wrong and this module inherited: a `u16be`
+    /// author length read at `+0x24` starts its slice at the VERSION, so the
+    /// author came out as `1.0Max Rudber` — the version, then the author with
+    /// as many characters cut off the end as the version added to the front.
+    #[test]
+    fn the_metadata_carries_four_strings() {
+        let d = synth4(
+            "Aluminum Alloy",
+            "1.0",
+            "Max Rudberg",
+            "ported by abbaZaba",
+            &windows_classic(),
+        );
+        let hap = parse_bytes(&d, "x").unwrap();
+        assert_eq!(hap.name, "Aluminum Alloy");
+        assert_eq!(hap.version, "1.0");
+        assert_eq!(hap.author, "Max Rudberg");
+        assert_eq!(hap.description, "ported by abbaZaba");
+    }
+
+    /// `Alternate Romp.hap`'s own lengths: `0e 00 00 09`.
+    ///
+    /// A name, no version, **no author**, and a nine-byte description reading
+    /// `by Haxial`. The old two-length reading reported that description as the
+    /// author and looked entirely correct doing it — which is why the four-byte
+    /// layout was checked against all 108 files rather than against one.
+    #[test]
+    fn a_file_with_no_author_reports_none() {
+        let d = synth4("Alternate Romp", "", "", "by Haxial", &windows_classic());
+        let hap = parse_bytes(&d, "x").unwrap();
+        assert_eq!(hap.name, "Alternate Romp");
+        assert_eq!(hap.version, "");
+        assert_eq!(hap.author, "");
+        assert_eq!(hap.description, "by Haxial");
     }
 
     #[test]
@@ -550,8 +631,37 @@ mod tests {
             // derived theme can get wrong.
             let ds = (t.select.luminance() - t.select_text.luminance()).abs();
             assert!(ds > 0.25, "{} select contrast {ds}", hap.name);
+            // The four-string layout, checked against the corpus it was
+            // measured on rather than only against a file this file writes: a
+            // version leaking into the author is exactly what the old two-length
+            // reading did, and `1.0` in front of a person's name is the shape it
+            // took. `Alternate Romp` is the file that proves this is not merely
+            // "authors do not begin with a digit" — its author is EMPTY and its
+            // description is what the old code showed.
+            assert!(
+                !hap.author.starts_with(|c: char| c.is_ascii_digit()),
+                "{}: author {:?} looks like a version",
+                hap.name,
+                hap.author
+            );
         }
-        eprintln!("{} community appearances parsed", all.len());
+        // Every one of the 108 declares four lengths that fit the section they
+        // are in; a single file that did not would leave a string empty here.
+        let with_author = all.iter().filter(|h| !h.author.is_empty()).count();
+        let with_version = all.iter().filter(|h| !h.version.is_empty()).count();
+        // 37 and 39 of the 108, measured. The bound is well under both so that
+        // it fails on a layout that has come adrift rather than on one file
+        // somebody adds to the folder — a wrong reading empties these entirely,
+        // it does not shave two off them.
+        assert!(
+            with_author >= 30 && with_version >= 30,
+            "{with_author} named an author and {with_version} a version, out of {}",
+            all.len()
+        );
+        eprintln!(
+            "{} community appearances parsed; {with_author} name an author",
+            all.len()
+        );
     }
 
     #[test]

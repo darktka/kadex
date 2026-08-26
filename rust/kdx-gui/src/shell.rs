@@ -59,7 +59,8 @@ use crate::state::{self, Change, Compose, ServerState};
 use crate::store::{self, LogKind};
 use crate::transfer::{self, Transfer, TransferId, XferMsg};
 use crate::{
-    accounts, admin, book, chatwin, connect, fileops, files, folderacl, icon, identity, ids, info,
+    accounts, admin, appearance, book, chatwin, connect, fileops, files, folderacl, icon,
+    identity, ids, info,
     local, menu, monitors, news, newsgroup, newspost, pm, roomedit, rooms, serverwin, session,
     text, xferwin, Args,
 };
@@ -630,6 +631,27 @@ impl Client {
         let scale = args.scale.unwrap_or(settings.scale);
         ui.set_scale(scale);
 
+        // The saved `.hap`, **before a single window exists**. Applied here
+        // rather than after `build_sidebar` because a widget is born with the
+        // colours the theme had when it was built: putting the theme on first
+        // means nothing needs retheming out of the default, and the desktop
+        // behind the windows is right on the first frame instead of the second.
+        //
+        // A theme that will not load leaves the setting alone and says so on
+        // the status line. It is not cleared: see `Settings::appearance`.
+        let mut theme_note: Option<String> = None;
+        if let Some(path) = settings.appearance.clone() {
+            match appearance::theme_at_path(std::path::Path::new(&path), ui.theme()) {
+                Ok((th, label)) => {
+                    *ui.theme_mut() = th;
+                    theme_note = Some(format!("wearing {label}"));
+                }
+                Err(why) => {
+                    theme_note = Some(format!("appearance: {why} \u{2014} wearing the KDX default"))
+                }
+            }
+        }
+
         let (tx, rx) = mpsc::channel();
         let (xfer_tx, xfer_rx) = mpsc::channel();
         let mut c = Client {
@@ -666,6 +688,9 @@ impl Client {
         };
 
         c.build_sidebar(ui);
+        if let Some(note) = theme_note {
+            c.status(ui, &note);
+        }
 
         // **Before the connect box, because the connect box reads the icon.**
         // `Client::identity` is what fills `connect::Identity`, which fills
@@ -1308,6 +1333,10 @@ impl Client {
                 self.on_folderacl_event(ui, e);
                 true
             }
+            (_, id) if appearance::owns(id) => {
+                self.on_appearance_event(ui, e);
+                true
+            }
             (_, id) if info::owns(id) => {
                 if info::on_event(ui, e) == info::Action::Close {
                     let mut ev = Vec::new();
@@ -1775,6 +1804,7 @@ impl Client {
             Command::ProcMonitor => self.open_monitor(ui, monitors::Which::Processes),
             Command::Accounts => self.open_accounts(ui),
             Command::ChangePassword => self.open_admin_form(ui, AdminForm::Password),
+            Command::Appearance => self.open_appearance(ui),
             Command::ServerSettings => {
                 self.open_admin_form(ui, AdminForm::Settings);
                 if let Some(server) = self.active {
@@ -4969,6 +4999,98 @@ impl Client {
         self.scratch.append(&mut ev);
         self.send_raw(server, netacct::op::GET_LIST, Vec::new());
         self.send_raw(server, netacct::op::GET_CLASS_LIST, Vec::new());
+    }
+
+    /// Open the Appearance picker. **Nothing is sent**: a `.hap` is a file on
+    /// this disk, and every server this client is talking to is unaffected by
+    /// what colour its windows are.
+    fn open_appearance(&mut self, ui: &mut Ui) {
+        let wearing = self.settings.appearance.clone();
+        let label = wearing.as_deref().and_then(|p| {
+            appearance::theme_at_path(std::path::Path::new(p), ui.theme())
+                .ok()
+                .map(|(_, l)| l)
+        });
+        let mut ev = Vec::new();
+        appearance::open(ui, label.as_deref(), &mut ev);
+        self.scratch.append(&mut ev);
+    }
+
+    /// One event in the Appearance picker.
+    fn on_appearance_event(&mut self, ui: &mut Ui, e: &Event) {
+        match appearance::on_event(ui, e) {
+            appearance::Action::None => {}
+            appearance::Action::Look => appearance::fill(ui),
+            appearance::Action::Close => {
+                let mut ev = Vec::new();
+                ui.windows_mut().close_window(ids::APPEARANCE_WIN, &mut ev);
+                self.scratch.append(&mut ev);
+                appearance::forget();
+            }
+            appearance::Action::Default => {
+                self.set_theme(ui, Theme::default(), None);
+                appearance::set_status(ui, "wearing the KDX default");
+            }
+            appearance::Action::Use(row) => {
+                // The "(no .hap files in that folder)" line is a message, not a
+                // theme; double-clicking it must do nothing rather than index
+                // past the end of a listing that has no entries at all.
+                if !appearance::is_row(row) {
+                    return;
+                }
+                // Over `Theme::default()`, NOT over whatever is being worn.
+                // `hap::to_theme` takes a base and overwrites what it derives
+                // from the palette; today that is every colour, so both bases
+                // give the same answer. Passing the default anyway means the
+                // result does not DEPEND on that — the day `to_theme` leaves one
+                // colour alone, layering over the live theme would make what a
+                // person sees depend on the order they clicked in, and this line
+                // is what stops it. `appearance_window.rs` guards the property.
+                match appearance::theme_at(row, &Theme::default()) {
+                    Ok((theme, label, path)) => {
+                        self.set_theme(ui, theme, Some(path.to_string_lossy().into_owned()));
+                        appearance::set_status(ui, &format!("wearing {label}"));
+                    }
+                    Err(why) => appearance::set_status(ui, &why),
+                }
+            }
+        }
+    }
+
+    /// Wear a theme: put it on, move every window that is already open across
+    /// to it, and remember the choice.
+    ///
+    /// **Retheming is not repainting.** A widget copies the colours it needs out
+    /// of the theme when it is BUILT, so replacing `Ui`'s theme changes nothing
+    /// that is already on screen. `theme::retheme` is the other half: it walks
+    /// each window rewriting the values that still match the old theme's, which
+    /// is what leaves a colour a caller chose by hand — a user's own foreground,
+    /// a red wordmark — alone.
+    fn set_theme(&mut self, ui: &mut Ui, after: Theme, remember: Option<String>) {
+        let before = ui.theme().clone();
+        *ui.theme_mut() = after.clone();
+        // Collected first: `retheme` needs `&mut Window` one at a time, and the
+        // window set cannot be iterated mutably while it is being indexed.
+        let ids: Vec<kdx_ui::WidgetId> = ui.windows().iter().map(|w| w.id()).collect();
+        for id in ids {
+            if let Some(w) = ui.windows_mut().window_mut(id) {
+                // The CONTENT, and only the content: a `Window` stores no
+                // colours of its own. Its title bar is drawn from the live
+                // theme every frame, which is what lets a theme change move a
+                // window's chrome with no walk at all.
+                kdx_ui::theme::retheme(w.content_mut(), &before, &after);
+            }
+        }
+        ui.windows_mut().mark_dirty();
+        // The sidebar is rebuilt rather than remapped: it is written from state
+        // every time anyway, and rebuilding it is how every other change to it
+        // reaches the screen.
+        self.refresh_sidebar(ui);
+        self.settings.appearance = remember;
+        // Written on change, not at exit — `set_scale`'s reason.
+        if let Err(e) = self.settings.save() {
+            self.status(ui, &format!("settings save failed: {e}"));
+        }
     }
 
     /// One event in the Accounts editor.

@@ -989,11 +989,12 @@ fn golden_menu() {
     // Re-blessed for slice 9, having looked at the picture: `Chat Rooms…` is
     // drawn live between `File Browser…` and `File Transfers…`, which is the
     // one new line, and the chat window behind it carries its button row.
-    // Updated deliberately, having looked at the picture: `History…` is live
-    // now where it was grey, and `Appearance…` and `Voice Controls…` are still
-    // the two greyed rows this sheet exists to show. 340 pixels differ and all
-    // of them are that one label's colour.
-    assert_golden("gui-menu", &buf, 0xf6cd6784c1d9ef70);
+    // Updated deliberately, having looked at the picture: `Appearance…` is live
+    // now where it was grey, and **`Voice Controls…` is the only greyed row
+    // left on this menu**. Exactly one label changed colour; the picture was
+    // read before the hash was written down, which is the only way this
+    // assertion means anything.
+    assert_golden("gui-menu", &buf, 0x8ea1aed537af5169);
 }
 
 /// The whole client drawn twice as big: a doubled contact sheet at

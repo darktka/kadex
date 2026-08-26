@@ -441,19 +441,39 @@ impl Theme {
 
 /// The value→value map a theme change implies — `theme.py::retheme`'s `swap`.
 ///
-/// A role whose colour is unchanged contributes nothing, and the first writer
-/// wins on a duplicate: two roles that were the same colour before are both
-/// asked to become whatever the FIRST of them becomes, because a value remap
-/// has no way to tell them apart. That is a real limitation of remapping by
-/// value and it is the Python's, kept on purpose — the alternative is widgets
-/// that remember which role they were built from, which is a bigger change than
-/// the problem deserves.
+/// The first role holding a colour wins, and **it wins whether or not it
+/// changes**. Two roles that were the same colour before are both asked to
+/// become whatever the first of them becomes, because a remap by value has no
+/// way to tell them apart; that limitation is the Python's and is kept, since
+/// the alternative is widgets that remember which role built them.
+///
+/// # The unchanged role has to claim its colour too
+///
+/// This used to skip a role whose colour was unchanged and let the NEXT role
+/// with the same old value take it, which is a different and much worse thing.
+/// The default theme draws both `text` and `title_text` in white. Wearing
+/// `Alternate Romp` — whose text is also white, but whose caption text is
+/// `#05175f` — left `text` contributing nothing and `title_text` claiming white,
+/// so every label built from `text` was repainted in the CAPTION colour: dark
+/// navy on a dark navy window. Wearing a light theme after it then moved that
+/// navy to the next theme's caption white, and the chat window's topic line went
+/// white-on-white — invisible, and found by measuring the pixels of
+/// `captures/rust23/gui-appearance-light.png` rather than by reading this code.
+///
+/// So a role claims its old value by being first, and a role that does not move
+/// removes that value from play — which is exactly right: nothing built from it
+/// should move either.
 fn color_swap(before: &Theme, after: &Theme) -> Vec<(Color, Color)> {
     let a = after.colors();
     let mut swap: Vec<(Color, Color)> = Vec::new();
+    let mut claimed: Vec<Color> = Vec::new();
     for (i, (_role, old)) in before.colors().into_iter().enumerate() {
+        if claimed.contains(&old) {
+            continue;
+        }
+        claimed.push(old);
         let new = a[i].1;
-        if new != old && !swap.iter().any(|&(k, _)| k == old) {
+        if new != old {
             swap.push((old, new));
         }
     }
@@ -743,7 +763,7 @@ mod tests {
     }
 
     #[test]
-    fn swap_map_skips_unchanged_roles_and_keeps_the_first_writer() {
+    fn swap_map_keeps_the_first_role_that_holds_a_colour() {
         let a = Theme::default();
         let mut b = a.clone();
         b.body = Color(0xD4D0C8);
@@ -751,19 +771,71 @@ mod tests {
         assert_eq!(swap, vec![(Color(0x333333), Color(0xD4D0C8))]);
 
         // black, select_text, field_bg and border are ALL #000000 in the
-        // default theme. Only the first of them may claim the value.
+        // default theme, and `black` is the first of them. It does not move, so
+        // #000000 does not move — a later role that wants to take it away is
+        // refused, because `black` still means #000000 in the new theme and
+        // whatever was built from it is still right.
         let mut c = a.clone();
         c.select_text = Color(0x111111);
         c.border = Color(0x222222);
         let swap = color_swap(&a, &c);
-        let blacks: Vec<_> = swap.iter().filter(|&&(k, _)| k == Color::BLACK).collect();
-        assert_eq!(
-            blacks.len(),
-            1,
-            "one entry per OLD value, first writer wins"
+        assert!(
+            !swap.iter().any(|&(k, _)| k == Color::BLACK),
+            "an unchanged first role must keep its value out of the map: {swap:?}"
         );
-        assert_eq!(blacks[0].1, Color(0x111111));
+
+        // And when the first role IS the one that moves, it is the one that
+        // decides — the later roles sharing the value follow it.
+        let mut d = a.clone();
+        d.black = Color(0x0A0A0A);
+        d.select_text = Color(0x111111);
+        let swap = color_swap(&a, &d);
+        let blacks: Vec<_> = swap.iter().filter(|&&(k, _)| k == Color::BLACK).collect();
+        assert_eq!(blacks.len(), 1, "one entry per OLD value");
+        assert_eq!(blacks[0].1, Color(0x0A0A0A));
 
         assert!(color_swap(&a, &a).is_empty());
+    }
+
+    /// The bug the first wearable appearance found, in the two lines that cause
+    /// it.
+    ///
+    /// `text` and `title_text` are both white in the theme the client ships.
+    /// Wearing a theme whose text is ALSO white but whose caption text is not
+    /// used to repaint every `text` label in the caption colour — the chat
+    /// window's topic line went dark navy on a dark navy window, and wearing a
+    /// light theme after that turned the same label white on near-white.
+    ///
+    /// Written against `Theme` values rather than a widget tree because it is
+    /// the map that was wrong; `retheme_moves_stored_colours_and_leaves_row_styles_alone`
+    /// covers the walk.
+    #[test]
+    fn an_unchanged_text_colour_is_not_stolen_by_the_caption() {
+        let base = Theme {
+            text: Color::WHITE,
+            title_text: Color::WHITE,
+            ..Theme::default()
+        };
+
+        let mut worn = base.clone();
+        worn.body = Color(0x233765);
+        worn.text = Color::WHITE; // the same white — this theme is dark too
+        worn.title_text = Color(0x05175F); // but its captions are navy
+
+        let swap = color_swap(&base, &worn);
+        assert!(
+            !swap.iter().any(|&(k, _)| k == Color::WHITE),
+            "white does not move: `text` holds it and `text` did not change — \
+             got {swap:?}"
+        );
+
+        // The walk over a real label, to be sure the map is the whole story.
+        let mut root = Painted::new(1, base.text);
+        retheme(&mut root, &base, &worn);
+        assert_eq!(
+            root.color,
+            Color::WHITE,
+            "a label built from `text` was repainted in the caption colour"
+        );
     }
 }

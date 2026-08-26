@@ -790,6 +790,18 @@ impl Label {
     pub fn text(&self) -> &str {
         &self.text
     }
+
+    /// The colour this label was BUILT with, if it was given one.
+    ///
+    /// `None` means "whatever the theme's `text` is when the label is drawn",
+    /// which is what most labels are and why they need no remapping at all.
+    /// `Some` is a colour copied out of a theme — or chosen by hand — at build
+    /// time, and it is exactly what [`crate::theme::retheme`] rewrites. Reading
+    /// it is how a caller can tell whether a theme change actually reached a
+    /// widget, rather than only reaching the theme.
+    pub fn given_color(&self) -> Option<Color> {
+        self.color
+    }
 }
 
 impl Widget for Label {

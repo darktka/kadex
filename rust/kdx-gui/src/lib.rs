@@ -54,6 +54,7 @@ use std::path::PathBuf;
 
 pub mod accounts;
 pub mod admin;
+pub mod appearance;
 pub mod banner;
 pub mod book;
 pub mod chatwin;
