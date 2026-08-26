@@ -131,7 +131,14 @@ fi
 echo "==> $APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-# Info.plist. CFBundleName is what the Dock and the menu bar say, and it is the
+# Info.plist. NSMicrophoneUsageDescription is REQUIRED, not decoration: without
+# it macOS does not merely refuse a bundled app the microphone, it refuses to
+# *ask* — the call opens, the queue starts, and silence is captured for ever with
+# no dialog and no error. Voice Controls then shows a working device and a level
+# meter that never moves. The string is what a person is shown when they are
+# asked, so it says where the audio goes.
+#
+# CFBundleName is what the Dock and the menu bar say, and it is the
 # whole point of the exercise; NSHighResolutionCapable is the other half of it,
 # because this client renders at the display's own scale factor (RasterSurface
 # owns one `scale`, and app.rs sets it to the display's) and a bundle without
@@ -173,6 +180,8 @@ cat > "$TMP" <<PLIST
 	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>A clean-room KDX client. Not affiliated with Haxial.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>KDX voice chat sends your microphone to the person you called, and to nobody else: a call is a direct connection between the two clients (protocol.md section 9), so it does not pass through a server.</string>
 </dict>
 </plist>
 PLIST
