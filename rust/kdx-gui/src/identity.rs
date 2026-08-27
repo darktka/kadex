@@ -101,6 +101,7 @@ const SW_BG: WidgetId = WIN + 0x07;
 const PREVIEW: WidgetId = WIN + 0x08;
 const STATUS: WidgetId = WIN + 0x09;
 const CB_HISTORY: WidgetId = WIN + 0x0A;
+const CB_SOUNDS: WidgetId = WIN + 0x0B;
 
 const B_LOAD: WidgetId = WIN + 0x10;
 const B_APPLY: WidgetId = WIN + 0x11;
@@ -197,6 +198,7 @@ struct Geom {
     msg_y: i32,
     msg_h: i32,
     history_y: i32,
+    sounds_y: i32,
     button_y: i32,
     content_h: i32,
 }
@@ -205,11 +207,17 @@ fn geom(th: &Theme) -> Geom {
     let msg_y = FILE_Y + th.button_h + 10;
     let msg_h = MSG_ROWS * th.row_h + 4;
     let history_y = msg_y + msg_h + 10;
-    let button_y = history_y + th.row_h + 10;
+    // A second box under the first, and the buttons and the window's height
+    // follow from it — which is the point of computing the whole tail from
+    // `th.row_h` rather than writing it down. The height was written down once
+    // and the three buttons were cut in half by the bottom of the frame.
+    let sounds_y = history_y + th.row_h;
+    let button_y = sounds_y + th.row_h + 10;
     Geom {
         msg_y,
         msg_h,
         history_y,
+        sounds_y,
         button_y,
         content_h: button_y + th.button_h + GAP,
     }
@@ -336,6 +344,9 @@ pub enum Action {
     /// file at once, because a tick box that only takes effect when you
     /// remember to press another button is a tick box that lies.
     History(bool),
+    /// Play the short sound effects, or stop. Written at once, for
+    /// [`Action::History`]'s reason.
+    Sounds(bool),
     Close,
 }
 
@@ -351,7 +362,13 @@ pub enum Action {
 /// `now` is what the settings file currently holds. Its `icon` field is
 /// ignored: the preview comes from [`PICKED`], which is the only place a
 /// decoded picture lives.
-pub fn open(ui: &mut Ui, now: &Chosen, history: bool, _ev: &mut Vec<Event>) -> WidgetId {
+pub fn open(
+    ui: &mut Ui,
+    now: &Chosen,
+    history: bool,
+    sounds: bool,
+    _ev: &mut Vec<Event>,
+) -> WidgetId {
     let th = ui.theme().clone();
     let g = geom(&th);
     let mut win = Window::new(
@@ -488,6 +505,20 @@ pub fn open(ui: &mut Ui, now: &Chosen, history: bool, _ev: &mut Vec<Event>) -> W
             )
             .checked(history)
             .width(300),
+        ));
+
+        // What this machine would play through, said beside the box: a
+        // checkbox that can be ticked on a host with no player is a checkbox
+        // that lies, and "no sound device" is a different problem from "turned
+        // off" that looks identical from the outside.
+        let label = match crate::sounds::device() {
+            Some(dev) => format!("Play sounds (through {dev})"),
+            None => "Play sounds (this machine has no player)".to_string(),
+        };
+        c.base_mut().add(Box::new(
+            CheckBox::new(CB_SOUNDS, Point::new(LABEL_X, g.sounds_y), label, &th)
+                .checked(sounds)
+                .width(300),
         ));
 
         // "Close", spelled exactly that, because `WindowSet::on_key` answers
@@ -669,6 +700,7 @@ pub fn on_event(ui: &mut Ui, e: &Event) -> Action {
         (EventKind::Clicked, B_SAVE) | (EventKind::Submitted, _) => apply(ui, true),
         (EventKind::Clicked, B_CLOSE) => Action::Close,
         (EventKind::Toggled(on), CB_HISTORY) => Action::History(*on),
+        (EventKind::Toggled(on), CB_SOUNDS) => Action::Sounds(*on),
 
         // A colour typed into a box repaints its swatch as you go, which is the
         // whole reason there is a swatch: `#ffcc00` is not a colour anybody can
@@ -873,11 +905,14 @@ mod tests {
         let mut ui = ui();
         let mut ev = Vec::new();
         forget();
-        open(&mut ui, &stock(), true, &mut ev);
+        open(&mut ui, &stock(), true, true, &mut ev);
         let w = ui.windows().window(WIN).expect("the window");
         assert_eq!(w.title, "KDX Settings");
         assert!(!w.resizable);
-        for id in [F_NAME, F_DESC, F_FG, F_BG, F_FILE, SW_FG, SW_BG, PREVIEW, STATUS, CB_HISTORY] {
+        for id in [
+            F_NAME, F_DESC, F_FG, F_BG, F_FILE, SW_FG, SW_BG, PREVIEW, STATUS, CB_HISTORY,
+            CB_SOUNDS,
+        ] {
             assert!(kdx_ui::widgets::find(&w.content, id).is_some(), "{id:#x}");
         }
         for id in [B_LOAD, B_APPLY, B_SAVE, B_CLOSE] {
@@ -905,7 +940,7 @@ mod tests {
         let mut ui = ui();
         let mut ev = Vec::new();
         forget();
-        open(&mut ui, &stock(), true, &mut ev);
+        open(&mut ui, &stock(), true, true, &mut ev);
         let act = apply(&mut ui, false);
         match act {
             Action::Apply { chosen, close } => {
@@ -931,7 +966,7 @@ mod tests {
         let mut ui = ui();
         let mut ev = Vec::new();
         forget();
-        open(&mut ui, &stock(), true, &mut ev);
+        open(&mut ui, &stock(), true, true, &mut ev);
         let bad = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../target/test-home/identity-not-a-png");
         std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
@@ -967,7 +1002,7 @@ mod tests {
         forget();
         let mut now = stock();
         now.description = "a description long enough to fill the box it is in".into();
-        open(&mut ui, &now, true, &mut ev);
+        open(&mut ui, &now, true, true, &mut ev);
         set_status(
             &mut ui,
             "that picture is 100000x100000; this client decodes up to 8192 pixels on a side",
@@ -976,7 +1011,8 @@ mod tests {
         let w = ui.windows().window(WIN).expect("the window");
         let content = w.content.base().rect;
         let every = [
-            F_NAME, F_DESC, F_FG, F_BG, F_FILE, SW_FG, SW_BG, PREVIEW, STATUS, CB_HISTORY, B_LOAD,
+            F_NAME, F_DESC, F_FG, F_BG, F_FILE, SW_FG, SW_BG, PREVIEW, STATUS, CB_HISTORY,
+            CB_SOUNDS, B_LOAD,
             B_APPLY, B_SAVE, B_CLOSE,
         ];
         for id in every {
@@ -1017,7 +1053,7 @@ mod tests {
         let mut ui = ui();
         let mut ev = Vec::new();
         forget();
-        open(&mut ui, &stock(), true, &mut ev);
+        open(&mut ui, &stock(), true, true, &mut ev);
         let long = icon::IconError::Bomb {
             needs: 183_000_000,
         }

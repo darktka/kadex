@@ -648,6 +648,69 @@ same reason but computes it *from the header's own numbers*, which grants
 whatever the file asks for; this is a fixed ceiling instead, and a test edits a
 real store's cost byte to check.
 
+## The little sounds
+
+`impl/kdxui/sounds.py`, ported. The reason it takes the form it does is that
+file's own: *"KDX played little sounds for arriving messages and the like.
+Haxial's own sound files are not ours to redistribute, and a client that has to
+carry assets is not 'download and run', so these are generated."* Five effects,
+built from sine segments faded at both ends, played through the voice code's
+backends — `paplay`/`aplay`/`sox` on Linux, CoreAudio on macOS. The tones are
+the Python's note for note, so somebody with both clients open does not have to
+learn which one is chirping.
+
+`KDX_NO_AUDIO` silences these along with voice, because it means what it says.
+
+**Two of the five the Python defines and never plays**: `error` and `transfer`
+sit in its table unused. Both are wired here — a refusal and a finished
+transfer are exactly the two things somebody looking at another window wants to
+be told about, and neither is frequent.
+
+### The one that had to be got right
+
+`session::decode` folds **102 User Changed and 103 User Joined into one
+event**, so a chirp keyed on the opcode fires every time anybody renames
+themselves or changes their colours — which is the noisiest thing a KDX client
+sees, and precisely the failure that makes people turn sounds off for good. It
+is keyed on the roster instead: a user who was not in it has just arrived. That
+is also right if a server ever sends a 102 for somebody we have not seen, and a
+test renames a user to say so.
+
+The same shape twice more: a 104 for somebody who was never there is not a
+departure anybody heard, and a 101 at login is not two hundred arrivals.
+
+### One sound per tick, and none in a test
+
+`Change` carries `Option<Effect>` rather than playing where the event lands,
+because `state::apply` is a function of state and an event and opening an audio
+device is not that. `Change::merge` keeps the **first**, and the shell plays at
+most one across every connection — four servers that all saw somebody arrive is
+four chirps on top of each other and a person reaching for the checkbox.
+
+`Client::new_headless` turns them **off**, beside the line that stops it
+searching for a UPnP router and for the same reason: a headless client is a
+test or a screenshot, and neither may play audio on whatever machine is running
+them. That was found the way such things are — a live test ten seconds away
+missed its deadline while the suite was busy forking players nobody could hear.
+
+### Judged by ear, because nothing else can
+
+The tests say a note is 990 Hz and fades at both ends, that no two effects are
+the same, that `leave` is `join`'s two notes reversed, and that the PCM reaches
+a real program byte for byte through an `sh` stand-in. None of that says whether
+the pair *reads* as arrived and left. So:
+
+    cargo run -p kdx-gui --example audio_check -- --sounds
+
+plays all five through the same `play` the client calls.
+
+**The argument list is checked on this machine**: the exact `paplay --raw
+--rate=11025 --channels=1 --format=s16le` from `audio::PLAYERS`, handed the
+exact bytes `sounds::samples` produces, exits 0. That is half of what
+`MOVING-TO-LINUX.md` §3 says has never been done — the Linux audio path and the
+Rust plumbing around it, run together for the first time. The other half is
+whether anybody can hear it, and that still wants a person and a headset.
+
 ## A glyph beside each button on the bar
 
 *"Little symbols next to main window entries like in the vendor client would be

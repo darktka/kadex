@@ -177,12 +177,30 @@ pub struct Change {
     /// says so in the transcript, and a 203 for a room whose window is shut
     /// changes neither thing on screen.
     pub room: bool,
+    /// A short sound this event asks for (`crate::sounds`), if any.
+    ///
+    /// **Here rather than played where it happens**, because `apply` is a
+    /// function of state and an event and nothing else — the rule at the top of
+    /// this file — and opening an audio device is not that. The shell plays it,
+    /// which is also where the "is it turned on" setting lives.
+    ///
+    /// At most one per tick, which [`Change::merge`] enforces: two events in
+    /// one tick that both want a sound are two sounds on top of each other, and
+    /// a client that chirps twice at once is a client somebody mutes.
+    pub sound: Option<crate::sounds::Effect>,
 }
 
 impl Change {
     /// Nothing at all happened, so there is nothing to draw.
     pub fn any(self) -> bool {
-        self.users || self.chat || self.title || self.status || self.banner || self.rooms || self.room
+        self.users
+            || self.chat
+            || self.title
+            || self.status
+            || self.banner
+            || self.rooms
+            || self.room
+            || self.sound.is_some()
     }
 
     /// Both, for a tick that applied several events to one server before it
@@ -196,10 +214,18 @@ impl Change {
             banner: self.banner || o.banner,
             rooms: self.rooms || o.rooms,
             room: self.room || o.room,
+            // **The FIRST, not the last and not both.** A tick that saw a
+            // join and a departure would otherwise play two chirps over each
+            // other, which is noise rather than information; the first is the
+            // one that happened first.
+            sound: self.sound.or(o.sound),
         }
     }
 
     /// Everything — for opening a window, which has nothing on it yet.
+    ///
+    /// Everything *drawable*. **No sound**: this is "redraw the lot", and
+    /// opening a window is not an event anybody wants a chirp for.
     pub fn all() -> Change {
         Change {
             users: true,
@@ -209,6 +235,7 @@ impl Change {
             banner: true,
             rooms: true,
             room: true,
+            sound: None,
         }
     }
 }
@@ -836,6 +863,14 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
         // quietly goes stale — which is how the colours looked like they were
         // not arriving."*
         NetEvent::UserChanged(rec) => {
+            // **Whether this is an ARRIVAL, and it is a state question rather
+            // than an opcode one.** `session::decode` folds 102 User Changed
+            // and 103 User Joined into this one event, so a chirp keyed on the
+            // opcode would fire on every rename and every colour change. A
+            // user who was not in the roster is somebody who has just arrived,
+            // which is what the sound is for, and it stays right if a server
+            // ever sends a 102 for a user we have not seen.
+            let arrived = !st.users.iter().any(|u| u.user_id == rec.user_id);
             match st.users.iter_mut().find(|u| u.user_id == rec.user_id) {
                 Some(u) => *u = rec.clone(),
                 None => st.users.push(rec.clone()),
@@ -848,18 +883,24 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
             Change {
                 users: true,
                 status: true,
+                sound: arrived.then_some(crate::sounds::Effect::Join),
                 ..Change::default()
             }
         }
 
         // 104 carries only the id, not a record (§6.10).
         NetEvent::UserGone(uid) => {
+            // Only if they were there. A 104 for somebody this client never
+            // had is not a departure anybody heard, and chirping for it would
+            // be a sound with nothing on screen to explain it.
+            let left = st.users.iter().any(|u| u.user_id == *uid);
             st.users.retain(|u| u.user_id != *uid);
             st.icons.remove(uid);
             st.status = st.user_count_line();
             Change {
                 users: true,
                 status: true,
+                sound: left.then_some(crate::sounds::Effect::Leave),
                 ..Change::default()
             }
         }
@@ -1212,6 +1253,7 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
             st.status = format!("message from {who}");
             Change {
                 status: true,
+                sound: Some(crate::sounds::Effect::Message),
                 ..Change::default()
             }
         }
@@ -1232,6 +1274,7 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
             Change {
                 chat: true,
                 status: true,
+                sound: Some(crate::sounds::Effect::Error),
                 ..Change::default()
             }
         }
@@ -1881,5 +1924,108 @@ mod tests {
         let m = a.merge(b);
         assert!(m.users && m.chat && !m.title);
         assert_eq!(Change::all().merge(Change::default()), Change::all());
+    }
+
+    // --- which events ask for a sound --------------------------------------
+
+    /// The five effects are asked for by the five events and by nothing else.
+    ///
+    /// The rename case is the one worth having. `session::decode` folds 102
+    /// User Changed and 103 User Joined into the same `UserChanged`, so a
+    /// chirp keyed on the opcode fires every time somebody changes their name
+    /// or their colours — which is the noisiest thing a KDX client sees and is
+    /// exactly the failure that makes people turn sounds off. It is keyed on
+    /// the roster instead, and this is what says so.
+    #[test]
+    fn a_join_chirps_and_a_rename_does_not() {
+        let mut s = st();
+        let mut c = Plain::default();
+
+        // An arrival.
+        let ch = apply(&mut s, &NetEvent::UserChanged(user(7, "wren")), &mut c);
+        assert_eq!(ch.sound, Some(crate::sounds::Effect::Join));
+
+        // The same person, renamed. Same event type, same user id, no sound.
+        let ch = apply(&mut s, &NetEvent::UserChanged(user(7, "Wren")), &mut c);
+        assert_eq!(ch.sound, None, "a rename chirped");
+
+        // A departure, and then the same 104 again for somebody who has
+        // already gone: the second is not a departure anybody heard.
+        let ch = apply(&mut s, &NetEvent::UserGone(7), &mut c);
+        assert_eq!(ch.sound, Some(crate::sounds::Effect::Leave));
+        let ch = apply(&mut s, &NetEvent::UserGone(7), &mut c);
+        assert_eq!(ch.sound, None, "a second 104 chirped");
+
+        // The whole roster arriving at login is not ten arrivals.
+        let ch = apply(
+            &mut s,
+            &NetEvent::Users(vec![user(1, "a"), user(2, "b"), user(3, "c")]),
+            &mut c,
+        );
+        assert_eq!(ch.sound, None, "a 101 chirped");
+    }
+
+    /// A private message and a refusal, and the two that are silent.
+    #[test]
+    fn a_message_and_a_refusal_chirp_and_a_chat_line_does_not() {
+        let mut s = st();
+        let mut c = Plain::default();
+        s.users.push(user(2, "wren"));
+
+        let ch = apply(
+            &mut s,
+            &NetEvent::Pm {
+                from: 2,
+                text: "hello".into(),
+            },
+            &mut c,
+        );
+        assert_eq!(ch.sound, Some(crate::sounds::Effect::Message));
+
+        let ch = apply(
+            &mut s,
+            &NetEvent::Error {
+                opcode: 400,
+                text: "Access Denied".into(),
+            },
+            &mut c,
+        );
+        assert_eq!(ch.sound, Some(crate::sounds::Effect::Error));
+
+        // Ordinary chat is silent, and that is the whole design: a room with
+        // six people talking must not be a room making six noises a minute.
+        let ch = apply(
+            &mut s,
+            &NetEvent::Chat {
+                chat_id: PUBLIC_CHAT,
+                sender: 2,
+                text: "hello all".into(),
+            },
+            &mut c,
+        );
+        assert_eq!(ch.sound, None, "a chat line chirped");
+    }
+
+    /// One tick, one sound.
+    #[test]
+    fn merging_a_tick_keeps_the_first_sound_only() {
+        let join = Change {
+            sound: Some(crate::sounds::Effect::Join),
+            ..Change::default()
+        };
+        let leave = Change {
+            sound: Some(crate::sounds::Effect::Leave),
+            ..Change::default()
+        };
+        assert_eq!(join.merge(leave).sound, Some(crate::sounds::Effect::Join));
+        assert_eq!(leave.merge(join).sound, Some(crate::sounds::Effect::Leave));
+        // And a silent change does not take a sound away.
+        assert_eq!(join.merge(Change::default()).sound, join.sound);
+        assert_eq!(Change::default().merge(join).sound, join.sound);
+        // `all()` is "redraw everything", not "announce everything".
+        assert_eq!(Change::all().sound, None);
+        // A change that is nothing but a sound is still a change, or the
+        // shell's `any()` gate would drop it before it was played.
+        assert!(join.any());
     }
 }

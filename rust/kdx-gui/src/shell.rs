@@ -62,7 +62,7 @@ use crate::{
     accounts, admin, appearance, book, call, chatwin, connect, desktop, fileops, files,
     folderacl, icon, identity, ids, info,
     local, menu, monitors, news, newsgroup, newspost, pm, roomedit, rooms, serverwin, session,
-    text, trackers, trackerwin, upnp, upnpwin, voicewin, wordmark, xferwin, Args,
+    sounds, text, trackers, trackerwin, upnp, upnpwin, voicewin, wordmark, xferwin, Args,
 };
 
 use crate::session::{Inbound, LinkState, NetCmd, NetEvent, ServerId, SessionHandle};
@@ -851,6 +851,18 @@ impl Client {
     pub fn new_headless(ui: &mut Ui, args: Args) -> Client {
         let mut c = Client::new(ui, args, Waker::default());
         c.router.set_search(upnp::Search::Nowhere);
+        // **And it makes no sound**, for the reason directly above: a headless
+        // client is a test or a screenshot, and neither of those may play
+        // audio on whatever machine is running them. `settings.sounds`
+        // defaults to on, so without this every test that pushes a 103 forks
+        // `paplay` — which was found the way such things are, by a live test
+        // ten seconds away on the same machine missing its deadline while the
+        // suite was busy starting players nobody could hear.
+        //
+        // The SETTING and not `KDX_NO_AUDIO`: the environment variable is a
+        // person's instruction and belongs to them, and a test that set it
+        // would be setting it for every other thread in the process.
+        c.settings.sounds = false;
         c
     }
 
@@ -1071,6 +1083,16 @@ impl Client {
         if touched.values().any(|c| c.any()) {
             self.refresh_globals(ui);
         }
+        // **One sound per tick, across every server.** `Change::merge` already
+        // keeps one per server; this keeps one for the client, because four
+        // connections that all saw somebody arrive is four chirps on top of
+        // each other and a person reaching for the checkbox. The lowest server
+        // id wins, which is the oldest connection and therefore the one whose
+        // event most likely came first — nothing here has finer timing than
+        // the tick.
+        if let Some(effect) = touched.values().find_map(|c| c.sound) {
+            sounds::play(effect, self.settings.sounds);
+        }
         // Separately, and for the reason `news_touched` is declared: a 606 for
         // a server nobody is looking at changes no `Change` flag and still has
         // to reach the tree.
@@ -1234,6 +1256,7 @@ impl Client {
     fn drain_xfer(&mut self, ui: &mut Ui) -> bool {
         let mut n = 0;
         let mut note = None;
+        let mut finished = false;
         while n < MAX_EVENTS_PER_TICK {
             let Ok(m) = self.xfer_rx.try_recv() else { break };
             n += 1;
@@ -1243,11 +1266,23 @@ impl Client {
             let Some(t) = self.transfers.iter_mut().find(|t| t.id == m.id) else {
                 continue;
             };
+            // Before `apply`, because `apply` is what moves it: a transfer
+            // that was running and is now finished is the moment worth a
+            // sound, and asking afterwards cannot tell that from one that was
+            // already finished when the message arrived.
+            let was_running = t.running();
             t.apply(m.what);
+            finished |= was_running && matches!(t.phase, transfer::Phase::Done);
             note = Some(xferwin::note_for(t));
         }
         if n == 0 {
             return false;
+        }
+        // The fifth effect, which `impl/kdxui/sounds.py` defines and never
+        // plays. A finished transfer is exactly the event somebody is in
+        // another window waiting for.
+        if finished {
+            sounds::play(sounds::Effect::Transfer, self.settings.sounds);
         }
         if let Some(w) = self.registry.win(ui, Role::Transfers) {
             xferwin::refresh(ui, w, &self.transfers);
@@ -3849,6 +3884,24 @@ impl Client {
                 };
                 identity::set_status(ui, &said);
             }
+            identity::Action::Sounds(on) => {
+                self.settings.sounds = on;
+                let said = match self.settings.save() {
+                    Err(e) => format!("settings save failed: {e}"),
+                    // Played at once when it is turned ON, which is the only
+                    // way to answer "is it working" without making somebody
+                    // wait for somebody else to arrive.
+                    Ok(()) if on => {
+                        crate::sounds::play(crate::sounds::Effect::Message, true);
+                        match crate::sounds::device() {
+                            Some(d) => format!("sounds on, through {d}"),
+                            None => "sounds on, but this machine has no player".to_string(),
+                        }
+                    }
+                    Ok(()) => "sounds off".to_string(),
+                };
+                identity::set_status(ui, &said);
+            }
             identity::Action::Apply { chosen, close } => {
                 self.settings.name = chosen.name.clone();
                 self.settings.description = chosen.description.clone();
@@ -4428,7 +4481,8 @@ impl Client {
         self.show(ui, Role::Identity, |c, ui, ev| {
             let now = c.chosen();
             let history = c.settings.history;
-            identity::open(ui, &now, history, ev)
+            let sounds = c.settings.sounds;
+            identity::open(ui, &now, history, sounds, ev)
         });
     }
 

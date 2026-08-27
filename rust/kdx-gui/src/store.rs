@@ -408,6 +408,12 @@ pub struct Settings {
     /// here. Somebody who has forwarded the port by hand, or whose router
     /// answers UPnP badly, turns it off and it stays off.
     pub upnp: bool,
+    /// Whether to play the short sound effects (`crate::sounds`).
+    ///
+    /// On by default, as `impl/kdxui/sounds.py`'s `ENABLED` is, and off is a
+    /// real answer rather than a shrug: a machine with speakers somebody else
+    /// can hear is the ordinary case for a chat client.
+    pub sounds: bool,
     /// Lines the file had that this version does not understand, kept verbatim
     /// and written back out. A newer client's settings must survive being
     /// opened by an older one; the alternative is a save that silently deletes
@@ -435,6 +441,7 @@ impl Default for Settings {
             // (§9.3).
             voice_sensitivity: 100,
             upnp: true,
+            sounds: true,
             unknown: Vec::new(),
         }
     }
@@ -500,6 +507,7 @@ impl Settings {
                     }
                 }
                 "upnp" => s.upnp = matches!(v, "yes" | "true" | "on" | "1"),
+                "sounds" => s.sounds = matches!(v, "yes" | "true" | "on" | "1"),
                 "scale" => {
                     // Refused rather than clamped, and the default kept: a file
                     // saying 30 is a typo for 3.0, and drawing at the maximum
@@ -562,6 +570,7 @@ impl Settings {
         }
         out.push_str(&format!("voice_sensitivity = {}\n", self.voice_sensitivity));
         out.push_str(&format!("upnp = {}\n", if self.upnp { "yes" } else { "no" }));
+        out.push_str(&format!("sounds = {}\n", if self.sounds { "yes" } else { "no" }));
         for line in &self.unknown {
             out.push_str(line);
             out.push('\n');

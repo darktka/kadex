@@ -86,6 +86,7 @@ pub mod serverwin;
 pub mod session;
 pub mod shell;
 pub mod state;
+pub mod sounds;
 pub mod store;
 pub mod text;
 pub mod trackerwin;

@@ -1,8 +1,9 @@
 //! Does this machine's audio actually work? A port of `impl/audio_check.py`.
 //!
 //! ```text
-//! cargo run -p kdx-gui --example audio_check          # silent
-//! cargo run -p kdx-gui --example audio_check -- --tone   # ... and plays 440 Hz
+//! cargo run -p kdx-gui --example audio_check           # silent
+//! cargo run -p kdx-gui --example audio_check -- --tone    # ... and plays 440 Hz
+//! cargo run -p kdx-gui --example audio_check -- --sounds  # ... the five effects
 //! ```
 //!
 //! **The default makes no sound.** A device can be checked without anybody
@@ -39,6 +40,35 @@ fn tone(hz: f64, n: usize, amplitude: f64) -> Vec<i16> {
 
 fn main() {
     let audible = std::env::args().any(|a| a == "--tone");
+    // `--sounds` plays the five UI effects, in order, and is the only way to
+    // judge them: `kdx_gui::sounds`'s own tests can say a note is 990 Hz and
+    // fades at both ends, and cannot say whether the pair reads as *arrived*
+    // and *left*. That is what ears are for, and this is where they are asked.
+    if std::env::args().any(|a| a == "--sounds") {
+        use kdx_gui::sounds::{self, Effect};
+        for e in [
+            Effect::Join,
+            Effect::Leave,
+            Effect::Message,
+            Effect::Error,
+            Effect::Transfer,
+        ] {
+            let s = sounds::samples(e);
+            println!(
+                "  {:8}  {:>5} samples, {:>4.0} ms",
+                e.name(),
+                s.len(),
+                s.len() as f32 * 1000.0 / sounds::RATE as f32
+            );
+            // Through the same `play` the client calls, so what is heard here
+            // is what is heard there — including the thread and the wait.
+            sounds::play(e, true);
+            // Long enough for each to finish before the next starts; they are
+            // meant to be told apart, not mixed.
+            std::thread::sleep(Duration::from_millis(700));
+        }
+        return;
+    }
     println!("backends this build would try: {:?}", audio::backends());
     for (what, list) in [
         ("microphones", audio::input_devices()),
