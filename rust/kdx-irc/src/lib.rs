@@ -27,6 +27,7 @@
 //! `openssl s_client`, a program every Unix already has, with the system's own
 //! trust store behind it. [`wire`] is that, and says the rest.
 
+pub mod gateway;
 pub mod irc;
 pub mod link;
 pub mod log;

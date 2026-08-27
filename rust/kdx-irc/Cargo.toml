@@ -17,3 +17,7 @@ kdx-proto = { path = "../kdx-proto" }
 [[bin]]
 name = "kdxrelay"
 path = "src/bin/kdxrelay.rs"
+
+[[bin]]
+name = "kdxirc"
+path = "src/bin/kdxirc.rs"

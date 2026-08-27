@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 
 use kdx_irc::link::{Config, Handler, Link};
 use kdx_irc::log::{self, Kind, Log};
+use kdx_irc::wire::split_addr;
 use kdx_net::conn::{Conn, ConnError};
 use kdx_net::messages::{self, op};
 
@@ -247,29 +248,6 @@ impl Args {
             },
             log_dir,
         }))
-    }
-}
-
-/// `host`, `host:port`, or `[v6]:port`.
-fn split_addr(s: &str, default_port: u16) -> Result<(String, u16), String> {
-    if let Some(rest) = s.strip_prefix('[') {
-        let (host, after) = rest
-            .split_once(']')
-            .ok_or_else(|| format!("{s:?}: an address opening with '[' needs a closing ']'"))?;
-        let port = match after.strip_prefix(':') {
-            Some(p) => p
-                .parse()
-                .map_err(|_| format!("{s:?}: {p:?} is not a port"))?,
-            None => default_port,
-        };
-        return Ok((host.to_string(), port));
-    }
-    match s.rsplit_once(':') {
-        Some((h, p)) if !h.is_empty() => Ok((
-            h.to_string(),
-            p.parse().map_err(|_| format!("{s:?}: {p:?} is not a port"))?,
-        )),
-        _ => Ok((s.to_string(), default_port)),
     }
 }
 

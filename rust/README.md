@@ -715,6 +715,86 @@ to one line every 600 ms, and keeps a **bounded** backlog that drops its
 **oldest** — a relay that reconnects and replays ten minutes of chat is a relay
 that gets kicked.
 
+## The IRC bridge, second half: `kdxirc`
+
+`IRC-GATEWAY.md`'s program, ported from `impl/kdxirc.py`. Not a bot this time:
+an **IRC server** that speaks KDX out the back, so any IRC client is a full KDX
+user — rooms are channels, users are nicks, private messages are queries.
+
+The design is one sentence and everything follows from it: **one ordinary KDX
+session per connected IRC user**. Not a service account fanning out, which
+would be a pile of somebody else's privileges in one process; each person's own
+login, so what the gateway can do is exactly what that person can do.
+
+### The state machine has no sockets in it
+
+`gateway.rs` is the whole translation and opens nothing. Bytes in through
+`on_irc_line` and `on_kdx_frame`, commands out through `take_kdx`, IRC output
+into a `Write` the caller supplies. `bin/kdxirc.rs` fills those in with a
+`TcpStream` and a `Conn`; a test fills them in with a `Vec<u8>` and a list and
+drives a registration, a join and a two-person conversation with no network at
+all. Same seam as `kdx-gui`'s `session::fake_link`, and for the same reason: it
+is not a mock of the real thing, it **is** the real thing with both ends held.
+
+That is what made the live run cheap to act on — four things it found were
+fixed with unit tests, not with more sockets.
+
+### Driven end to end against the vendor's own server
+
+`KDXServer.lexe` running natively, two scripted IRC clients through the
+gateway, and `kdx chat` as a third party in the same room. Registration, the
+MOTD, `/LIST`, `/NAMES`, `/WHO`, `/WHOIS`, `TOPIC`, channel text both ways,
+`/me` both ways, private messages both ways, somebody arriving, somebody
+leaving, and the backlog replayed on the next join:
+
+    :kdx.gateway 322 wren #public 1 :For all users
+    :kdx.gateway NOTICE wren :bramble connected to the server
+    :bramble!bramble@kdx JOIN :#public
+    :bramble!bramble@kdx PRIVMSG #public :^AACTION arrives^A
+    :bramble!bramble@kdx PRIVMSG wren :and one back
+
+    # and on the next connection, out of this session's own log:
+    :kdx.gateway NOTICE #public :--- 2 earlier lines from 2026-08-27 ---
+    :wren!wren@kdx PRIVMSG #public :[05:23] hello from IRC
+    :bramble!bramble@kdx PRIVMSG #public :[05:23] * bramble arrives
+
+### Four things only the live run could have found
+
+* **A guest is the account called `guest`.** The first version read a password
+  of `guest` as an empty login, and a real server refuses that with subtype
+  `0x01` — protocol.md §4.4's empty *password* is about the key, not the
+  account. `kdx-cli` had already measured this against the vendor binary with
+  guest access both on and off; the gateway had to learn it too.
+* **`/me` is a client-side convention.** The vendor documentation lists it under
+  *Special Chat Commands*, and a stock 1.620 server relays `/me arrives` to
+  every member as ordinary 208 text — so the rendering is the receiving
+  client's job. Without the translation back, everybody on IRC sees `/me
+  waves`, which is what the first run showed.
+* **`/LIST` cannot answer from a cache.** Answering out of the room list taken
+  at login showed `#public 0` with two people in the room, because the head
+  count in each 215 record is as old as the session. It asks again now.
+* **Two sessions must not share a log file.** Two clients in one room both log
+  it, and the run wrote every line of `#public` twice into one file. Logs are
+  per session now, which is what a client log is.
+
+### What it does not do, and why that is written down
+
+**No TLS.** The Python serves it with `--tls-cert`/`--tls-key`; the trick that
+gives `kdxrelay` TLS without a crate has no server-side twin, because `openssl
+s_server` cannot be handed an already-accepted socket — it binds a port of its
+own and accepts for itself, which is a different program and not a filter. The
+honest answer is a terminator in front, and `IRC-GATEWAY.md` gives the stunnel
+recipe. That is also better advice than a self-signed certificate every IRC
+client refuses.
+
+**`TOPIC` with no text is answered from what this session has been pushed**,
+and says *No topic is set* until it has seen one. There is nowhere to ask: a
+219 carries a room's name, description, flags and three class masks (§7.6) and
+no topic, so a KDX client is in exactly the same position. Whether a 210 arrives
+on *joining* a room that already has one is unmeasured and the code says so —
+the stock server ships no account with *Can Set Chat Topic* but the
+administrator's, so there was no topic to test with.
+
 ## The little sounds
 
 `impl/kdxui/sounds.py`, ported. The reason it takes the form it does is that

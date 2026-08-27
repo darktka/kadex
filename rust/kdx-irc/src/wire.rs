@@ -346,3 +346,56 @@ mod tests {
         assert!(e.contains("--irc-tls"), "{e}");
     }
 }
+
+/// `host`, `host:port`, or `[v6]:port`.
+///
+/// Shared by both binaries: `kdxrelay` parses `--kdx` and `--irc` with it and
+/// `kdxirc` parses `--kdx` and `--listen`. One parser rather than two, because
+/// the bracketed IPv6 form is the part that gets written twice and forgotten
+/// once — `[::1]:6667` splits on the wrong colon for anything simpler.
+pub fn split_addr(s: &str, default_port: u16) -> Result<(String, u16), String> {
+    if let Some(rest) = s.strip_prefix('[') {
+        let (host, after) = rest
+            .split_once(']')
+            .ok_or_else(|| format!("{s:?}: an address opening with '[' needs a closing ']'"))?;
+        let port = match after.strip_prefix(':') {
+            Some(p) => p
+                .parse()
+                .map_err(|_| format!("{s:?}: {p:?} is not a port"))?,
+            None => default_port,
+        };
+        return Ok((host.to_string(), port));
+    }
+    // More than one colon and no brackets is a bare IPv6 address. Splitting
+    // on the last one would make `::1` the host `::` on port 1, which is a
+    // connection to nowhere reported as a typo in neither.
+    if s.matches(':').count() > 1 {
+        return Ok((s.to_string(), default_port));
+    }
+    match s.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() => Ok((
+            h.to_string(),
+            p.parse().map_err(|_| format!("{s:?}: {p:?} is not a port"))?,
+        )),
+        _ => Ok((s.to_string(), default_port)),
+    }
+}
+
+#[cfg(test)]
+mod addr_tests {
+    use super::split_addr;
+
+    #[test]
+    fn an_address_splits_into_a_host_and_a_port() {
+        assert_eq!(split_addr("h", 10700), Ok(("h".to_string(), 10700)));
+        assert_eq!(split_addr("h:1", 10700), Ok(("h".to_string(), 1)));
+        assert_eq!(split_addr("[::1]", 6667), Ok(("::1".to_string(), 6667)));
+        assert_eq!(split_addr("[::1]:6697", 6667), Ok(("::1".to_string(), 6697)));
+        // A bare IPv6 address has colons of its own and no port; splitting on
+        // the last one would make the host `::` and the port `1`. Somebody who
+        // wants a port on one writes the brackets.
+        assert_eq!(split_addr("::1", 6667), Ok(("::1".to_string(), 6667)));
+        assert!(split_addr("h:no", 1).is_err());
+        assert!(split_addr("[::1:6697", 1).is_err());
+    }
+}

@@ -129,6 +129,104 @@ impl Log {
             Err(_) => false,
         }
     }
+
+    /// The last `n` lines, oldest first, for `kdxirc`'s join backlog.
+    ///
+    /// **A 2004 KDX server has no history at all** — that is `impl/kdxlog.py`'s
+    /// opening point and the reason it exists — so a gateway that wants to show
+    /// somebody what was said before they joined has exactly one place to read
+    /// it from, which is the file this same program wrote.
+    ///
+    /// The whole file is read and then the tail is taken. A seek-to-the-end
+    /// walk would be the careful thing for a log of unbounded size, but this
+    /// one is a single room on a single server and the cost is paid once per
+    /// JOIN; [`MAX_READ`] is the guard that matters, and it caps the read
+    /// rather than trusting the file to be small.
+    ///
+    /// A missing file is no lines, not an error: a room nobody has spoken in
+    /// has no log, and that is the ordinary case on a fresh install.
+    pub fn tail(&self, n: usize) -> Vec<Row> {
+        let raw = match fs::File::open(&self.path) {
+            Ok(f) => {
+                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                // Read only the end when the file is long. The cut lands
+                // mid-line and that first partial line is dropped below,
+                // because a half-parsed row is worse than a missing one.
+                let skip = len.saturating_sub(MAX_READ as u64);
+                let mut f = f;
+                if skip > 0 && std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(skip)).is_err()
+                {
+                    return Vec::new();
+                }
+                let mut buf = String::new();
+                if std::io::Read::read_to_string(&mut f, &mut buf).is_err() {
+                    return Vec::new();
+                }
+                if skip > 0 {
+                    match buf.find('\n') {
+                        Some(i) => buf.split_off(i + 1),
+                        None => return Vec::new(),
+                    }
+                } else {
+                    buf
+                }
+            }
+            Err(_) => return Vec::new(),
+        };
+        let mut rows: Vec<Row> = raw.lines().filter_map(Row::parse).collect();
+        if rows.len() > n {
+            rows.drain(..rows.len() - n);
+        }
+        rows
+    }
+}
+
+/// The most log this reads back in one go. A quarter of a megabyte is some
+/// thousands of lines, far past any backlog anybody wants replayed, and it is
+/// what stops a log somebody has been growing for a year from being loaded
+/// into memory to show fifty lines of it.
+pub const MAX_READ: usize = 256 * 1024;
+
+/// One line read back out of a log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    /// The timestamp column, verbatim — not parsed back into seconds. Nothing
+    /// that reads a log needs to do arithmetic on it, and re-parsing a date
+    /// this program formatted is a second calendar implementation to keep
+    /// right.
+    pub when: String,
+    pub kind: Kind,
+    pub who: String,
+    pub text: String,
+}
+
+impl Row {
+    /// One tab-separated line, or `None`.
+    ///
+    /// Four columns exactly, and the text is the fourth — which cannot contain
+    /// a tab, because [`scrub`] took them out on the way in. A line with more
+    /// tabs than that was not written by this program, and is dropped.
+    fn parse(line: &str) -> Option<Row> {
+        let mut it = line.splitn(4, '\t');
+        let when = it.next()?;
+        let kind = match it.next()? {
+            "msg" => Kind::Msg,
+            "act" => Kind::Action,
+            "sys" => Kind::Note,
+            _ => return None,
+        };
+        let who = it.next()?;
+        let text = it.next()?;
+        if when.is_empty() {
+            return None;
+        }
+        Some(Row {
+            when: when.to_string(),
+            kind,
+            who: who.to_string(),
+            text: text.to_string(),
+        })
+    }
 }
 
 /// Tabs, carriage returns and newlines become spaces.
