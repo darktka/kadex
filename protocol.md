@@ -4541,15 +4541,32 @@ record. Nothing rises above noise: the best candidate scores 62 where a random
 wrong key scores about 47, and no decryption contains readable text. Rerun it
 with new guesses before reaching for a debugger; it costs seconds.
 
-**The route that will settle it**, when someone picks this up: the server
-encrypts through the same block cipher as everything else, and
+`CONFIRMED` (negative) — **the tracker side is a dead end, and replaying a
+captured datagram gets nowhere.** Running `KDXTrackerServ.lexe` under gdb with
+breakpoints on its block cipher — located by matching the server's cipher
+prologue, one hit each, so there is no second inlined copy — and replaying
+`captures/tracker/udp-reg-*.bin` into port 10800: `recvfrom` fires, the tracker
+reads all 128 bytes, and **neither the encrypt nor the decrypt core is called**,
+across both distinct datagrams, repeated sends, and source ports 10700/10701/1024.
+The directory does not change. A normal TCP tracker read fires both cores many
+times, so the hooks and the addresses are right. Whatever rejects a replayed
+registration runs on the raw bytes before the cipher, so there is nothing to
+watch on the tracker: it never processes them. This does not weaken the ECB
+finding above — that was read off the captured ciphertext and never depended on
+the tracker decrypting anything (`captures/rust-tracker-key/EVIDENCE.txt`).
+
+**The route that will settle it** is therefore the server side, unchanged: the
+server encrypts through the same block cipher as everything else, and
 `tools/frida/cipherpair.gdb` already captures a `(ctx, plaintext, ciphertext)`
 triple from it *and* dumps the expanded key. Run a server with **no clients
 connected** and the registration is the only cipher traffic there is, so the
 triple is unambiguous. That yields three things at once: the datagram's
 plaintext layout (the actual prize — the format is what registration needs), a
 definitive oracle for testing key derivations offline, and the expanded key
-schedule itself.
+schedule itself. The one piece of scaffolding it needs is a server configured to
+*Register with Trackers*, which is set through the vendor client's *Server
+Settings → Trackers* panel — a GUI step, and the reason this is still open: it
+takes the vendor client driven on a screen, not a headless probe.
 
 Reading a tracker, which is what the manual describes and what a client needs,
 is complete; only *registering* a server is blocked.
