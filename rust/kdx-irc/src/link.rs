@@ -285,20 +285,41 @@ impl Link {
             // 433 nickname in use. One underscore per attempt, capped by the
             // nickname length, which is what every IRC client has always done.
             "433" => {
-                let mut n = recover(self.nick.lock());
-                if n.len() < irc::NICK_MAX {
-                    n.push('_');
-                } else {
-                    // At the cap, rotate the last character rather than
-                    // sending the same nickname for ever.
-                    n.pop();
-                    n.push('_');
+                let next = {
+                    let mut n = recover(self.nick.lock());
+                    if n.len() < irc::NICK_MAX {
+                        n.push('_');
+                        Some(n.clone())
+                    } else {
+                        // At the cap, rotate the trailing character through
+                        // `_` then `0..9` so each attempt is **distinct** —
+                        // popping and re-pushing `_` reproduced the identical
+                        // nick, which the server refuses with another 433, a
+                        // never-registering NICK/433 livelock. When even those
+                        // are taken, give up rather than flood the server.
+                        let bump = match n.pop() {
+                            Some('_') => Some('0'),
+                            Some(c @ '0'..='8') => char::from_u32(c as u32 + 1),
+                            _ => None,
+                        };
+                        bump.map(|c| {
+                            n.push(c);
+                            n.clone()
+                        })
+                    }
+                };
+                match next {
+                    Some(now) => {
+                        self.handler
+                            .on_state(&format!("IRC: nick taken, trying {now}"));
+                        self.raw(writer, &irc::build("NICK", &[&now], None));
+                    }
+                    None => {
+                        self.handler
+                            .on_state("IRC: every nickname variant is taken — giving up");
+                        self.close();
+                    }
                 }
-                let now = n.clone();
-                drop(n);
-                self.handler
-                    .on_state(&format!("IRC: nick taken, trying {now}"));
-                self.raw(writer, &irc::build("NICK", &[&now], None));
             }
             // Our own JOIN is the confirmation. Somebody else's is not
             // announced: a bridge that repeated every join into a KDX room

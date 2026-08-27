@@ -4852,6 +4852,26 @@ impl State {
         }
     }
 
+    /// Subscribe `id` to history **and** snapshot the last `n` lines under one
+    /// lock acquisition — what 180 replays, plus the live feed, without the gap
+    /// between them.
+    ///
+    /// The two-call form (`watch_history(true)` then `history(n)`) left a window
+    /// open: a [`State::say`] landing between the subscribe and the snapshot put
+    /// the same line into both the snapshot *and* this session's live 183 feed,
+    /// so the replay showed it twice, its live copy ordered ahead of older
+    /// history. Doing both here, holding the lock across the pair, closes that
+    /// window. (`say` releases the lock before it delivers to watchers, so a
+    /// far tighter unlock→deliver microwindow remains; a duplicate there is
+    /// self-correcting and harmless, and a dup never loses an audit line the way
+    /// snapshotting first would.)
+    pub fn history_join(&self, id: UserId, n: usize) -> Vec<HistoryLine> {
+        let mut inner = self.inner();
+        inner.history_watchers.insert(id);
+        let skip = inner.history.len().saturating_sub(n);
+        inner.history.iter().skip(skip).cloned().collect()
+    }
+
     // -- fan-out ------------------------------------------------------------
 
     /// Snapshot the handles an audience resolves to, and **release the lock**.

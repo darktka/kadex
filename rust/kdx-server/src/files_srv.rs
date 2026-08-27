@@ -2472,14 +2472,26 @@ pub fn serve_upload(
     // `REQUEST_MAX_PAYLOAD` and only the file's own remainder widens it.
     conn.set_max_payload(files::upload_payload_cap(owed));
 
-    // Append, and create only if the resume point is zero — a `.part` that
-    // vanished between the stat and here would otherwise reappear empty and
-    // the file would silently lose its first `resume` bytes.
-    let mut file = match fs::OpenOptions::new()
-        .create(resume == 0)
-        .append(true)
-        .open(&partial)
-    {
+    // Two different openings, because `resume == 0` means two different
+    // things and they need opposite handling:
+    //
+    // * **Genuine resume** (`resume > 0`): append, and do **not** create — a
+    //   `.part` that vanished between the stat and here must fail rather than
+    //   reappear empty and silently lose its first `resume` bytes.
+    // * **Start over** (`resume == 0`): the partial is either absent *or* the
+    //   clamp above rejected one that was longer than this announcement.
+    //   **Truncate**, so a stale over-long `.part` does not survive under
+    //   append — appending onto it would leave its old bytes in front of the
+    //   new file while the arithmetic completion check (`resume + received`)
+    //   still passed, publishing a corrupt file that never weighed what it
+    //   was declared to weigh.
+    let mut open = fs::OpenOptions::new();
+    if resume == 0 {
+        open.write(true).create(true).truncate(true);
+    } else {
+        open.append(true);
+    }
+    let mut file = match open.open(&partial) {
         Ok(f) => f,
         Err(e) => {
             deny(conn, opcode, (1, 20), reference)?;
@@ -4628,6 +4640,45 @@ declared={:<7} body on the wire={:<7} (413 size={})",
         assert_eq!(frames[1].0.msgtype, files::op::UPLOAD_C);
         assert_eq!(fs::read(folder.join("big.bin")).expect("landed"), body);
         assert!(!partial.exists(), "the partial is renamed, not copied");
+    }
+
+    #[test]
+    fn a_stale_over_long_partial_is_started_over_not_appended_onto() {
+        // A `.part` left longer than a fresh, SMALLER announcement is not a
+        // resume point — the clamp starts over. Starting over must EMPTY the
+        // partial, not append onto it: appending left the old bytes in front
+        // of the new file while the arithmetic completion check
+        // (resume + received == size) still passed, publishing a corrupt file
+        // that never weighed what it was declared to weigh. This is the
+        // regression test for that fix.
+        let (_dir, tree) = share("upload-startover");
+        let acl = stock_folder_access();
+        let who = uploader();
+        let folder = tree.root().join("Uploads [UL]");
+
+        // Plant a 2 000-byte stale partial for this name (all 0xAB).
+        let partial = folder.join(part_name("clip.bin"));
+        fs::write(&partial, vec![0xAB_u8; 2_000]).expect("plant a stale partial");
+
+        // Announce a SMALLER, distinct file (1 000 bytes) under the same name.
+        let body = body_of(1_000);
+        let (mut conn, far, ek) = upload_pair();
+        let client = upload_client(far, ek, 30, vec![body.clone()], true);
+        let request = upload_415(&["Uploads [UL]"], "clip.bin", body.len() as u64);
+        let got = serve_upload(&mut conn, &tree, &acl, &who, &request, 30).expect("starts over");
+        assert_eq!(got, body.len() as u64, "the whole small file moved");
+
+        let frames = client.join().expect("the client thread");
+        // The 416 starts from zero: an over-long partial is never a resume point.
+        assert_eq!(files::parse_upload_ready(&frames[0].1), Some(0));
+        assert_eq!(frames[1].0.msgtype, files::op::UPLOAD_C);
+
+        // The published file is EXACTLY the new body — no 2 000 stale bytes in
+        // front, and not a 3 000-byte total certified as a 1 000-byte upload.
+        let landed = fs::read(folder.join("clip.bin")).expect("published");
+        assert_eq!(landed.len(), 1_000, "the stale 2 000 bytes were dropped, not kept");
+        assert_eq!(landed, body, "byte-for-byte the new file");
+        assert!(!partial.exists(), "the partial was renamed, not left behind");
     }
 
     #[test]

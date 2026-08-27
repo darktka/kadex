@@ -158,10 +158,18 @@ impl Log {
                 {
                     return Vec::new();
                 }
-                let mut buf = String::new();
-                if std::io::Read::read_to_string(&mut f, &mut buf).is_err() {
+                // Read bytes and decode **lossily**, not `read_to_string`:
+                // the seek lands on a raw byte offset that routinely splits a
+                // UTF-8 character once the log holds any non-ASCII name or
+                // message, and a strict decode fails the whole read — throwing
+                // the entire backlog away over one split codepoint. The split
+                // character becomes U+FFFD in the partial first line, which is
+                // dropped next anyway.
+                let mut raw_bytes = Vec::new();
+                if std::io::Read::read_to_end(&mut f, &mut raw_bytes).is_err() {
                     return Vec::new();
                 }
+                let mut buf = String::from_utf8_lossy(&raw_bytes).into_owned();
                 if skip > 0 {
                     match buf.find('\n') {
                         Some(i) => buf.split_off(i + 1),

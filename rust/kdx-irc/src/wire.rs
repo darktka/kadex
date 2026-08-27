@@ -158,6 +158,20 @@ impl Wire {
             args.push("-verify_return_error".into());
             args.push("-verify".into());
             args.push("8".into());
+            // **Bind the certificate to the host we dialled.** `-verify` only
+            // validates the chain — that *some* trusted CA signed it — and
+            // `-servername` only sets SNI; neither checks that the certificate
+            // is *for this name*. Without this an on-path attacker presents any
+            // CA-signed certificate for a domain they own, `s_client` exits 0,
+            // and the relay hands its password to them. `-verify_hostname`
+            // does the SAN/CN match for a DNS name; a literal address needs
+            // `-verify_ip`, which matches the address instead.
+            if host.parse::<std::net::IpAddr>().is_ok() {
+                args.push("-verify_ip".into());
+            } else {
+                args.push("-verify_hostname".into());
+            }
+            args.push(host.to_string());
         } else {
             args.push("-verify".into());
             args.push("0".into());

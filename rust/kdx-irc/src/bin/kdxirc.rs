@@ -285,20 +285,39 @@ fn run(a: Args) -> Result<(), String> {
         live.fetch_add(1, Ordering::Relaxed);
         let a = a.clone();
         let label = label.clone();
-        let live = Arc::clone(&live);
+        let live_thread = Arc::clone(&live);
+        let peer_thread = peer.clone();
         // Detached: a client's threads end when its connection does, and the
         // listener never waits for one. Nothing outside a session needs to
         // know how it ended.
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name(format!("irc {peer}"))
             .spawn(move || {
-                eprintln!("kdxirc: {peer} connected");
-                if let Err(e) = serve(sock, &a, &label) {
-                    eprintln!("kdxirc: {peer}: {e}");
+                // Release the live-client slot on **every** exit, an unwind out
+                // of serve() included. The counter gates new connections, so a
+                // slot that leaks — the increment above never reversed — narrows
+                // the server permanently and, once `max_clients` leak, refuses
+                // everyone until restart.
+                struct Slot(Arc<AtomicUsize>);
+                impl Drop for Slot {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::Relaxed);
+                    }
                 }
-                eprintln!("kdxirc: {peer} gone");
-                live.fetch_sub(1, Ordering::Relaxed);
+                let _slot = Slot(live_thread);
+                eprintln!("kdxirc: {peer_thread} connected");
+                if let Err(e) = serve(sock, &a, &label) {
+                    eprintln!("kdxirc: {peer_thread}: {e}");
+                }
+                eprintln!("kdxirc: {peer_thread} gone");
             });
+        if spawned.is_err() {
+            // The worker never started — under thread exhaustion, say — so
+            // nothing will release the slot the increment above took. Undo it
+            // here, or the limit ratchets down for good.
+            live.fetch_sub(1, Ordering::Relaxed);
+            eprintln!("kdxirc: {peer}: could not start a session thread");
+        }
     }
     Ok(())
 }

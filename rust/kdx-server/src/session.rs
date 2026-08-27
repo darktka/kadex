@@ -1955,11 +1955,14 @@ fn on_180_server_history_join(
     if !sess.spend(r)? {
         return Ok(());
     }
-    sess.state.watch_history(sess.user_id, true);
+    // Subscribe and snapshot under one lock, so a concurrent `say()` cannot
+    // land in both the replay below and this session's live 183 feed (a
+    // duplicated, misordered audit line). See `State::history_join`.
+    let backlog = sess.state.history_join(sess.user_id, HISTORY_REPLAY);
     r.reply(records::op::HISTORY_JOINED, &[])?;
-    // Oldest first, which is the order `State::history` returns and the order a
-    // window appends in.
-    for line in sess.state.history(HISTORY_REPLAY) {
+    // Oldest first, which is the order `State::history_join` returns and the
+    // order a window appends in.
+    for line in backlog {
         sess.peer.push(
             records::op::HISTORY_ADDED,
             &records::build_history_entry(&line.line, line.when),
