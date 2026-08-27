@@ -6011,6 +6011,7 @@ mod tests {
             field0,
             msgtype,
             counter: 0,
+            word_0a: 0,
             length: 0,
         }
     }

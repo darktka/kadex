@@ -2040,6 +2040,7 @@ impl DownloadStream {
             field0: reference,
             msgtype: op::DOWNLOAD_D,
             counter: REPLY_COUNTER,
+            word_0a: 0,
             length: payload_len,
         }
         .to_bytes();
@@ -4205,6 +4206,7 @@ mod tests {
                         field0: reference,
                         msgtype: op::DOWNLOAD_D,
                         counter: REPLY_COUNTER,
+                        word_0a: 0,
                         length: size as u32,
                     };
                     let mut w = encrypt_block(&ek, &header::encode(&head.to_bytes())).to_vec();

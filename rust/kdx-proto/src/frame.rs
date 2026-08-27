@@ -20,6 +20,15 @@ pub struct Header {
     pub field0: u32,
     pub msgtype: u32,
     pub counter: u16,
+    /// The `u16be` at `+0x0a` — **unidentified, and zero in everything ever
+    /// measured**, including a 22 MB single-frame reply (§3.3).
+    ///
+    /// Carried rather than dropped. It used to be neither read nor written, so
+    /// a peer that set it would have been invisible: the two bytes went in one
+    /// side of the parser and never came out, and every question about what it
+    /// might be had to be answered by not having the data. Reading it costs
+    /// nothing and makes the answer checkable.
+    pub word_0a: u16,
     pub length: u32,
 }
 
@@ -29,6 +38,7 @@ impl Header {
         out[0..4].copy_from_slice(&self.field0.to_be_bytes());
         out[4..8].copy_from_slice(&self.msgtype.to_be_bytes());
         out[8..10].copy_from_slice(&self.counter.to_be_bytes());
+        out[10..12].copy_from_slice(&self.word_0a.to_be_bytes());
         out[12..16].copy_from_slice(&self.length.to_be_bytes());
         out
     }
@@ -38,6 +48,7 @@ impl Header {
             field0: u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
             msgtype: u32::from_be_bytes([b[4], b[5], b[6], b[7]]),
             counter: u16::from_be_bytes([b[8], b[9]]),
+            word_0a: u16::from_be_bytes([b[10], b[11]]),
             length: u32::from_be_bytes([b[12], b[13], b[14], b[15]]),
         }
     }
@@ -72,6 +83,9 @@ pub fn encode(
             field0,
             msgtype,
             counter,
+            // Zero, as every frame either implementation has ever seen carries
+            // — this is not a field a sender has anything to put in.
+            word_0a: 0,
             length: payload.len() as u32,
         }
         .to_bytes(),
@@ -110,4 +124,50 @@ pub fn decrypt_payload(ek: &ExpandedKey, wire: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     ecb_decrypt(ek, &wire[HEADER_LEN..])
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    /// **All sixteen bytes survive the round trip**, `+0x0a` included.
+    ///
+    /// It used to be neither read nor written: `from_bytes` skipped bytes 10
+    /// and 11 and `to_bytes` left them zero. That is fine for every frame
+    /// anyone has ever seen — §3.3 measured it zero on everything from a
+    /// 0-byte Pong to a 22 MB file list — and it is exactly why it was worth
+    /// fixing. A field nobody parses is a field nobody can find out about, and
+    /// the question of what it was could only be answered by not having the
+    /// data.
+    #[test]
+    fn every_header_byte_is_carried_in_both_directions() {
+        let raw: [u8; HEADER_LEN] = [
+            0x12, 0x34, 0x56, 0x78, // field0
+            0x00, 0x00, 0x01, 0x95, // msgtype 405
+            0x00, 0x01, // +0x08, the reply marker
+            0xbe, 0xef, // +0x0a, which nothing sets and this must not lose
+            0x00, 0x00, 0x10, 0x00, // length
+        ];
+        let h = Header::from_bytes(&raw);
+        assert_eq!(h.field0, 0x1234_5678);
+        assert_eq!(h.msgtype, 405);
+        assert_eq!(h.counter, 1);
+        assert_eq!(h.word_0a, 0xbeef);
+        assert_eq!(h.length, 0x1000);
+        assert_eq!(h.to_bytes(), raw, "a header byte was dropped");
+    }
+
+    /// What this project sends keeps `+0x0a` at zero, which is what the vendor
+    /// sends. Carrying the field is for reading, not for inventing a value.
+    #[test]
+    fn what_we_build_leaves_the_unknown_half_word_alone() {
+        let ek = crate::keysched::expand(&[0u8; 32]);
+        let out = encode(&ek, 401, b"hello", 0x0123_4567, 1);
+        let (h, body) = decode(&ek, &out).expect("our own frame decodes");
+        assert_eq!(h.word_0a, 0, "we must not put anything at +0x0a");
+        assert_eq!(h.counter, 1);
+        assert_eq!(h.msgtype, 401);
+        assert_eq!(h.field0, 0x0123_4567);
+        assert_eq!(body, b"hello");
+    }
 }

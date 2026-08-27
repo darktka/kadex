@@ -411,23 +411,47 @@ sequence (§8.1, and §7.5 where eight account opcodes were measured with their
 headers kept). The two consecutive frames above must both have been pushes. The
 sequence is per-connection and advances **once per push**.
 
-`LIKELY` — field `0x08` is a **fragment index**: a big-endian `u16` holding the
-outer-loop counter, which is initialised to 1 before the loop. For the first
-frame the wire bytes are `00 01 00 00`, i.e. index 1 and a zero `u16` at `0x0a`.
-The zero half is plausibly a fragment count or flags word. *Experiment (still
-worth running):* send a payload large enough to drive the outer loop more than
-once and check that `0x08` increments while `0x0a` tracks or stays zero.
+`CONFIRMED` (negative) — field `0x08` is **not a fragment index**. It was read
+as one from the binary: a big-endian `u16` holding an outer-loop counter
+initialised to 1, with the first frame's wire bytes `00 01 00 00`. The
+experiment this section asked for — *"send a payload large enough to drive the
+outer loop more than once and check that `0x08` increments"* — has now been run
+against a stock 1.620 server (`captures/rust-frag/EVIDENCE.txt`,
+`rust/kdx-net/examples/counter_probe.rs`).
 
-Note the `u16` reading only holds while the counter is below 256; a larger count
-would overflow into the neighbouring field, which is itself weak evidence that
-the author intended a `u16` there.
+Eight requests on one connection, whose replies span five orders of magnitude:
 
-Against the fragment reading: every **push** measured in §7.5 carries **0** at
-`0x08`, and a loop counter initialised to 1 does not produce a 0. Whatever the
-field is, its value tracks reply-versus-push, which is how §8.1 uses it.
+| reply | payload | `+0x08` | `+0x0a` |
+|---|---|---|---|
+| 101 User List (push) | 564 | **0** | 0 |
+| 105 Server Info (push) | 133 | **0** | 0 |
+| 109 Pong | 0 | **1** | 0 |
+| 116 Your Address | 16 | **1** | 0 |
+| 114 Extra Server Info | 122 | **1** | 0 |
+| 215 Chat List | 180 | **1** | 0 |
+| 401 File List (root) | 208 | **1** | 0 |
+| 171 Server Settings | 264 | **1** | 0 |
+| **401 File List (200,000 items)** | **22,080,004** | **1** | 0 |
+| 109 Pong (again) | 0 | **1** | 0 |
 
-`CONFIRMED` — the builder contains an **outer loop**, so a single logical message
-can emit more than one frame. Fragmentation exists; its rule is not yet known.
+A twenty-two-megabyte reply arrives as **one frame** with the field still at 1.
+An index that does not move across a hundred-thousand-fold change in payload
+size is not counting frames. What the field tracks is **reply versus push**,
+which is what §8.1 already uses it for and what §7.5's pushes had already hinted
+at — a loop counter initialised to 1 does not produce the 0 they all carry.
+
+`+0x0a` is **zero in every frame measured**, including that one. Both codecs now
+read and write it rather than dropping it (`kdx_proto::frame::Header::word_0a`):
+it was previously neither parsed nor emitted, so a peer that set it would have
+been invisible, and the question could not have been answered from data.
+
+`CONFIRMED` — the builder contains an **outer loop**. What it is not is a
+fragmenter: nothing in either direction has ever produced two frames for one
+logical message, and the two places where it would have to are both measured
+negatives — a 22 MB control reply here, and §7.4's file at 4 GiB, where the
+vendor truncates the length field into its `u32be` and streams the file anyway
+rather than splitting it. Whatever the loop iterates over, it is not fragments
+of a message.
 
 ## 4. Handshake and authentication
 
