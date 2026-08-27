@@ -12,6 +12,7 @@ rust/
   kdx-net/     handshake, connections, messages     <- done (client path)
   kdx-cli/     a scriptable client                  <- done
   kdx-server/  the daemon                           <- done, and it remembers
+  kdx-irc/     the IRC bridge                       <- the relay; the gateway next
   kdx-ui/      the widget toolkit, a port of kdxui  <- done
   kdx-gui/     the client itself, a port of kdx_gui.py  <- chat, files, news
 ```
@@ -647,6 +648,72 @@ free crash. `impl/kdxsrv/store.py` passes `maxmem` to `hashlib.scrypt` for the
 same reason but computes it *from the header's own numbers*, which grants
 whatever the file asks for; this is a fixed ceiling instead, and a test edits a
 real store's cost byte to check.
+
+## The IRC bridge, first half: `kdxrelay`
+
+`IRC-RELAY.md`'s program, ported from `impl/kdxrelay.py`. One KDX room
+mirrored into one IRC channel, both ways, with the speaker's name on it and
+`/me` crossing as an action.
+
+It is a **bot and not a server feature**, which is the whole reason it works:
+the original KDX has *Make IRC Gateway* in a chat room's settings, implemented
+in the KDX server, and this instead logs in as an ordinary user. No server
+change, and it runs against a stock vendor server or somebody else's board.
+
+### Driven end to end against the vendor's own server
+
+Not a mock on either side: `KDXServer.lexe` running natively, `impl/tinyircd.py`
+standing in for the network, and the relay between them.
+
+    [*] KDX: joined chat 1 as IRC Relay
+    [*] IRC: registered as kdxrelay
+    [*] IRC: joined #test
+
+    # KDX -> IRC, seen by an IRC client in the channel:
+    :kdxrelay!u@h PRIVMSG #test :<A Person> hello from the KDX side
+
+    # IRC -> KDX, seen by `kdx chat` in the room:
+    say  41  IRC Relay  <human> hello from the IRC side
+    say  41  IRC Relay  * human waves at KDX
+
+and the conversation in `~/.kdx/relaylogs`, in the format the client uses:
+
+    2026-08-27T04:47:05Z  msg  human     hello from the IRC side
+    2026-08-27T04:47:06Z  act  human     waves at KDX
+    2026-08-27T04:47:07Z  msg  A Person  hello from the KDX side
+
+### TLS with no TLS crate
+
+`--irc-tls` runs **`openssl s_client`** with the connection on its pipes. That
+is this port's established answer to exactly this shape of problem, twice
+already — `desktop.rs` spawns `wl-copy` rather than linking `arboard`, and
+`audio.rs` pipes PCM to `paplay` rather than linking `cpal` — and here it buys
+something a vendored TLS never could: the certificate is checked against the
+**machine's own trust store**, kept current by the machine's own package
+manager. What it costs is stated in `wire.rs` rather than glossed: a process
+per connection, `openssl` has to be installed, and a certificate failure
+arrives as openssl's own sentence on stderr, which the relay repeats.
+
+### The loop, which is the one failure a bridge must not have
+
+A relay that repeats its own lines back is not a bug, it is a message that goes
+round for ever and takes a channel with it — and it cannot be found by looking,
+because it needs both sides connected to happen at all. So the decision is a
+function, `relayed(chat, me, names, payload)`, with a test that holds it still:
+somebody else's line crosses, **ours does not**, another room on the same
+socket does not, an empty line does not, and an unknown sender is carried under
+the name *someone* rather than dropped. The IRC half is the same shape and has
+the same test — its own PRIVMSG coming back, a query, and any CTCP that is not
+an ACTION all stop at the link.
+
+### Being a guest
+
+On a network nobody here runs, the relay behaves: it answers PING ahead of the
+queue (a PONG behind two hundred chat lines is a disconnection), takes another
+nickname when its own is in use, does not answer CTCP at people, paces itself
+to one line every 600 ms, and keeps a **bounded** backlog that drops its
+**oldest** — a relay that reconnects and replays ten minutes of chat is a relay
+that gets kicked.
 
 ## The little sounds
 

@@ -1,0 +1,19 @@
+[package]
+name = "kdx-irc"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# No third-party crates, like every other crate here but `kdx-ui`. The one
+# thing this needs and `std` has not got is TLS, and the answer is the same one
+# `kdx-gui` gives for the clipboard and for audio: spawn the program the host
+# already has (`openssl s_client`) rather than link a library. See `wire.rs`.
+[dependencies]
+kdx-net = { path = "../kdx-net" }
+kdx-proto = { path = "../kdx-proto" }
+
+[[bin]]
+name = "kdxrelay"
+path = "src/bin/kdxrelay.rs"
