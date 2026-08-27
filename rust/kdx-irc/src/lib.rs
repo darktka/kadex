@@ -30,4 +30,5 @@
 pub mod irc;
 pub mod link;
 pub mod log;
+pub mod names;
 pub mod wire;

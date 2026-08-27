@@ -914,10 +914,10 @@ fn peek(s: &TcpStream) -> Peek {
 
 /// 300 Send Private Message (§7.7). Sent as [`NetCmd::Raw`]; the payload is
 /// built by [`crate::state::build_private_message`].
-pub const SEND_PRIVATE_MESSAGE: u32 = 300;
+pub use kdx_net::messages::op::SEND_PRIVATE_MESSAGE;
 
 /// 301 Incoming Private Message (§7.7).
-pub const PRIVATE_MESSAGE_IN: u32 = 301;
+pub use kdx_net::messages::op::PRIVATE_MESSAGE_IN;
 
 // --- the chat rooms, until `kdx_net::messages::op` has them ------------------
 //
@@ -933,39 +933,39 @@ pub const PRIVATE_MESSAGE_IN: u32 = 301;
 // map and all four demonstrably work against a stock 1.620 server.
 
 /// 200 Create Private Chat → 216. An empty request.
-pub const CREATE_PRIVATE_CHAT: u32 = 200;
+pub use kdx_net::messages::op::CREATE_PRIVATE_CHAT;
 /// 201 Delete Chat — a bare chat id. The stock Public Chat is refused `1/20`.
-pub const DELETE_CHAT: u32 = 201;
+pub use kdx_net::messages::op::DELETE_CHAT;
 /// 209 Set Chat Topic. **Answers nothing**: it produces a pushed 210 to every
 /// member of the room including the sender, and a bad id produces silence.
-pub const SET_CHAT_TOPIC: u32 = 209;
+pub use kdx_net::messages::op::SET_CHAT_TOPIC;
 /// 210 Chat Topic Changed — the push 209 produces.
-pub const CHAT_TOPIC_CHANGED: u32 = 210;
+pub use kdx_net::messages::op::CHAT_TOPIC_CHANGED;
 /// 211 Chat Invite — a chat id and a `u16be`-counted list of user ids.
-pub const CHAT_INVITE: u32 = 211;
+pub use kdx_net::messages::op::CHAT_INVITE;
 /// 212 Chat Invitation — the push 211 produces, to the invitees and nobody
 /// else. The inviter gets no reply either way.
-pub const CHAT_INVITATION: u32 = 212;
+pub use kdx_net::messages::op::CHAT_INVITATION;
 /// 214 Get Chat List → 215. The payload is ignored, so ours is empty.
-pub const GET_CHAT_LIST: u32 = 214;
+pub use kdx_net::messages::op::GET_CHAT_LIST;
 /// 215 Chat List. **A reply and never a push** — creating, changing or
 /// deleting a room does not produce one, so a client that waits for a 215
 /// after a 217 waits forever and a rooms window is refreshed by asking.
-pub const CHAT_LIST: u32 = 215;
+pub use kdx_net::messages::op::CHAT_LIST;
 /// 216 Create Private Chat (R) — a 203 record with a zero timestamp.
-pub const PRIVATE_CHAT: u32 = 216;
+pub use kdx_net::messages::op::PRIVATE_CHAT;
 /// 217 Create Chat — the 0x30-byte chat record with the id left at 0. The
 /// reply is an 8-byte type-1 `0/0`, **not** a 215 and not a 219.
-pub const CREATE_CHAT: u32 = 217;
+pub use kdx_net::messages::op::CREATE_CHAT;
 /// 218 Get Chat → 219.
-pub const GET_CHAT: u32 = 218;
+pub use kdx_net::messages::op::GET_CHAT;
 /// 219 Chat Info — the same 0x30-byte record 217 and 220 send.
-pub const CHAT_INFO: u32 = 219;
+pub use kdx_net::messages::op::CHAT_INFO;
 /// 220 Set Chat — 219's record, edited.
-pub const SET_CHAT: u32 = 220;
+pub use kdx_net::messages::op::SET_CHAT;
 /// 221 Chat Deleted — pushed to the members of the deleted room and to nobody
 /// else, not even to the session that sent the 201.
-pub const CHAT_DELETED: u32 = 221;
+pub use kdx_net::messages::op::CHAT_DELETED;
 
 /// One inbound frame as the event the UI reads.
 ///

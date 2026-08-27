@@ -97,46 +97,12 @@ pub const CHAT_MAX: usize = 300;
 pub const PM_MAX_ROWS: usize = 500;
 
 /// 300/301's fixed header (§7.7): the id at `+0x00` and twelve zero bytes.
-pub const PM_HEADER: usize = 0x10;
-
-/// 300 Send Private Message (§7.7): a `u32be` target, twelve zero bytes, then
-/// the text with **no length prefix** — the frame's own length is the only
-/// bound, which is why every reader of one clips (app contract §4).
-///
-/// The text is not capped here. The server caps it at `messages::PM_MAX`
-/// (0x4000) and says so; a client that silently truncated what somebody typed
-/// would be the worse of the two behaviours.
-pub fn build_private_message(target: u32, text: &str) -> Vec<u8> {
-    let mut out = vec![0u8; PM_HEADER];
-    out[..4].copy_from_slice(&target.to_be_bytes());
-    out.extend_from_slice(text.as_bytes());
-    out
-}
-
-/// 301 Incoming Private Message: the same layout with the **sender's** id
-/// written over the target's.
-///
-/// `None` under seventeen bytes — §7.7 gives header-plus-one-character as the
-/// minimum, and a 301 with an empty tail carries no message at all.
-///
-/// The body is UTF-8 when it is UTF-8 and latin-1 otherwise, which is
-/// `kdx/messages.py::_text`'s own fallback: the vendor client is a Mac
-/// application of 2001 and its users' clients still send high-bit bytes in
-/// Latin-1. Dropping such a message, or replacing it with `U+FFFD`, would lose
-/// what somebody wrote; a mojibake accent is recoverable and a dropped message
-/// is not.
-pub fn parse_private_message(payload: &[u8]) -> Option<(u32, String)> {
-    if payload.len() < PM_HEADER + 1 {
-        return None;
-    }
-    let from = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-    let body = &payload[PM_HEADER..];
-    let text = match std::str::from_utf8(body) {
-        Ok(s) => s.to_string(),
-        Err(_) => body.iter().map(|b| *b as char).collect(),
-    };
-    Some((from, text))
-}
+// The §7.7 private-message codec moved to `kdx_net::messages`, where a
+// protocol codec belongs: `kdx-irc`'s gateway carries private messages too,
+// and a second copy of a wire format is a second thing to get wrong. The
+// reasoning about the layout — the absent length prefix, the latin-1 fallback,
+// why the text is not capped here — went with it.
+pub use kdx_net::messages::{build_private_message, parse_private_message, PM_HEADER};
 
 // =============================================================================
 // What changed

@@ -68,6 +68,55 @@ pub mod op {
     pub const SEND_CHAT_TEXT: u32 = 207;
     /// 208 Receive Chat Text — the server's push to the room (§6.5).
     pub const RECV_CHAT_TEXT: u32 = 208;
+
+    // --- the rest of §6.8, §6.9, §7.6 and §7.7 ------------------------------
+    //
+    // These arrived here from `kdx-gui/src/session.rs`, where they sat while
+    // only one program needed them and where that file's own comment said what
+    // was wrong with it: *"a bare 215 in one file and a bare 215 in another is
+    // a number nothing compares"*. There are three programs now — the client,
+    // the daemon and the IRC gateway — so the numbers live in the crate that
+    // owns the protocol, and the reasoning about each stays where it was
+    // written.
+    //
+    // **`captures/rust15/EVIDENCE.txt` is the authority for what each does**,
+    // not `analysis/router-map.json`: 201, 204, 217 and 220 are absent from
+    // that map and all four demonstrably work against a stock 1.620 server.
+
+    /// 200 Create Private Chat → 216. An empty request.
+    pub const CREATE_PRIVATE_CHAT: u32 = 200;
+    /// 201 Delete Chat — a bare chat id. The stock Public Chat is refused.
+    pub const DELETE_CHAT: u32 = 201;
+    /// 209 Set Chat Topic (§7.6).
+    pub const SET_CHAT_TOPIC: u32 = 209;
+    /// 210 Chat Topic Changed — the push a 209 produces, to every member
+    /// **including the setter** (§6.10).
+    pub const CHAT_TOPIC_CHANGED: u32 = 210;
+    /// 211 Chat Invite.
+    pub const CHAT_INVITE: u32 = 211;
+    /// 212 Chat Invitation — what the invitee receives.
+    pub const CHAT_INVITATION: u32 = 212;
+    /// 214 Get Chat List → 215.
+    pub const GET_CHAT_LIST: u32 = 214;
+    /// 215 Chat List (§6.8) — every room this account may see. A **reply and
+    /// never a push**: a stock server sends one only in answer to a 214.
+    pub const CHAT_LIST: u32 = 215;
+    /// 216 Private Chat — the answer to a 200, carrying the new room.
+    pub const PRIVATE_CHAT: u32 = 216;
+    /// 217 Create Chat.
+    pub const CREATE_CHAT: u32 = 217;
+    /// 218 Get Chat → 219.
+    pub const GET_CHAT: u32 = 218;
+    /// 219 Chat Info — a room's settings.
+    pub const CHAT_INFO: u32 = 219;
+    /// 220 Set Chat — fetch-modify-send over a 219.
+    pub const SET_CHAT: u32 = 220;
+    /// 221 Chat Deleted.
+    pub const CHAT_DELETED: u32 = 221;
+    /// 300 Send Private Message (§7.7).
+    pub const SEND_PRIVATE_MESSAGE: u32 = 300;
+    /// 301 Incoming Private Message (§7.7).
+    pub const PRIVATE_MESSAGE_IN: u32 = 301;
 }
 
 /// The Public Chat of a fresh server (§6.8).
@@ -1260,6 +1309,42 @@ pub const CHAT_ALL_CLASSES: u32 = 0xffff_ffff;
 pub const CHAT_ADMIN_ONLY: u32 = 1 << 31;
 
 /// The fixed part of one 215 Chat List record.
+/// The fixed part of a 300/301 private message (§7.7).
+pub const PM_HEADER: usize = 0x10;
+
+/// 300 Send Private Message (§7.7): a `u32be` target, twelve zero bytes, then
+/// the text with **no length prefix** — the frame's own length is the only
+/// bound, which is why every reader of one clips.
+///
+/// The text is not capped here. The server caps it at [`PM_MAX`] and says so;
+/// a client that silently truncated what somebody typed would be the worse of
+/// the two behaviours.
+pub fn build_private_message(target: u32, text: &str) -> Vec<u8> {
+    let mut out = vec![0u8; PM_HEADER];
+    out[..4].copy_from_slice(&target.to_be_bytes());
+    out.extend_from_slice(text.as_bytes());
+    out
+}
+
+/// 301 Incoming Private Message: the same layout with the **sender's** id
+/// written over the target's.
+///
+/// `None` under seventeen bytes — §7.7 gives header-plus-one-character as the
+/// minimum, and a 301 with an empty tail carries no message at all.
+///
+/// The body is UTF-8 when it is UTF-8 and latin-1 otherwise, which is
+/// [`text`]'s own fallback: the vendor client is a Mac application of 2001 and
+/// its users' clients still send high-bit bytes in Latin-1. Dropping such a
+/// message, or replacing it with `U+FFFD`, would lose what somebody wrote; a
+/// mojibake accent is recoverable and a dropped message is not.
+pub fn parse_private_message(payload: &[u8]) -> Option<(u32, String)> {
+    if payload.len() < PM_HEADER + 1 {
+        return None;
+    }
+    let from = be32(payload, 0)?;
+    Some((from, text(payload.get(PM_HEADER..)?)))
+}
+
 pub const CHAT_LIST_HEAD: usize = 0x14;
 
 /// The fixed part of the chat record 219 returns and 217/220 send.
