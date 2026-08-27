@@ -129,7 +129,14 @@ pub fn open_sink(device: Option<&str>) -> Result<Box<dyn Sink>, String> {
     {
         crate::audio_mac::open_sink(device)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        // winmm ignores the named device and takes WAVE_MAPPER (the system
+        // default), the same as the pipe backends: see `audio_win`.
+        let _ = device;
+        crate::audio_win::open_sink(device)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         PipeSink::open_with(PLAYERS, device)
     }
@@ -144,7 +151,12 @@ pub fn open_source(device: Option<&str>) -> Result<Box<dyn Source>, String> {
     {
         crate::audio_mac::open_source(device)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let _ = device;
+        crate::audio_win::open_source(device)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         PipeSource::open_with(RECORDERS, device)
     }
@@ -177,7 +189,11 @@ pub fn input_devices() -> Vec<Device> {
             })
             .collect()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        crate::audio_win::input_devices()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         // **Monitors are left out.** A monitor source is what a sink is
         // playing, so picking one in a voice client sends the far end its own
@@ -205,7 +221,11 @@ pub fn output_devices() -> Vec<Device> {
             })
             .collect()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        crate::audio_win::output_devices()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         pactl_devices("sinks")
             .into_iter()
@@ -221,7 +241,11 @@ pub fn backends() -> Vec<&'static str> {
     {
         vec!["coreaudio"]
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        vec!["winmm"]
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         PLAYERS.iter().chain(RECORDERS).map(|h| h.program).collect()
     }

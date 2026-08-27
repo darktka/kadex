@@ -57,6 +57,7 @@ pub mod admin;
 pub mod appearance;
 pub mod audio;
 pub mod audio_mac;
+pub mod audio_win;
 pub mod banner;
 pub mod book;
 pub mod call;
