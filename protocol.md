@@ -1543,12 +1543,46 @@ settings file share one serialisation.
 | `+0x10` | `u32be` | body size — `strings_end - 112` |
 | `+0x14`, `+0x1c`, `+0x24` | `u32be` | `strings_end` |
 | `+0x96` | `u16be` | **listen port** (`0x29cc` = 10700) |
-| `+0xc0` | `u8[12]` | **string-length table**; `+0xc2` is the server name and `+0xc3` the description |
-| `+0xcc` | | the strings, in table order |
+| `+0xc2` | `u8` | length of the **server name** |
+| `+0xc3` | `u8` | length of the **description** |
+| `+0xc5` | `u8` | length of the **address** |
+| `+0xcc` | | those three strings, end to end, in that order |
 
-`strings_end` is `round4(0xcc + Σ lengths)` and is the blob's length. Confirmed
-across three blobs whose strings differ in length: name 10/description 0 → 216
-bytes, and name 20/description 32 → 256.
+`strings_end` is `round4(0xcc + the three lengths)` and is the blob's length.
+
+`CONFIRMED` — **there are three strings, not twelve, and the twelve bytes at
+`+0xc0` are not a length table.** This entry used to describe `+0xc0` as a
+`u8[12]` string-length table with the strings following "in table order", and
+to sum all twelve to find `strings_end`. On every blob anyone had, only index 2
+was non-zero, so that rule and the true one give the same answer and nothing
+could tell them apart.
+
+Driving a stock 1.620 server tells them apart (`captures/rust-sstg/EVIDENCE.txt`,
+`run/exp/sstg_map.py` and `sstg_offsets.py`). A marker written into each of the
+twelve indices in turn, through a 172, and read back from the server's own
+re-serialisation:
+
+- indices **2, 3 and 5** come back in place;
+- the other **nine are dropped** — the server does not read them;
+- a four-byte filler at index 0, 1 or 4 is **not skipped**: it lands *inside*
+  the next string the server reads (`AAAA` before a six-byte address made the
+  server read the address as `AAAAHO`). So the three strings are laid end to
+  end from `+0xcc` and nothing else contributes to their offsets.
+
+The three are exactly the three text boxes of the vendor's own *Server Settings
+→ General* panel, in its order — **Server Name**, **Description**, **Address**.
+Its documentation on the third: *"Here you can type the DNS address of your
+server, if your server has one… Any address you type here will show in the 'Get
+Server Info' command"*, port included when it is not the default
+(`mydnsaddress.com:1234`). That is the confirmation from the other side:
+writing `+0xc5` and reconnecting makes §6.2's **105 Server Info** return it as
+the third string, the one this document calls `hostname`.
+
+The rest of the *General* panel — Server Icon (152x40, and therefore §6.1a's
+banner) and Total Outgoing Speed Limit — is not in the string area, and neither
+are the port boxes or the greeting (§6.7a). Those sections are `OPEN`; a stock
+`KDXServer.stg` is 476 bytes against the 216-byte 171, so there is more of the
+file than the wire message carries.
 
 ### 6.7a Type 172 — Set Server Settings
 

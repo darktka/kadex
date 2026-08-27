@@ -3478,7 +3478,7 @@ fn on_170_get_server_settings(
     let cfg = sess.state.config();
     r.reply(
         settings::op::INFO,
-        &settings::build_info(&cfg.name, &cfg.description, cfg.port),
+        &settings::build_info(&cfg.name, &cfg.description, &cfg.hostname, cfg.port),
     )
 }
 
@@ -3487,7 +3487,7 @@ fn on_170_get_server_settings(
 /// # What this applies, and what it cannot
 ///
 /// The blob carries the whole of a server's configuration and this one knows
-/// three fields of it. **The port is deliberately not applied**: §6.7 measured
+/// four fields of it. **The port is deliberately not applied**: §6.7 measured
 /// that a real server binds the new port *after a restart*, and this server has
 /// no restart — rebinding a live listener underneath the sessions using it
 /// would drop every one of them to change a number. It is stored and said.
@@ -3513,6 +3513,10 @@ fn on_172_set_server_settings(
         // decode, so a 172 cannot change it and must not clear it.
         old.greeting.clone(),
     );
+    // The vendor's *Address* box, which §6.2's 105 reports as the host. It is
+    // the third string of the settings blob and it is applied live, unlike the
+    // port: nothing is bound to it and no session depends on it.
+    sess.state.set_hostname(edited.address.clone());
     sess.state.say(format!(
         "{} changed the server settings: name {:?}{}",
         log_safe(&sess.login, 32),

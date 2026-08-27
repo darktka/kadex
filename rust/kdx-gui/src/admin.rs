@@ -59,6 +59,7 @@ const G_PORT: WidgetId = SET + 0x03;
 const G_SAVE: WidgetId = SET + 0x04;
 const G_CANCEL: WidgetId = SET + 0x05;
 const G_MSG: WidgetId = SET + 0x06;
+const G_ADDR: WidgetId = SET + 0x07;
 const G_LABEL: WidgetId = SET + 0x10;
 
 const PW: WidgetId = ids::PASSWORD_WIN;
@@ -107,18 +108,22 @@ pub fn settings_server() -> Option<ServerId> {
     SETTINGS.with(|t| t.borrow().as_ref().map(|(s, _)| *s))
 }
 
-/// §6.7 Server Settings — three fields over a blob this client mostly cannot
-/// read.
+/// §6.7 Server Settings — the vendor's *General* panel, over a blob this client
+/// mostly cannot read.
 ///
 /// # The window edits a blob it was given
 ///
 /// Settings are written **whole**: there is no per-field update message, so
-/// what a 172 carries is the entire `%KDXSSTG` blob with three fields replaced.
+/// what a 172 carries is the entire `%KDXSSTG` blob with four fields replaced.
 /// Everything else in it — the greeting, the allow and deny lists, the
 /// trackers, the history settings — is carried through untouched, and this
-/// window shows three fields precisely because those are the three it can name.
+/// window shows four fields precisely because those are the four it can name.
 /// A form that composed a fresh blob out of its own controls would wipe the
 /// rest.
+///
+/// Name, Description and Address are the **whole** of the vendor's own
+/// *General Settings* panel — its three text boxes, in its order — which is
+/// what the blob's string area turned out to hold and nothing else (§6.7).
 ///
 /// The window opens empty and fills when the 171 lands, for `info.rs`'s reason:
 /// a form that appeared only once the reply arrived would look like a command
@@ -126,13 +131,18 @@ pub fn settings_server() -> Option<ServerId> {
 pub fn open_settings(ui: &mut Ui, server: ServerId, ev: &mut Vec<Event>) -> WidgetId {
     let th = ui.theme().clone();
     SETTINGS.with(|t| *t.borrow_mut() = None);
-    const H: i32 = 210;
+    const H: i32 = 240;
     let mut win = form(ui, SET, "KDX Server Settings", H, ev);
     {
         let c: &mut Panel = win.content_mut();
-        for (i, (t, id)) in [("Name", G_NAME), ("Description", G_DESC), ("Port", G_PORT)]
-            .into_iter()
-            .enumerate()
+        for (i, (t, id)) in [
+            ("Name", G_NAME),
+            ("Description", G_DESC),
+            ("Address", G_ADDR),
+            ("Port", G_PORT),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let y = 18 + i as i32 * 30;
             c.base_mut().add(Box::new(
@@ -152,7 +162,7 @@ pub fn open_settings(ui: &mut Ui, server: ServerId, ev: &mut Vec<Event>) -> Widg
             ));
         }
         c.base_mut().add(Box::new(
-            Label::new(G_MSG, Point::new(16, 116), "asking (170)…")
+            Label::new(G_MSG, Point::new(16, 146), "asking (170)…")
                 .color(th.text_dim)
                 .font(th.font_small)
                 .max_w(W - 32),
@@ -183,6 +193,7 @@ pub fn open_settings(ui: &mut Ui, server: ServerId, ev: &mut Vec<Event>) -> Widg
                 blob: Vec::new(),
                 name: String::new(),
                 description: String::new(),
+                address: String::new(),
                 port: 0,
             },
         ))
@@ -193,7 +204,12 @@ pub fn open_settings(ui: &mut Ui, server: ServerId, ev: &mut Vec<Event>) -> Widg
 
 /// A 171 landed.
 pub fn set_settings(ui: &mut Ui, s: kdx_net::settings::Settings) {
-    let (name, desc, port) = (s.name.clone(), s.description.clone(), s.port);
+    let (name, desc, addr, port) = (
+        s.name.clone(),
+        s.description.clone(),
+        s.address.clone(),
+        s.port,
+    );
     let len = s.blob.len();
     SETTINGS.with(|t| {
         if let Some((_, slot)) = t.borrow_mut().as_mut() {
@@ -203,6 +219,7 @@ pub fn set_settings(ui: &mut Ui, s: kdx_net::settings::Settings) {
     for (id, v) in [
         (G_NAME, gtext::clip(&name, gtext::CLIP_CELL)),
         (G_DESC, gtext::clip(&desc, gtext::CLIP_CELL)),
+        (G_ADDR, gtext::clip(&addr, gtext::CLIP_CELL)),
         (G_PORT, port.to_string()),
     ] {
         if let Some(w) = ui.windows_mut().window_mut(SET) {
@@ -213,7 +230,7 @@ pub fn set_settings(ui: &mut Ui, s: kdx_net::settings::Settings) {
     }
     set_settings_message(
         ui,
-        &format!("171 — a {len}-byte %KDXSSTG blob; three fields of it are editable here"),
+        &format!("171 — a {len}-byte %KDXSSTG blob; four fields of it are editable here"),
     );
 }
 
@@ -632,6 +649,7 @@ fn kick(ui: &mut Ui) -> Action {
 fn save_settings(ui: &mut Ui) -> Action {
     let name = field(ui, SET, G_NAME);
     let description = field(ui, SET, G_DESC);
+    let address = field(ui, SET, G_ADDR);
     let port_text = field(ui, SET, G_PORT);
     let Some((server, mut s)) = SETTINGS.with(|t| t.borrow().clone()) else {
         return Action::Close(SET);
@@ -653,6 +671,7 @@ fn save_settings(ui: &mut Ui) -> Action {
     }
     s.name = name;
     s.description = description;
+    s.address = address;
     s.port = port;
     match kdx_net::settings::build_set(&s) {
         Ok(blob) => Action::SaveSettings {

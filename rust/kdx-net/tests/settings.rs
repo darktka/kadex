@@ -187,3 +187,127 @@ fn our_172_is_the_vendor_clients_172() {
         Err(other) => panic!("refused: {other:?}"),
     }
 }
+
+// ===========================================================================
+// §6.7's string area: three strings, not twelve
+// ===========================================================================
+
+/// A stock 1.620 server's 171 with all three of its strings set.
+///
+/// **Inline rather than in `captures/`**, unlike everything above, because
+/// this is the blob that corrects §6.7 and a test that skips when a gitignored
+/// file is missing would let the correction rot. 256 bytes is a cheap fixture.
+///
+/// Produced by `run/exp/sstg_capture.py`: it writes the three strings through a
+/// 172 and reads the server's own re-serialisation back, so the layout here is
+/// the vendor's and not this project's.
+const VENDOR_171_WITH_ADDRESS: &str = "\
+254b44585353544700010000000000700000009000000100000000000000010000000000000001\
+000000000000000000000000000000010000000000000000000000000000000100000000000000\
+000000000000000000000000000000000000000000000101010100010002000000000000000000\
+00000000000000000000000000000000000000000000000010000000000000000029cc00000000\
+000000000000000000000000000000000000000000000000000000000000000000000000000011\
+0d0015000000000000536c6f742050726f62652053657276657261206465736372697074696f6e\
+6b64782e6578616d706c652e6e65743a313037373700";
+
+fn vendor_blob() -> Vec<u8> {
+    (0..VENDOR_171_WITH_ADDRESS.len() / 2)
+        .map(|i| u8::from_str_radix(&VENDOR_171_WITH_ADDRESS[i * 2..i * 2 + 2], 16).unwrap())
+        .collect()
+}
+
+/// **The twelve-byte area at `+0xc0` is not twelve string lengths.**
+///
+/// §6.7 described it as one and summed all twelve to find the blob's end. On
+/// every blob anyone had, only index 2 was non-zero, so nothing could tell that
+/// rule from the true one. Driving a stock 1.620 server does
+/// (`captures/rust-sstg/EVIDENCE.txt`): a marker written into each index in turn
+/// survives at **2, 3 and 5** and is dropped at all nine others, and those three
+/// are exactly the three text boxes the vendor's own *Server Settings → General*
+/// panel has — *Server Name*, *Description*, *Address*.
+#[test]
+fn the_string_area_holds_the_vendors_three_general_settings() {
+    let raw = vendor_blob();
+    assert_eq!(raw.len(), 256);
+    // The lengths the server itself wrote: 17, 13 at 2 and 3, then 21 at 5,
+    // with 4 skipped. A twelve-length table would have no reason to skip one.
+    assert_eq!(&raw[0xc0..0xcc], &[0, 0, 17, 13, 0, 21, 0, 0, 0, 0, 0, 0]);
+
+    let got = s::parse_info(&raw).expect("a %KDXSSTG blob parses");
+    assert_eq!(got.name, "Slot Probe Server");
+    assert_eq!(got.description, "a description");
+    assert_eq!(got.address, "kdx.example.net:10777");
+    assert_eq!(got.port, 10700);
+    // 0xcc + 17 + 13 + 21 = 255, rounded up to 256 — the blob's own length.
+    assert_eq!(round4(0xcc + 17 + 13 + 21), raw.len());
+}
+
+fn round4(n: usize) -> usize {
+    (n + 3) & !3
+}
+
+/// The three strings run end to end, and nothing is skipped for the nine bytes
+/// that are not lengths.
+///
+/// Measured: a four-byte filler written at index 0, 1 or 4 does **not** move
+/// the string the server reads next — it lands *inside* it. So a parser that
+/// added those bytes to the offset would disagree with the server about every
+/// string in the blob.
+#[test]
+fn the_bytes_that_are_not_lengths_do_not_move_the_strings() {
+    let mut raw = vendor_blob();
+    for at in [0xc0usize, 0xc1, 0xc4, 0xc6, 0xc7] {
+        raw[at] = 4;
+    }
+    let got = s::parse_info(&raw).expect("still parses");
+    assert_eq!(got.name, "Slot Probe Server", "a non-length byte moved the name");
+    assert_eq!(got.description, "a description");
+    assert_eq!(got.address, "kdx.example.net:10777");
+}
+
+/// A blob with an address survives fetch-modify-send.
+///
+/// The address is the field this codec learned last, so it is the one most
+/// likely to be dropped by a writer that predates it — which is exactly what
+/// would silently wipe a host's DNS name from every client's address book.
+#[test]
+fn an_address_survives_the_round_trip() {
+    let raw = vendor_blob();
+    let mut got = s::parse_info(&raw).expect("parses");
+    let out = s::build_set(&got).expect("builds");
+    // A 172 is the blob plus four bytes, with §6.7a's five words rewritten.
+    assert_eq!(out.len(), raw.len() + 4);
+    let back = s::parse_info(&out[..raw.len()]).expect("the 172's blob parses");
+    assert_eq!(back.address, "kdx.example.net:10777");
+    assert_eq!(back.name, "Slot Probe Server");
+
+    // And editing one string relocates the others correctly, because they are
+    // laid end to end: a longer name pushes the address along.
+    got.name = "A Very Much Longer Server Name Indeed".to_string();
+    let out = s::build_set(&got).expect("builds");
+    let back = s::parse_info(&out).expect("parses");
+    assert_eq!(back.name, "A Very Much Longer Server Name Indeed");
+    assert_eq!(back.description, "a description");
+    assert_eq!(back.address, "kdx.example.net:10777");
+    assert_eq!(out[0xc2] as usize, "A Very Much Longer Server Name Indeed".len());
+    assert_eq!(out[0xc5] as usize, "kdx.example.net:10777".len());
+
+    // Clearing it clears the length too, rather than leaving a stale one.
+    got.address = String::new();
+    let out = s::build_set(&got).expect("builds");
+    assert_eq!(out[0xc5], 0);
+    assert_eq!(s::parse_info(&out).expect("parses").address, "");
+}
+
+/// What this server sends is what the vendor's parses.
+#[test]
+fn our_own_171_carries_an_address_where_the_vendor_puts_one() {
+    let out = s::build_info("Ours", "a description", "kdx.example.net", 10700);
+    assert_eq!(&out[0xc0..0xcc], &[0, 0, 4, 13, 0, 15, 0, 0, 0, 0, 0, 0]);
+    let got = s::parse_info(&out).expect("parses");
+    assert_eq!(
+        (got.name.as_str(), got.description.as_str(), got.address.as_str()),
+        ("Ours", "a description", "kdx.example.net")
+    );
+    assert_eq!(out.len(), round4(0xcc + 4 + 13 + 15));
+}

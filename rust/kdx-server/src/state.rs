@@ -4543,6 +4543,20 @@ impl State {
         self.mark_dirty();
     }
 
+    /// The vendor's *Address* box (§6.7): the DNS name clients should save,
+    /// which 105 reports as the host. Cosmetic, so unlike the port it is
+    /// applied the moment a 172 sets it — nothing is listening on it.
+    pub fn set_hostname(&self, hostname: String) {
+        {
+            let mut g = match self.cfg.write() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            g.hostname = hostname;
+        }
+        self.mark_dirty();
+    }
+
     /// The payload cap this server enforces on both directions (§6.1).
     pub fn max_payload(&self) -> u32 {
         self.with_config(|c| c.max_payload)

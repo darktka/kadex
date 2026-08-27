@@ -60,10 +60,15 @@ pub const LENGTH_TABLE: usize = 0xc0;
 /// Where the strings themselves start.
 pub const STRINGS: usize = 0xcc;
 
-/// The two entries of the length table this module names. The other ten are
-/// carried and not interpreted.
+/// The three entries of the twelve-byte area at [`LENGTH_TABLE`] that are
+/// string lengths. **The other nine are not**, and that is measured rather than
+/// assumed — see [`strings_end`].
+///
+/// They are the three boxes the vendor's own *Server Settings → General*
+/// panel has: *Server Name*, *Description* and *Address*.
 const NAME_LEN_AT: usize = 0xc2;
 const DESC_LEN_AT: usize = 0xc3;
+const ADDR_LEN_AT: usize = 0xc5;
 
 /// The settings a client can edit, and the blob they came out of.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,15 +78,32 @@ pub struct Settings {
     pub blob: Vec<u8>,
     pub name: String,
     pub description: String,
+    /// The vendor's *Address* box: *"the DNS address of your server, if your
+    /// server has one"*, port included when it is not the default —
+    /// `mydnsaddress.com:1234`. It is what §6.2's 105 reports as `hostname`,
+    /// which is how it was identified: writing it here and reconnecting made
+    /// the third string of a 105 come back with it.
+    pub address: String,
     /// `u16be` at `+0x96`. Changing it makes a real server bind the new port
     /// after a restart, so this is persisted and acted on rather than echoed.
     pub port: u16,
 }
 
 /// Where the strings end, which is also the blob's length in a 171.
+///
+/// **Three lengths, not twelve.** §6.7 used to describe the twelve bytes at
+/// `+0xc0` as a string-length table and sum all of them; on every real blob
+/// only index 2 is non-zero, so the two rules agree and nothing could tell
+/// them apart. Driving a stock 1.620 server does tell them apart
+/// (`captures/rust-sstg/EVIDENCE.txt`): a marker written into each slot in turn
+/// survives at 2, 3 and 5 and is **dropped everywhere else**, and a filler
+/// written at 0, 1 or 4 is not skipped over — it lands inside the next string
+/// the server reads. So the string area is exactly these three, laid end to
+/// end, and the other nine bytes are not lengths of anything.
 fn strings_end(blob: &[u8]) -> Option<usize> {
-    let table = blob.get(LENGTH_TABLE..LENGTH_TABLE + 12)?;
-    let total: usize = table.iter().map(|b| *b as usize).sum();
+    let total = *blob.get(NAME_LEN_AT)? as usize
+        + *blob.get(DESC_LEN_AT)? as usize
+        + *blob.get(ADDR_LEN_AT)? as usize;
     Some(round4(STRINGS + total))
 }
 
@@ -101,22 +123,24 @@ pub fn parse_info(blob: &[u8]) -> Option<Settings> {
     if end > blob.len() {
         return None;
     }
-    let table = blob.get(LENGTH_TABLE..LENGTH_TABLE + 12)?;
-    // The strings are laid out in table order, so a name at index 2 starts
-    // after whatever indices 0 and 1 declared.
-    let before: usize = table[..2].iter().map(|b| *b as usize).sum();
+    // The three run end to end from `STRINGS`, in that order. Nothing is
+    // skipped for the nine bytes that are not lengths: a server reading this
+    // blob does not skip them either.
     let nl = *blob.get(NAME_LEN_AT)? as usize;
     let dl = *blob.get(DESC_LEN_AT)? as usize;
-    let a = STRINGS + before;
+    let al = *blob.get(ADDR_LEN_AT)? as usize;
+    let a = STRINGS;
     let b = a.checked_add(nl)?;
     let c = b.checked_add(dl)?;
-    if c > blob.len() {
+    let d = c.checked_add(al)?;
+    if d > blob.len() {
         return None;
     }
     Some(Settings {
         blob: blob.to_vec(),
         name: text(blob.get(a..b)?),
         description: text(blob.get(b..c)?),
+        address: text(blob.get(c..d)?),
         port: be16(blob, 0x96)?,
     })
 }
@@ -146,32 +170,25 @@ pub fn build_set(s: &Settings) -> Result<Vec<u8>, SetError> {
     }
     let name = wire_capped(&s.name, 0xFF);
     let desc = wire_capped(&s.description, 0xFF);
-    if s.name.len() > 0xFF {
-        return Err(SetError::StringTooLong {
-            what: "server name",
-            len: s.name.len(),
-        });
-    }
-    if s.description.len() > 0xFF {
-        return Err(SetError::StringTooLong {
-            what: "description",
-            len: s.description.len(),
-        });
+    let addr = wire_capped(&s.address, 0xFF);
+    for (what, len) in [
+        ("server name", s.name.len()),
+        ("description", s.description.len()),
+        ("address", s.address.len()),
+    ] {
+        if len > 0xFF {
+            return Err(SetError::StringTooLong { what, len });
+        }
     }
 
-    let table = s.blob.get(LENGTH_TABLE..LENGTH_TABLE + 12).ok_or(SetError::Malformed)?;
-    let before: usize = table[..2].iter().map(|b| *b as usize).sum();
-    let old_nl = s.blob[NAME_LEN_AT] as usize;
-    let old_dl = s.blob[DESC_LEN_AT] as usize;
-    let after_at = STRINGS + before + old_nl + old_dl;
-    let tail: Vec<u8> = s.blob.get(after_at..end).unwrap_or(&[]).to_vec();
-
-    let mut out = s.blob[..STRINGS + before].to_vec();
+    // The string area is rebuilt whole, because it is exactly these three.
+    let mut out = s.blob[..STRINGS].to_vec();
     out.extend_from_slice(&name);
     out.extend_from_slice(&desc);
-    out.extend_from_slice(&tail);
+    out.extend_from_slice(&addr);
     out[NAME_LEN_AT] = name.len() as u8;
     out[DESC_LEN_AT] = desc.len() as u8;
+    out[ADDR_LEN_AT] = addr.len() as u8;
     out[0x96..0x98].copy_from_slice(&s.port.to_be_bytes());
     // Pad the string area back to 4, since `strings_end` is a round4.
     out.resize(round4(out.len()), 0);
@@ -199,19 +216,22 @@ pub fn build_set(s: &Settings) -> Result<Vec<u8>, SetError> {
 ///
 /// The two `??` timestamps at `+0x10` and `+0x18` are left zero for the same
 /// reason. A real server's carry `0x3a2`-shaped values; what they are is `OPEN`.
-pub fn build_info(name: &str, description: &str, port: u16) -> Vec<u8> {
+pub fn build_info(name: &str, description: &str, address: &str, port: u16) -> Vec<u8> {
     let nm = wire_capped(name, 0xFF);
     let ds = wire_capped(description, 0xFF);
+    let ad = wire_capped(address, 0xFF);
     let mut out = vec![0u8; STRINGS];
     out[..8].copy_from_slice(&MAGIC);
     out[0x0c..0x10].copy_from_slice(&HEADER_SIZE.to_be_bytes());
     out[0x96..0x98].copy_from_slice(&port.to_be_bytes());
-    // The table is twelve `u8`s and this server uses two of them; the strings
-    // follow in table order, so with indices 0 and 1 empty the name is first.
+    // Three lengths in the twelve-byte area, and the three strings end to end
+    // after them — the layout a stock 1.620 server writes.
     out[NAME_LEN_AT] = nm.len() as u8;
     out[DESC_LEN_AT] = ds.len() as u8;
+    out[ADDR_LEN_AT] = ad.len() as u8;
     out.extend_from_slice(&nm);
     out.extend_from_slice(&ds);
+    out.extend_from_slice(&ad);
     out.resize(round4(out.len()), 0);
     let end = out.len() as u32;
     out[0x10..0x14].copy_from_slice(&(end - HEADER_SIZE).to_be_bytes());
