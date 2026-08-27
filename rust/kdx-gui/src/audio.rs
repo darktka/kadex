@@ -389,7 +389,7 @@ fn device_args(h: &Helper, device: Option<&str>) -> Option<Vec<String>> {
 /// build would print them in the host's language. The values stay whatever the
 /// driver called them, which is why a description here can be half German on a
 /// German machine — that is the device's name, not this function's doing.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn pactl_devices(kind: &str) -> Vec<(String, String, bool)> {
     let out = match Command::new("pactl").env("LC_ALL", "C").arg("list").arg(kind).output() {
         Ok(o) if o.status.success() => o.stdout,
