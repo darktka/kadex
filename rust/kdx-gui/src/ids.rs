@@ -30,6 +30,7 @@
 //! no id space at all, because Tk widgets are objects and the windows hold
 //! references to them. The numbering is this port's own and is invented here.
 
+use kdx_ui::widgets::MenuIcon;
 use kdx_ui::window::{menu_action, RESERVED_ID_BASE};
 use kdx_ui::WidgetId;
 
@@ -289,6 +290,42 @@ pub const SIDEBAR_ITEMS: [&str; 10] = [
     "News",
     "User List",
     "Exit",
+];
+
+/// The glyph beside each sidebar button, in [`SIDEBAR_ITEMS`]'s order.
+///
+/// Asked for from real use: *"Little symbols next to main window entries like
+/// in the vendor client would be nice."*
+///
+/// **Every one of these is the icon that command already has on a menu**, and
+/// that is the whole rule: `menu::commands_menu` gives *Address Book…* the
+/// server glyph, *Messages…* the chat glyph, *File Transfers…* the down
+/// glyph, and so on, so the button bar shows the same picture for the same
+/// command. A second, prettier set for the bar would be two things to keep in
+/// step and a client where one command has two faces.
+///
+/// The three with no menu entry to copy are reasoned rather than looked up:
+/// **Commands** opens a menu of settings-ish things, so it takes the gear
+/// `Settings…` has; **Chat** raises the public room, which is `Chat Rooms…`'s
+/// glyph; **User List** is people, and `Accounts…` — the other window that is
+/// a list of people — takes the user glyph.
+///
+/// Not measured against the vendor's own bar. `KDXClient.lexe` runs natively
+/// on this machine now and its icons could be compared, and were not: the
+/// screen was locked. So these are *this client's* vocabulary applied
+/// consistently, which is worth having on its own and is a starting point for
+/// that comparison rather than a claim to have made it.
+pub const SIDEBAR_ICONS: [MenuIcon; SIDEBAR_ITEMS.len()] = [
+    MenuIcon::Gear,    // Commands
+    MenuIcon::Connect, // Connect...
+    MenuIcon::Server,  // Address Book
+    MenuIcon::Chat,    // Messages
+    MenuIcon::Down,    // File Transfers
+    MenuIcon::File,    // File Browser
+    MenuIcon::Chat,    // Chat
+    MenuIcon::News,    // News
+    MenuIcon::User,    // User List
+    MenuIcon::Delete,  // Exit
 ];
 
 /// The id of the `i`-th sidebar button.

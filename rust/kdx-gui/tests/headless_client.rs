@@ -936,7 +936,13 @@ fn golden_connect() {
     let mut ui = ui();
     let _c = client(&mut ui);
     let buf = ui.render_sheet(None);
-    // Updated deliberately, having looked at the picture: the sidebar's well
+    // Updated deliberately, having looked at the picture: the ten sidebar
+    // buttons carry the glyph each command already has on a menu
+    // (`ids::SIDEBAR_ICONS`), in the left margin, with the labels still
+    // centred in the whole button so the column stays aligned. All four
+    // goldens moved because all four have the sidebar in them.
+    //
+    // Before that, and the reason still holds: the sidebar's well
     // holds the DRAWN wordmark now — `wordmark::image`, chamfered and
     // embossed in the theme's own accent — where it held `Label("K D X")`,
     // which was a font's idea of a mark with spaces in it to widen it.
@@ -946,7 +952,7 @@ fn golden_connect() {
     // The previous update, kept because the reason still holds: the line that
     // read "A tracker is a directory of servers — a later slice" is a
     // **checkbox**, and the slice arrived.
-    assert_golden("gui-connect", &buf, 0x0cca6f16a1ddfcb0);
+    assert_golden("gui-connect", &buf, 0xdac60b499e7786e3);
 }
 
 #[test]
@@ -972,7 +978,7 @@ fn golden_server() {
     // `No topic` because this fixture's room has none. The log, the user list
     // and the entry are untouched: the 22 px came off the bottom of the frame
     // and not off the transcript. That change IS the slice.
-    assert_golden("gui-server", &buf, 0xa6fe885148a533fb);
+    assert_golden("gui-server", &buf, 0x105a663fc78dc37c);
 }
 
 #[test]
@@ -1004,7 +1010,7 @@ fn golden_menu() {
     // last one, and slice 22 built it. The one grey row left is `Show Greeting`,
     // and that is a *state* rather than a deferral — this server sent no 107, so
     // there is nothing to show.
-    assert_golden("gui-menu", &buf, 0x6647aa9cdbdd8d4b);
+    assert_golden("gui-menu", &buf, 0x4bb1d026fd4b2a6b);
 }
 
 /// The whole client drawn twice as big: a doubled contact sheet at
@@ -1041,7 +1047,7 @@ fn golden_scale_2x() {
     // The button row and the topic line are the new things to check here, and
     // they are drawn at exactly twice the size with the same layout — which is
     // what this picture is for.
-    assert_golden("gui-scale-2x", &buf, 0x5b1b2a8c0ba20d26);
+    assert_golden("gui-scale-2x", &buf, 0x9b8bc31c22a8729e);
 }
 
 /// The layouts are the same at both scales, which is the property the picture

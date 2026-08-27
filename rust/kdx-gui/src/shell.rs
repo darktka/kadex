@@ -1748,7 +1748,10 @@ impl Client {
                         *name,
                         &th,
                     )
-                    .height(19),
+                    .height(19)
+                    // The glyph this command already has on a menu — see
+                    // `ids::SIDEBAR_ICONS`, which is the table and the reason.
+                    .icon(ids::SIDEBAR_ICONS[i]),
                 ));
             }
             // Over the Messages button, and it passes clicks through to it:

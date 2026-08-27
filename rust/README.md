@@ -648,6 +648,32 @@ same reason but computes it *from the header's own numbers*, which grants
 whatever the file asks for; this is a fixed ceiling instead, and a test edits a
 real store's cost byte to check.
 
+## A glyph beside each button on the bar
+
+*"Little symbols next to main window entries like in the vendor client would be
+nice."* Each of the ten sidebar buttons now carries the glyph **that command
+already has on a menu** — `Address Book` the server mark it has under
+`Commands`, `Messages` the chat mark, `File Transfers` the down arrow — so one
+command has one picture wherever it appears. A second, prettier set drawn for
+the bar would be two things to keep in step and a client where one command has
+two faces.
+
+Three had no menu entry to copy and are reasoned instead: `Commands` takes the
+gear that `Settings…` has, `Chat` takes `Chat Rooms…`'s, and `User List` takes
+the user mark from `Accounts…`, the other window that is a list of people.
+
+`Button::icon` puts the glyph in the left margin and **does not move the
+label**: the ten buttons are 158 wide with a word centred in each, and shifting
+that word right by an icon's width would take the column out of alignment with
+itself. The text is fitted to the room left of the icon as well as right of it,
+so a long label is ellipsised before it can run under the glyph.
+
+**Not measured against the vendor's own bar.** `KDXClient.lexe` runs natively
+on this machine now and its icons could be compared — and were not, because the
+screen was locked when the chance came. So this is the client's own vocabulary
+applied consistently, which is worth having on its own, and it is where that
+comparison starts rather than a claim to have made it.
+
 ## The sidebar's wordmark is drawn now
 
 Asked for from real use: *"a prettier default banner in the main window could

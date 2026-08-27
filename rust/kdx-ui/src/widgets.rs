@@ -843,6 +843,14 @@ pub struct Button {
     text: String,
     default: bool,
     pressed: bool,
+    /// A glyph at the left of the button, from the same eleven the menus use.
+    ///
+    /// `None` for every button but the sidebar's, and that is the point of
+    /// reusing [`MenuIcon`] rather than inventing a second set: one command
+    /// gets one picture wherever it appears, so *Address Book* is the same
+    /// server glyph on the button bar and on the Commands menu, and adding a
+    /// twelfth glyph adds it to both.
+    icon: Option<MenuIcon>,
 }
 
 impl Button {
@@ -852,7 +860,14 @@ impl Button {
             text: text.into(),
             default: false,
             pressed: false,
+            icon: None,
         }
+    }
+
+    /// Draw `i` at the left of the button. See [`Button::icon`]'s field.
+    pub fn icon(mut self, i: MenuIcon) -> Button {
+        self.icon = Some(i);
+        self
     }
 
     pub fn height(mut self, h: i32) -> Button {
@@ -914,7 +929,31 @@ impl Widget for Button {
             th.text_dim
         };
         let off = if self.pressed { 1 } else { 0 };
-        let label = fit_text(s, &self.text, w - 8, th.font);
+        // The glyph first, and it does NOT move the label. The sidebar's
+        // buttons are 158 wide with a word in the middle of them, and shifting
+        // that word right by an icon's width would take the column of ten out
+        // of alignment with each other — the vendor's bar has the icon in the
+        // margin and the text centred in the whole button, which is also what
+        // this client's own menus do with their check column.
+        //
+        // The text is fitted to the room LEFT OF the icon as well as right of
+        // it, so a long label is ellipsised before it can run under the glyph
+        // rather than through it.
+        let pad = match self.icon {
+            Some(icon) => {
+                let img = icon.image();
+                let (iw, ih) = (img.w as i32, img.h as i32);
+                s.blit_indexed(
+                    Point::new(at.x + 4 + off, at.y + (h - ih) / 2 + off),
+                    &img,
+                    1,
+                    1,
+                );
+                4 + iw + 4
+            }
+            None => 4,
+        };
+        let label = fit_text(s, &self.text, w - 2 * pad, th.font);
         s.text(
             Point::new(at.x + w / 2 + off, at.y + h / 2 + off),
             &label,
