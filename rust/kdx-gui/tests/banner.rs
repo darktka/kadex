@@ -33,7 +33,7 @@ use kdx_gui::shell::Client;
 use kdx_gui::state::ServerState;
 use kdx_gui::{ids, Args};
 use kdx_ui::app::Ui;
-use kdx_ui::widgets::{find, Icon as IconView, Label};
+use kdx_ui::widgets::{find, Icon as IconView};
 
 // =============================================================================
 // Fixtures
@@ -121,9 +121,13 @@ fn sidebar(ui: &Ui) -> (bool, bool, (usize, usize)) {
         .map(|i| (i.image().w, i.image().h))
         .expect("an Icon");
     let logo = find(&w.content, ids::SB_LOGO).expect("the wordmark");
+    // A picture, not a Label. The wordmark used to be `Label("K D X")` and is
+    // now `wordmark::image` — drawn from the theme, in the same `IconView`
+    // shape the server's banner uses, so the swap below has one kind of thing
+    // on both sides of it.
     assert!(
-        logo.as_any().downcast_ref::<Label>().is_some(),
-        "the wordmark must still be a Label"
+        logo.as_any().downcast_ref::<IconView>().is_some(),
+        "the wordmark must be a drawn picture"
     );
     (shown, logo.base().visible, size)
 }

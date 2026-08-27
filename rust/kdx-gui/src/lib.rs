@@ -94,6 +94,7 @@ pub mod transfer;
 pub mod upnp;
 pub mod upnpwin;
 pub mod voicewin;
+pub mod wordmark;
 pub mod xferwin;
 
 // =============================================================================

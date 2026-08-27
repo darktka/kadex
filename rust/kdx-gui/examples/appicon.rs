@@ -69,6 +69,10 @@
 
 use std::path::{Path, PathBuf};
 
+use kdx_gui::wordmark::{
+    chamfered, emboss, rasterise, wordmark, wordmark_width, Mask, BEVEL_MIN_STROKE, MAX_STROKE,
+    MIN_STROKE_PX, STROKE, WELL_MIN_TILE,
+};
 use kdx_ui::raster::{render_to_buffer, Buffer, RasterSurface};
 use kdx_ui::text::FontBank;
 use kdx_ui::{Color, Rect, Surface, Theme};
@@ -76,312 +80,16 @@ use kdx_ui::{Color, Rect, Surface, Theme};
 // =============================================================================
 // The wordmark
 // =============================================================================
-
-/// A convex quadrilateral in wordmark space: cap height 1.0, x right, y down
-/// with 0.0 at the cap line and 1.0 at the baseline.
-type Quad = [(f32, f32); 4];
-
-/// The design stroke, as a fraction of the cap height. A little heavier than a
-/// text face, because this is a mark and it has to survive being 4 px tall.
-const STROKE: f32 = 0.20;
-
-/// Never let a stroke get thinner than this on screen. Below about a pixel a
-/// mask sampled at pixel centres starts dropping whole strokes, and the failure
-/// is not graceful — it is a letter with a limb missing.
-const MIN_STROKE_PX: f32 = 1.25;
-
-/// The heaviest the stroke may get while rescuing a small size. Past this the
-/// counters close up and "KDX" becomes three blobs, which is worse than thin.
-const MAX_STROKE: f32 = 0.34;
-
-/// A bevel needs a highlight, a face and a shadow. Below three pixels of stroke
-/// there is no face left between the two edges, so the mark is drawn flat.
-const BEVEL_MIN_STROKE: i32 = 3;
-
-/// Below this tile size the sunken well is dropped and the wordmark gets the
-/// whole tile: at 16 px the well's own two bevels would cost four of the
-/// fourteen pixels the letters have to live in.
-const WELL_MIN_TILE: i32 = 56;
-
-/// The gap between letters, in cap heights. Wide, because the sidebar's label
-/// is `"K D X"` with spaces in it and this mark is meant to read as that.
-const GAP: f32 = 0.22;
-
-/// Advance widths, without the gap.
-const W_K: f32 = 0.80;
-const W_D: f32 = 0.76;
-const W_X: f32 = 0.78;
-
-/// How deep the D's corners are cut. A hard-edged octagonal bowl rather than a
-/// curve: this toolkit has no curve primitive and never wanted one, and a
-/// chamfer is what the era did with the same constraint.
-const D_CHAMFER: f32 = 0.26;
-
-/// `K`, from the stroke width up: a stem, an arm and a leg, the two diagonals
-/// meeting the stem a hair past the middle so the junction does not bulge.
-fn letter_k(s: f32) -> Vec<Quad> {
-    let w = W_K;
-    let mid = 0.5;
-    vec![
-        // stem
-        [(0.0, 0.0), (s, 0.0), (s, 1.0), (0.0, 1.0)],
-        // arm, up and to the right
-        [
-            (w - s, 0.0),
-            (w, 0.0),
-            (s + 0.02, mid + s / 2.0),
-            (0.02, mid + s / 2.0),
-        ],
-        // leg, down and to the right
-        [
-            (0.02, mid - s / 2.0),
-            (s + 0.02, mid - s / 2.0),
-            (w, 1.0),
-            (w - s, 1.0),
-        ],
-    ]
-}
-
-/// `D`, as a stem, two bars, a right stem and two 45-degree chamfers. The
-/// chamfers are given a vertical thickness of `1.4 * s` because a 45-degree
-/// stroke measured vertically is `sqrt(2)` times its perpendicular width, and
-/// without that correction the diagonals read thinner than the bars they join.
-fn letter_d(s: f32) -> Vec<Quad> {
-    let w = W_D;
-    let d = D_CHAMFER;
-    let v = s * 1.4;
-    vec![
-        [(0.0, 0.0), (s, 0.0), (s, 1.0), (0.0, 1.0)],
-        [(0.0, 0.0), (w - d, 0.0), (w - d, s), (0.0, s)],
-        [(0.0, 1.0 - s), (w - d, 1.0 - s), (w - d, 1.0), (0.0, 1.0)],
-        [(w - d, 0.0), (w, d), (w, d + v), (w - d, v)],
-        [(w - s, d), (w, d), (w, 1.0 - d), (w - s, 1.0 - d)],
-        [
-            (w, 1.0 - d - v),
-            (w, 1.0 - d),
-            (w - d, 1.0),
-            (w - d, 1.0 - v),
-        ],
-    ]
-}
-
-/// `X`: two crossing strokes, thickness measured horizontally, which is how a
-/// bitmap face draws a diagonal and why the ends come out flat and hard.
-fn letter_x(s: f32) -> Vec<Quad> {
-    let w = W_X;
-    vec![
-        [(0.0, 0.0), (s, 0.0), (w, 1.0), (w - s, 1.0)],
-        [(w - s, 0.0), (w, 0.0), (s, 1.0), (0.0, 1.0)],
-    ]
-}
-
-/// The whole mark, laid out left to right, in cap-height units.
-fn wordmark(s: f32) -> (Vec<Quad>, f32) {
-    let mut out = Vec::new();
-    let mut x = 0.0f32;
-    for (w, quads) in [
-        (W_K, letter_k(s)),
-        (W_D, letter_d(s)),
-        (W_X, letter_x(s)),
-    ] {
-        for q in quads {
-            out.push([
-                (q[0].0 + x, q[0].1),
-                (q[1].0 + x, q[1].1),
-                (q[2].0 + x, q[2].1),
-                (q[3].0 + x, q[3].1),
-            ]);
-        }
-        x += w + GAP;
-    }
-    (out, x - GAP)
-}
-
-/// The mark's total width for a cap height of 1.0. Used to fit it to a box
-/// before anything is drawn.
-fn wordmark_width(s: f32) -> f32 {
-    wordmark(s).1
-}
-
-// =============================================================================
-// Masks, and the bevel that works on any shape
-// =============================================================================
-
-/// A one-bit bitmap, in the buffer's own pixel coordinates.
-struct Mask {
-    w: i32,
-    h: i32,
-    on: Vec<bool>,
-}
-
-impl Mask {
-    fn new(w: i32, h: i32) -> Mask {
-        Mask {
-            w,
-            h,
-            on: vec![false; (w.max(0) * h.max(0)) as usize],
-        }
-    }
-
-    fn at(&self, x: i32, y: i32) -> bool {
-        if x < 0 || y < 0 || x >= self.w || y >= self.h {
-            return false;
-        }
-        self.on[(y * self.w + x) as usize]
-    }
-
-    fn set(&mut self, x: i32, y: i32) {
-        if x >= 0 && y >= 0 && x < self.w && y < self.h {
-            self.on[(y * self.w + x) as usize] = true;
-        }
-    }
-}
-
-/// Is the point inside this convex quadrilateral?
-///
-/// The sign of the cross product of each edge with the point: all one way and
-/// the point is inside, mixed and it is out. Winding does not matter, which
-/// means a quad above can be written in whichever order reads clearly.
-fn inside(q: &Quad, px: f32, py: f32) -> bool {
-    let (mut pos, mut neg) = (false, false);
-    for i in 0..4 {
-        let (ax, ay) = q[i];
-        let (bx, by) = q[(i + 1) % 4];
-        let c = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
-        if c > 0.0 {
-            pos = true;
-        } else if c < 0.0 {
-            neg = true;
-        }
-    }
-    !(pos && neg)
-}
-
-/// Sample a set of quads into a mask at pixel centres.
-///
-/// `ox`/`oy` and `h` map wordmark space onto pixels: `h` is the cap height in
-/// pixels. Point sampling with no antialiasing at all, which is the whole
-/// point — every edge in this client is hard, and a bevel drawn against a
-/// feathered edge is mud.
-fn rasterise(mask: &mut Mask, quads: &[Quad], ox: f32, oy: f32, h: f32) {
-    // Bound the work to the mark's own box rather than walking the canvas: at
-    // 1024 px that is the difference between a million point-in-polygon tests
-    // and a quarter of one.
-    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    for q in quads {
-        for (x, y) in q {
-            x0 = x0.min(*x);
-            y0 = y0.min(*y);
-            x1 = x1.max(*x);
-            y1 = y1.max(*y);
-        }
-    }
-    let px0 = ((ox + x0 * h).floor() as i32).max(0);
-    let py0 = ((oy + y0 * h).floor() as i32).max(0);
-    let px1 = ((ox + x1 * h).ceil() as i32 + 1).min(mask.w);
-    let py1 = ((oy + y1 * h).ceil() as i32 + 1).min(mask.h);
-
-    for py in py0..py1 {
-        for px in px0..px1 {
-            let ux = (px as f32 + 0.5 - ox) / h;
-            let uy = (py as f32 + 0.5 - oy) / h;
-            if quads.iter().any(|q| inside(q, ux, uy)) {
-                mask.set(px, py);
-            }
-        }
-    }
-}
-
-/// A rectangle with its four corners cut off at 45 degrees.
-///
-/// The tile shape, and the reason the icon needs an alpha channel at all. A
-/// square is what the client's own panels are; the cut corners are what keeps
-/// it from reading as a screenshot of one.
-fn chamfered(mask: &mut Mask, r: Rect, cut: i32) {
-    for y in r.y..r.bottom() {
-        // Distance in from the nearer horizontal edge, so the cut is symmetric
-        // top and bottom without writing it twice.
-        let dy = (y - r.y).min(r.bottom() - 1 - y);
-        let inset = (cut - dy).max(0);
-        for x in (r.x + inset)..(r.right() - inset) {
-            mask.set(x, y);
-        }
-    }
-}
-
-/// How far, in pixels, to the first pixel *outside* the mask in one direction,
-/// giving up after `cap` steps. `cap + 1` means "further than we care about".
-fn run(mask: &Mask, x: i32, y: i32, dx: i32, dy: i32, cap: i32) -> i32 {
-    for d in 1..=cap {
-        if !mask.at(x + dx * d, y + dy * d) {
-            return d;
-        }
-    }
-    cap + 1
-}
-
-/// Draw a mask as a bevelled solid: [`Surface::bevel`]'s rule for a shape that
-/// is not a rectangle.
-///
-/// A pixel is a highlight when the nearest edge above or to the left is closer
-/// than the nearest edge below or to the right, and a shadow when it is the
-/// other way round; more than `t` pixels from any edge and it is the face.
-/// `raised == false` swaps the pair, which is what turns a panel into a hole —
-/// the same swap `bevel` makes, for the same reason.
-///
-/// Ties go to the highlight. That is not arbitrary: a stroke exactly `2t` wide
-/// has no face pixels at all, and lighting it is the reading that keeps a thin
-/// letter looking lit from the top left rather than smeared.
-///
-/// Runs of equal colour are coalesced into one `fill` each, for the reason
-/// `Surface::blit_indexed` gives: one rectangle per pixel is a million draw
-/// calls at 1024 px, and the flat-shaded artwork here coalesces about as well
-/// as KDX's own icons do.
-fn emboss(s: &mut dyn Surface, mask: &Mask, face: Color, hi: Color, lo: Color, t: i32, raised: bool) {
-    let (up_c, down_c) = if raised { (hi, lo) } else { (lo, hi) };
-    for y in 0..mask.h {
-        let mut x = 0;
-        while x < mask.w {
-            if !mask.at(x, y) {
-                x += 1;
-                continue;
-            }
-            let c = shade_at(mask, x, y, face, up_c, down_c, t);
-            let start = x;
-            x += 1;
-            while x < mask.w
-                && mask.at(x, y)
-                && shade_at(mask, x, y, face, up_c, down_c, t) == c
-            {
-                x += 1;
-            }
-            s.fill(Rect::new(start, y, x - start, 1), c);
-        }
-    }
-}
-
-fn shade_at(
-    mask: &Mask,
-    x: i32,
-    y: i32,
-    face: Color,
-    up_c: Color,
-    down_c: Color,
-    t: i32,
-) -> Color {
-    if t <= 0 {
-        return face;
-    }
-    let up = run(mask, x, y, 0, -1, t).min(run(mask, x, y, -1, 0, t));
-    let down = run(mask, x, y, 0, 1, t).min(run(mask, x, y, 1, 0, t));
-    if up > t && down > t {
-        face
-    } else if up <= down {
-        up_c
-    } else {
-        down_c
-    }
-}
+//
+// It lives in `kdx_gui::wordmark` now, because the SIDEBAR draws it too. All
+// of this was written here, and `sidebar_comparison` below photographed the
+// sidebar with the mark in it — and then the client went on showing
+// `Label("K D X")`, so the picture and the program disagreed. One copy, drawn
+// by both.
+//
+// What stays here is the icon's own: the chamfered tile, the sunken well, the
+// per-size rules that a 16-pixel Dock icon needs and a 52-pixel sidebar well
+// does not, and the PNG-with-alpha at the bottom.
 
 // =============================================================================
 // The icon
@@ -756,6 +464,10 @@ fn blit(s: &mut dyn Surface, ic: &Icon, n: i32, x0: i32, y0: i32, zoom: i32) {
 /// on screen right now, `Label("K D X")` and all. The right half is that same
 /// buffer with the wordmark drawn into `shell.rs`'s `LOGO_PANEL` rect on top.
 /// Nothing in `src/` is changed by this example; it photographs a proposal.
+/// The sidebar's well, as the client draws it and as this example draws it.
+///
+/// See the note above the sheet: these were a before and an after, and now
+/// they are a check that one mark is drawn from one place.
 fn sidebar_comparison(th: &Theme) {
     kdx_gui::store::set_root(Some(scratch()));
     let mut ui = kdx_ui::app::Ui::new(1024, 768);
@@ -815,6 +527,14 @@ fn sidebar_comparison(th: &Theme) {
     // The two sidebars side by side, and beneath them the well alone at 3x —
     // the well is 52 pixels tall and the whole question is what the letters do
     // in it, which is not decidable at 1:1 on a Retina display.
+    //
+    // **The two are now the same picture, and that is the point of keeping
+    // it.** This sheet used to be a proposal: the left was the shipped
+    // `Label("K D X")` and the right was the mark this example drew. The mark
+    // shipped, so the left is `wordmark::image` through the client's own
+    // sidebar and the right is the same function called here — and a
+    // difference between them means the module and the example have drifted,
+    // which is the only way a mark drawn in two places goes wrong.
     let gap = 24;
     let zoom = 3;
     let col = (w).max(panel.w * zoom) + gap;

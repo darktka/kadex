@@ -648,6 +648,35 @@ same reason but computes it *from the header's own numbers*, which grants
 whatever the file asks for; this is a fixed ceiling instead, and a test edits a
 real store's cost byte to check.
 
+## The sidebar's wordmark is drawn now
+
+Asked for from real use: *"a prettier default banner in the main window could
+be generated and included"*. It was already drawn — just never used.
+
+`examples/appicon.rs` draws the application icon: a chamfered tile, a sunken
+well, and **KDX** embossed in the theme's accent, with the letters as convex
+quadrilaterals in a space where the cap height is 1.0 so that one description
+serves 16 px and 1024 px alike. Its `sidebar_comparison` had already
+photographed that mark in the sidebar's own 162x52 well —
+`captures/rust19/sidebar-wordmark.png` — and the client went on showing
+`Label("K D X")`, which is a font's idea of a mark with spaces in it to widen
+it. The picture was made and the change was not.
+
+So the drawing moved into `kdx-gui/src/wordmark.rs` and both draw from it. The
+sidebar's `SB_LOGO` is an `IconView` over an `IndexedImage` now rather than a
+`Label`, which is the same shape a server's §6.1a banner already used — so
+`set_banner`'s exactly-one-of swap has one kind of thing on both sides of it
+instead of a picture and a label.
+
+Four colours, which is what the emboss produces: the ground, the face and the
+two bevel edges. No quantiser, because this is drawn and not photographed, and
+it is drawn in the colours the palette will hold.
+
+The comparison sheet is kept and now says something different: the two halves
+are the same picture, so a difference between them means the module and the
+example have drifted, which is the only way a mark drawn in two places goes
+wrong.
+
 ## Connect on startup
 
 Asked for from real use: *"Address book could include a 'connect on startup'

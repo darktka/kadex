@@ -936,11 +936,17 @@ fn golden_connect() {
     let mut ui = ui();
     let _c = client(&mut ui);
     let buf = ui.render_sheet(None);
-    // Updated deliberately, having looked at the picture: the line that read
-    // "A tracker is a directory of servers — a later slice" is a **checkbox**
-    // now, and the slice arrived. The layout did not move, which is what the
-    // space was kept for.
-    assert_golden("gui-connect", &buf, 0x85a14f011b3a11f3);
+    // Updated deliberately, having looked at the picture: the sidebar's well
+    // holds the DRAWN wordmark now — `wordmark::image`, chamfered and
+    // embossed in the theme's own accent — where it held `Label("K D X")`,
+    // which was a font's idea of a mark with spaces in it to widen it.
+    // Nothing else moved: the well is the same 162x52 and every button under
+    // it is where it was.
+    //
+    // The previous update, kept because the reason still holds: the line that
+    // read "A tracker is a directory of servers — a later slice" is a
+    // **checkbox**, and the slice arrived.
+    assert_golden("gui-connect", &buf, 0x0cca6f16a1ddfcb0);
 }
 
 #[test]

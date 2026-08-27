@@ -53,7 +53,7 @@ use kdx_ui::widgets::{
     widget_mut, Button, Event, EventKind, Icon as IconView, Label, Light, Panel, WidgetId,
 };
 use kdx_ui::window::Window;
-use kdx_ui::{Anchor, IndexedImage, Point, Rect, Widget};
+use kdx_ui::{IndexedImage, Point, Rect, Widget};
 
 use crate::state::{self, Change, Compose, ServerState};
 use crate::store::{self, LogKind};
@@ -62,7 +62,7 @@ use crate::{
     accounts, admin, appearance, book, call, chatwin, connect, desktop, fileops, files,
     folderacl, icon, identity, ids, info,
     local, menu, monitors, news, newsgroup, newspost, pm, roomedit, rooms, serverwin, session,
-    text, trackers, trackerwin, upnp, upnpwin, voicewin, xferwin, Args,
+    text, trackers, trackerwin, upnp, upnpwin, voicewin, wordmark, xferwin, Args,
 };
 
 use crate::session::{Inbound, LinkState, NetCmd, NetEvent, ServerId, SessionHandle};
@@ -164,7 +164,7 @@ fn set_banner(w: &mut Window, img: Option<std::rc::Rc<IndexedImage>>) {
             false
         }
     };
-    if let Some(l) = widget_mut::<Label>(c, ids::SB_LOGO) {
+    if let Some(l) = widget_mut::<IconView>(c, ids::SB_LOGO) {
         l.base_mut().visible = !shown;
     }
 }
@@ -1693,15 +1693,28 @@ impl Client {
             p.add(Box::new(
                 Panel::new(ids::SIDEBAR_WIN + 0x901, LOGO_PANEL).color(th.chrome),
             ));
-            // 26 px, not 20. The Python names Tk POINT sizes and `theme.rs`
-            // records that 9 pt is the 12 px this theme uses, so 20 pt is
-            // 20 x 12/9 ~= 26 px. Writing the conversion down here is the only
-            // way the next person does not "fix" it back to 20.
+            // **Drawn, not typed.** This was `Label("K D X")` at 26 px in the
+            // accent colour, which is a font's idea of a mark: the spaces are
+            // there to widen it, the weight is whatever DejaVu Sans Bold
+            // happens to be, and it does not belong to this client in any
+            // sense. `wordmark::image` is the mark `examples/appicon` already
+            // drew for the application icon — chamfered, embossed, built from
+            // the theme's own colours — and its `sidebar_comparison` had
+            // already photographed it in this exact well. The picture was made
+            // and the change was not; this is the change.
+            //
+            // An `IconView` and not a custom widget, because the well already
+            // has one: a server's §6.1a banner replaces this the moment one
+            // arrives, and two pictures swap without `set_banner` needing to
+            // know that one of them is a font and the other is not.
             p.add(Box::new(
-                Label::new(ids::SB_LOGO, Point::new(82, 27), "K D X")
-                    .color(th.accent_hi)
-                    .font(th.font.with_size(26))
-                    .anchor(Anchor::Center),
+                IconView::new(
+                    ids::SB_LOGO,
+                    Point::new(LOGO_PANEL.x, LOGO_PANEL.y),
+                    std::rc::Rc::new(wordmark::image(&th, LOGO_PANEL.w, LOGO_PANEL.h)),
+                    1,
+                )
+                .border(false),
             ));
             // The active server's banner (§6.1a), which replaces the wordmark
             // once one has arrived — `kdx_gui.py::Sidebar.banner`, built hidden
