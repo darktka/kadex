@@ -153,21 +153,23 @@ pub struct Deferred {
 /// `static`, not `const`: [`decode`] hands out `&'static Deferred`, and a
 /// `const` has no address to borrow.
 pub static DEFERRED: [&Deferred; 1] = [
-    // **One left, and it is no longer waiting for code.** Slice 22 built voice
-    // and slice 23 built the mesh: `call::Voice` holds N calls at once, one
-    // microphone fanned out to all of them, `mixer::Mixer` summing what comes
-    // back, and a `Conference` button in Voice Controls that calls everybody.
+    // **One left, and it now waits only for wiring, not a capture.** Slice 22
+    // built voice and slice 23 built the mesh: `call::Voice` holds N calls at
+    // once, one microphone fanned out to all of them, `mixer::Mixer` summing
+    // what comes back, and a `Conference` button in Voice Controls that calls
+    // everybody.
     //
-    // What this row waits for is a **capture**. Driving that mesh from a chat
-    // room means learning the room members' addresses, and §9 says the server
-    // hands those out through 222/223 — the one message in §8's "still
-    // unresolved" list that is still worth work, and one a server answers with
-    // error 0x14 because DCC is peer to peer. Nobody has captured two clients
-    // exchanging it.
+    // Driving that mesh from a chat room means learning the room members'
+    // addresses, and §9.1 says the server hands them out through 222/223 —
+    // which is now recovered (`captures/rust-dcc222/`, a voice chat answers a
+    // 222 with a 223 of the others' `host:port`; the old "error 0x14" was a
+    // non-voice chat being asked). The codec and `kdxd` both have it.
     //
-    // So it stays greyed, and the seam says what would lift it. Meanwhile the
-    // same conference is a few clicks away in Voice Controls, which is where
-    // §8.2 says the vendor puts outbound DCC anyway.
+    // What is left is client wiring: a room-menu entry that sends 222, parses
+    // the 223 and dials each peer. It stays greyed until that exists, and the
+    // seam now says "wire it", not "capture it". Meanwhile the same conference
+    // is a few clicks away in Voice Controls, where §8.2 says the vendor puts
+    // outbound DCC anyway.
     &VOICE_CONFERENCE,
 ];
 // `APPEARANCE` used to be here, holding `LATER_BASE + 1`. Its seam read
@@ -224,12 +226,11 @@ static VOICE_CONFERENCE: Deferred = Deferred {
     //
     // §9: joining a room flagged CHAT_FLAG_VOICE "makes the client DCC-connect
     // to everyone else in the room", and "the server's only role is handing out
-    // peers' DCC addresses via 222/223". **222/223 is not recovered.** A server
-    // answers a 222 with error 0x14 because DCC is peer to peer, so 222/223 are
-    // a client-to-client exchange nobody has captured; §8 lists it as the one
-    // unresolved message worth work, and says the harness for it now exists.
+    // peers' DCC addresses via 222/223". **222/223 is now recovered** (§9.1): a
+    // voice chat answers a 222 with a 223 of the other members' `host:port`;
+    // the "error 0x14" it was thought to always give was a non-voice chat.
     //
-    // So the room half needs a capture, not code. Until there is one, a room's
+    // So the room half needs client wiring, not a capture. Until it is wired, a room's
     // members can be conferenced by dialling them in Voice Controls, which is
     // where §8.2 says the vendor puts outbound DCC anyway.
     seam: "the MESH is built - call::Voice holds N calls, mixer::Mixer sums \

@@ -5206,6 +5206,40 @@ impl State {
             .collect()
     }
 
+    /// Is this a voice chat? (§8.3) — the flag 222 requires.
+    pub fn chat_is_voice(&self, id: ChatId) -> bool {
+        self.inner().chats.get(&id).map(|c| c.voice).unwrap_or(false)
+    }
+
+    /// The DCC endpoints of a voice chat's members, **excluding `asker`**, for
+    /// a 223 (§9.1).
+    ///
+    /// `(user_id, "host:port")` — the source IP of the member's own control
+    /// connection and the DCC port it advertised in its 100 (§6.1). A member
+    /// that advertised **no** port (`dcc_port == 0`) is left out: §8's 0 means
+    /// "no listener", and handing a caller `host:0` would point a voice dial at
+    /// a dead port. That is this server's one divergence from the vendor's 223,
+    /// and it is the same rule `records::build_user_list` already applies to
+    /// the user list.
+    pub fn chat_dcc_peers(&self, id: ChatId, asker: UserId) -> Vec<(UserId, String)> {
+        let inner = self.inner();
+        let mut out: Vec<(UserId, String)> = inner
+            .users
+            .values()
+            .filter(|u| u.handle.user_id != asker && u.chats.contains(&id) && u.dcc_port != 0)
+            .map(|u| {
+                (
+                    u.handle.user_id,
+                    format!("{}:{}", u.handle.addr.ip(), u.dcc_port),
+                )
+            })
+            .collect();
+        // A stable order — the vendor's is join order, which this cannot see,
+        // but a deterministic one keeps the tests and the golden bytes still.
+        out.sort_by_key(|(id, _)| *id);
+        out
+    }
+
     /// Is this user's class allowed `mask` on this room? (§7.6)
     pub fn may_use_chat(&self, u: &UserEntry, id: ChatId, which: ChatMask) -> bool {
         match self.inner().chats.get(&id) {

@@ -25,11 +25,14 @@
 //! reached through **Connect… → Type**, whose choices are Auto-Detect, Server,
 //! **Client/DCC**, Tracker and GConsole. It is *not* in the user-list context
 //! menu … which is where this was looked for and not found for some time." The
-//! only server-mediated route is 222/223, whose payload is unrecovered — a
-//! server answers a 222 with error `0x14` because DCC is peer to peer.
+//! only server-mediated route is 222/223, and it is a room feature, not a
+//! user-list one: a client in a voice chat asks the server for that room's
+//! members' DCC addresses (§9.1, now recovered). It says nothing about dialling
+//! an arbitrary user, so the user list still has no voice command.
 //!
-//! So this window has a **Dial** box, and the user list has no voice command.
-//! Putting one there would be inventing a route the protocol does not have.
+//! So this window has a **Dial** box for reaching one peer by address, and
+//! auto-dialling a whole voice room from its 223 is a feature still to be built
+//! on top of the recovered 222/223.
 
 use kdx_ui::app::Ui;
 use kdx_ui::list::{Cell, Column, ListView, RowStyle};

@@ -113,6 +113,13 @@ pub mod op {
     pub const SET_CHAT: u32 = 220;
     /// 221 Chat Deleted.
     pub const CHAT_DELETED: u32 = 221;
+
+    /// 222 Get Chat DCC Addresses — ask the server for the DCC endpoints of the
+    /// other members of a **voice** chat, so a caller can mesh with them (§9).
+    pub const GET_CHAT_DCC: u32 = 222;
+
+    /// 223 Chat DCC Addresses — the reply to 222.
+    pub const CHAT_DCC: u32 = 223;
     /// 300 Send Private Message (§7.7).
     pub const SEND_PRIVATE_MESSAGE: u32 = 300;
     /// 301 Incoming Private Message (§7.7).
@@ -1734,6 +1741,111 @@ pub fn build_delete_chat(chat_id: u32) -> [u8; 4] {
 /// server answers.
 pub fn parse_chat_id(payload: &[u8]) -> Option<u32> {
     be32(payload, 0)
+}
+
+// --- 222 / 223 chat DCC addresses (§9.1) -----------------------------------
+
+/// The fixed part of one 223 record: id, then reserved, then two `u8` lengths.
+pub const CHAT_DCC_HEAD: usize = 0x10;
+
+/// One member's DCC endpoint, out of a 223 (§9.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatDccPeer {
+    /// The member's user id — the §6.1 id, so the caller can match it to a name
+    /// it already has from the user list.
+    pub user_id: u32,
+    /// `host:port`, exactly as the server formats it — the source address of
+    /// that member's control connection, and the DCC port it advertised in its
+    /// 100 Set Identity. Dial it with [`crate::conn::Conn::connect_dcc`] after
+    /// splitting the port off the end.
+    pub address: String,
+    /// The record's second string, unidentified and empty in every capture. A
+    /// KDX record of this shape carries two `u8`-prefixed strings; only the
+    /// first has ever held anything.
+    pub extra: String,
+}
+
+impl ChatDccPeer {
+    /// The `host` and `port` of [`ChatDccPeer::address`], split on the **last**
+    /// colon so an IPv6 host survives.
+    pub fn host_port(&self) -> Option<(&str, u16)> {
+        let (host, port) = self.address.rsplit_once(':')?;
+        Some((host, port.parse().ok()?))
+    }
+}
+
+/// 222 Get Chat DCC Addresses: the `u32be` chat id, and nothing else.
+///
+/// `CONFIRMED` against a stock 1.620 server (`captures/rust-dcc222/`): a
+/// four-byte chat id is the whole request. An empty payload is refused `1/2`,
+/// so the id is not optional.
+pub fn build_get_chat_dcc(chat_id: u32) -> [u8; 4] {
+    chat_id.to_be_bytes()
+}
+
+/// 223 Chat DCC Addresses: **concatenated [`ChatDccPeer`] records, no count
+/// header**, delimited by the payload length (§9.1).
+///
+/// `CONFIRMED` — driven with two and three members in the stock *Voice Chat*
+/// room. Each record is
+///
+/// | `+0x00` | `u32be` | member user id |
+/// | `+0x04` | 8 | `??` — zero in every capture |
+/// | `+0x0c` | `u16be` | `??` — zero |
+/// | `+0x0e` | `u8` | length of the address string |
+/// | `+0x0f` | `u8` | length of a second string, always 0 |
+/// | `+0x10` | | `host:port`, then the second string |
+///
+/// padded to a 4-byte boundary. **The pad bytes are not zero** — they read
+/// `cc`, `00` and `ff` across three runs, i.e. uninitialised server memory, the
+/// same trait §6.3's records have. The reply lists the **other** members, not
+/// the asker.
+///
+/// A record whose declared strings overrun the payload ends the walk, and what
+/// was read so far is returned — the same tolerance [`parse_user_list`] uses.
+pub fn parse_chat_dcc(payload: &[u8]) -> Vec<ChatDccPeer> {
+    let mut out = Vec::new();
+    let mut off = 0;
+    while off + CHAT_DCC_HEAD <= payload.len() {
+        let Some(user_id) = be32(payload, off) else { break };
+        let al = payload[off + 0x0e] as usize;
+        let bl = payload[off + 0x0f] as usize;
+        let a = off + CHAT_DCC_HEAD;
+        let b = a + al;
+        let c = b + bl;
+        if c > payload.len() {
+            break;
+        }
+        out.push(ChatDccPeer {
+            user_id,
+            address: text(&payload[a..b]),
+            extra: text(&payload[b..c]),
+        });
+        off = round4(c);
+    }
+    out
+}
+
+/// Build a 223, for a server answering a 222.
+///
+/// The pad bytes are written **zero** here, though a stock server leaves
+/// uninitialised memory in them — a clean-room server does not get to reach
+/// into freed heap, and a reader ignores them, so zero is both honest and safe.
+pub fn build_chat_dcc(peers: &[ChatDccPeer]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for p in peers {
+        let addr = wire_capped(&p.address, 0xFF);
+        let extra = wire_capped(&p.extra, 0xFF);
+        let mut rec = vec![0u8; CHAT_DCC_HEAD];
+        rec[0x00..0x04].copy_from_slice(&p.user_id.to_be_bytes());
+        rec[0x0e] = addr.len() as u8;
+        rec[0x0f] = extra.len() as u8;
+        rec.extend_from_slice(&addr);
+        rec.extend_from_slice(&extra);
+        rec.resize(round4(rec.len()), 0);
+        out.extend_from_slice(&rec);
+    }
+    out
 }
 
 // --- 200 / 216 the private chat (§6.9) -------------------------------------

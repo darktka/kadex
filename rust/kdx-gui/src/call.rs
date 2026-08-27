@@ -16,11 +16,14 @@
 //! time".
 //!
 //! The one server-mediated route is **222/223 Get Chat DCC Addresses**, and it
-//! is not recovered: a server answers 222 with error `0x14`, because DCC is
-//! peer-to-peer and 222/223 are a client-to-client exchange nobody has
-//! captured. So a peer is reached by an address somebody types, and this module
-//! offers no other way — inventing a payload for 223 would be a guess in the
-//! one place a guess cannot be checked.
+//! is now recovered (§9.1, `captures/rust-dcc222/`): a client in a **voice**
+//! chat sends 222 with the room's id and the server answers 223 with the other
+//! members' `host:port`. It was long read as "always error 0x14, peer-to-peer",
+//! which was a non-voice chat being asked — a voice chat answers. The codec is
+//! [`kdx_net::messages::parse_chat_dcc`] and `kdxd` answers it; wiring this
+//! window to dial a whole room's 223 automatically is a mesh-from-a-room
+//! feature on top, still to be built. Until then a peer is reached by an
+//! address somebody types into **Dial**.
 //!
 //! # The precondition is a window
 //!

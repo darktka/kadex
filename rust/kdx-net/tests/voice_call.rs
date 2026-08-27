@@ -432,3 +432,89 @@ fn three_nodes_hold_a_full_mesh() {
         );
     }
 }
+
+// ===========================================================================
+// §9.1 — 222/223 Get Chat DCC Addresses, against bytes the vendor server sent
+// ===========================================================================
+
+/// A real 223 from a stock 1.620 *Voice Chat* with two other members in it.
+///
+/// Captured by `kdx-net/examples/dcc222_two.rs` and saved to
+/// `captures/rust-dcc222/223-two-members.bin`; inlined here so the format is
+/// pinned even when `captures/` is absent. Alice (the asker, id 32) is **not**
+/// in it — the reply lists the others: Bob (33, dcc 10602) and Carol (34, dcc
+/// 9). The trailing `cc` after Bob's string is the server's uninitialised pad
+/// byte, which is exactly why this is worth a fixture: a builder that assumed
+/// zero padding would still parse, but a parser that trusted the pad would not.
+const VENDOR_223: &str = concat!(
+    "00000021000000000000000000000f003132372e302e302e313a3130363032cc",
+    "00000022000000000000000000000b003132372e302e302e313a3900",
+);
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len() / 2)
+        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_vendor_223_parses_into_peers() {
+    use kdx_net::messages::parse_chat_dcc;
+    let peers = parse_chat_dcc(&unhex(VENDOR_223));
+    assert_eq!(peers.len(), 2, "two other members");
+    assert_eq!(peers[0].user_id, 33);
+    assert_eq!(peers[0].address, "127.0.0.1:10602");
+    assert_eq!(peers[0].extra, "", "the second string is empty");
+    assert_eq!(peers[0].host_port(), Some(("127.0.0.1", 10602)));
+    assert_eq!(peers[1].user_id, 34);
+    assert_eq!(peers[1].address, "127.0.0.1:9");
+    assert_eq!(peers[1].host_port(), Some(("127.0.0.1", 9)));
+}
+
+/// What we build, a vendor server would have accepted — except the pad, which
+/// we zero and it leaves as heap junk. So the round trip holds through our
+/// parser, and the bytes match the vendor's everywhere but the two pad slots.
+#[test]
+fn build_and_parse_are_inverse_and_match_the_vendor_but_for_padding() {
+    use kdx_net::messages::{build_chat_dcc, parse_chat_dcc, ChatDccPeer};
+    let peers = vec![
+        ChatDccPeer { user_id: 33, address: "127.0.0.1:10602".into(), extra: String::new() },
+        ChatDccPeer { user_id: 34, address: "127.0.0.1:9".into(), extra: String::new() },
+    ];
+    let built = build_chat_dcc(&peers);
+    assert_eq!(parse_chat_dcc(&built), peers, "round trip");
+
+    let vendor = unhex(VENDOR_223);
+    assert_eq!(built.len(), vendor.len(), "same length");
+    // Every byte but the two pad slots (Bob's at 0x1f, Carol's record has none
+    // — it ends flush). Bob's record is round4(16+15)=32, so index 31 is pad.
+    for (i, (b, v)) in built.iter().zip(&vendor).enumerate() {
+        if i == 31 {
+            assert_eq!(*b, 0, "we zero the pad");
+            assert_eq!(*v, 0xcc, "the vendor left heap junk");
+        } else {
+            assert_eq!(b, v, "byte {i:#x} differs");
+        }
+    }
+}
+
+/// The request is a bare chat id, and an empty payload is not it.
+#[test]
+fn a_222_request_is_the_chat_id() {
+    use kdx_net::messages::build_get_chat_dcc;
+    assert_eq!(build_get_chat_dcc(2), [0, 0, 0, 2]);
+}
+
+/// A truncated record ends the walk without panicking, and keeps what parsed.
+#[test]
+fn a_short_223_record_is_tolerated() {
+    use kdx_net::messages::parse_chat_dcc;
+    let mut bytes = unhex(VENDOR_223);
+    bytes.truncate(bytes.len() - 4); // cut into Carol's address
+    let peers = parse_chat_dcc(&bytes);
+    assert_eq!(peers.len(), 1, "Bob survived, Carol's record was short");
+    assert_eq!(peers[0].user_id, 33);
+    // And an empty payload is no peers, not a panic.
+    assert!(parse_chat_dcc(&[]).is_empty());
+    assert!(parse_chat_dcc(&[0, 0, 0, 5]).is_empty());
+}

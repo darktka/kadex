@@ -1696,6 +1696,7 @@ fn dispatch(
         records::op::CREATE_CHAT => on_217_create_chat(sess, body, r),
         records::op::GET_CHAT => on_218_get_chat(sess, body, r),
         records::op::SET_CHAT => on_220_set_chat(sess, body, r),
+        messages::op::GET_CHAT_DCC => on_222_get_chat_dcc(sess, body, r),
         records::op::SEND_PM => on_300_send_private_message(sess, body, r),
         files::op::GET_FILE_LIST => on_400_get_file_list(sess, body, r),
         files::op::GET_FILE_INFO => on_409_get_file_info(sess, body, r),
@@ -2120,6 +2121,55 @@ fn on_202_join_chat(
         &records::build_chat_user(chat_id, sess.user_id),
     );
     Ok(())
+}
+
+/// 222 Get Chat DCC Addresses → 223, the DCC endpoints of a **voice** chat's
+/// other members (§9.1).
+///
+/// `CONFIRMED` against a stock 1.620 server (`captures/rust-dcc222/`): the
+/// request is a bare `u32be` chat id and the reply lists the other members'
+/// `host:port`, excluding the asker. The error surface is measured too and is
+/// reproduced here — a stock server answered
+///
+/// * an **empty** payload with `1/2` (malformed),
+/// * a **non-voice** chat with `1/20` (refused — it is the voice flag that
+///   gates it, not membership: a member of the non-voice Public Chat still got
+///   `1/20`),
+/// * a **missing** chat with `1/12`.
+///
+/// So the three refusals are distinct here, unlike the join path which folds
+/// them to one `1/20` to keep the id space unenumerable. They are kept
+/// distinct because that is what the vendor server does, and a 222 does not
+/// leak a room's existence the way a blind 202 would: a voice chat is in the
+/// 215 list already.
+fn on_222_get_chat_dcc(
+    sess: &mut Session,
+    body: &[u8],
+    r: &mut Responder<'_>,
+) -> Result<(), SessionError> {
+    let Some(chat_id) = messages::be32(body, 0) else {
+        // 1/2, the empty-payload refusal the stock server gives.
+        return r.refuse(1, 2);
+    };
+    if sess.state.chat(chat_id).is_none() {
+        // 1/12 (0x0c), "no such chat".
+        return r.refuse(1, 12);
+    }
+    if !sess.state.chat_is_voice(chat_id) {
+        // 1/20 (0x14), the same refusal a non-voice chat gives the vendor.
+        return r.refuse(1, 20);
+    }
+    let peers: Vec<messages::ChatDccPeer> = sess
+        .state
+        .chat_dcc_peers(chat_id, sess.user_id)
+        .into_iter()
+        .map(|(user_id, address)| messages::ChatDccPeer {
+            user_id,
+            address,
+            extra: String::new(),
+        })
+        .collect();
+    r.reply(messages::op::CHAT_DCC, &messages::build_chat_dcc(&peers))
 }
 
 /// 204 Leave Chat → `0/0`, and a 206 to the room.

@@ -5048,10 +5048,9 @@ tracker opcodes) and is silent on the wire. 800 Open and 804 Terminate are real;
 three now have answers, two of them negative. Kept as a group because the
 reasoning that separated them is worth reading.
 
-Only one is still worth work: **222/223 Get Chat DCC Addresses**, which needed
-two clients connecting directly and could not be exercised. That is no longer
-true — the clean-room DCC responder is accepted by a real client (§8.2), so the
-harness for it now exists.
+All three below are now resolved. The last of them, **222/223 Get Chat DCC
+Addresses**, was recovered on 2026-08-27 and is written up in §9.1; the bullet
+here is kept for the record of how it was mis-read.
 
 - ~~420 Launch File~~ — `CONFIRMED`: an 8-byte zero header then the **full item
   path** (§7.3); my earlier probe wrongly used the parent+names shape. This is
@@ -5070,12 +5069,12 @@ harness for it now exists.
   executable" for a server whose operating system the client is never told.
   A folder is refused; everything past that is the launch privilege.
 - **422 Volume Info** — silent on empty, a path, and a base id.
-- **222 Get Chat DCC Addresses** — returns error `0x14` against a server, and
-  that is expected: **DCC (Direct Client Connection) is a peer-to-peer feature**.
-  Per Haxial's own description, KDX clients "can connect to each other directly
-  to communicate without requiring the use of a server". So 222/223 exchange
-  addresses for a client↔client session and are not really server protocol;
-  exercising them needs two clients connecting directly, not this harness.
+- ~~222 Get Chat DCC Addresses~~ — `CONFIRMED`, and the "error `0x14`" reading
+  was wrong: that was a **non-voice** chat being asked. A **voice** chat answers
+  a 222 with a 223 of the other members' DCC endpoints. The request is a bare
+  `u32be` chat id; the errors are `1/2` (empty), `1/12` (no such chat) and
+  `1/20` (a chat that exists but is not a voice chat — the gate is the flag, not
+  membership). Full layout and both-ends verification in **§9.1**.
 - ~~422 Volume Info~~ — `CONFIRMED` (negative): **it is not a request at all.**
   Scanning the server binary, 422 appears only as a *pushed argument* (at
   `0x0804f60a`, inside the Get File/Folder Info code path, and again at
@@ -5344,7 +5343,60 @@ are Auto-Detect, Server, **Client/DCC**, Tracker and GConsole. It is *not* in th
 user-list context menu (Send Message, Get Info, Copy Description, Ignore,
 Disconnect), which is where this was looked for and not found for some time.
 
-### 9.1 Voice over DCC — how far the live path gets
+### 9.1 Get Chat DCC Addresses — recovered (222 / 223)
+
+`CONFIRMED` — **222 is a server request after all, and it is answered for a
+voice chat.** §8 long recorded it as *"returns error `0x14`, DCC is
+peer-to-peer, exercising it needs two clients"*. That was a non-voice chat being
+asked. Driven against a stock 1.620 server with three logins in the stock
+*Voice Chat* (`captures/rust-dcc222/EVIDENCE.txt`,
+`rust/kdx-net/examples/chat_dcc.rs`):
+
+**Request (222).** A bare `u32be` chat id, nothing else. The error surface,
+each type-1 body echoing the failing opcode `0xde` = 222 at `+0x04`:
+
+| payload | reply |
+|---|---|
+| empty | `1/2` |
+| a chat that is not a voice chat (e.g. Public Chat) | `1/20` |
+| a chat id that does not exist | `1/12` |
+| a voice chat | **223** |
+
+The gate is the **voice flag**, not membership — the asker got `1/20` for the
+non-voice Public Chat whether or not it had joined it. The three refusals are
+distinct here, unlike the join path (§6.4) which folds them to one `1/20`;
+keeping them apart leaks nothing, because a voice chat is in the 215 list
+already.
+
+**Reply (223).** Concatenated records, **no count header**, delimited by the
+payload length, one per **other** member (the asker is excluded):
+
+```
++0x00  u32be  member user id
++0x04  8      ?? zero
++0x0c  u16be  ?? zero
++0x0e  u8     length of the address string
++0x0f  u8     length of a second string, always 0
++0x10         "host:port", then the second string
+```
+
+padded to a 4-byte boundary; the stride is `round4(0x10 + addr_len + str2_len)`.
+The address is the **source IP of that member's control connection plus the DCC
+port it advertised in its 100** — precisely the endpoint to dial for the mesh.
+The pad byte is **not zero** (`cc`, `00` and `ff` across three runs): it is
+uninitialised server memory, the §6.3 trait, so a reader keys off the length
+fields.
+
+`CONFIRMED` (both ends) — our own `kdxd` answers 222 with the same three error
+codes and a 223 that is byte-for-byte the vendor's **except the two pad slots**,
+which a clean-room server writes as zero rather than leaking heap.
+`kdx-net::messages::{build_get_chat_dcc, parse_chat_dcc}` are the codec and
+`kdx-net`'s `voice_call` tests pin it against the vendor bytes. What is not yet
+built is the client wiring — a room-menu *Voice Chat* that sends 222, parses the
+223 and dials each peer; the Voice Controls **Dial** box already reaches one
+peer by address.
+
+### 9.1a Voice over DCC — how far the live path gets
 
 With the Wine + virtual-audio platform (`docker/README-voice.md`) the trigger path
 works end to end up to the point of negotiation:
