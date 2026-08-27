@@ -795,6 +795,72 @@ on *joining* a room that already has one is unmeasured and the code says so —
 the stock server ships no account with *Can Set Chat Topic* but the
 administrator's, so there was no topic to test with.
 
+## Voice, on real Linux hardware at last
+
+`MOVING-TO-LINUX.md` named one thing the move was worth doing early for: the
+Linux voice path had never been run against a real device. macOS takes a
+hand-written CoreAudio backend; Linux pipes raw 11025 Hz mono `s16le` to
+`paplay`/`parecord`, and the plumbing around that was tested through an `sh`
+stand-in. On 2026-08-27 it was run for real, and it found two things.
+
+### `parecord` buffers two seconds before it says anything
+
+The first run reported *NOTHING ARRIVED — the microphone is not delivering*.
+That was wrong: the audio was coming, two seconds late. The first guess was
+the Bluetooth headset, so it was measured against three different inputs:
+
+| input | no flag | `--latency-msec=100` |
+|---|---|---|
+| USB webcam microphone | first bytes at 2.16 s | 0.13 s |
+| Bluetooth headset | 2.01 s | 0.14 s |
+| built-in analog line | 2.22 s | 0.14 s |
+
+Same lag on all three: it is `parecord`'s default buffer, not any device. The
+**rate** was right the whole time — 11025 Hz either way — and that is why no
+test could have caught it. Everything that measures a recorder counts *how
+much* audio arrives over a window; this defect is in *when*, and it needs
+hardware and a clock.
+
+`arecord` needs no equivalent (0.10 s with no flags at all) and `paplay`
+measured 64 ms to first sound without the flag against 59 ms with it, so only
+the recorder changed. `impl/kdx/audio.py` had the same defect and carries the
+same fix.
+
+### The device picker is no longer greyed out
+
+`input_devices()` and `output_devices()` returned empty off macOS, so the Voice
+Controls buttons disabled themselves and the only way to choose was in
+PipeWire. They now read `pactl list sinks|sources` under `LC_ALL=C` — two field
+names out of one command, with anything that goes wrong falling back to the
+empty list this platform returned before. `open_sink`/`open_source` pass the
+choice through as `paplay -d` / `aplay -D`.
+
+Verified the only way it can be: by asking PulseAudio which source or sink each
+spawned child was **actually** attached to, for two microphones and one
+speaker, rather than by trusting that a flag on a command line did something.
+
+Two decisions worth stating. **Monitor sources are left out of the microphone
+list** — a monitor is what a sink is playing, so picking one sends the far end
+its own voice back, an echo loop that sounds like a broken network and is not
+one. And **a helper that cannot be told which device to use is skipped** when a
+device has been named, rather than run anyway: somebody who picked a microphone
+and silently got a different one is worse off than one who is told nothing
+could honour the choice.
+
+### What it measures now
+
+On the Bluetooth headset: first sample after 120 ms, real signal, and
+microphone → ADPCM → speaker correlating **0.997** with what went in, against
+the 0.998 the Python measured on macOS.
+
+`audio_check` gained the two things that would have caught this. It measures
+**when** the first sample arrives, not just how many, and says so out loud when
+that is past 500 ms — a §9.3 frame — because a recorder can be delivering at
+exactly the right rate and still be useless for a call. And it correlates the
+**loudest** window rather than the first: a device that has just woken hands
+over its first half-second as digital silence, silence correlates with nothing,
+and the first Linux run reported 0.000 with a codec that was perfectly fine.
+
 ## The little sounds
 
 `impl/kdxui/sounds.py`, ported. The reason it takes the form it does is that

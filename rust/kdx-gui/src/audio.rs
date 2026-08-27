@@ -131,12 +131,7 @@ pub fn open_sink(device: Option<&str>) -> Result<Box<dyn Sink>, String> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        // The pipe backends take whatever the host's own default is. Naming a
-        // device would mean a flag per helper (`paplay --device=`,
-        // `aplay -D`), and this machine cannot test one of them — see
-        // `PipeSink`.
-        let _ = device;
-        PipeSink::open()
+        PipeSink::open_with(PLAYERS, device)
     }
 }
 
@@ -151,8 +146,7 @@ pub fn open_source(device: Option<&str>) -> Result<Box<dyn Source>, String> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = device;
-        PipeSource::open()
+        PipeSource::open_with(RECORDERS, device)
     }
 }
 
@@ -185,7 +179,17 @@ pub fn input_devices() -> Vec<Device> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        Vec::new()
+        // **Monitors are left out.** A monitor source is what a sink is
+        // playing, so picking one in a voice client sends the far end its own
+        // voice back — an echo loop that sounds like a broken network and is
+        // not one. `pactl`'s own tools list them because recording what is
+        // playing is a thing people want; on a call it is never the thing they
+        // want.
+        pactl_devices("sources")
+            .into_iter()
+            .filter(|(_, _, monitor)| !monitor)
+            .map(|(uid, name, _)| Device { name, uid })
+            .collect()
     }
 }
 
@@ -203,7 +207,10 @@ pub fn output_devices() -> Vec<Device> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        Vec::new()
+        pactl_devices("sinks")
+            .into_iter()
+            .map(|(uid, name, _)| Device { name, uid })
+            .collect()
     }
 }
 
@@ -233,23 +240,44 @@ pub fn backends() -> Vec<&'static str> {
 pub struct Helper {
     pub program: &'static str,
     pub args: &'static [&'static str],
+    /// How this program is told which device to use, or `None` when it has no
+    /// such flag and always takes the system default.
+    ///
+    /// A helper with `None` is **skipped** when a device has been named, rather
+    /// than being run anyway: a person who picked a microphone and silently got
+    /// a different one is worse off than one who is told nothing could honour
+    /// the choice.
+    pub device_flag: Option<&'static str>,
 }
 
 /// Playback, in the order `audio.py` tries them.
 pub const PLAYERS: &[Helper] = &[
     Helper {
         program: "paplay",
+        // **No latency flag here, deliberately** — see `RECORDERS`, where there
+        // is one. Measured on a PipeWire host (2026-08-27): a 440 Hz burst
+        // reached the sink's own monitor 64 ms after `paplay` was spawned with
+        // no flag and 59 ms with `--latency-msec=100`, and a five-second tone
+        // played through both with the same two small dropouts. The flag buys
+        // nothing that could be measured, and the thing it would plausibly cost
+        // — an underrun on a Bluetooth sink — is exactly what this path is now
+        // known to be running over.
         args: &["--raw", "--rate=11025", "--channels=1", "--format=s16le"],
+        device_flag: Some("-d"),
     },
     Helper {
         program: "aplay",
         args: &["-q", "-t", "raw", "-f", "S16_LE", "-r", "11025", "-c", "1"],
+        device_flag: Some("-D"),
     },
     Helper {
         program: "sox",
         args: &[
             "-q", "-t", "raw", "-r", "11025", "-e", "signed", "-b", "16", "-c", "1", "-", "-d",
         ],
+        // `sox -d` takes the default device and is steered by `AUDIODEV`, not
+        // by an argument.
+        device_flag: None,
     },
 ];
 
@@ -257,19 +285,119 @@ pub const PLAYERS: &[Helper] = &[
 pub const RECORDERS: &[Helper] = &[
     Helper {
         program: "parecord",
-        args: &["--raw", "--rate=11025", "--channels=1", "--format=s16le"],
+        // **`--latency-msec` is not optional here**, and this is the one flag
+        // in either table that was not copied from `audio.py`.
+        //
+        // Without it `parecord` hands over nothing at all for about two
+        // seconds and then delivers in two-second bursts. Measured on a
+        // PipeWire host (2026-08-27) against three different inputs, because
+        // the first guess was that the Bluetooth headset was at fault:
+        //
+        // | input | no flag | `--latency-msec=100` |
+        // |---|---|---|
+        // | USB webcam microphone | first bytes at 2.16 s | 0.13 s |
+        // | Bluetooth headset | 2.01 s | 0.14 s |
+        // | built-in analog line | 2.22 s | 0.14 s |
+        //
+        // Same lag on all three, so it is `parecord`'s default buffer and not
+        // any device. The rate was right either way — it is *when* the audio
+        // arrives that is wrong, which is why a test that only counts samples
+        // over a long run cannot see it, and why this needed hardware.
+        //
+        // 100 ms rather than something smaller: §9.3's own frame is 5520
+        // samples, half a second, so a capture buffer a fifth of that is
+        // already well inside the protocol's own latency, and leaving margin
+        // costs nothing on a link that is about to add 500 ms anyway.
+        args: &[
+            "--raw",
+            "--rate=11025",
+            "--channels=1",
+            "--format=s16le",
+            "--latency-msec=100",
+        ],
+        device_flag: Some("-d"),
     },
     Helper {
         program: "arecord",
+        // No equivalent flag, because it does not need one: measured at
+        // 0.10 s to first bytes with no flags at all, and `--buffer-time`
+        // made no difference. The defect above is `parecord`'s alone.
         args: &["-q", "-t", "raw", "-f", "S16_LE", "-r", "11025", "-c", "1"],
+        device_flag: Some("-D"),
     },
     Helper {
         program: "sox",
         args: &[
             "-q", "-d", "-t", "raw", "-r", "11025", "-e", "signed", "-b", "16", "-c", "1", "-",
         ],
+        device_flag: None,
     },
 ];
+
+/// One helper's arguments, with the device appended, or `None` when it was
+/// asked for a device it has no way to select.
+///
+/// An empty device string means "the system default", which is what an unset
+/// setting is, and takes no flag at all.
+fn device_args(h: &Helper, device: Option<&str>) -> Option<Vec<String>> {
+    let mut args: Vec<String> = h.args.iter().map(|a| a.to_string()).collect();
+    match device.filter(|d| !d.is_empty()) {
+        None => Some(args),
+        Some(d) => {
+            let flag = h.device_flag?;
+            args.push(flag.to_string());
+            args.push(d.to_string());
+            Some(args)
+        }
+    }
+}
+
+/// What `pactl` says this host has, as `(uid, name, is_monitor)`.
+///
+/// **Not a general PulseAudio binding**, and it does not need to be: two field
+/// names out of one command, with everything that goes wrong falling back to
+/// the empty list that this platform returned before it could list anything at
+/// all. `pactl` missing, a server that is not running, an unparseable line —
+/// all of them mean "cannot be listed", which the window already knows how to
+/// say.
+///
+/// `LC_ALL=C` because the labels being read are `pactl`'s own and a translated
+/// build would print them in the host's language. The values stay whatever the
+/// driver called them, which is why a description here can be half German on a
+/// German machine — that is the device's name, not this function's doing.
+#[cfg(not(target_os = "macos"))]
+fn pactl_devices(kind: &str) -> Vec<(String, String, bool)> {
+    let out = match Command::new("pactl").env("LC_ALL", "C").arg("list").arg(kind).output() {
+        Ok(o) if o.status.success() => o.stdout,
+        _ => return Vec::new(),
+    };
+    let text = String::from_utf8_lossy(&out);
+    let mut found = Vec::new();
+    let (mut uid, mut name, mut monitor) = (String::new(), String::new(), false);
+    let mut flush = |uid: &mut String, name: &mut String, monitor: &mut bool| {
+        if !uid.is_empty() {
+            let shown = if name.is_empty() { uid.clone() } else { name.clone() };
+            found.push((std::mem::take(uid), shown, *monitor));
+        }
+        name.clear();
+        *monitor = false;
+    };
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("Name: ") {
+            // A new record starts at its Name, not at its `Sink #n` header,
+            // because the header is the one line whose word is translated.
+            flush(&mut uid, &mut name, &mut monitor);
+            uid = rest.trim().to_string();
+        } else if let Some(rest) = t.strip_prefix("Description: ") {
+            name = rest.trim().to_string();
+        } else if let Some(rest) = t.strip_prefix("Monitor of Sink: ") {
+            monitor = rest.trim() != "n/a";
+        }
+    }
+    flush(&mut uid, &mut name, &mut monitor);
+    found
+}
 
 /// Playback down a pipe.
 ///
@@ -286,14 +414,18 @@ pub struct PipeSink {
 
 impl PipeSink {
     pub fn open() -> Result<Box<dyn Sink>, String> {
-        Self::open_with(PLAYERS)
+        Self::open_with(PLAYERS, None)
     }
 
-    pub fn open_with(helpers: &[Helper]) -> Result<Box<dyn Sink>, String> {
+    pub fn open_with(helpers: &[Helper], device: Option<&str>) -> Result<Box<dyn Sink>, String> {
         let mut why = Vec::new();
         for h in helpers {
+            let Some(args) = device_args(h, device) else {
+                why.push(format!("{}: cannot be told which device to use", h.program));
+                continue;
+            };
             match Command::new(h.program)
-                .args(h.args)
+                .args(&args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -367,14 +499,18 @@ struct PipeSourceInner {
 
 impl PipeSource {
     pub fn open() -> Result<Box<dyn Source>, String> {
-        Self::open_with(RECORDERS)
+        Self::open_with(RECORDERS, None)
     }
 
-    pub fn open_with(helpers: &[Helper]) -> Result<Box<dyn Source>, String> {
+    pub fn open_with(helpers: &[Helper], device: Option<&str>) -> Result<Box<dyn Source>, String> {
         let mut why = Vec::new();
         for h in helpers {
+            let Some(args) = device_args(h, device) else {
+                why.push(format!("{}: cannot be told which device to use", h.program));
+                continue;
+            };
             let spawned = Command::new(h.program)
-                .args(h.args)
+                .args(&args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -510,10 +646,14 @@ mod tests {
         let out = dir.join("played.raw");
         let _ = std::fs::remove_file(&out);
         let script: &'static str = Box::leak(format!("cat > {out:?}").into_boxed_str());
-        let sink = PipeSink::open_with(&[Helper {
-            program: "sh",
-            args: Box::leak(Box::new(["-c", script])),
-        }])
+        let sink = PipeSink::open_with(
+            &[Helper {
+                program: "sh",
+                args: Box::leak(Box::new(["-c", script])),
+                device_flag: None,
+            }],
+            None,
+        )
         .expect("the stand-in");
         assert_eq!(sink.name(), "sh");
         sink.write(&[1, -1, 256]);
@@ -534,10 +674,14 @@ mod tests {
         let raw = dir.join("captured.raw");
         std::fs::write(&raw, pack(&want)).unwrap();
         let script: &'static str = Box::leak(format!("cat {raw:?}").into_boxed_str());
-        let src = PipeSource::open_with(&[Helper {
-            program: "sh",
-            args: Box::leak(Box::new(["-c", script])),
-        }])
+        let src = PipeSource::open_with(
+            &[Helper {
+                program: "sh",
+                args: Box::leak(Box::new(["-c", script])),
+                device_flag: None,
+            }],
+            None,
+        )
         .expect("the stand-in");
 
         // The pump thread is asynchronous, so this waits rather than assuming.
@@ -560,17 +704,78 @@ mod tests {
             Helper {
                 program: "kdx-no-such-player",
                 args: &[],
+                device_flag: None,
             },
             Helper {
                 program: "kdx-nor-this",
                 args: &[],
+                device_flag: Some("-d"),
             },
         ];
-        let why = PipeSink::open_with(&none).err().expect("no player");
+        let why = PipeSink::open_with(&none, None).err().expect("no player");
         assert!(why.contains("kdx-no-such-player") && why.contains("kdx-nor-this"));
-        let why = PipeSource::open_with(&none).err().expect("no recorder");
+        let why = PipeSource::open_with(&none, None).err().expect("no recorder");
         assert!(why.contains("kdx-no-such-player"));
-        assert!(PipeSink::open_with(&[]).is_err());
+        assert!(PipeSink::open_with(&[], None).is_err());
+
+        // A helper that cannot be told which device to use is SKIPPED when one
+        // is named, and says so — running it anyway would hand somebody a
+        // different microphone than the one they picked, silently.
+        let why = PipeSink::open_with(&none, Some("some-device"))
+            .err()
+            .expect("no player");
+        assert!(why.contains("cannot be told which device"), "{why}");
+        assert!(why.contains("kdx-nor-this"), "{why}");
+        // ... and an EMPTY device is "the system default", not a request.
+        let why = PipeSink::open_with(&none, Some("")).err().expect("no player");
+        assert!(!why.contains("cannot be told which device"), "{why}");
+    }
+
+    /// The device flag lands on the command line, in the right place.
+    ///
+    /// This is what the Voice Controls picker actually turns into, and it is
+    /// worth a test of its own because the failure — a flag quietly dropped —
+    /// looks exactly like a picker that works.
+    #[test]
+    fn a_named_device_reaches_the_command_line() {
+        let h = Helper {
+            program: "parecord",
+            args: &["--raw", "--rate=11025"],
+            device_flag: Some("-d"),
+        };
+        assert_eq!(
+            device_args(&h, Some("alsa_input.thing")).unwrap(),
+            vec!["--raw", "--rate=11025", "-d", "alsa_input.thing"]
+        );
+        // No device, and the empty string, are the same thing: the default.
+        assert_eq!(device_args(&h, None).unwrap(), vec!["--raw", "--rate=11025"]);
+        assert_eq!(device_args(&h, Some("")).unwrap(), vec!["--raw", "--rate=11025"]);
+        // A helper with no flag refuses a named device rather than ignoring it.
+        let no_flag = Helper {
+            program: "sox",
+            args: &["-d"],
+            device_flag: None,
+        };
+        assert!(device_args(&no_flag, Some("thing")).is_none());
+        assert!(device_args(&no_flag, None).is_some());
+    }
+
+    /// Every shipped helper can be told which device to use, or is last.
+    ///
+    /// The order matters: a helper that cannot select a device is skipped when
+    /// one is named, so one sitting in front of the others would take the
+    /// default away from somebody who had chosen.
+    #[test]
+    fn the_helpers_that_cannot_pick_a_device_come_last() {
+        for table in [PLAYERS, RECORDERS] {
+            let first_blind = table.iter().position(|h| h.device_flag.is_none());
+            if let Some(i) = first_blind {
+                assert!(
+                    table[i..].iter().all(|h| h.device_flag.is_none()),
+                    "a helper that can pick a device sits behind one that cannot"
+                );
+            }
+        }
     }
 
     /// The switch turns both devices off, and says why rather than failing
@@ -614,7 +819,26 @@ mod tests {
             uids.dedup();
             assert_eq!(uids.len(), before, "two speakers share a UID");
         } else {
-            assert!(ins.is_empty() && outs.is_empty());
+            // Off macOS this is `pactl`, so the list is empty on a host with no
+            // PulseAudio or PipeWire and populated on one that has it. Both are
+            // correct; what must hold either way is that anything listed is
+            // usable — a device with no UID cannot be selected, and a UID that
+            // repeats means a setting picks the wrong one.
+            for d in ins.iter().chain(&outs) {
+                assert!(!d.uid.is_empty(), "a device with no UID: {d:?}");
+                assert!(!d.name.is_empty(), "a device with no name: {d:?}");
+            }
+            let mut uids: Vec<&str> = ins.iter().chain(&outs).map(|d| d.uid.as_str()).collect();
+            let before = uids.len();
+            uids.sort_unstable();
+            uids.dedup();
+            assert_eq!(uids.len(), before, "two devices share a UID");
+            // A monitor is a sink's own output and must never be offered as a
+            // microphone: picking one sends the far end its own voice back.
+            assert!(
+                !ins.iter().any(|d| d.uid.ends_with(".monitor")),
+                "a monitor source was offered as a microphone: {ins:?}"
+            );
         }
     }
 

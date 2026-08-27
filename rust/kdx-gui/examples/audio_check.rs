@@ -141,11 +141,47 @@ fn main() {
             println!("  listening for two seconds — say something");
             let began = Instant::now();
             let mut heard: Vec<i16> = Vec::new();
-            while began.elapsed() < Duration::from_secs(2) {
-                heard.extend(src.take(4096));
+            // **When the first sample arrives is measured, not assumed.** A
+            // fixed two-second window once reported NOTHING ARRIVED on a host
+            // whose recorder simply had not handed anything over yet — the
+            // audio was coming, two seconds late, and the check called a
+            // latency bug a dead microphone. So the clock starts at the first
+            // sample and the lag is printed beside the rate: a recorder can be
+            // delivering at exactly the right rate and still be useless for a
+            // call.
+            let mut first: Option<Duration> = None;
+            while began.elapsed() < Duration::from_secs(6) {
+                let block = src.take(4096);
+                if !block.is_empty() && first.is_none() {
+                    first = Some(began.elapsed());
+                }
+                heard.extend(block);
+                if let Some(t) = first {
+                    if began.elapsed() - t >= Duration::from_secs(2) {
+                        break;
+                    }
+                }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            let secs = began.elapsed().as_secs_f64();
+            match first {
+                None => println!("  nothing at all in six seconds"),
+                Some(t) => {
+                    let ms = t.as_secs_f64() * 1000.0;
+                    println!("  first sample after {ms:.0} ms");
+                    // A frame is 500 ms (§9.3). A recorder that takes longer
+                    // than that to hand over its first block is adding a whole
+                    // frame of delay before the protocol's own has begun.
+                    if t > Duration::from_millis(500) {
+                        println!(
+                            "  THAT IS TOO LATE — a §9.3 frame is 500 ms, and this \
+                             recorder is buffering more than one before it says anything"
+                        );
+                    }
+                }
+            }
+            let secs = first
+                .map(|t| (began.elapsed() - t).as_secs_f64())
+                .unwrap_or_else(|| began.elapsed().as_secs_f64());
             println!(
                 "  {} samples in {secs:.2}s = {:.0} Hz",
                 heard.len(),
@@ -163,9 +199,20 @@ fn main() {
 
             // --- and the round trip that a call actually makes --------------
             if !heard.is_empty() {
+                // **The loudest window, not the first.** A device that has
+                // just woken hands over its first half-second as digital
+                // silence, and silence correlates with nothing — the first run
+                // of this on Linux reported 0.000 and the codec was fine. What
+                // is being asked here is whether audio survives the codec, so
+                // it has to be given some audio.
+                let at = loudest(&heard, adpcm::FRAME_SAMPLES);
+                if at > 0 {
+                    println!("  (measuring from {at} samples in, where the signal is)");
+                }
                 let frame: Vec<i16> = heard
                     .iter()
                     .copied()
+                    .skip(at)
                     .take(adpcm::FRAME_SAMPLES)
                     .chain(std::iter::repeat(0).take(adpcm::FRAME_SAMPLES))
                     .take(adpcm::FRAME_SAMPLES)
@@ -180,11 +227,45 @@ fn main() {
                 );
                 // Correlation, which is what says the audio survived rather
                 // than that something the same length came back.
-                let corr = correlation(&frame[48..], &back[48..]);
+                // Past the onset: the predictor climbs from zero, which §9.3
+                // identified as the signature of a frame's first samples and
+                // which `adpcm.rs` skips 200 samples of for the same reason.
+                let corr = correlation(&frame[200..], &back[200..]);
                 println!("  correlation with what went in: {corr:.3}");
+                println!(
+                    "  {}",
+                    if corr > 0.9 {
+                        "the audio survives the codec"
+                    } else if level(&frame) < 0.0005 {
+                        "too quiet to say — the window measured is silence"
+                    } else {
+                        "THE CODEC IS NOT CARRYING THIS AUDIO"
+                    }
+                );
             }
         }
     }
+}
+
+/// Where the loudest `window` samples start.
+///
+/// Coarse on purpose — it steps a sixteenth of a window at a time, because the
+/// question is "where is the speech" and not "where exactly".
+fn loudest(samples: &[i16], window: usize) -> usize {
+    if samples.len() <= window {
+        return 0;
+    }
+    let step = (window / 16).max(1);
+    let mut best = (0usize, -1.0f32);
+    let mut at = 0;
+    while at + window <= samples.len() {
+        let l = level(&samples[at..at + window]);
+        if l > best.1 {
+            best = (at, l);
+        }
+        at += step;
+    }
+    best.0
 }
 
 /// Pearson correlation, for two equal-length runs of samples.

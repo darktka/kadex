@@ -321,10 +321,14 @@ mod tests {
         let out = dir.join("played.raw");
         let _ = std::fs::remove_file(&out);
         let script: &'static str = Box::leak(format!("cat > {out:?}").into_boxed_str());
-        let sink = PipeSink::open_with(&[Helper {
-            program: "sh",
-            args: Box::leak(Box::new(["-c", script])),
-        }])
+        let sink = PipeSink::open_with(
+            &[Helper {
+                program: "sh",
+                args: Box::leak(Box::new(["-c", script])),
+                device_flag: None,
+            }],
+            None,
+        )
         .expect("the stand-in");
 
         let want = samples(Effect::Message);
