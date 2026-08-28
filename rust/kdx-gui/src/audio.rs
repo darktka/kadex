@@ -35,10 +35,12 @@
 //! not the same as being unable to call them, and the vendor's own client draws
 //! its Voice Controls window either way.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// Samples per second, from 1002 (§9.3).
 pub const RATE: u32 = kdx_net::adpcm::RATE as u32;
@@ -423,17 +425,48 @@ fn pactl_devices(kind: &str) -> Vec<(String, String, bool)> {
     found
 }
 
+/// The most audio to hold in memory before the OS pipe — the same cap
+/// [`PipeSource`] uses on the way in. Beyond it the oldest block is dropped,
+/// never waited on: a call runs to the clock, not to a stalled speaker.
+const SINK_QUEUE_FRAMES: usize = MAX_QUEUED * 1024;
+
+/// How long [`PipeSink`]'s `Drop` lets the player finish before it is killed.
+/// Long enough for a UI sound to play out and a call's shallow tail to drain,
+/// short enough that a speaker that has stopped draining — a Bluetooth link
+/// dropped mid-call — cannot hang teardown.
+const SINK_DRAIN_GRACE: Duration = Duration::from_secs(2);
+
 /// Playback down a pipe.
 ///
-/// **Not tested on the machine this was written on**, which has no `paplay` and
-/// does not need one: macOS takes the CoreAudio path. The command lines are
-/// `audio.py`'s, which have run; what is new here is the plumbing, and
-/// `tests/audio.rs` exercises that through a `sh` stand-in so the untested part
-/// is the flags and not the code.
-pub struct PipeSink {
-    child: Mutex<Child>,
-    name: &'static str,
+/// **The blocking write is on a thread of its own, not on the caller.** A
+/// player that has stopped draining (a Bluetooth speaker whose link dropped
+/// mid-call, so it never sends `EPIPE`) would otherwise park whoever called
+/// [`Sink::write`] inside `write_all` — and, when that caller held a lock, wedge
+/// the voice-mix thread and hang call teardown behind it. So [`Sink::write`]
+/// only enqueues, a writer thread does the one blocking write off the hot path,
+/// and [`Drop`] bounds its own wait. `pending` reports the queue depth, which
+/// gives the mix thread real backpressure where a pipe used to say "no opinion"
+/// and be written to every tick regardless.
+///
+/// The command lines are `audio.py`'s, which have run; the Linux path is
+/// exercised on hardware (`MOVING-TO-LINUX.md`), and `tests/audio.rs` drives the
+/// plumbing through a `sh` stand-in.
+struct PipeSinkInner {
+    /// Packed PCM waiting for the writer thread. Bounded; the oldest is dropped.
+    queue: Mutex<VecDeque<Vec<u8>>>,
+    wake: Condvar,
+    /// Set by `Drop`: the writer drains what is queued, closes stdin, and exits.
+    stop: AtomicBool,
+    /// Set once the pipe has failed; `write` then returns without queuing.
     dead: AtomicBool,
+    /// Kept here rather than in the writer thread so `Drop` can bound the wait
+    /// and kill a player that will not exit; the writer owns only the stdin pipe.
+    child: Mutex<Child>,
+}
+
+pub struct PipeSink {
+    inner: Arc<PipeSinkInner>,
+    name: &'static str,
 }
 
 impl PipeSink {
@@ -448,22 +481,49 @@ impl PipeSink {
                 why.push(format!("{}: cannot be told which device to use", h.program));
                 continue;
             };
-            match Command::new(h.program)
+            let mut child = match Command::new(h.program)
                 .args(&args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
             {
-                Ok(child) => {
-                    return Ok(Box::new(PipeSink {
-                        child: Mutex::new(child),
-                        name: h.program,
-                        dead: AtomicBool::new(false),
-                    }))
+                Ok(c) => c,
+                Err(e) => {
+                    why.push(format!("{}: {e}", h.program));
+                    continue;
                 }
-                Err(e) => why.push(format!("{}: {e}", h.program)),
+            };
+            let Some(stdin) = child.stdin.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                why.push(format!("{}: no pipe to write to", h.program));
+                continue;
+            };
+            let inner = Arc::new(PipeSinkInner {
+                queue: Mutex::new(VecDeque::new()),
+                wake: Condvar::new(),
+                stop: AtomicBool::new(false),
+                dead: AtomicBool::new(false),
+                child: Mutex::new(child),
+            });
+            let pump = Arc::clone(&inner);
+            if std::thread::Builder::new()
+                .name(format!("kdx-audio-out-{}", h.program))
+                .spawn(move || sink_writer(pump, stdin))
+                .is_err()
+            {
+                if let Ok(mut c) = inner.child.lock() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                why.push(format!("{}: no writer thread", h.program));
+                continue;
             }
+            return Ok(Box::new(PipeSink {
+                inner,
+                name: h.program,
+            }));
         }
         Err(if why.is_empty() {
             "no playback helper is known for this platform".to_string()
@@ -473,23 +533,68 @@ impl PipeSink {
     }
 }
 
+/// The one thing that blocks on the pipe, and it holds no lock while it does.
+///
+/// Drains the queue block by block until `stop` is set **and** the queue is
+/// empty — so whatever was written is flushed (a UI sound plays out) rather than
+/// cut — then closes stdin, which is the player's EOF. `Drop` reaps the child.
+fn sink_writer(inner: Arc<PipeSinkInner>, mut stdin: ChildStdin) {
+    loop {
+        let block = {
+            let mut q = inner.queue.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(b) = q.pop_front() {
+                    break Some(b);
+                }
+                if inner.stop.load(Ordering::Relaxed) {
+                    break None;
+                }
+                q = inner.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        match block {
+            // A stalled player parks this thread alone; `Drop` kills it after a
+            // grace period, so `write_all` returns and nothing waits for ever.
+            Some(b) => {
+                if stdin.write_all(&b).is_err() {
+                    inner.dead.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    drop(stdin);
+}
+
 impl Sink for PipeSink {
     fn write(&self, samples: &[i16]) {
-        if samples.is_empty() || self.dead.load(Ordering::Relaxed) {
+        if samples.is_empty() || self.inner.dead.load(Ordering::Relaxed) {
             return;
         }
         let bytes = pack(samples);
-        let Ok(mut child) = self.child.lock() else {
+        let Ok(mut q) = self.inner.queue.lock() else {
             return;
         };
-        if let Some(pipe) = child.stdin.as_mut() {
-            // A player that has stopped reading must not park the caller
-            // forever; one failed write is enough to call it dead, because a
-            // pipe does not come back.
-            if pipe.write_all(&bytes).is_err() {
-                self.dead.store(true, Ordering::Relaxed);
+        q.push_back(bytes);
+        // Bounded, oldest-first — the contract is "a backlog is dropped, not
+        // waited on". The mix thread also throttles on `pending`, but a UI sound
+        // writes straight in, so the cap lives here too.
+        let cap = SINK_QUEUE_FRAMES * SAMPLE_BYTES;
+        let mut held: usize = q.iter().map(|b| b.len()).sum();
+        while held > cap {
+            match q.pop_front() {
+                Some(dropped) => held -= dropped.len(),
+                None => break,
             }
         }
+        drop(q);
+        self.inner.wake.notify_one();
+    }
+
+    fn pending(&self) -> Option<usize> {
+        let q = self.inner.queue.lock().ok()?;
+        Some(q.iter().map(|b| b.len()).sum::<usize>() / SAMPLE_BYTES)
     }
 
     fn name(&self) -> &'static str {
@@ -499,12 +604,32 @@ impl Sink for PipeSink {
 
 impl Drop for PipeSink {
     fn drop(&mut self) {
-        if let Ok(mut c) = self.child.lock() {
-            // Close stdin first: a player reads to EOF and exits on its own,
-            // which lets it finish the audio it already has rather than cutting
-            // the last word off.
-            drop(c.stdin.take());
-            let _ = c.wait();
+        // Tell the writer to finish and wake it if it is idle: it drains what is
+        // queued, closes stdin, and exits; the player then reads to EOF.
+        self.inner.stop.store(true, Ordering::Relaxed);
+        self.inner.wake.notify_all();
+        // Wait for the player — but **bounded**. `try_wait` never blocks, so a
+        // speaker that has stopped draining (its writer parked in `write_all`,
+        // the player never reaching EOF) is killed after the grace period rather
+        // than hanging teardown, which is the whole point of this thread.
+        let deadline = Instant::now() + SINK_DRAIN_GRACE;
+        loop {
+            {
+                let Ok(mut c) = self.inner.child.lock() else {
+                    return;
+                };
+                match c.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) if Instant::now() >= deadline => {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(_) => return,
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -683,6 +808,48 @@ mod tests {
         sink.write(&[1, -1, 256]);
         drop(sink); // closes stdin, so `cat` finishes
         assert_eq!(std::fs::read(&out).unwrap(), pack(&[1, -1, 256]));
+    }
+
+    /// **`write` never blocks, and `Drop` never hangs, on a stalled player.**
+    ///
+    /// The regression this guards: the blocking write used to run under the
+    /// child lock on the caller's own thread, so a speaker that stopped
+    /// draining (a Bluetooth link dropped mid-call) wedged the voice-mix thread
+    /// and hung call teardown behind the lock. Here the "player" never reads its
+    /// stdin and never exits, so the OS pipe fills and the writer thread parks
+    /// in `write_all` — yet every `write` must still return at once, and
+    /// dropping the sink must return within the grace period, not wait for ever.
+    #[test]
+    #[cfg(unix)]
+    fn a_stalled_player_blocks_neither_write_nor_drop() {
+        let helper = [Helper {
+            program: "sh",
+            args: Box::leak(Box::new(["-c", "sleep 100"])),
+            device_flag: None,
+        }];
+        let sink = PipeSink::open_with(&helper, None).expect("the stand-in");
+
+        // Far more than the OS pipe buffer plus our own queue: the writer is
+        // parked in `write_all` for most of these, and not one `write` may block.
+        let block = vec![0i16; 4096];
+        for _ in 0..400 {
+            let t = std::time::Instant::now();
+            sink.write(&block);
+            assert!(
+                t.elapsed() < std::time::Duration::from_millis(500),
+                "write blocked on a stalled player: {:?}",
+                t.elapsed()
+            );
+        }
+        // The player never exits; `Drop` must kill it after the grace rather
+        // than wait for it.
+        let t = std::time::Instant::now();
+        drop(sink);
+        assert!(
+            t.elapsed() < SINK_DRAIN_GRACE + std::time::Duration::from_secs(2),
+            "Drop hung on the stalled player: {:?}",
+            t.elapsed()
+        );
     }
 
     #[test]

@@ -115,8 +115,12 @@ fn main() {
                         "  drained {gone} samples in {secs:.2}s = {rate:.0} Hz \
                          (configured for {RATE})"
                     );
-                    // Within 10%: the queue hands out whole buffers, so the
-                    // measurement is quantised at about 93 ms.
+                    // Within 10% is the device draining in real time. A rate
+                    // ABOVE the configured one is not a fault: a pipe backend's
+                    // `pending` is its own in-memory queue, and that hands off
+                    // to the OS pipe buffer faster than the card plays, so the
+                    // queue empties quickly while the sound plays on. Only a
+                    // *slow* or *zero* drain means audio is actually stuck.
                     let ok = (rate - RATE as f64).abs() < RATE as f64 * 0.10;
                     println!(
                         "  {}",
@@ -124,8 +128,11 @@ fn main() {
                             "the device is running at the rate it was told"
                         } else if gone == 0 {
                             "NOTHING DRAINED — the queue is not playing"
+                        } else if rate > RATE as f64 {
+                            "queue emptied into the OS buffer faster than real \
+                             time (a pipe backend) — fine as long as you heard it"
                         } else {
-                            "the rate is off by more than 10%"
+                            "draining SLOWER than the device rate — audio may be stuck"
                         }
                     );
                 }
