@@ -911,6 +911,59 @@ fn the_room_tab_survives_every_size() {
     }
 }
 
+/// A message for a room whose tab is NOT in front lights that tab's lamp, and
+/// coming to the tab puts it out — the tab equivalent of a private message's
+/// window flashing for attention.
+#[test]
+fn a_background_room_lights_its_tab_lamp() {
+    home("a_background_room_lights_its_tab_lamp");
+    let mut ui = ui();
+    let (mut c, _rx) = connected(&mut ui);
+    inbound(&mut c, &mut ui, chat_list(&stock()));
+    inbound(&mut c, &mut ui, NetEvent::UserChanged(user(41, "wren")));
+    open_rooms(&mut c, &mut ui);
+
+    // Two rooms: MADE on tab 0, chat id 2 on tab 1 — tab 1 opened last, so it
+    // is the one in front.
+    select(&mut c, &mut ui, ids::rooms_win(1), ids::rooms_list(1), 3);
+    click(&mut c, &mut ui, ids::rooms_btn(1, 0));
+    inbound(&mut c, &mut ui, info(MADE, "The Snug", &[41]));
+    select(&mut c, &mut ui, ids::rooms_win(1), ids::rooms_list(1), 1);
+    click(&mut c, &mut ui, ids::rooms_btn(1, 0));
+
+    let dot = '\u{25CF}';
+    assert!(!tab_label(&ui, 0).starts_with(dot), "nothing is unread yet");
+
+    // A line arrives for the BACKGROUND room (MADE, tab 0).
+    inbound(
+        &mut c,
+        &mut ui,
+        NetEvent::Chat {
+            chat_id: MADE,
+            sender: 41,
+            text: "psst".into(),
+        },
+    );
+    assert!(
+        tab_label(&ui, 0).starts_with(dot),
+        "the background tab did not light: {:?}",
+        tab_label(&ui, 0)
+    );
+    assert!(
+        !tab_label(&ui, 1).starts_with(dot),
+        "the front tab must never light: {:?}",
+        tab_label(&ui, 1)
+    );
+
+    // Coming to the tab puts its lamp out.
+    click(&mut c, &mut ui, ids::chat_tab(0));
+    assert!(
+        !tab_label(&ui, 0).starts_with(dot),
+        "selecting the tab did not clear its lamp: {:?}",
+        tab_label(&ui, 0)
+    );
+}
+
 /// Two rooms are two tabs in the one Chat window, not two windows — which is
 /// the whole point of this slice: six connections were six windows to watch.
 #[test]

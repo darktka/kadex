@@ -429,6 +429,10 @@ pub struct Client {
     /// Rooms whose tab is carrying an unread message — the tab's own lamp, the
     /// same idea a private message's window already gets.
     chat_unread: std::collections::BTreeSet<(ServerId, u32)>,
+    /// The transcript length last seen for each room, so a room whose rows grew
+    /// while its tab was in the background lights its lamp. The front tab is
+    /// always up to date, so it never does.
+    chat_seen: std::collections::BTreeMap<(ServerId, u32), usize>,
 
     // -------------------------------------------------------------------------
     // Transfers
@@ -739,6 +743,7 @@ impl Client {
             chat_tabs: Vec::new(),
             chat_selected: 0,
             chat_unread: std::collections::BTreeSet::new(),
+            chat_seen: std::collections::BTreeMap::new(),
             transfers: Vec::new(),
             next_transfer: 1,
             xfer_tx,
@@ -1221,14 +1226,36 @@ impl Client {
             .filter(|&&(s, _, _)| s == id)
             .map(|&(_, cid, slot)| (slot, cid))
             .collect();
-        for (slot, cid) in open {
-            chatwin::refresh(ui, &self.servers[i], cid, slot);
+        for (slot, cid) in &open {
+            chatwin::refresh(ui, &self.servers[i], *cid, *slot);
         }
-        // A rename or an unread lamp changes the strip; keep it current.
+        // Unread lamps: a room whose transcript grew while its tab was NOT in
+        // front lights up; the front tab is always current, so it never does.
+        let front = self.chat_tabs.get(self.chat_selected).map(|&(s, c, _)| (s, c));
+        for (_, cid) in &open {
+            let key = (id, *cid);
+            let n = self.servers[i]
+                .chats
+                .get(cid)
+                .map(|r| r.rows.len())
+                .unwrap_or(0);
+            let prev = self.chat_seen.get(&key).copied().unwrap_or(0);
+            if Some(key) == front {
+                self.chat_unread.remove(&key);
+            } else if n > prev {
+                self.chat_unread.insert(key);
+            }
+            self.chat_seen.insert(key, n);
+        }
+        // A rename or an unread lamp changes the strip; keep it current, and
+        // ask the window manager to flag the window when something is waiting.
         if chattabs::is_open(ui) {
             let list = self.chat_tab_list();
             let sel = self.chat_selected.min(list.len().saturating_sub(1));
             chattabs::rebuild_strip(ui, &list, sel);
+            if !self.chat_unread.is_empty() {
+                ui.windows_mut().request_attention(ids::CHAT_WIN);
+            }
         }
     }
 
@@ -2902,6 +2929,7 @@ impl Client {
             self.chat_tabs.clear();
             self.chat_selected = 0;
             self.chat_unread.clear();
+            self.chat_seen.clear();
         }
         // A conversation, a browser and a server window need nothing: **all of
         // their state is in `ServerState` and none of it is freed on close**
@@ -4121,6 +4149,13 @@ impl Client {
         };
         self.chat_selected = idx;
         self.chat_unread.remove(&(s, cid));
+        // Coming to the front marks everything so far as read.
+        let n = self
+            .server(s)
+            .and_then(|st| st.chats.get(&cid))
+            .map(|r| r.rows.len())
+            .unwrap_or(0);
+        self.chat_seen.insert((s, cid), n);
         let tabs = self.chat_tab_list();
         chattabs::select(ui, &tabs, idx);
         chattabs::relayout(ui, &tabs, idx);
