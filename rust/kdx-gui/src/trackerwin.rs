@@ -51,6 +51,7 @@ const T_REFRESH: WidgetId = WIN + 0x04;
 const T_CONNECT: WidgetId = WIN + 0x05;
 const T_CLOSE: WidgetId = WIN + 0x06;
 const T_WHERE: WidgetId = WIN + 0x07;
+const T_ADD: WidgetId = WIN + 0x08;
 
 const W: i32 = 760;
 const H: i32 = 420;
@@ -116,9 +117,13 @@ pub fn open(ui: &mut Ui, where_from: &str, ev: &mut Vec<Event>) -> WidgetId {
                 .font(th.font_small)
                 .max_w(W - 20),
         ));
-        for (i, (id, t)) in [(T_CONNECT, "Connect"), (T_REFRESH, "Refresh")]
-            .into_iter()
-            .enumerate()
+        for (i, (id, t)) in [
+            (T_CONNECT, "Connect"),
+            (T_REFRESH, "Refresh"),
+            (T_ADD, "Add to Book"),
+        ]
+        .into_iter()
+        .enumerate()
         {
             c.base_mut().add(Box::new(Button::new(
                 id,
@@ -220,6 +225,8 @@ pub enum Action {
     Group(usize),
     /// Fill the connect box with this server and press Connect.
     Connect(usize),
+    /// Save this server into the address book (the selected row).
+    AddBook(usize),
     /// Ask for the group list again (700).
     Refresh,
     Close,
@@ -231,6 +238,9 @@ pub fn on_event(ui: &Ui, e: &Event) -> Action {
         (EventKind::Clicked, T_REFRESH) => Action::Refresh,
         (EventKind::Clicked, T_CONNECT) => {
             selected(ui, T_SERVERS).map(Action::Connect).unwrap_or(Action::None)
+        }
+        (EventKind::Clicked, T_ADD) => {
+            selected(ui, T_SERVERS).map(Action::AddBook).unwrap_or(Action::None)
         }
         // **A single click on a group asks for its servers.** A directory is
         // read by moving down the groups, and making somebody double-click each

@@ -95,7 +95,8 @@
 use crate::surface::{Anchor, Point, Rect, Surface};
 use crate::theme::{Color, Theme};
 use crate::widgets::{
-    any_stale, draw_tree, find, fit_text, largest_of_role, locate_mut, route_wheel, Button, Ctx,
+    any_stale, draw_tree, find, fit_text, focus_order, largest_of_role, locate_mut, route_wheel,
+    Button, Ctx,
     Event, EventKind, Key, Menu, MenuIcon, MenuItem, Mods, MouseButton, Panel, Role, Widget,
     WidgetId, DOUBLE_CLICK_S,
 };
@@ -1373,6 +1374,32 @@ impl WindowSet {
         }
     }
 
+    /// Move focus to the next (or previous) focusable widget in `win`, wrapping.
+    ///
+    /// Tab traversal, in declaration order (see [`focus_order`]). With nothing
+    /// focused, Tab lands on the first field and Shift+Tab on the last — so a
+    /// window with no click yet still takes the keyboard. Goes through
+    /// [`Windows::set_focus`] rather than poking `w.focus`, so the old field's
+    /// caret clears and the new one's appears (`on_focus`).
+    fn cycle_focus(&mut self, win: WidgetId, reverse: bool) {
+        let mut order = Vec::new();
+        if let Some(w) = self.window(win) {
+            focus_order(&w.content, &mut order);
+        }
+        if order.is_empty() {
+            return;
+        }
+        let cur = self.window(win).and_then(|w| w.focus);
+        let n = order.len();
+        let next = match cur.and_then(|c| order.iter().position(|&id| id == c)) {
+            Some(i) if reverse => order[(i + n - 1) % n],
+            Some(i) => order[(i + 1) % n],
+            None if reverse => order[n - 1],
+            None => order[0],
+        };
+        self.set_focus(Some(next));
+    }
+
     /// Which window a widget lives in.
     fn window_of(&self, id: WidgetId) -> Option<WidgetId> {
         self.wins
@@ -1881,9 +1908,18 @@ impl WindowSet {
                 dock.content.base_mut().children.push(Box::new(b));
             }
             // Set directly rather than through `resize`: the Dock is exactly as
-            // tall as its buttons, which is well under any sane `min_h`, and it
-            // has no layout to reflow.
+            // tall as its buttons and has no layout to reflow.
+            //
+            // **Its minimum must track that height, or the Dock is capped at
+            // four entries.** The default `min_h` is 90, and both `resize` and
+            // the platform's `min_inner_size` floor clamp the surface up to it —
+            // 90 px fits about four 22-px rows, and every button past the fourth
+            // is clipped off the bottom with no way to reach the window it would
+            // restore. Making the minimum equal the content lets the Dock grow
+            // in lock-step as windows are docked.
             dock.rect.h = 8 + n * 22;
+            dock.min_w = dock.rect.w;
+            dock.min_h = dock.rect.h;
             dock.content.base_mut().rect.h = dock.rect.h;
             dock.dirty = true;
         }
@@ -2318,6 +2354,16 @@ impl WindowSet {
             return;
         }
 
+        // Tab moves between fields, Shift+Tab back — the one thing every form
+        // does and this one did not. Placed **after** `deliver_key`, so a
+        // multi-line `TextArea` (which consumes Tab to insert a literal tab)
+        // keeps that behaviour, while a single-line field, a button or a
+        // checkbox — none of which consume Tab — falls through to here.
+        if k == Key::Tab {
+            self.cycle_focus(win, m.shift);
+            return;
+        }
+
         // Nobody consumed it. If it was Return, this window's default button is
         // what it meant — the case the Haxial documentation describes: *"If you
         // pressed the main Enter/Return key and it did nothing, it is probably
@@ -2664,6 +2710,27 @@ mod tests {
 
     fn desk() -> (WindowSet, Theme) {
         (WindowSet::new(640, 480), Theme::default())
+    }
+
+    /// **The Dock grows past four entries.** It used to keep the default
+    /// `min_h` of 90, which the resize/`min_inner_size` floor clamped it back
+    /// to — about four 22-px rows — clipping every button past the fourth with
+    /// no way to restore its window.
+    #[test]
+    fn the_dock_grows_past_four_entries() {
+        let (mut d, _th) = desk();
+        let mut ev = Vec::new();
+        for id in 1u32..=6 {
+            d.add_window(Window::new(id, Rect::new(0, 0, 200, 150), "w"));
+        }
+        for id in 1u32..=6 {
+            d.minimize(id, &mut ev);
+        }
+        let dock = d.window(DOCK_WINDOW_ID).expect("the Dock exists");
+        let want = 8 + 6 * 22; // 140 — one 22-px row per minimised window.
+        assert_eq!(dock.rect().h, want, "the Dock is as tall as its six buttons");
+        assert_eq!(dock.min_h, want, "and its minimum tracks the content");
+        assert!(dock.min_h > 90, "past the default that caused the four-entry cap");
     }
 
     fn ctx<'a>(th: &'a Theme, now: f64) -> Ctx<'a> {
@@ -3103,6 +3170,48 @@ mod tests {
         d.set_focus(Some(21));
         d.on_key(1, Key::Enter, None, Mods::default(), &ctx(&th, 0.0), &mut ev);
         assert!(ev.contains(&Event::new(10, EventKind::Clicked)));
+    }
+
+    /// **Tab cycles focus between a window's fields, Shift+Tab reverses.**
+    #[test]
+    fn tab_cycles_focus_between_a_windows_fields() {
+        let (mut d, th) = desk();
+        let mut ev = Vec::new();
+        let mut w = Window::new(1, Rect::new(0, 0, 300, 200), "w");
+        // Declaration order is tab order: button 10, then fields 20, 21.
+        w.content_mut()
+            .base_mut()
+            .add(Box::new(Button::new(10, Point::new(10, 60), 80, "Send", &th)));
+        w.content_mut()
+            .base_mut()
+            .add(Box::new(TextField::new(20, Point::new(10, 10), 200, &th)));
+        w.content_mut()
+            .base_mut()
+            .add(Box::new(TextField::new(21, Point::new(10, 34), 200, &th)));
+        d.add_window(w);
+
+        let fwd = Mods::default();
+        let back = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        // Cold Tab lands on the first focusable.
+        d.on_key(1, Key::Tab, None, fwd, &ctx(&th, 0.0), &mut ev);
+        assert_eq!(d.window(1).unwrap().focus(), Some(10));
+        // Forward wraps 10 -> 20 -> 21 -> 10.
+        d.on_key(1, Key::Tab, None, fwd, &ctx(&th, 0.0), &mut ev);
+        assert_eq!(d.window(1).unwrap().focus(), Some(20));
+        d.on_key(1, Key::Tab, None, fwd, &ctx(&th, 0.0), &mut ev);
+        assert_eq!(d.window(1).unwrap().focus(), Some(21));
+        d.on_key(1, Key::Tab, None, fwd, &ctx(&th, 0.0), &mut ev);
+        assert_eq!(d.window(1).unwrap().focus(), Some(10));
+        // Shift+Tab goes back, wrapping 10 -> 21.
+        d.on_key(1, Key::Tab, None, back, &ctx(&th, 0.0), &mut ev);
+        assert_eq!(d.window(1).unwrap().focus(), Some(21));
+        // From nothing focused, Shift+Tab lands on the last field.
+        d.set_focus(None);
+        d.on_key(1, Key::Tab, None, back, &ctx(&th, 0.0), &mut ev);
+        assert_eq!(d.window(1).unwrap().focus(), Some(21));
     }
 
     /// Focus is PER WINDOW, and that is forced by the platform: keys arrive

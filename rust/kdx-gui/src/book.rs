@@ -513,6 +513,26 @@ pub fn remove_entry(ui: &mut Ui, entry: &Entry) -> bool {
 }
 
 /// Write the book and tell the person if it did not land.
+/// Add an entry built elsewhere — the server browser's "Add to Book" — to the
+/// book on disk.
+///
+/// Returns `true` when it was added, `false` when an entry with the same
+/// **address** is already present (the book is left untouched). The dedup key
+/// is the address string, identical to [`save_editor`]'s rule, so the two
+/// agree. Saves and refreshes the book window through the same [`commit`] path.
+pub fn add_entry(ui: &mut Ui, entry: Entry) -> bool {
+    if entry.address.is_empty() {
+        return false;
+    }
+    let mut entries = load();
+    if entries.iter().any(|x| x.address == entry.address) {
+        return false;
+    }
+    entries.push(entry);
+    commit(ui, &entries);
+    true
+}
+
 fn commit(ui: &mut Ui, entries: &[Entry]) {
     match save(entries) {
         Ok(()) => set_status(ui, ""),

@@ -300,7 +300,7 @@ fn no_router_is_reported_rather_than_waited_on() {
         started.elapsed()
     );
     assert!(
-        j.lines().iter().any(|l| l.contains("Router failed to reply")),
+        j.lines().iter().any(|l| l.contains("did not map the port")),
         "{:?}",
         j.lines()
     );

@@ -144,13 +144,32 @@ pub fn discover(timeout: Duration, retries: usize, to: Option<SocketAddr>, j: &m
             }
         },
     };
-    let sock = match UdpSocket::bind(("0.0.0.0", 0)) {
+    // **Pin the multicast egress interface by binding to the LAN address.**
+    // `std` exposes no `IP_MULTICAST_IF`, so which NIC the M-SEARCH leaves is
+    // otherwise the kernel's choice — and on a machine with a VPN (Tailscale),
+    // Docker bridges or a co-hosted server, it leaves the wrong one and the
+    // router never hears it. Binding to the address that *routes toward* the
+    // SSDP group forces the search out that interface. The loopback test (a
+    // named `to`) keeps `0.0.0.0`, since it must reach 127.0.0.1.
+    let bind_ip = match to {
+        Some(_) => "0.0.0.0".to_string(),
+        None => local_ip_towards(SSDP_ADDR).unwrap_or_else(|e| {
+            j.say(format!(
+                "Could not tell which interface reaches the router ({e}); searching on all."
+            ));
+            "0.0.0.0".to_string()
+        }),
+    };
+    let sock = match UdpSocket::bind((bind_ip.as_str(), 0)) {
         Ok(s) => s,
         Err(e) => {
             j.say(format!("Could not open a socket to search with: {e}"));
             return Vec::new();
         }
     };
+    if let Ok(local) = sock.local_addr() {
+        j.say(format!("Searching from {local}."));
+    }
     // Two hops: a home network is one, and a second costs nothing and covers a
     // router behind a bridge.
     let _ = sock.set_multicast_ttl_v4(2);
@@ -205,10 +224,10 @@ pub fn discover(timeout: Duration, retries: usize, to: Option<SocketAddr>, j: &m
         }
     }
     if found.is_empty() {
-        j.say(
-            "Router failed to reply; it may not exist or may not support UPnP. \
-             You will have to forward the port yourself.",
-        );
+        // Not the final verdict — a router that does not announce over SSDP may
+        // still serve its description at the gateway, which `map_port` tries
+        // next. The "forward it yourself" advice waits until that fails too.
+        j.say("No reply to the SSDP search.");
     }
     found
 }
@@ -654,6 +673,68 @@ impl Default for Limits {
 
 /// Find a gateway and ask it to forward `port` to this machine.
 ///
+/// Well-known IGD description locations, `(port, path)`, tried against the
+/// default gateway when SSDP is silent.
+///
+/// Some routers — an AVM FritzBox notably — serve their UPnP IGD over HTTP and
+/// accept port mappings, but do **not** answer an SSDP `M-SEARCH` unless a
+/// "transmit status information over UPnP" box is ticked. Going straight to the
+/// description then still works. These are where common routers publish it.
+const IGD_PATHS: &[(u16, &str)] = &[
+    (49000, "/igddesc.xml"),  // AVM FritzBox
+    (49000, "/rootDesc.xml"),
+    (5000, "/rootDesc.xml"), // MiniUPnPd — OpenWrt, pfSense, and many others
+    (49152, "/rootDesc.xml"),
+    (49152, "/gatedesc.xml"),
+    (49152, "/IGD.xml"),
+    (1900, "/igd.xml"),
+    (80, "/rootDesc.xml"),
+];
+
+/// The likely default-gateway addresses.
+///
+/// `std` cannot read the routing table without a crate, so this guesses from
+/// the LAN address the search would have gone out on: home routers sit at `.1`,
+/// a few ISP gateways at `.254`.
+fn gateway_guesses() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(local) = local_ip_towards(SSDP_ADDR) {
+        if let Some((prefix, _)) = local.rsplit_once('.') {
+            out.push(format!("{prefix}.1"));
+            out.push(format!("{prefix}.254"));
+        }
+    }
+    out
+}
+
+/// Probe the gateway's well-known IGD locations directly, for a router that
+/// serves the description but does not announce it over SSDP. Returns the URLs
+/// that answered with a device description — what [`describe`] then wants.
+///
+/// A short per-URL timeout, because most of these ports are closed and reset at
+/// once; only a filtered one waits, and the list is short.
+fn gateway_locations(j: &mut Journal) -> Vec<String> {
+    let probe = Duration::from_millis(1200);
+    for gw in gateway_guesses() {
+        for (port, path) in IGD_PATHS {
+            let url = format!("http://{gw}:{port}{path}");
+            if let Ok(res) = get(&url, probe) {
+                if res.status == 200 && res.body.contains("schemas-upnp-org:device") {
+                    j.say(format!(
+                        "Found a router description at {url} (it does not answer SSDP)."
+                    ));
+                    // The first working description is enough: the port maps
+                    // there. Returning now skips probing the rest of the list,
+                    // where a filtered port would sit out its whole timeout.
+                    return vec![url];
+                }
+            }
+        }
+    }
+    j.say("No router description at the usual gateway addresses either.");
+    Vec::new()
+}
+
 /// `to` overrides where the search is sent; see [`discover`].
 pub fn map_port(
     port: u16,
@@ -662,7 +743,13 @@ pub fn map_port(
     to: Option<SocketAddr>,
     j: &mut Journal,
 ) -> Option<Mapping> {
-    let locations = discover(limits.discover, limits.retries, to, j);
+    let mut locations = discover(limits.discover, limits.retries, to, j);
+    // SSDP found nothing. On a real network (not the loopback test), a router
+    // may still be there and simply not announcing — try its description
+    // directly at the gateway before giving up.
+    if locations.is_empty() && to.is_none() {
+        locations = gateway_locations(j);
+    }
     for location in locations {
         let Some((control_url, service)) = describe(&location, limits.http, j) else {
             continue;
@@ -710,6 +797,11 @@ pub fn map_port(
             internal_ip: internal,
         });
     }
+    // Neither the search nor the gateway description got us a mapping.
+    j.say(
+        "The router did not map the port; it may not exist or may have UPnP \
+         switched off. You will have to forward the port yourself.",
+    );
     None
 }
 
@@ -901,7 +993,7 @@ mod tests {
         let found = discover(Duration::from_millis(200), 1, Some(addr), &mut j);
         assert!(found.is_empty());
         assert!(
-            j.lines().iter().any(|l| l.contains("Router failed to reply")),
+            j.lines().iter().any(|l| l.contains("No reply to the SSDP search")),
             "{:?}",
             j.lines()
         );

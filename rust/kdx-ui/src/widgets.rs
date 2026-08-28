@@ -610,6 +610,24 @@ pub fn largest_of_role(node: &dyn Widget, role: Role) -> Option<WidgetId> {
     best.map(|(_, id)| id)
 }
 
+/// Every focusable widget under `node`, in **tab order**.
+///
+/// Pre-order over the tree, the same order [`find`] and the draw walk use, so it
+/// follows how a window declares its controls — declaration order is reading
+/// order for every window here. Hidden or disabled widgets are skipped: Tab must
+/// never land on a control that cannot be used.
+pub fn focus_order(node: &dyn Widget, out: &mut Vec<WidgetId>) {
+    if !node.base().visible {
+        return;
+    }
+    if node.base().enabled && node.focusable() {
+        out.push(node.base().id);
+    }
+    for c in node.base().children.iter() {
+        focus_order(c.as_ref(), out);
+    }
+}
+
 // --- text that has to fit --------------------------------------------------
 
 /// Byte offset of character `ci`, or the end of the string.

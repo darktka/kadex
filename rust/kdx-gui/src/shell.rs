@@ -5520,6 +5520,34 @@ impl Client {
                     connect::Tone::Info,
                 );
             }
+            trackerwin::Action::AddBook(row) => {
+                let Some(s) = self.tracker_servers.get(row).cloned() else {
+                    return;
+                };
+                let addr = s.addr().to_string();
+                // The tracker gives a name, an address and a description — the
+                // three fields a book entry keeps; the rest (login, password,
+                // nick) are the person's to fill in when they first dial it.
+                let entry = book::Entry {
+                    name: if s.name.is_empty() {
+                        addr.clone()
+                    } else {
+                        s.name.clone()
+                    },
+                    address: addr.clone(),
+                    comments: s.description.clone(),
+                    ..book::Entry::default()
+                };
+                let added = book::add_entry(ui, entry);
+                trackerwin::set_status(
+                    ui,
+                    &if added {
+                        format!("added {addr} to the address book")
+                    } else {
+                        format!("{addr} is already in the address book")
+                    },
+                );
+            }
         }
     }
 
