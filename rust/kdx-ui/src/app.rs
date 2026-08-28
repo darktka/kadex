@@ -1266,18 +1266,22 @@ impl Runner {
                 host.win.set_resizable(want.resizable);
             }
             let k = want.scale;
-            if (want.scale - had.scale).abs() > f32::EPSILON {
+            if (want.rect.w, want.rect.h) != (had.rect.w, had.rect.h)
+                || (want.scale - had.scale).abs() > f32::EPSILON
+            {
                 // The MINIMUM is logical too, and it has to be re-sent whenever
-                // the factor moves, or a window on a Retina panel gets a
-                // minimum half the size it should be.
+                // the requested size does — not only when the scale factor moves
+                // (a Retina panel would otherwise get a minimum half the size it
+                // should be) but also when the content grows. **A fixed-size
+                // window on Wayland takes its size FROM the minimum**, so a
+                // window whose content grew — the Dock gaining a button — but
+                // kept the floor it was created with stays that first height for
+                // ever. That is the whole of the Dock's entry cap: it never
+                // grew past the minimum it had when the first window docked.
                 host.win.set_min_inner_size(Some(PhysicalSize::new(
                     ((min.0 + pad.0) as f32 * k).max(1.0),
                     ((min.1 + pad.1) as f32 * k).max(1.0),
                 )));
-            }
-            if (want.rect.w, want.rect.h) != (had.rect.w, had.rect.h)
-                || (want.scale - had.scale).abs() > f32::EPSILON
-            {
                 // `physical_size` and not the arithmetic again — see the
                 // `ScaleFactorChanged` arm for what a second copy of it cost.
                 let _ = host.win.request_inner_size(PhysicalSize::new(want_px.0, want_px.1));
