@@ -37,3 +37,7 @@ run/*
 # test skips when it is absent; `python3 rust/gen_vectors.py` recreates it.
 rust/kdx-proto/tests/capture.txt
 rust/target/
+
+# The store passphrase and the owner's password for a kdxd container
+# (docker/kdxd/README.md). Secrets, by definition not in git.
+docker/kdxd/secrets/

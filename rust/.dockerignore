@@ -1,0 +1,4 @@
+# The build context for docker/kdxd/Dockerfile is this directory. Everything
+# a `cargo build` needs is source and the lock file; the target tree is
+# gigabytes and would be sent to the daemon on every build.
+target/

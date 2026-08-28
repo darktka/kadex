@@ -1,0 +1,92 @@
+# kdxd in a container, locked down. See README.md beside this file.
+#
+#   cd docker/kdxd
+#   mkdir -p secrets && chmod 700 secrets
+#   openssl rand -base64 32 > secrets/store-passphrase
+#   printf '%s\n' 'a-good-password' > secrets/admin-password
+#   docker compose up -d --build
+#
+# The secret files are bind-mounted into the container as they are on disk,
+# and the daemon reads them as uid 65532 — so they stay world-readable
+# (0644) and the DIRECTORY is what keeps other users of this host out (0700).
+# A file made 0600 here is a file the container cannot open.
+#
+# The first start seeds the owner account from the two secret files and
+# writes an encrypted store to the `kdxd-store` volume; every later start
+# finds it there and leaves it alone.
+
+services:
+  kdxd:
+    build:
+      context: ../../rust
+      dockerfile: ../docker/kdxd/Dockerfile
+    image: kdxd:latest
+    restart: unless-stopped
+    ports:
+      # Published on every host interface. Narrow it to a VPN address —
+      # "10.8.0.1:10700:10700" — before this reaches the open internet: the
+      # wire is the vendor's 2004 cipher, not TLS (rust/kdx-proto).
+      - "10700:10700"
+    command:
+      - --store
+      - /var/lib/kdxd/state.kdx
+      - --store-passphrase-file
+      - /run/secrets/kdx_store_passphrase
+      - --root
+      - /srv/kdx
+      - --admin
+      - admin
+      - --admin-password-file
+      - /run/secrets/kdx_admin_password
+      - --name
+      - "KDX Server"
+      # - --greeting-file
+      # - /run/secrets/greeting       # or bind-mount any file and point here
+      # - --max-sessions-per-ip
+      # - "64"                        # a site whose users share one NAT
+    secrets:
+      - kdx_store_passphrase
+      - kdx_admin_password
+    volumes:
+      - kdxd-store:/var/lib/kdxd
+      - kdxd-share:/srv/kdx
+    # The daemon has no signal handler by design (`kdxd --help`), so a `docker
+    # stop` is the abrupt path either way; the store is written atomically
+    # (rename over a synced temp file) and survives it. `init` makes the
+    # signal reach the process at all — PID 1 in a container ignores what it
+    # has not installed a handler for — and a short grace period stops a
+    # `docker stop` waiting ten seconds for nothing.
+    init: true
+    stop_grace_period: 2s
+    # The console ('status', 'users', 'quit' on stdin) is reachable with
+    # `docker attach kdxd` (detach with ^P^Q, never ^C). Stdin at EOF does not
+    # stop the server, so leaving this off is safe too.
+    stdin_open: true
+    # Nothing here needs to write outside its two volumes, gain a capability,
+    # or spawn much: the daemon runs one thread per connection and a few of its
+    # own, so a few hundred pids is head-room, not a limit anyone reaches.
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    mem_limit: 512m
+    # One line per login, logout and refusal, to stderr; capped so a peer
+    # that is refused thirty-seven thousand times (main.rs has seen it) fills
+    # fifty megabytes and not the disk.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+secrets:
+  kdx_store_passphrase:
+    file: ./secrets/store-passphrase
+  kdx_admin_password:
+    file: ./secrets/admin-password
+
+volumes:
+  kdxd-store:
+  kdxd-share:
