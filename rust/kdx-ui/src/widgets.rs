@@ -321,6 +321,13 @@ pub trait Widget: std::any::Any {
         false
     }
 
+    /// The horizontal sibling of [`Widget::on_wheel`] — `notches` in wheel
+    /// steps, negative scrolls left. Only [`crate::list::ListView`] overrides
+    /// it; everything else lets a Shift+wheel bubble past.
+    fn on_wheel_h(&mut self, _notches: i32, _cx: &Ctx, _ev: &mut Vec<Event>) -> bool {
+        false
+    }
+
     /// True if consumed.
     ///
     /// This replaces the Python's `isinstance` sniffing in `Desktop.on_key`: a
@@ -547,6 +554,33 @@ pub fn route_wheel(
         }
     }
     node.on_wheel(rows, cx, ev)
+}
+
+/// The horizontal twin of [`route_wheel`]: the same visible/contains descent,
+/// delivering `notches` to [`Widget::on_wheel_h`] instead.
+pub fn route_wheel_h(
+    node: &mut dyn Widget,
+    p: Point,
+    origin: Point,
+    notches: i32,
+    cx: &Ctx,
+    ev: &mut Vec<Event>,
+) -> bool {
+    if !node.base().visible {
+        return false;
+    }
+    let r = node.base().rect.at(origin);
+    if !r.contains(p) {
+        return false;
+    }
+    let mine = Point::new(r.x, r.y);
+    for i in (0..node.base().children.len()).rev() {
+        let child = &mut node.base_mut().children[i];
+        if route_wheel_h(child.as_mut(), p, mine, notches, cx, ev) {
+            return true;
+        }
+    }
+    node.on_wheel_h(notches, cx, ev)
 }
 
 /// True if any widget in the tree says the screen has gone stale.
@@ -1435,8 +1469,18 @@ impl Widget for CheckBox {
 /// `page` is "rows shown at once" and is **not** [`Base::visible`]; the Python
 /// named the field `page` for exactly that reason after the two were confused
 /// once.
+/// Which way a [`Scrollbar`] runs. All of its arithmetic is one-dimensional in
+/// `total`/`page`/`top`, so the axis only chooses which of a rect's two
+/// dimensions is the length it slides along and which is its fixed thickness.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Axis {
+    Vertical,
+    Horizontal,
+}
+
 pub struct Scrollbar {
     base: Base,
+    axis: Axis,
     total: i32,
     page: i32,
     top: i32,
@@ -1445,17 +1489,71 @@ pub struct Scrollbar {
 }
 
 impl Scrollbar {
-    /// 13 pixels wide, which is the width the KDX screenshots show and the
-    /// width every list in this toolkit reserves at its right edge.
+    /// 13 pixels, which is the thickness the KDX screenshots show and the width
+    /// every list in this toolkit reserves at its right (and now bottom) edge.
     pub const W: i32 = 13;
 
+    /// A vertical bar `h` tall at `at`. Kept as `new` — and kept Vertical — so
+    /// every existing caller and every golden that assumes a Y-axis bar is
+    /// untouched.
     pub fn new(id: WidgetId, at: Point, h: i32) -> Scrollbar {
         Scrollbar {
             base: Base::new(id, Rect::new(at.x, at.y, Self::W, h)),
+            axis: Axis::Vertical,
             total: 0,
             page: 1,
             top: 0,
             drag_from: None,
+        }
+    }
+
+    /// A horizontal bar `len` wide at `at` — the same widget laid on its side.
+    pub fn horizontal(id: WidgetId, at: Point, len: i32) -> Scrollbar {
+        Scrollbar {
+            base: Base::new(id, Rect::new(at.x, at.y, len, Self::W)),
+            axis: Axis::Horizontal,
+            total: 0,
+            page: 1,
+            top: 0,
+            drag_from: None,
+        }
+    }
+
+    pub fn axis(&self) -> Axis {
+        self.axis
+    }
+
+    /// The length the bar slides along: its height when vertical, its width when
+    /// horizontal.
+    fn extent(&self) -> i32 {
+        match self.axis {
+            Axis::Vertical => self.base.rect.h,
+            Axis::Horizontal => self.base.rect.w,
+        }
+    }
+
+    /// The fixed cross dimension — always [`Scrollbar::W`] in practice, but read
+    /// from the rect so a caller that sizes it differently is honoured.
+    fn thickness(&self) -> i32 {
+        match self.axis {
+            Axis::Vertical => self.base.rect.w,
+            Axis::Horizontal => self.base.rect.h,
+        }
+    }
+
+    /// A point's coordinate along the scroll axis.
+    fn along(&self, p: Point) -> i32 {
+        match self.axis {
+            Axis::Vertical => p.y,
+            Axis::Horizontal => p.x,
+        }
+    }
+
+    /// The bar's own offset within its parent, along the scroll axis.
+    fn rect_start(&self) -> i32 {
+        match self.axis {
+            Axis::Vertical => self.base.rect.y,
+            Axis::Horizontal => self.base.rect.x,
         }
     }
 
@@ -1477,21 +1575,42 @@ impl Scrollbar {
         self.page
     }
 
-    /// Height of one arrow button.
+    /// Length of one arrow button along the axis.
     ///
-    /// `min(w, h / 3)` — square when there is room, and never more than a third
-    /// of the bar, so a short scrollbar is still mostly track. On a very short
-    /// bar this goes to zero and the arrows vanish rather than overlapping,
-    /// which is the correct degenerate case and is why every user of it must
-    /// tolerate a zero.
+    /// `min(thickness, extent / 3)` — square when there is room, and never more
+    /// than a third of the bar, so a short scrollbar is still mostly track. On a
+    /// very short bar this goes to zero and the arrows vanish rather than
+    /// overlapping, which is the correct degenerate case and is why every user
+    /// of it must tolerate a zero.
     fn arrow_h(&self) -> i32 {
-        self.base.rect.w.min(self.base.rect.h / 3)
+        self.thickness().min(self.extent() / 3)
     }
 
-    /// Height of the track between the two arrows. May be negative on an
+    /// Length of the track between the two arrows. May be negative on an
     /// absurdly short bar; callers clamp.
     fn track_h(&self) -> i32 {
-        self.base.rect.h - 2 * self.arrow_h()
+        self.extent() - 2 * self.arrow_h()
+    }
+
+    /// A small triangle inside an arrow button, pointing toward the low end
+    /// (up / left) or the high end (down / right). Three lines widening away
+    /// from the point — cheaper and crisper at this size than any glyph, and
+    /// drawn along whichever axis the bar runs.
+    fn arrow_tri(&self, s: &mut dyn Surface, r: Rect, toward_lo: bool, color: Color) {
+        let (cxp, cyp) = (r.x + r.w / 2, r.y + r.h / 2);
+        for i in 0..3 {
+            let half = i;
+            match self.axis {
+                Axis::Vertical => {
+                    let yy = if toward_lo { cyp - 2 + i } else { cyp + 2 - i };
+                    s.line(Point::new(cxp - half, yy), Point::new(cxp + half, yy), color);
+                }
+                Axis::Horizontal => {
+                    let xx = if toward_lo { cxp - 2 + i } else { cxp + 2 - i };
+                    s.line(Point::new(xx, cyp - half), Point::new(xx, cyp + half), color);
+                }
+            }
+        }
     }
 
     /// (offset of the thumb from the top of the track, thumb height).
@@ -1536,25 +1655,26 @@ impl Widget for Scrollbar {
         let (w, h) = (self.base.rect.w, self.base.rect.h);
         let a = self.arrow_h();
         s.fill(Rect::new(at.x, at.y, w, h), th.chrome);
-        for (ay, up) in [(at.y, true), (at.y + h - a, false)] {
-            let r = Rect::new(at.x, ay, w, a);
+        let (off, hgt) = self.thumb();
+        // The two arrow buttons and the thumb, positioned along the axis. `lo`
+        // is the low end (top / left), `hi` the high end (bottom / right).
+        let (lo_btn, hi_btn, tr) = match self.axis {
+            Axis::Vertical => (
+                Rect::new(at.x, at.y, w, a),
+                Rect::new(at.x, at.y + h - a, w, a),
+                Rect::new(at.x, at.y + a + off, w, hgt),
+            ),
+            Axis::Horizontal => (
+                Rect::new(at.x, at.y, a, h),
+                Rect::new(at.x + w - a, at.y, a, h),
+                Rect::new(at.x + a + off, at.y, hgt, h),
+            ),
+        };
+        for (r, toward_lo) in [(lo_btn, true), (hi_btn, false)] {
             s.fill(r, th.body_light);
             s.bevel(r, th.bevel_hi, th.bevel_lo, true);
-            let (cxp, cyp) = (at.x + w / 2, ay + a / 2);
-            // A small triangle, drawn by hand: three lines widening away from
-            // the point. Cheaper and crisper at this size than any glyph.
-            for i in 0..3 {
-                let half = i;
-                let yy = if up { cyp - 2 + i } else { cyp + 2 - i };
-                s.line(
-                    Point::new(cxp - half, yy),
-                    Point::new(cxp + half, yy),
-                    th.text,
-                );
-            }
+            self.arrow_tri(s, r, toward_lo, th.text);
         }
-        let (off, hgt) = self.thumb();
-        let tr = Rect::new(at.x, at.y + a + off, w, hgt);
         s.fill(tr, th.body_light);
         s.bevel(tr, th.bevel_hi, th.bevel_lo, true);
     }
@@ -1567,13 +1687,13 @@ impl Widget for Scrollbar {
         _cx: &Ctx,
         ev: &mut Vec<Event>,
     ) {
-        let ay = origin.y + self.base.rect.y;
+        let start = self.along(origin) + self.rect_start();
         let a = self.arrow_h();
-        let rel = p.y - ay;
+        let rel = self.along(p) - start;
         let (off, hgt) = self.thumb();
         if rel < a {
             self.emit(self.top - 1, ev);
-        } else if rel > self.base.rect.h - a {
+        } else if rel > self.extent() - a {
             self.emit(self.top + 1, ev);
         } else if rel < a + off {
             self.emit(self.top - self.page, ev); // page up
@@ -1599,12 +1719,12 @@ impl Widget for Scrollbar {
         let Some((grab, _)) = self.drag_from else {
             return;
         };
-        let ay = origin.y + self.base.rect.y;
+        let start = self.along(origin) + self.rect_start();
         let a = self.arrow_h();
         let track = self.track_h().max(0);
         let (_, hgt) = self.thumb();
         let span = 1.max(track - hgt);
-        let want = (p.y - ay - a) - grab;
+        let want = (self.along(p) - start - a) - grab;
         let maxtop = 0.max(self.total - self.page);
         let top = (want as f64 / span as f64 * maxtop as f64).round() as i32;
         self.emit(top, ev);
@@ -2632,6 +2752,48 @@ mod tests {
         let before = sb.top();
         sb.on_mouse_move(Point::new(0, 0), o, &cx, &mut ev);
         assert_eq!(sb.top(), before);
+    }
+
+    #[test]
+    fn a_horizontal_scrollbar_reads_the_x_axis() {
+        // The same scene as the vertical test, laid on its side: the arrows are
+        // at the left and right ends and the pointer's x is what counts.
+        let th = Theme::default();
+        let cx = ctx(&th);
+        let mut sb = Scrollbar::horizontal(9, Point::new(0, 0), 120);
+        assert_eq!(sb.axis(), Axis::Horizontal);
+        sb.set_range(100, 10, 50);
+        let o = Point::default();
+        let a = sb.arrow_h();
+        let mut ev = Vec::new();
+
+        // Left arrow → back one.
+        sb.on_mouse_down(Point::new(a / 2, 0), o, MouseButton::Primary, &cx, &mut ev);
+        assert_eq!(ev, vec![Event::new(9, EventKind::Scrolled(49))]);
+
+        // Right arrow → forward one.
+        ev.clear();
+        sb.on_mouse_down(Point::new(119, 0), o, MouseButton::Primary, &cx, &mut ev);
+        assert_eq!(ev, vec![Event::new(9, EventKind::Scrolled(50))]);
+
+        // Left of the thumb but past the arrow → a page back.
+        ev.clear();
+        sb.on_mouse_down(Point::new(a + 1, 0), o, MouseButton::Primary, &cx, &mut ev);
+        assert_eq!(ev, vec![Event::new(9, EventKind::Scrolled(40))]);
+
+        // Grab the thumb and drag it to the far right.
+        ev.clear();
+        let (off, hgt) = sb.thumb();
+        sb.on_mouse_down(
+            Point::new(a + off + hgt / 2, 0),
+            o,
+            MouseButton::Primary,
+            &cx,
+            &mut ev,
+        );
+        assert!(ev.is_empty(), "grabbing the thumb is not a scroll");
+        sb.on_mouse_move(Point::new(400, 0), o, &cx, &mut ev);
+        assert_eq!(sb.top(), 90);
     }
 
     // --- Menu --------------------------------------------------------------

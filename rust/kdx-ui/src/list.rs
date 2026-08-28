@@ -200,6 +200,18 @@ pub struct ListView {
     /// divider is the opt-out from automatic layout, exactly as it is in the
     /// vendor's client.
     user_sized: bool,
+    /// Horizontal scroll offset in PIXELS — what `top` is in rows. Non-zero
+    /// only when the columns are wider than the view (which today happens when
+    /// a column has been dragged wide, or a table simply has more columns than
+    /// fit).
+    left: i32,
+    /// The last `left` pushed into the horizontal bar, for the same
+    /// compare-and-adopt `bar_pushed` does for the vertical one.
+    hbar_pushed: i32,
+    /// Whether the columns overflow the view, decided in `sync_bar` and read by
+    /// paint, hit-testing and `visible_rows`. The horizontal bar shows exactly
+    /// when this is true.
+    hbar_on: bool,
 }
 
 impl ListView {
@@ -210,6 +222,9 @@ impl ListView {
     /// The narrowest a column may be dragged, matching [`ListView::on_stretch`]'s
     /// floor for the last column so the two agree.
     const MIN_COL_W: i32 = 20;
+    /// Pixels the horizontal scroll moves per wheel notch — roughly three text
+    /// columns, the mirror of the vertical wheel's "a notch is three rows".
+    const H_WHEEL_STEP: i32 = 24;
 
     pub fn new(id: WidgetId, rect: Rect, columns: Vec<Column>, th: &Theme) -> ListView {
         let mut lv = ListView {
@@ -230,6 +245,9 @@ impl ListView {
             last_click: (None, 0.0),
             resize: None,
             user_sized: false,
+            left: 0,
+            hbar_pushed: 0,
+            hbar_on: false,
         };
         lv.attach_bar();
         lv
@@ -263,13 +281,24 @@ impl ListView {
             return;
         }
         let (w, h) = (self.base.rect.w, self.base.rect.h);
-        let bar = Scrollbar::new(
-            self.base.id, // shares the list's id — see the type doc
+        // Two bars, both sharing the list's id (see the type doc): the vertical
+        // one at the right edge as children[0], the horizontal one along the
+        // bottom as children[1]. The horizontal starts hidden — `sync_bar`
+        // shows it only when the columns overflow.
+        let vbar = Scrollbar::new(
+            self.base.id,
             Point::new(w - Scrollbar::W - 1, 1),
             h - 2,
         );
+        let mut hbar = Scrollbar::horizontal(
+            self.base.id,
+            Point::new(1, h - Scrollbar::W - 1),
+            w - 2,
+        );
+        hbar.base_mut().visible = false;
         self.base.children.clear();
-        self.base.children.push(Box::new(bar));
+        self.base.children.push(Box::new(vbar));
+        self.base.children.push(Box::new(hbar));
         self.has_bar = true;
     }
 
@@ -287,12 +316,47 @@ impl ListView {
         self.base.children.first_mut()?.as_any_mut().downcast_mut()
     }
 
+    fn hbar(&self) -> Option<&Scrollbar> {
+        if !self.has_bar {
+            return None;
+        }
+        self.base.children.get(1)?.as_any().downcast_ref()
+    }
+
+    fn hbar_mut(&mut self) -> Option<&mut Scrollbar> {
+        if !self.has_bar {
+            return None;
+        }
+        self.base.children.get_mut(1)?.as_any_mut().downcast_mut()
+    }
+
     fn bar_w(&self) -> i32 {
         if self.has_bar {
             Scrollbar::W
         } else {
             0
         }
+    }
+
+    /// The height the horizontal bar reserves along the bottom — `W` when it is
+    /// showing, else nothing.
+    fn hbar_h(&self) -> i32 {
+        if self.has_bar && self.hbar_on {
+            Scrollbar::W
+        } else {
+            0
+        }
+    }
+
+    /// The total pixel span of the columns — where the last cell's right edge
+    /// falls, measured from the same `at.x + 4` the paint and hit-tests start
+    /// from. The left pad is deliberately left out: the column-width functions
+    /// (`rooms::columns`, `files::columns`) already reserve the scrollbar's
+    /// width, so a table that fits should read as fitting, and the bar should
+    /// appear only when the columns genuinely run past the view — after a drag,
+    /// most often.
+    fn content_w(&self) -> i32 {
+        self.columns.iter().map(|c| c.w).sum()
     }
 
     /// The header band keeps the theme height even when rows are taller.
@@ -319,7 +383,7 @@ impl ListView {
     /// is the safe direction: it never claims more room than exists.
     pub fn visible_rows(&self) -> i32 {
         let hh = if self.headers { self.row_h } else { 0 };
-        1.max((self.base.rect.h - hh - 2) / self.row_h)
+        1.max((self.base.rect.h - hh - 2 - self.hbar_h()) / self.row_h)
     }
 
     pub fn set_rows(&mut self, rows: Vec<Vec<Cell>>, styles: Vec<RowStyle>) {
@@ -484,6 +548,12 @@ impl ListView {
     /// the bar made on its own. See the type doc for why this replaces a
     /// callback.
     fn sync_bar(&mut self) {
+        // Horizontal overflow is decided first because it steals a row of
+        // height from the vertical page. `inner_w` already excludes the
+        // ever-present vertical bar, so this compares like with like.
+        self.hbar_on = self.has_bar && self.headers && self.content_w() > self.inner_w();
+
+        // --- vertical: adopt any movement the bar made, then re-push ---
         let (total, page) = (self.view.len() as i32, self.visible_rows());
         let pushed = self.bar_pushed;
         let mut adopted = None;
@@ -497,8 +567,37 @@ impl ListView {
         }
         let top = self.top;
         self.bar_pushed = top;
+
+        // --- horizontal: the same compare-and-adopt, in pixels ---
+        let (hspan, hpage) = (self.content_w(), self.inner_w());
+        let hpushed = self.hbar_pushed;
+        let mut hadopted = None;
+        if let Some(hb) = self.hbar() {
+            if hb.top() != hpushed {
+                hadopted = Some(hb.top());
+            }
+        }
+        if let Some(l) = hadopted {
+            self.left = l;
+        }
+        self.left = self.left.clamp(0, 0.max(hspan - hpage));
+        let left = self.left;
+        self.hbar_pushed = left;
+
+        // --- geometry and ranges: the two bars share the bottom-right corner,
+        // so each is shortened by the other's thickness when both show ---
+        let (w, h) = (self.base.rect.w, self.base.rect.h);
+        let vbar_len = h - 2 - self.hbar_h();
+        let hbar_len = w - 2 - self.bar_w();
+        let hbar_on = self.hbar_on;
         if let Some(bar) = self.bar_mut() {
+            bar.base_mut().rect = Rect::new(w - Scrollbar::W - 1, 1, Scrollbar::W, vbar_len);
             bar.set_range(total, page, top);
+        }
+        if let Some(hb) = self.hbar_mut() {
+            hb.base_mut().rect = Rect::new(1, h - Scrollbar::W - 1, hbar_len, Scrollbar::W);
+            hb.base_mut().visible = hbar_on;
+            hb.set_range(hspan, hpage, left);
         }
     }
 
@@ -560,6 +659,16 @@ impl ListView {
     fn bar_rect(&self, at: Point) -> Option<Rect> {
         let bar = self.bar()?;
         Some(bar.base().rect.at(at))
+    }
+
+    /// The horizontal bar's rect, but only while it is showing — a hidden bar
+    /// must not swallow a click meant for the row beneath it.
+    fn hbar_rect(&self, at: Point) -> Option<Rect> {
+        if !self.hbar_on {
+            return None;
+        }
+        let hb = self.hbar()?;
+        Some(hb.base().rect.at(at))
     }
 
     /// Move the selection by `delta` positions in the DISPLAY order, and scroll
@@ -678,7 +787,10 @@ impl Widget for ListView {
                 th.border,
             );
             s.push_clip(Rect::new(at.x + 1, at.y + 1, iw, hh));
-            let mut cx_px = at.x + 4;
+            // `- self.left` scrolls the headings with the cells; the clip above
+            // keeps a column that has slid off the left from drawing over the
+            // border.
+            let mut cx_px = at.x + 4 - self.left;
             for (j, col) in self.columns.iter().enumerate() {
                 let sorted = self.sort_col == Some(j);
                 // "The selected column is drawn in a different color."
@@ -727,11 +839,18 @@ impl Widget for ListView {
         // it. `widgets.py` had to do this by hand because a Tk canvas item
         // cannot be clipped once created; here the clip is real (port contract
         // §4.4) and the ellipsis below is honesty rather than clipping.
-        s.push_clip(Rect::new(at.x + 1, at.y + hh + 1, iw, h - hh - 2));
+        // The clip and the row-stop both retreat by `hbar_h()` so a cell never
+        // draws over the horizontal bar along the bottom.
+        s.push_clip(Rect::new(
+            at.x + 1,
+            at.y + hh + 1,
+            iw,
+            h - hh - 2 - self.hbar_h(),
+        ));
         let mut ry = at.y + hh + 1;
         let start = (self.top.max(0) as usize).min(self.view.len());
         for &i in &self.view[start..] {
-            if ry + self.row_h > at.y + h - 1 {
+            if ry + self.row_h > at.y + h - 1 - self.hbar_h() {
                 break;
             }
             let sel = Some(i) == self.selected;
@@ -742,7 +861,7 @@ impl Widget for ListView {
                 // A user's own background colour, from their record (§6.1).
                 s.fill(Rect::new(at.x + 1, ry, iw, self.row_h), bg);
             }
-            let mut cx_px = at.x + 4;
+            let mut cx_px = at.x + 4 - self.left;
             let mut icon_w = 0;
             if let Some(img) = st.as_ref().and_then(|st| st.icon.clone()) {
                 // Draw the icon at 1:1 when the row is tall enough; only fall
@@ -818,6 +937,21 @@ impl Widget for ListView {
             ry += self.row_h;
         }
         s.pop_clip();
+
+        // When both bars show they each stop short of the bottom-right corner
+        // (`sync_bar`); fill that square with the bars' own chrome so it does
+        // not read as a stray patch of body colour.
+        if self.hbar_on {
+            s.fill(
+                Rect::new(
+                    at.x + w - Scrollbar::W - 1,
+                    at.y + h - Scrollbar::W - 1,
+                    Scrollbar::W,
+                    Scrollbar::W,
+                ),
+                th.chrome,
+            );
+        }
     }
 
     fn on_mouse_down(
@@ -830,12 +964,21 @@ impl Widget for ListView {
     ) {
         let at = origin.offset(self.base.rect.x, self.base.rect.y);
 
-        // The bar shares our id, so the window set routes its clicks here. Forward
-        // them before anything else looks at the point.
+        // Both bars share our id, so the window set routes their clicks here.
+        // Forward them before anything else looks at the point.
         if let Some(r) = self.bar_rect(at) {
             if r.contains(p) {
                 if let Some(bar) = self.bar_mut() {
                     bar.on_mouse_down(p, at, b, cx, ev);
+                }
+                self.sync_bar();
+                return;
+            }
+        }
+        if let Some(r) = self.hbar_rect(at) {
+            if r.contains(p) {
+                if let Some(hb) = self.hbar_mut() {
+                    hb.on_mouse_down(p, at, b, cx, ev);
                 }
                 self.sync_bar();
                 return;
@@ -907,6 +1050,9 @@ impl Widget for ListView {
         if let Some(bar) = self.bar_mut() {
             bar.on_mouse_up(p, at, b, cx, ev);
         }
+        if let Some(hb) = self.hbar_mut() {
+            hb.on_mouse_up(p, at, b, cx, ev);
+        }
     }
 
     fn on_mouse_move(&mut self, p: Point, origin: Point, cx: &Ctx, ev: &mut Vec<Event>) {
@@ -927,6 +1073,9 @@ impl Widget for ListView {
         if let Some(bar) = self.bar_mut() {
             bar.on_mouse_move(p, at, cx, ev);
         }
+        if let Some(hb) = self.hbar_mut() {
+            hb.on_mouse_move(p, at, cx, ev);
+        }
         self.sync_bar();
     }
 
@@ -935,6 +1084,19 @@ impl Widget for ListView {
         let maxtop = 0.max(self.view.len() as i32 - self.visible_rows());
         let want = (self.top + rows).clamp(0, maxtop);
         self.top = want;
+        self.sync_bar();
+        true
+    }
+
+    /// `notches` is in wheel steps; negative scrolls left. Consumed only when
+    /// the columns actually overflow, so a list that fits lets a Shift+wheel
+    /// bubble to whatever is behind it.
+    fn on_wheel_h(&mut self, notches: i32, _cx: &Ctx, _ev: &mut Vec<Event>) -> bool {
+        let maxleft = 0.max(self.content_w() - self.inner_w());
+        if maxleft == 0 {
+            return false;
+        }
+        self.left = (self.left + notches * Self::H_WHEEL_STEP).clamp(0, maxleft);
         self.sync_bar();
         true
     }
@@ -2745,6 +2907,62 @@ mod tests {
         press(&mut lv, &th, 204, 3, &mut ev); // ID's right edge
         drag(&mut lv, &th, 224, 3, &mut ev);
         assert_eq!(lv.columns()[1].w, 80);
+    }
+
+    // --- horizontal overflow ---
+    //
+    // `list()` is 300 wide with columns summing 140 + 60 = 200, and its inner
+    // width beside the vertical bar is 300 - 2 - 13 = 285. So it fits, and the
+    // bar shows only after a column is dragged (or set) past that.
+
+    #[test]
+    fn the_horizontal_bar_shows_only_when_the_columns_overflow() {
+        let th = theme();
+        let mut lv = list(&th);
+        lv.sync_bar();
+        assert!(!lv.hbar_on, "200px of columns fit 285px of view");
+        lv.columns_mut()[1].w = 400; // sum 540 > 285
+        lv.sync_bar();
+        assert!(lv.hbar_on);
+    }
+
+    #[test]
+    fn the_horizontal_offset_clamps_to_the_overflow() {
+        let th = theme();
+        let mut ev = Vec::new();
+        let mut lv = list(&th);
+        lv.columns_mut()[1].w = 400; // sum 540, inner_w 285 → maxleft 255
+        lv.sync_bar();
+        for _ in 0..100 {
+            lv.on_wheel_h(1, &ctx(&th, 0.0), &mut ev);
+        }
+        assert_eq!(lv.left, 540 - 285);
+        for _ in 0..100 {
+            lv.on_wheel_h(-1, &ctx(&th, 0.0), &mut ev);
+        }
+        assert_eq!(lv.left, 0);
+    }
+
+    #[test]
+    fn a_horizontal_wheel_on_a_fitting_list_is_not_consumed() {
+        let th = theme();
+        let mut ev = Vec::new();
+        let mut lv = list(&th); // columns fit
+        lv.sync_bar();
+        assert!(!lv.on_wheel_h(1, &ctx(&th, 0.0), &mut ev));
+        assert_eq!(lv.left, 0);
+    }
+
+    #[test]
+    fn a_headerless_list_never_grows_a_horizontal_bar() {
+        // A chat log fits its text to width and scrolls only up and down; a
+        // horizontal bar there would be a bar for prose. Even with a column far
+        // wider than the view, `hbar_on` stays false because there is no header.
+        let th = theme();
+        let mut lv =
+            ListView::new(7, Rect::new(0, 0, 200, 120), cols(&[("", 600)]), &th).headers(false);
+        lv.sync_bar();
+        assert!(!lv.hbar_on);
     }
 
     // --- goldens ---

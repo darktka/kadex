@@ -96,7 +96,7 @@ use crate::surface::{Anchor, Point, Rect, Surface};
 use crate::theme::{Color, Theme};
 use crate::widgets::{
     any_stale, draw_tree, find, fit_text, focus_order, largest_of_role, locate_mut, route_wheel,
-    Button, Ctx,
+    route_wheel_h, Button, Ctx,
     Event, EventKind, Key, Menu, MenuIcon, MenuItem, Mods, MouseButton, Panel, Role, Widget,
     WidgetId, DOUBLE_CLICK_S,
 };
@@ -2244,6 +2244,25 @@ impl WindowSet {
         let mut wanted = false;
         if let Some(w) = self.wins.iter_mut().find(|w| w.id == win) {
             wanted = route_wheel(&mut w.content, p, Point::default(), rows, cx, ev);
+        }
+        if wanted {
+            self.mark_dirty_window(win);
+        }
+    }
+
+    /// The horizontal wheel — Shift+wheel, and a trackpad's own sideways swipe.
+    pub fn on_wheel_h(
+        &mut self,
+        win: WidgetId,
+        p: Point,
+        notches: i32,
+        cx: &Ctx,
+        ev: &mut Vec<Event>,
+    ) {
+        self.note_theme(cx);
+        let mut wanted = false;
+        if let Some(w) = self.wins.iter_mut().find(|w| w.id == win) {
+            wanted = route_wheel_h(&mut w.content, p, Point::default(), notches, cx, ev);
         }
         if wanted {
             self.mark_dirty_window(win);

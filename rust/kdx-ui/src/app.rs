@@ -543,6 +543,12 @@ impl Ui {
         wins.on_wheel(win, p, rows, &Ctx { theme, now }, ev);
     }
 
+    pub fn wheel_h(&mut self, win: WidgetId, p: Point, notches: i32, ev: &mut Vec<Event>) {
+        let now = self.now();
+        let Ui { wins, theme, .. } = self;
+        wins.on_wheel_h(win, p, notches, &Ctx { theme, now }, ev);
+    }
+
     pub fn key(&mut self, win: WidgetId, k: Key, ch: Option<char>, m: Mods, ev: &mut Vec<Event>) {
         let now = self.now();
         let Ui { wins, theme, .. } = self;
@@ -1848,7 +1854,13 @@ impl winit::application::ApplicationHandler<UserEvent> for Runner {
                 if rows != 0 {
                     let p = self.hosts.get(&id).map(|h| h.cursor).unwrap_or_default();
                     let c = self.content_of(p);
-                    self.app.ui.wheel(id, c, rows, &mut self.events);
+                    // Shift turns the wheel on its side, which is how a
+                    // mouse-only reader scrolls a table wider than its window.
+                    if self.mods.shift {
+                        self.app.ui.wheel_h(id, c, rows, &mut self.events);
+                    } else {
+                        self.app.ui.wheel(id, c, rows, &mut self.events);
+                    }
                 }
             }
 
