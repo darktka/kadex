@@ -62,6 +62,7 @@ pub mod banner;
 pub mod book;
 pub mod call;
 pub mod chatwin;
+mod chattabs;
 pub mod connect;
 pub mod desktop;
 pub mod fileops;

@@ -153,10 +153,25 @@ fn pump_until(
 
 /// One widget's rect in its WINDOW's client coordinates. No window position and
 /// no frame border to add: input is per window now and the content panel is
-/// `(0, 0, w, h)`.
+/// `(0, 0, w, h)`. The origin is accumulated through the tree, because a chat
+/// tab's widgets live in a nested panel and their own rects are relative to it.
 fn abs_rect(ui: &Ui, win: kdx_ui::WidgetId, id: kdx_ui::WidgetId) -> Rect {
+    use kdx_ui::Widget;
+    fn walk(node: &dyn Widget, id: kdx_ui::WidgetId, ox: i32, oy: i32) -> Option<Rect> {
+        let r = node.base().rect;
+        let (ax, ay) = (ox + r.x, oy + r.y);
+        if node.base().id == id {
+            return Some(Rect::new(ax, ay, r.w, r.h));
+        }
+        for c in node.base().children.iter() {
+            if let Some(found) = walk(c.as_ref(), id, ax, ay) {
+                return Some(found);
+            }
+        }
+        None
+    }
     let w = ui.windows().window(win).expect("window");
-    find(&w.content, id).expect("widget").base().rect
+    walk(&w.content, id, 0, 0).expect("widget")
 }
 
 /// What one server window's status label says — where the announced name and
@@ -603,17 +618,20 @@ fn the_client_makes_a_room_on_our_own_kdxd_and_talks_in_it() {
     // --- 3. join it -------------------------------------------------------
     press_row(&mut c, &mut ui, rooms_win, ids::rooms_list(1), row as i32);
     press(&mut c, &mut ui, rooms_win, ids::rooms_btn(1, 0));
+    // The room's widget ids are still `room_win(1, 0) + offset`, but they live
+    // in the one tabbed Chat window now, so `chat` is the window to look them up
+    // in.
     let room = ids::room_win(1, 0);
-    assert!(ui.windows().window(room).is_some(), "Join opened no window");
-    assert_eq!(
-        ui.windows().window(room).unwrap().title,
-        format!("Chat: 127.0.0.1:{port} #{made}"),
-        "the title is the address and the id"
+    let chat = ids::CHAT_WIN;
+    assert!(
+        ui.windows().window(chat).is_some()
+            && kdx_ui::widgets::find(&ui.windows().window(chat).unwrap().content, room).is_some(),
+        "Join opened no tab"
     );
     assert!(
         pump_until(&mut c, &mut ui, "the 203", |_, ui| !list_rows(
             ui,
-            room,
+            chat,
             room + 0x02
         )
         .is_empty()),
@@ -621,36 +639,36 @@ fn the_client_makes_a_room_on_our_own_kdxd_and_talks_in_it() {
     );
     log.push_str(&format!(
         "joined; the window is titled {:?} and its members are {:?}\n",
-        ui.windows().window(room).unwrap().title,
-        list_rows(&ui, room, room + 0x02)
+        String::from("Chat"),
+        list_rows(&ui, chat, room + 0x02)
     ));
     assert!(
-        label_text(&ui, room, room + 0x06).starts_with("The Snug"),
+        label_text(&ui, chat, room + 0x06).starts_with("The Snug"),
         "the room's NAME belongs on the status line: {:?}",
-        label_text(&ui, room, room + 0x06)
+        label_text(&ui, chat, room + 0x06)
     );
 
     // --- 4. speak in it, and hear it back --------------------------------
     let said = "in the snug — **ünïcödé**";
-    type_into(&mut c, &mut ui, room, room + 0x03, said);
-    let before = list_rows(&ui, room, room + 0x01).len();
-    press(&mut c, &mut ui, room, room + 0x04);
+    type_into(&mut c, &mut ui, chat, room + 0x03, said);
+    let before = list_rows(&ui, chat, room + 0x01).len();
+    press(&mut c, &mut ui, chat, room + 0x04);
     // No local echo here either: the 208 is what puts the line on screen.
     assert_eq!(
-        list_rows(&ui, room, room + 0x01).len(),
+        list_rows(&ui, chat, room + 0x01).len(),
         before,
         "the client echoed its own line locally"
     );
     assert!(
         pump_until(&mut c, &mut ui, "the 208", |_, ui| list_rows(
             ui,
-            room,
+            chat,
             room + 0x01
         )
         .iter()
         .any(|r| r[0].contains("in the snug"))),
         "the line never came back: {:?}",
-        list_rows(&ui, room, room + 0x01)
+        list_rows(&ui, chat, room + 0x01)
     );
     // And it went into THIS room and not the public one, which is the whole
     // reason a room has a window.
@@ -661,12 +679,12 @@ fn the_client_makes_a_room_on_our_own_kdxd_and_talks_in_it() {
         "the line landed in the public transcript"
     );
     log.push_str("\nthe room's transcript:\n");
-    for r in list_rows(&ui, room, room + 0x01) {
+    for r in list_rows(&ui, chat, room + 0x01) {
         log.push_str(&format!("  | {}\n", r[0]));
     }
 
     // --- 5. set a topic, and see the 210 come back ------------------------
-    press(&mut c, &mut ui, room, room + ids::CHAT_BTN + 1);
+    press(&mut c, &mut ui, chat, room + ids::CHAT_BTN + 1);
     let topic_win = ids::TOPIC_WIN;
     assert!(
         ui.windows().window(topic_win).is_some(),
@@ -677,23 +695,23 @@ fn the_client_makes_a_room_on_our_own_kdxd_and_talks_in_it() {
     assert!(
         pump_until(&mut c, &mut ui, "the 210", |_, ui| label_text(
             ui,
-            room,
+            chat,
             room + 0x05
         )
         .contains("quiet, please")),
         "no 210 came back: {:?}",
-        label_text(&ui, room, room + 0x05)
+        label_text(&ui, chat, room + 0x05)
     );
     log.push_str(&format!(
         "the topic line reads {:?}\n",
-        label_text(&ui, room, room + 0x05)
+        label_text(&ui, chat, room + 0x05)
     ));
 
     // --- 6. and leave -----------------------------------------------------
-    press(&mut c, &mut ui, room, room + ids::CHAT_BTN + 3);
+    press(&mut c, &mut ui, chat, room + ids::CHAT_BTN + 3);
     assert!(
-        ui.windows().window(room).is_none(),
-        "Leave left the window open"
+        ui.windows().window(chat).is_none(),
+        "Leave left the Chat window open when its last tab went"
     );
     assert!(
         c.server(1).is_some_and(|s| !s.chats.contains_key(&made)),

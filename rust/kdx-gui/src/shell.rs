@@ -59,7 +59,7 @@ use crate::state::{self, Change, Compose, ServerState};
 use crate::store::{self, LogKind};
 use crate::transfer::{self, Transfer, TransferId, XferMsg};
 use crate::{
-    accounts, admin, appearance, book, call, chatwin, connect, desktop, fileops, files,
+    accounts, admin, appearance, book, call, chattabs, chatwin, connect, desktop, fileops, files,
     folderacl, icon, identity, ids, info,
     local, menu, monitors, news, newsgroup, newspost, pm, roomedit, rooms, serverwin, session,
     sounds, text, trackers, trackerwin, upnp, upnpwin, voicewin, wordmark, xferwin, Args,
@@ -420,6 +420,15 @@ pub struct Client {
     /// sizes, and staggering them from one counter would put a room window
     /// exactly on a conversation's title bar.
     room_opened: usize,
+    /// The named-room tabs in the one Chat window, in tab order:
+    /// `(server, chat id, slot)`. The single source of truth for which rooms
+    /// have a tab and where each sits in the strip.
+    chat_tabs: Vec<(ServerId, u32, usize)>,
+    /// Which tab is in front, as an index into [`Client::chat_tabs`].
+    chat_selected: usize,
+    /// Rooms whose tab is carrying an unread message — the tab's own lamp, the
+    /// same idea a private message's window already gets.
+    chat_unread: std::collections::BTreeSet<(ServerId, u32)>,
 
     // -------------------------------------------------------------------------
     // Transfers
@@ -727,6 +736,9 @@ impl Client {
             opened: 0,
             pm_opened: 0,
             room_opened: 0,
+            chat_tabs: Vec::new(),
+            chat_selected: 0,
+            chat_unread: std::collections::BTreeSet::new(),
             transfers: Vec::new(),
             next_transfer: 1,
             xfer_tx,
@@ -1170,12 +1182,9 @@ impl Client {
     /// to the public log's width.
     fn room_widths(&self, ui: &Ui, id: ServerId) -> BTreeMap<u32, i32> {
         let mut out = BTreeMap::new();
-        let Some(st) = self.server(id) else {
-            return out;
-        };
-        for (slot, cid) in st.room_order.iter().enumerate() {
-            if self.registry.win(ui, Role::Chat(id, *cid)).is_some() {
-                out.insert(*cid, chatwin::log_width(ui, id, slot));
+        for &(s, cid, slot) in &self.chat_tabs {
+            if s == id {
+                out.insert(cid, chatwin::log_width(ui, id, slot));
             }
         }
         out
@@ -1206,15 +1215,20 @@ impl Client {
         let Some(i) = self.servers.iter().position(|s| s.id == id) else {
             return;
         };
-        let open: Vec<(usize, u32)> = self.servers[i]
-            .room_order
+        let open: Vec<(usize, u32)> = self
+            .chat_tabs
             .iter()
-            .enumerate()
-            .filter(|(_, cid)| self.registry.win(ui, Role::Chat(id, **cid)).is_some())
-            .map(|(slot, cid)| (slot, *cid))
+            .filter(|&&(s, _, _)| s == id)
+            .map(|&(_, cid, slot)| (slot, cid))
             .collect();
         for (slot, cid) in open {
             chatwin::refresh(ui, &self.servers[i], cid, slot);
+        }
+        // A rename or an unread lamp changes the strip; keep it current.
+        if chattabs::is_open(ui) {
+            let list = self.chat_tab_list();
+            let sel = self.chat_selected.min(list.len().saturating_sub(1));
+            chattabs::rebuild_strip(ui, &list, sel);
         }
     }
 
@@ -1397,13 +1411,18 @@ impl Client {
                     Some((_, ids::Block::Files)) => files::relayout(ui, id),
                     Some((_, ids::Block::Pm(_))) => pm::relayout(ui, id),
                     Some((_, ids::Block::Rooms)) => rooms::relayout(ui, id),
-                    Some((_, ids::Block::Room(_))) => chatwin::relayout(ui, id),
+                    // A named room is no longer a window of its own — it is a
+                    // tab in `CHAT_WIN`, whose resize is handled below.
                     // The upload dialog is fixed-size, and an id in the gaps
                     // belongs to nobody.
                     _ => {}
                 }
                 true
             }
+            // The one Chat window: its tab strip and its own frame events. A
+            // per-room child widget inside it is NOT here — its id is in the
+            // server block, so it falls through to the `server_of` dispatch.
+            (_, id) if ids::owns_chat_tabs(id) => self.on_chat_tabs_event(ui, e),
             // Which window the person is looking at is which server the
             // sidebar acts on. It is how the vendor client behaves and it means
             // Disconnect never asks "which one".
@@ -2685,6 +2704,10 @@ impl Client {
             // Fixed-size forms too, so the same rule applies: position only.
             ids::NEWSGROUP_WIN => "newsgroup",
             ids::NEWSGROUP_DELETE_WIN => "newsgroup.delete",
+            // The one Chat window: a single box, remembered whole (size and
+            // position), because there is exactly one of it no matter how many
+            // tabs it holds — no cascade to have no single box.
+            ids::CHAT_WIN => "chat.tabs",
             _ => return None,
         };
         Some((role.to_string(), String::new()))
@@ -2872,6 +2895,13 @@ impl Client {
             // A stale belief here would let a bar that had moved while the
             // window was shut be skipped as "no visible change".
             self.xfer_shown.clear();
+        } else if id == ids::CHAT_WIN {
+            // Shutting the whole Chat window forgets its tabs: their transcripts
+            // stay in `ServerState`, so reopening a room replays it, but the tab
+            // bookkeeping is view state and starts empty next time.
+            self.chat_tabs.clear();
+            self.chat_selected = 0;
+            self.chat_unread.clear();
         }
         // A conversation, a browser and a server window need nothing: **all of
         // their state is in `ServerState` and none of it is freed on close**
@@ -3971,6 +4001,11 @@ impl Client {
     /// `clear_chat` prefers it outright.
     fn focused_chat(&self, ui: &Ui) -> Option<(ServerId, u32)> {
         let id = ui.windows().active_window()?;
+        // The one Chat window: its front tab is the chat a window-menu command
+        // acts on — the tab equivalent of "the room whose window is in front".
+        if id == ids::CHAT_WIN {
+            return self.chat_tabs.get(self.chat_selected).map(|&(s, cid, _)| (s, cid));
+        }
         let (s, block) = ids::block_of(id)?;
         match block {
             ids::Block::Server => Some((s, PUBLIC_CHAT)),
@@ -4032,6 +4067,18 @@ impl Client {
         let Some(i) = self.servers.iter().position(|x| x.id == s) else {
             return;
         };
+        // Already a tab? Bring it to the front rather than opening a second.
+        if let Some(idx) = self
+            .chat_tabs
+            .iter()
+            .position(|&(ts, tc, _)| ts == s && tc == cid)
+        {
+            chattabs::ensure_window(ui);
+            self.replay(ui, s, cid);
+            self.refresh_room_windows(ui, s);
+            self.select_tab(ui, idx);
+            return;
+        }
         // The slot is allocated here and never reused within the run, so a
         // window cannot quietly become a different room after the first one was
         // deleted while its window was up.
@@ -4046,19 +4093,82 @@ impl Client {
             );
             return;
         };
-        let nth = self.room_opened;
-        if self.registry.win(ui, Role::Chat(s, cid)).is_none() {
-            self.room_opened += 1;
-        }
-        self.show(ui, Role::Chat(s, cid), move |c, ui, _ev| {
-            let st = c.server(s).expect("checked above");
-            chatwin::open(ui, st, cid, slot, nth)
-        });
+        // Build the room's tab panel and add it to the one Chat window, then
+        // bring it to the front. The panel keeps the per-slot widget ids, so
+        // the event dispatch reaches it exactly as it did a window of its own.
+        self.room_opened += 1;
+        chattabs::ensure_window(ui);
+        let panel = {
+            let st = self.server(s).expect("checked above");
+            chatwin::build_panel(ui, st, cid, slot)
+        };
+        chattabs::attach_panel(ui, panel);
+        self.chat_tabs.push((s, cid, slot));
+        let idx = self.chat_tabs.len() - 1;
         // History first, then draw: `replay` pushes rows into the room and
-        // `refresh` copies them out, so the other order shows an empty window
+        // `refresh` copies them out, so the other order shows an empty tab
         // until the next event.
         self.replay(ui, s, cid);
         self.refresh_room_windows(ui, s);
+        self.select_tab(ui, idx);
+    }
+
+    /// Make room-tab `idx` the front one: show its panel, clear its lamp, lay
+    /// it out, and repaint the strip.
+    fn select_tab(&mut self, ui: &mut Ui, idx: usize) {
+        let Some(&(s, cid, _)) = self.chat_tabs.get(idx) else {
+            return;
+        };
+        self.chat_selected = idx;
+        self.chat_unread.remove(&(s, cid));
+        let tabs = self.chat_tab_list();
+        chattabs::select(ui, &tabs, idx);
+        chattabs::relayout(ui, &tabs, idx);
+    }
+
+    /// The tabs, as [`chattabs`] wants them: a panel id, a label and a lamp for
+    /// each open room, in tab order. Derived fresh so it cannot go stale.
+    fn chat_tab_list(&self) -> Vec<chattabs::Tab> {
+        let many = self.servers.len() > 1;
+        self.chat_tabs
+            .iter()
+            .map(|&(s, cid, slot)| {
+                let name = self.server(s).map(|st| st.room_name(cid)).unwrap_or_default();
+                // The host is added only when there is more than one connection,
+                // the same rule `pm` uses to tell two people of the same name
+                // apart across servers.
+                let label = if many {
+                    let host = self.server(s).map(|st| st.host.clone()).unwrap_or_default();
+                    format!("{name} @{host}")
+                } else {
+                    name
+                };
+                chattabs::Tab {
+                    panel_id: ids::room_win(s, slot),
+                    label,
+                    unread: self.chat_unread.contains(&(s, cid)),
+                }
+            })
+            .collect()
+    }
+
+    /// An event that belongs to the Chat window's own frame: a tab click or a
+    /// resize. A child room widget inside it never reaches here — its id routes
+    /// by `server_of` — so this is only the strip and the window.
+    fn on_chat_tabs_event(&mut self, ui: &mut Ui, e: &Event) -> bool {
+        if let Some(idx) = chattabs::on_tab_event(e) {
+            self.select_tab(ui, idx);
+            return true;
+        }
+        match &e.kind {
+            EventKind::WindowResized => {
+                let tabs = self.chat_tab_list();
+                let sel = self.chat_selected.min(tabs.len().saturating_sub(1));
+                chattabs::relayout(ui, &tabs, sel);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// 202 Join Chat, and open the room's window.
@@ -4103,8 +4213,22 @@ impl Client {
             rooms::set_status(ui, s, "not connected");
             return;
         }
-        if let Some(win) = self.registry.win(ui, Role::Chat(s, cid)) {
-            self.close_window(ui, win);
+        // Drop the room's tab. If it was the last one the Chat window closes;
+        // otherwise an adjacent tab comes to the front.
+        if let Some(idx) = self
+            .chat_tabs
+            .iter()
+            .position(|&(ts, tc, _)| ts == s && tc == cid)
+        {
+            let (_, _, slot) = self.chat_tabs.remove(idx);
+            self.chat_unread.remove(&(s, cid));
+            if chattabs::remove_panel(ui, ids::room_win(s, slot)) {
+                self.close_window(ui, ids::CHAT_WIN);
+                self.chat_selected = 0;
+            } else {
+                let sel = self.chat_selected.min(self.chat_tabs.len().saturating_sub(1));
+                self.select_tab(ui, sel);
+            }
         }
         if let Some(i) = self.servers.iter().position(|x| x.id == s) {
             self.servers[i].chats.remove(&cid);

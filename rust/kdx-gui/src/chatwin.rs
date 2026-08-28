@@ -51,11 +51,10 @@
 use kdx_ui::app::Ui;
 use kdx_ui::list::{Cell, Column, ListView, RowStyle, TextArea};
 use kdx_ui::widgets::{find, find_mut, widget_mut, Button, Label, Panel};
-use kdx_ui::window::Window;
 use kdx_ui::{Event, EventKind, Point, Rect, Widget, WidgetId};
 
+use crate::chattabs;
 use crate::ids;
-use crate::menu;
 use crate::session::{LinkState, ServerId};
 use crate::state::ServerState;
 use crate::text::{self, CLIP_CELL, CLIP_TITLE};
@@ -70,18 +69,13 @@ use crate::text::{self, CLIP_CELL, CLIP_TITLE};
 // window"*, and 210 is what fills it in.
 
 const GAP: i32 = 6;
+/// The design size a tab panel is built at, before [`chattabs::relayout`]
+/// hands it the window's live area. Only the ratios matter; `fit` re-derives
+/// every position from the area it is given.
 const WIN_W: i32 = 520;
 const WIN_H: i32 = 360;
+/// The narrowest the Chat window may be, which the button row still has to fit.
 const MIN_W: i32 = 330;
-const MIN_H: i32 = 210;
-
-/// Each new room window is offset by this much, wrapping after six — the same
-/// cascade `serverwin` and `pm` use, and for the same reason: the sixth must
-/// not open exactly under the fifth.
-const STAGGER: i32 = 18;
-const STAGGER_WRAP: usize = 6;
-const ORIGIN_X: i32 = 360;
-const ORIGIN_Y: i32 = 150;
 
 /// Who is in the room, to the right of the transcript.
 const MEMBERS_W: i32 = 150;
@@ -188,22 +182,17 @@ fn topic_line(st: &ServerState, chat_id: u32) -> String {
 /// `nth` is how many room windows have been opened this run, for the cascade.
 /// The caller keeps the id; the window set stays the authority on whether the
 /// window is still there — see [`refresh`].
-pub fn open(ui: &mut Ui, st: &ServerState, chat_id: u32, slot: usize, nth: usize) -> WidgetId {
+pub fn build_panel(ui: &Ui, st: &ServerState, _chat_id: u32, slot: usize) -> Panel {
     let th = ui.theme().clone();
     let s = st.id;
-    let off = STAGGER * (nth % STAGGER_WRAP) as i32;
-    let mut win = Window::new(
+    // The tab panel: id `room_win(s, slot)`, its children the per-slot ids. It
+    // is created at the tab area's origin (below the strip) and at the design
+    // size; `chattabs::relayout` gives it the live area and `fit` lays its
+    // children out within it.
+    let mut panel = Panel::new(
         ids::room_win(s, slot),
-        Rect::new(ORIGIN_X + off, ORIGIN_Y + off, WIN_W, WIN_H),
-        title_for(st, chat_id),
+        Rect::new(0, chattabs::STRIP_H, WIN_W, WIN_H),
     );
-    win.min_w = MIN_W;
-    win.min_h = MIN_H;
-    // The vendor keeps a chat window's own commands on its window menu, and so
-    // does `_make_chat_window`'s `win.extra_menu`. This is NOT the public
-    // room's menu: `Leave Chat` is live here and greyed there, which is the one
-    // thing the two menus disagree about.
-    win.extra_menu = menu::chat_window_menu(false);
 
     let log_w = WIN_W - 2 * GAP - MEMBERS_W - GAP;
     let log_h = WIN_H - BOTTOM_RESERVE - BASE_ENTRY_H - GAP - LOG_Y;
@@ -241,7 +230,7 @@ pub fn open(ui: &mut Ui, st: &ServerState, chat_id: u32, slot: usize, nth: usize
     .default(true);
 
     {
-        let c = win.content_mut().base_mut();
+        let c = panel.base_mut();
         c.add(Box::new(log));
         // The member list keeps the THEME's row height, which is the one
         // difference from the server's user list: that one is 34 px so a 32x32
@@ -280,16 +269,7 @@ pub fn open(ui: &mut Ui, st: &ServerState, chat_id: u32, slot: usize, nth: usize
                 .max_w(WIN_W - 2 * GAP),
         ));
     }
-
-    let id = ui.windows_mut().add_window(win);
-    ui.windows_mut().set_focus(Some(entry_id(s, slot)));
-    // `fit` before `refresh`, so the two labels and the button row are at their
-    // computed y before anything is written into them.
-    if let Some(w) = ui.windows_mut().window_mut(id) {
-        fit(w, s, slot);
-    }
-    refresh(ui, st, chat_id, slot);
-    id
+    panel
 }
 
 /// How wide the transcript's single column is: the list less the scrollbar and
@@ -307,7 +287,7 @@ fn log_col_w(list_w: i32) -> i32 {
 /// window is wrapped at the width it will be read at.
 pub fn log_width(ui: &Ui, s: ServerId, slot: usize) -> i32 {
     ui.windows()
-        .window(ids::room_win(s, slot))
+        .window(ids::CHAT_WIN)
         .and_then(|w| find(&w.content, log_id(s, slot)))
         .and_then(|w| w.as_any().downcast_ref::<ListView>())
         .and_then(|lv| lv.columns().first().map(|c| c.w - CELL_MARGIN))
@@ -327,16 +307,16 @@ pub fn refresh(ui: &mut Ui, st: &ServerState, chat_id: u32, slot: usize) {
     let s = st.id;
     let live = matches!(st.link, LinkState::Up);
     let joined = st.chats.get(&chat_id).is_some_and(|r| r.joined);
-    let title = title_for(st, chat_id);
     let status = status_line(st, chat_id);
     let topic = topic_line(st, chat_id);
     let th = ui.theme().clone();
-    let Some(w) = ui.windows_mut().window_mut(ids::room_win(s, slot)) else {
+    let Some(win) = ui.windows_mut().window_mut(ids::CHAT_WIN) else {
         return;
     };
-    w.title = title;
-    let cap = (w.content_mut().base().rect.w - 2 * GAP).max(40);
-    let c = w.content_mut();
+    let Some(c) = widget_mut::<Panel>(win.content_mut(), ids::room_win(s, slot)) else {
+        return;
+    };
+    let cap = (c.base().rect.w - 2 * GAP).max(40);
     set_log_rows(c, st, chat_id, log_id(s, slot));
     set_member_rows(c, st, chat_id, members_id(s, slot));
     // `text::relabel` and not `Label::set_text`: the cap a label elides at is
@@ -430,12 +410,15 @@ fn set_member_rows(content: &mut Panel, st: &ServerState, chat_id: u32, id: Widg
 /// room, and anything worth keeping belongs in the transcript.
 pub fn set_status(ui: &mut Ui, s: ServerId, slot: usize, line: &str) {
     let th = ui.theme().clone();
-    let Some(w) = ui.windows_mut().window_mut(ids::room_win(s, slot)) else {
+    let Some(win) = ui.windows_mut().window_mut(ids::CHAT_WIN) else {
         return;
     };
-    let cap = (w.content_mut().base().rect.w - 2 * GAP).max(40);
+    let Some(panel) = widget_mut::<Panel>(win.content_mut(), ids::room_win(s, slot)) else {
+        return;
+    };
+    let cap = (panel.base().rect.w - 2 * GAP).max(40);
     text::relabel(
-        w.content_mut(),
+        panel,
         status_id(s, slot),
         line,
         th.text_dim,
@@ -448,41 +431,43 @@ pub fn set_status(ui: &mut Ui, s: ServerId, slot: usize, line: &str) {
 // Geometry
 // =============================================================================
 
-/// Answer a `WindowResized`: fix what [`Window::reflow`] cannot know — the
-/// member list's height, the entry's growth, and the three rows below them.
-pub fn relayout(ui: &mut Ui, win: WidgetId) {
-    let Some(s) = ids::server_of(win) else {
-        return;
-    };
-    let Some(slot) = ids::room_slot_of(win) else {
+/// Lay out one room's tab panel from its own rect: fix what a tab switch or a
+/// window resize changed — the member list's height, the entry's growth, and
+/// the three rows below them. Called by [`chattabs::relayout`] for the front
+/// tab; `panel_id` is [`ids::room_win`]`(s, slot)`.
+pub fn fit_panel(ui: &mut Ui, panel_id: WidgetId) {
+    let (Some(s), Some(slot)) = (ids::server_of(panel_id), ids::room_slot_of(panel_id)) else {
         return;
     };
     let th = ui.theme().clone();
-    let Some(w) = ui.windows_mut().window_mut(win) else {
+    let Some(win) = ui.windows_mut().window_mut(ids::CHAT_WIN) else {
         return;
     };
-    fit(w, s, slot);
-    recap(w, s, slot, &th);
+    let Some(panel) = widget_mut::<Panel>(win.content_mut(), panel_id) else {
+        return;
+    };
+    fit(panel, s, slot);
+    recap(panel, s, slot, &th);
 }
 
-/// Re-elide the two labels for the width the window has now.
+/// Re-elide the two labels for the width the panel has now.
 ///
-/// Called from [`relayout`] and not only from [`refresh`], and the picture is
+/// Called from [`fit_panel`] and not only from [`refresh`], and the picture is
 /// why: `captures/rust17/gui-room-narrow.png` was first taken with a window
 /// dragged to its minimum and no event afterwards, and both lines were still
 /// eliding at the DESIGN width — so both were drawn about 50 px outside the
 /// frame, over the window behind. A cap that is only corrected by the next
 /// inbound message is a cap that is wrong for as long as nobody says anything.
-fn recap(w: &mut Window, s: ServerId, slot: usize, th: &kdx_ui::theme::Theme) {
-    let cap = (w.content_mut().base().rect.w - 2 * GAP).max(40);
+fn recap(c: &mut Panel, s: ServerId, slot: usize, th: &kdx_ui::theme::Theme) {
+    let cap = (c.base().rect.w - 2 * GAP).max(40);
     for (id, color) in [
         (topic_id(s, slot), th.text),
         (status_id(s, slot), th.text_dim),
     ] {
-        let now = widget_mut::<Label>(w.content_mut(), id)
+        let now = widget_mut::<Label>(c, id)
             .map(|l| l.text().to_string())
             .unwrap_or_default();
-        text::relabel(w.content_mut(), id, &now, color, th.font_small, cap);
+        text::relabel(c, id, &now, color, th.font_small, cap);
     }
 }
 
@@ -495,14 +480,17 @@ fn recap(w: &mut Window, s: ServerId, slot: usize, th: &kdx_ui::theme::Theme) {
 /// typing in half.
 pub fn on_grew(ui: &mut Ui, s: ServerId, slot: usize, rows: usize) {
     let th = ui.theme().clone();
-    let Some(w) = ui.windows_mut().window_mut(ids::room_win(s, slot)) else {
+    let Some(win) = ui.windows_mut().window_mut(ids::CHAT_WIN) else {
+        return;
+    };
+    let Some(panel) = widget_mut::<Panel>(win.content_mut(), ids::room_win(s, slot)) else {
         return;
     };
     let h = th.row_h * rows.clamp(1, MAX_ENTRY_ROWS) as i32 + 6;
-    if let Some(t) = widget_mut::<TextArea>(w.content_mut(), entry_id(s, slot)) {
+    if let Some(t) = widget_mut::<TextArea>(panel, entry_id(s, slot)) {
         t.base_mut().rect.h = h;
     }
-    fit(w, s, slot);
+    fit(panel, s, slot);
 }
 
 /// Place everything from the content panel's own size.
@@ -510,12 +498,11 @@ pub fn on_grew(ui: &mut Ui, s: ServerId, slot: usize, rows: usize) {
 /// Idempotent: run it twice on an unchanged window and nothing moves. That is
 /// the property `serverwin::fit` documents and the reason both files measure
 /// from `content.h - BOTTOM_RESERVE` rather than from a widget's last position.
-fn fit(w: &mut Window, s: ServerId, slot: usize) {
+fn fit(c: &mut Panel, s: ServerId, slot: usize) {
     let (content_w, content_h) = {
-        let r = w.content_mut().base().rect;
+        let r = c.base().rect;
         (r.w, r.h)
     };
-    let c = w.content_mut();
     let entry_h = find(&*c, entry_id(s, slot))
         .map(|t| t.base().rect.h)
         .unwrap_or(BASE_ENTRY_H);
@@ -630,10 +617,6 @@ pub fn on_event(
 ) -> Action {
     let s = st.id;
     match (&e.kind, e.id) {
-        (EventKind::WindowResized, id) if id == ids::room_win(s, slot) => {
-            relayout(ui, id);
-            Action::None
-        }
         (EventKind::Clicked, id) if id == send_id(s, slot) => send(ui, st, slot, chat_id),
         (EventKind::Submitted, id) if id == entry_id(s, slot) => send(ui, st, slot, chat_id),
         (EventKind::Grew(n), id) if id == entry_id(s, slot) => {
@@ -682,23 +665,28 @@ fn send(ui: &mut Ui, st: &ServerState, slot: usize, chat_id: u32) -> Action {
     let th = ui.theme().clone();
     let body;
     {
-        let Some(w) = ui.windows_mut().window_mut(ids::room_win(s, slot)) else {
+        let Some(win) = ui.windows_mut().window_mut(ids::CHAT_WIN) else {
             return Action::None;
         };
-        let Some(t) = widget_mut::<TextArea>(w.content_mut(), entry_id(s, slot)) else {
+        let Some(panel) = widget_mut::<Panel>(win.content_mut(), ids::room_win(s, slot)) else {
             return Action::None;
         };
-        // `TextArea` does not test `Base::enabled` anywhere (app contract
-        // §8.3), so a link that has gone down leaves a box you can still type
-        // into. Refusing here is what keeps the typing out of a socket that is
-        // not there.
-        if !t.base().enabled {
-            return Action::Status("not connected".to_string());
+        {
+            let Some(t) = widget_mut::<TextArea>(panel, entry_id(s, slot)) else {
+                return Action::None;
+            };
+            // `TextArea` does not test `Base::enabled` anywhere (app contract
+            // §8.3), so a link that has gone down leaves a box you can still
+            // type into. Refusing here is what keeps the typing out of a socket
+            // that is not there.
+            if !t.base().enabled {
+                return Action::Status("not connected".to_string());
+            }
+            body = t.text().trim().to_string();
+            t.set_text("");
+            t.base_mut().rect.h = th.row_h + 6;
         }
-        body = t.text().trim().to_string();
-        t.set_text("");
-        t.base_mut().rect.h = th.row_h + 6;
-        fit(w, s, slot);
+        fit(panel, s, slot);
     }
     if body.is_empty() {
         return Action::None;

@@ -895,6 +895,10 @@ pub struct Button {
     text: String,
     default: bool,
     pressed: bool,
+    /// Drawn permanently pressed-in — what a tab strip uses to show which tab
+    /// is the front one. Distinct from `pressed`, which lasts only while the
+    /// pointer is down.
+    selected: bool,
     /// A glyph at the left of the button, from the same eleven the menus use.
     ///
     /// `None` for every button but the sidebar's, and that is the point of
@@ -912,6 +916,7 @@ impl Button {
             text: text.into(),
             default: false,
             pressed: false,
+            selected: false,
             icon: None,
         }
     }
@@ -935,6 +940,22 @@ impl Button {
 
     pub fn is_default(&self) -> bool {
         self.default
+    }
+
+    /// Draw the button as the front tab — a builder for construction time.
+    pub fn selected(mut self, on: bool) -> Button {
+        self.selected = on;
+        self
+    }
+
+    /// Set the front-tab look after construction, which is how the strip flips
+    /// one tab off and another on.
+    pub fn set_selected(&mut self, on: bool) {
+        self.selected = on;
+    }
+
+    pub fn is_selected(&self) -> bool {
+        self.selected
     }
 
     pub fn set_text(&mut self, text: impl Into<String>) {
@@ -965,13 +986,18 @@ impl Widget for Button {
         let th = cx.theme;
         let (w, h) = (self.base.rect.w, self.base.rect.h);
         let r = Rect::new(at.x, at.y, w, h);
-        let face = if self.base.enabled {
-            th.body_light
-        } else {
+        // A selected (front-tab) button reads as pressed-in: the darker body
+        // face and the sunken bevel, held even when the pointer is elsewhere.
+        let sunk = self.pressed || self.selected;
+        // The darker body face for a disabled OR a selected (front-tab) button;
+        // the raised light face otherwise.
+        let face = if !self.base.enabled || self.selected {
             th.body
+        } else {
+            th.body_light
         };
         s.fill(r, face);
-        s.bevel(r, th.bevel_hi, th.bevel_lo, !self.pressed);
+        s.bevel(r, th.bevel_hi, th.bevel_lo, !sunk);
         if self.default {
             s.outline(Rect::new(at.x - 2, at.y - 2, w + 4, h + 4), th.accent_hi);
         }
@@ -980,7 +1006,7 @@ impl Widget for Button {
         } else {
             th.text_dim
         };
-        let off = if self.pressed { 1 } else { 0 };
+        let off = if sunk { 1 } else { 0 };
         // The glyph first, and it does NOT move the label. The sidebar's
         // buttons are 158 wide with a word in the middle of them, and shifting
         // that word right by an icon's width would take the column of ten out

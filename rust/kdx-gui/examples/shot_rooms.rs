@@ -42,7 +42,7 @@ use kdx_net::messages::{
 };
 use kdx_ui::app::Ui;
 use kdx_ui::list::TextArea;
-use kdx_ui::widgets::{find, widget_mut, MouseButton};
+use kdx_ui::widgets::{find, widget_mut, EventKind, MouseButton};
 use kdx_ui::{Event, Point, Widget};
 
 fn out(name: &str) -> PathBuf {
@@ -108,8 +108,16 @@ fn main() {
     // `on_activate`, and then furnished the way a server furnishes it: a 203
     // naming the room and everybody in it, some text, and a 210 topic.
     double_click_row(&mut c, &mut ui, ids::rooms_win(1), ids::rooms_list(1), 3);
+    // The room is a tab in the one Chat window now: `win` is its widget-id base,
+    // `chat` is the window those widgets live in.
     let win = ids::room_win(1, 0);
-    assert!(ui.windows().window(win).is_some(), "the room did not open");
+    let cwin = ids::CHAT_WIN;
+    assert!(
+        ui.windows()
+            .window(cwin)
+            .is_some_and(|w| find(&w.content, win).is_some()),
+        "the room did not open"
+    );
 
     // The name a peer can send: §6.1's strings are `u16be`, so this is the
     // largest a 203 can name a room. It is the title, the status line and the
@@ -135,7 +143,7 @@ fn main() {
     // --- the same, at the smallest size, with a four-line box --------------
     {
         let text = "four lines of it, typed with alt-Return between each\nsecond line\nthird line\nand the fourth, which is where a chat box stops growing";
-        if let Some(w) = ui.windows_mut().window_mut(win) {
+        if let Some(w) = ui.windows_mut().window_mut(cwin) {
             if let Some(t) = widget_mut::<TextArea>(w.content_mut(), win + 0x03) {
                 t.set_text(text);
             }
@@ -145,17 +153,23 @@ fn main() {
         // same function the event runs through.
         chatwin::on_grew(&mut ui, 1, 0, 4);
         // Through `Window::resize`, which is what a window manager's drag calls,
-        // so `reflow` runs exactly as it would under the mouse; then `relayout`,
-        // which is what the shell calls on the `WindowResized`.
-        if let Some(w) = ui.windows_mut().window_mut(win) {
-            w.resize(330, 210);
+        // so `reflow` runs exactly as it would under the mouse; then the
+        // `WindowResized`, which is what the shell lays the front tab out on.
+        if let Some(w) = ui.windows_mut().window_mut(cwin) {
+            w.resize(330, 260);
         }
-        chatwin::relayout(&mut ui, win);
+        c.on_frame(
+            &mut ui,
+            &[Event {
+                id: cwin,
+                kind: EventKind::WindowResized,
+            }],
+        );
         ui.render_sheet(Some(&out("gui-room-narrow")));
     }
 
     // --- the topic box, opened from that window's Topic… button ------------
-    click(&mut c, &mut ui, win, win + ids::CHAT_BTN + 1);
+    click(&mut c, &mut ui, cwin, win + ids::CHAT_BTN + 1);
     assert!(rooms::is_topic_open(&ui), "Topic… did not open the box");
     ui.render_sheet(Some(&out("gui-room-topic")));
     close(&mut c, &mut ui, ids::TOPIC_WIN);
@@ -164,7 +178,7 @@ fn main() {
     //
     // A room was chosen first, so the list offers PEOPLE — and only the ones
     // not already in it, which is the vendor's own rule for this window.
-    click(&mut c, &mut ui, win, win + ids::CHAT_BTN + 2);
+    click(&mut c, &mut ui, cwin, win + ids::CHAT_BTN + 2);
     assert!(rooms::is_invite_open(&ui), "Invite… did not open the box");
     ui.render_sheet(Some(&out("gui-room-invite")));
     close(&mut c, &mut ui, ids::INVITE_WIN);
@@ -342,9 +356,24 @@ fn close(c: &mut Client, ui: &mut Ui, win: kdx_ui::WidgetId) {
 }
 
 fn centre(ui: &Ui, win: kdx_ui::WidgetId, widget: kdx_ui::WidgetId) -> Point {
+    // Accumulate the origin through the tree: a chat tab's widgets sit in a
+    // nested panel, so their own rects are relative to it, not to the window.
+    fn walk(node: &dyn Widget, id: kdx_ui::WidgetId, ox: i32, oy: i32) -> Option<(i32, i32, i32, i32)> {
+        let r = node.base().rect;
+        let (ax, ay) = (ox + r.x, oy + r.y);
+        if node.base().id == id {
+            return Some((ax, ay, r.w, r.h));
+        }
+        for c in node.base().children.iter() {
+            if let Some(f) = walk(c.as_ref(), id, ax, ay) {
+                return Some(f);
+            }
+        }
+        None
+    }
     let w = ui.windows().window(win).expect("the window");
-    let r = find(&w.content, widget).expect("the widget").base().rect;
-    Point::new(r.x + r.w / 2, r.y + r.h / 2)
+    let (x, y, rw, rh) = walk(&w.content, widget, 0, 0).expect("the widget");
+    Point::new(x + rw / 2, y + rh / 2)
 }
 
 /// The middle of one ROW of a list — `ListView::row_at`'s own arithmetic.

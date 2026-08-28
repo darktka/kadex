@@ -216,8 +216,10 @@ fn a_hundred_kilobyte_topic_does_not_stall_the_thread() {
     click(&mut c, &mut ui, ids::rooms_btn(1, 0));
     let win = ids::room_win(1, 0);
     assert!(
-        ui.windows().window(win).is_some(),
-        "the room window did not open, so the topic line is not on screen"
+        ui.windows()
+            .window(ids::CHAT_WIN)
+            .is_some_and(|w| find(&w.content, win).is_some()),
+        "the room tab did not open, so the topic line is not on screen"
     );
     inbound(&mut c, &mut ui, NetEvent::ChatInfo {
         chat_id: room,
@@ -248,8 +250,8 @@ fn a_hundred_kilobyte_topic_does_not_stall_the_thread() {
     // And the label really did take it: a topic silently dropped would also be
     // fast. It must be CLIPPED rather than stored whole, which is the rule
     // `text::relabel` exists for.
-    // `chatwin`'s topic line is the room block's +0x05.
-    let shown = label_of(&ui, win, win + 0x05);
+    // `chatwin`'s topic line is the room block's +0x05, now inside CHAT_WIN.
+    let shown = label_of(&ui, ids::CHAT_WIN, win + 0x05);
     assert!(
         shown.len() < 4_096,
         "the topic line is holding {} bytes; it must be clipped before it is drawn",

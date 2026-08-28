@@ -267,6 +267,44 @@ pub const UPNP_WIN: WidgetId = 0x0024_0000;
 /// computer".
 pub const FILE_LAUNCH_WIN: WidgetId = 0x0025_0000;
 
+/// The one tabbed Chat window (§the tabbed-chat slice).
+///
+/// Every server's public chat and every named room live here as tabs, so six
+/// connections are one window with six tabs rather than six windows. The window
+/// itself owns the range `CHAT_WIN..CHAT_WIN + 0x10000`; its tab CONTENT keeps
+/// the per-server widget ids ([`chat_log`], [`room_win`] children, …), which
+/// route by [`server_of`]/[`block_of`] regardless of which window they sit in,
+/// so a tab's widgets need no renumbering to move in here.
+pub const CHAT_WIN: WidgetId = 0x0026_0000;
+
+/// The tab strip along the top of [`CHAT_WIN`].
+pub const CHAT_TABS: WidgetId = CHAT_WIN + 0x01;
+
+/// The tab buttons, one per open chat, in a range of their own so
+/// [`chat_tab_of`] can decode a click back to a tab index.
+pub const CHAT_TAB_BASE: WidgetId = CHAT_WIN + 0x1000;
+const CHAT_TAB_END: WidgetId = CHAT_WIN + 0x2000;
+
+/// The id of the `i`-th tab button.
+pub fn chat_tab(i: usize) -> WidgetId {
+    CHAT_TAB_BASE + i as WidgetId
+}
+
+/// Which tab a click landed on, if it is a tab button.
+pub fn chat_tab_of(id: WidgetId) -> Option<usize> {
+    if (CHAT_TAB_BASE..CHAT_TAB_END).contains(&id) {
+        Some((id - CHAT_TAB_BASE) as usize)
+    } else {
+        None
+    }
+}
+
+/// Whether an id belongs to the Chat window itself — its frame, its strip, or a
+/// tab button — as opposed to a per-server widget that merely lives inside it.
+pub fn owns_chat_tabs(id: WidgetId) -> bool {
+    (CHAT_WIN..CHAT_WIN + 0x0001_0000).contains(&id)
+}
+
 // =============================================================================
 // The sidebar's buttons
 // =============================================================================

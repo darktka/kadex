@@ -40,7 +40,7 @@ use kdx_net::messages::{
 use kdx_ui::app::Ui;
 use kdx_ui::list::ListView;
 use kdx_ui::widgets::{find, widget_mut, Event, EventKind, Label, TextField};
-use kdx_ui::{Point, Widget, WidgetId};
+use kdx_ui::{Point, WidgetId};
 
 // =============================================================================
 // The harness
@@ -184,6 +184,49 @@ fn label_of(ui: &Ui, win: WidgetId, id: WidgetId) -> String {
         .unwrap_or_default()
 }
 
+// --- the tabbed Chat window ------------------------------------------------
+//
+// Named rooms are no longer windows of their own: each is a tab panel inside
+// the one `ids::CHAT_WIN`. These helpers ask about a room's tab the way the old
+// tests asked about its window.
+
+/// Whether a room's tab panel is present in the Chat window.
+fn room_open(ui: &Ui, s: kdx_gui::session::ServerId, slot: usize) -> bool {
+    ui.windows()
+        .window(ids::CHAT_WIN)
+        .map(|w| find(&w.content, ids::room_win(s, slot)).is_some())
+        .unwrap_or(false)
+}
+
+/// The text on the `i`-th tab button, dot and all.
+fn tab_label(ui: &Ui, i: usize) -> String {
+    label_button(ui, ids::CHAT_WIN, ids::chat_tab(i))
+}
+
+/// A button's label — the tab strip's buttons, unlike the room's own, carry
+/// their text in a `Button`, not a `Label`.
+fn label_button(ui: &Ui, win: WidgetId, id: WidgetId) -> String {
+    find(&ui.windows().window(win).expect("the window").content, id)
+        .and_then(|w| w.as_any().downcast_ref::<kdx_ui::widgets::Button>())
+        .map(|b| b.text().to_string())
+        .unwrap_or_default()
+}
+
+/// Drive a real `WindowResized` for the Chat window through the client, then
+/// resize the window first so the event has something to lay out to.
+fn resize_chat(c: &mut Client, ui: &mut Ui, w: i32, h: i32) {
+    if let Some(x) = ui.windows_mut().window_mut(ids::CHAT_WIN) {
+        x.resize(w, h);
+    }
+    c.on_frame(
+        ui,
+        &[Event {
+            id: ids::CHAT_WIN,
+            kind: EventKind::WindowResized,
+        }],
+    );
+}
+
 /// Click a widget by handing the client the event the widget would emit.
 ///
 /// A real `Clicked` through `Client::on_frame`, which is the seam the winit
@@ -310,23 +353,30 @@ fn joining_a_room_sends_202_and_titles_the_window_by_its_address_and_id() {
             .any(|x| matches!(x, NetCmd::Join { chat_id } if *chat_id == MADE)),
         "no 202 went out"
     );
+    // The room is a tab in the one Chat window now, not a window of its own.
     let win = ids::room_win(1, 0);
-    let w = ui.windows().window(win).expect("the room window");
-    assert_eq!(w.title, "Chat: kdx.example.org:10600 #1993642396");
+    assert!(room_open(&ui, 1, 0), "no room tab was opened");
+    assert_eq!(
+        ui.windows().window(ids::CHAT_WIN).unwrap().title,
+        "Chat",
+        "the Chat window's own title is the constant, not any one room's"
+    );
 
-    // A rename moves the STATUS line and leaves the title alone.
+    // A rename moves the STATUS line and the tab label, and there is no window
+    // title left to move — which is the whole reason the name never lived in
+    // one: 220 renames a room under us.
     inbound(&mut c, &mut ui, info(MADE, "The Snug", &[41, 42]));
     inbound(&mut c, &mut ui, NetEvent::UserChanged(user(41, "wren")));
     inbound(&mut c, &mut ui, info(MADE, "The Other Snug", &[41, 42]));
-    let w = ui.windows().window(win).expect("the room window");
-    assert_eq!(
-        w.title, "Chat: kdx.example.org:10600 #1993642396",
-        "a 220 renaming the room must not move the title"
+    assert!(
+        label_of(&ui, ids::CHAT_WIN, win + 0x06).starts_with("The Other Snug"),
+        "the name belongs on the status line: {:?}",
+        label_of(&ui, ids::CHAT_WIN, win + 0x06)
     );
     assert!(
-        label_of(&ui, win, win + 0x06).starts_with("The Other Snug"),
-        "the name belongs on the status line: {:?}",
-        label_of(&ui, win, win + 0x06)
+        tab_label(&ui, 0).contains("The Other Snug"),
+        "the name belongs on the tab too: {:?}",
+        tab_label(&ui, 0)
     );
 }
 
@@ -361,7 +411,7 @@ fn the_public_room_has_no_window_of_its_own_and_cannot_be_left() {
     // And the command behind the button refuses too, on the window's own line.
     click(&mut c, &mut ui, ids::rooms_btn(1, 1));
     assert!(cmds(&rx).is_empty(), "nothing may go out for a refused Leave");
-    assert!(ui.windows().window(ids::room_win(1, 0)).is_none());
+    assert!(!room_open(&ui, 1, 0), "the public room opens no tab");
 }
 
 /// A leave is a 204, the window goes, and the transcript with it.
@@ -376,10 +426,10 @@ fn leaving_a_room_sends_204_and_closes_its_window() {
     click(&mut c, &mut ui, ids::rooms_btn(1, 0));
     inbound(&mut c, &mut ui, info(MADE, "The Snug", &[41]));
     let win = ids::room_win(1, 0);
-    assert!(ui.windows().window(win).is_some());
+    assert!(room_open(&ui, 1, 0), "no room tab");
     let _ = cmds(&rx);
 
-    // From the room window's own Leave button.
+    // From the room tab's own Leave button.
     click(&mut c, &mut ui, win + ids::CHAT_BTN + 3);
     assert!(
         cmds(&rx)
@@ -387,7 +437,12 @@ fn leaving_a_room_sends_204_and_closes_its_window() {
             .any(|x| matches!(x, NetCmd::Leave { chat_id } if *chat_id == MADE)),
         "no 204 went out"
     );
-    assert!(ui.windows().window(win).is_none(), "the window stayed");
+    assert!(!room_open(&ui, 1, 0), "the tab stayed");
+    // The last tab going takes the whole Chat window with it.
+    assert!(
+        ui.windows().window(ids::CHAT_WIN).is_none(),
+        "the Chat window should close when its last tab leaves"
+    );
     assert!(
         !c.server(1).unwrap().chats.contains_key(&MADE),
         "a room we have left keeps no membership and no transcript"
@@ -565,10 +620,11 @@ fn a_221_takes_the_room_out_of_the_list_and_keeps_the_window() {
         "a deleted room stops being offered for joining"
     );
     assert!(
-        ui.windows().window(win).is_some(),
-        "the window stays: a window that vanishes with its conversation in it \
+        room_open(&ui, 1, 0),
+        "the tab stays: a tab that vanishes with its conversation in it \
          is how a person loses what they were reading"
     );
+    let _ = win;
     let room = &c.server(1).unwrap().chats[&MADE];
     assert!(room.rows.len() > before, "it says so in the transcript");
     assert!(!room.joined);
@@ -613,7 +669,7 @@ fn an_invitation_lands_in_the_public_transcript_and_opens_nothing() {
     assert!(said.contains("The Snug"), "{said}");
     assert!(said.contains(&MADE.to_string()), "the id is what Join needs: {said}");
     assert!(
-        ui.windows().window(ids::room_win(1, 0)).is_none(),
+        !room_open(&ui, 1, 0) && ui.windows().window(ids::CHAT_WIN).is_none(),
         "nothing may be opened by somebody else's click"
     );
     assert!(ui.windows().window(ids::rooms_win(1)).is_none());
@@ -645,11 +701,11 @@ fn a_room_named_by_a_hostile_peer_does_not_stall_the_thread() {
         took < Duration::from_secs(2),
         "a 65,535-byte room name took {took:?}"
     );
-    let w = ui.windows().window(ids::room_win(1, 0)).unwrap();
+    assert!(room_open(&ui, 1, 0), "no room tab");
     assert!(
-        w.title.chars().count() <= kdx_gui::text::CLIP_TITLE,
-        "the title is clipped: {} chars",
-        w.title.chars().count()
+        tab_label(&ui, 0).chars().count() <= kdx_gui::text::CLIP_CELL + 2,
+        "the tab label is clipped (the two-char lamp slot aside): {} chars",
+        tab_label(&ui, 0).chars().count()
     );
     assert!(
         c.server(1).unwrap().room_name(MADE).chars().count() <= kdx_gui::text::CLIP_CELL,
@@ -794,23 +850,24 @@ fn every_new_window_is_titled_the_way_this_client_titles_windows() {
             .clone()
     };
     assert_eq!(title(ids::rooms_win(1)), "Chat Rooms: kdx.example.org:10600");
-    assert_eq!(
-        title(ids::room_win(1, 0)),
-        "Chat: kdx.example.org:10600 #1993642396"
-    );
+    // A named room is a tab now, not a window — the one Chat window is titled by
+    // what it is, and the room's address-and-id lives on its tab.
+    assert_eq!(title(ids::CHAT_WIN), "Chat");
     assert_eq!(title(ids::NEW_ROOM_WIN), "KDX New Chat Room");
     assert_eq!(title(ids::TOPIC_WIN), "KDX Chat Topic");
     assert_eq!(title(ids::INVITE_WIN), "KDX Invite To Chat");
 }
 
-/// The room window survives every size it can be dragged to.
+/// A room's tab panel survives every size the Chat window can be dragged to.
 ///
-/// `serverwin::the_layout_survives_every_size`, for the window this slice adds:
+/// `serverwin::the_layout_survives_every_size`, for the tab this slice adds:
 /// the transcript never disappears, the entry is anchored to the bottom, and
-/// the three rows below it stay inside the frame.
+/// the three rows below it stay inside the panel. The panel's children carry
+/// panel-relative coordinates, so the frame they stay inside is the tab area,
+/// not the whole window.
 #[test]
-fn the_room_window_survives_every_size() {
-    home("the_room_window_survives_every_size");
+fn the_room_tab_survives_every_size() {
+    home("the_room_tab_survives_every_size");
     let mut ui = ui();
     let (mut c, _rx) = connected(&mut ui);
     inbound(&mut c, &mut ui, chat_list(&stock()));
@@ -820,13 +877,11 @@ fn the_room_window_survives_every_size() {
     let win = ids::room_win(1, 0);
 
     for (w, h) in [(330, 210), (100, 60), (520, 360), (900, 700), (330, 210)] {
-        if let Some(x) = ui.windows_mut().window_mut(win) {
-            x.resize(w, h);
-        }
-        chatwin::relayout(&mut ui, win);
-        let x = ui.windows().window(win).unwrap();
-        let content_h = x.content.base().rect.h;
-        let content_w = x.content.base().rect.w;
+        resize_chat(&mut c, &mut ui, w, h);
+        let x = ui.windows().window(ids::CHAT_WIN).unwrap();
+        let panel = find(&x.content, win).expect("the tab panel").base().rect;
+        let content_h = panel.h;
+        let content_w = panel.w;
         let rect = |id| find(&x.content, id).expect("the widget").base().rect;
         let log = rect(win + 0x01);
         let members = rect(win + 0x02);
@@ -856,14 +911,11 @@ fn the_room_window_survives_every_size() {
     }
 }
 
-/// A room window's geometry is remembered only while it is the ONLY one open.
-///
-/// `Client::geom_key`'s `Block::Pm` rule, applied to rooms: two of them are a
-/// cascade, and a cascade has no single box to be — writing one anyway would
-/// mean the second window silently overruled where the first was dragged.
+/// Two rooms are two tabs in the one Chat window, not two windows — which is
+/// the whole point of this slice: six connections were six windows to watch.
 #[test]
-fn two_room_windows_are_a_cascade_and_neither_speaks_for_the_line() {
-    home("two_room_windows_are_a_cascade_and_neither_speaks_for_the_line");
+fn two_rooms_are_two_tabs_in_one_window() {
+    home("two_rooms_are_two_tabs_in_one_window");
     let mut ui = ui();
     let (mut c, _rx) = connected(&mut ui);
     inbound(&mut c, &mut ui, chat_list(&stock()));
@@ -871,17 +923,16 @@ fn two_room_windows_are_a_cascade_and_neither_speaks_for_the_line() {
 
     select(&mut c, &mut ui, ids::rooms_win(1), ids::rooms_list(1), 3);
     click(&mut c, &mut ui, ids::rooms_btn(1, 0));
-    let first = ui.windows().window(ids::room_win(1, 0)).unwrap().rect();
+    assert!(room_open(&ui, 1, 0), "the first room opened no tab");
 
     select(&mut c, &mut ui, ids::rooms_win(1), ids::rooms_list(1), 1);
     click(&mut c, &mut ui, ids::rooms_btn(1, 0));
-    let second = ui.windows().window(ids::room_win(1, 1)).unwrap().rect();
+    assert!(room_open(&ui, 1, 1), "the second room opened no tab");
 
-    assert_ne!(
-        Point::new(first.x, first.y),
-        Point::new(second.x, second.y),
-        "the second room window must not open exactly under the first"
-    );
+    // One Chat window, two tab buttons — the second did not spawn a window.
+    assert!(ui.windows().window(ids::CHAT_WIN).is_some());
+    assert!(!tab_label(&ui, 0).is_empty(), "no first tab button");
+    assert!(!tab_label(&ui, 1).is_empty(), "no second tab button");
     // Two rooms, two slots, and the slots are not reused within the run.
     let st = c.server(1).unwrap();
     assert_eq!(st.room_at(0), Some(MADE));
@@ -939,10 +990,11 @@ fn a_window_menu_acts_on_its_own_window_and_not_on_the_last_context() {
     );
     ui.windows_mut().close_menu();
 
-    // Now raise the ROOM window and pick Clear Text off its window menu.
-    let win = ids::room_win(1, 0);
+    // Now raise the Chat window — its front tab is the snug — and pick Clear
+    // Text off its window menu. It must act on the tab in front, not on the
+    // public transcript that was second-clicked last.
     let mut ev = Vec::new();
-    ui.windows_mut().raise_window(win, &mut ev);
+    ui.windows_mut().raise_window(ids::CHAT_WIN, &mut ev);
     c.on_frame(&mut ui, &ev);
     c.on_frame(
         &mut ui,
