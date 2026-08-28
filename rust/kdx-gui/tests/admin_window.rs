@@ -61,6 +61,27 @@ fn client(name: &str) -> (Ui, Client, Receiver<NetCmd>) {
     (ui, c, rx)
 }
 
+/// A widget's absolute rect in its window's content coordinates, origin
+/// accumulated through the tree (a chat tab's widgets sit in a nested panel).
+fn abs_rect(ui: &Ui, win: WidgetId, id: WidgetId) -> kdx_ui::Rect {
+    use kdx_ui::Widget;
+    fn walk(node: &dyn Widget, id: WidgetId, ox: i32, oy: i32) -> Option<kdx_ui::Rect> {
+        let r = node.base().rect;
+        let (ax, ay) = (ox + r.x, oy + r.y);
+        if node.base().id == id {
+            return Some(kdx_ui::Rect::new(ax, ay, r.w, r.h));
+        }
+        for c in node.base().children.iter() {
+            if let Some(f) = walk(c.as_ref(), id, ax, ay) {
+                return Some(f);
+            }
+        }
+        None
+    }
+    let w = ui.windows().window(win).expect("window");
+    walk(&w.content, id, 0, 0).expect("widget")
+}
+
 fn sent(rx: &Receiver<NetCmd>) -> Vec<(u32, Vec<u8>)> {
     let mut out = Vec::new();
     while let Ok(cmd) = rx.try_recv() {
@@ -123,13 +144,11 @@ fn kicking(name: &str) -> (Ui, Client, Receiver<NetCmd>) {
     c.on_frame(&mut ui, &[]);
     let _ = sent(&rx);
 
-    // Second-click the user list and pick Kick / Ban…
-    let win = ids::server_win(1);
+    // Second-click the user list and pick Kick / Ban… The user list is a tab
+    // in the one Chat window now, so its widgets live in a nested panel.
+    let win = ids::CHAT_WIN;
     let list = ids::user_list(1);
-    let r = {
-        let w = ui.windows().window(win).expect("window");
-        find(&w.content, list).expect("the list").base().rect
-    };
+    let r = abs_rect(&ui, win, list);
     let h = ui.theme().row_h;
     let p = Point::new(r.x + 20, r.y + h + 1 + h / 2);
     let mut ev: Vec<Event> = Vec::new();

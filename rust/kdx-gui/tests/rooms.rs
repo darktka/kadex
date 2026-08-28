@@ -374,9 +374,9 @@ fn joining_a_room_sends_202_and_titles_the_window_by_its_address_and_id() {
         label_of(&ui, ids::CHAT_WIN, win + 0x06)
     );
     assert!(
-        tab_label(&ui, 0).contains("The Other Snug"),
+        tab_label(&ui, 1).contains("The Other Snug"),
         "the name belongs on the tab too: {:?}",
-        tab_label(&ui, 0)
+        tab_label(&ui, 1)
     );
 }
 
@@ -438,10 +438,10 @@ fn leaving_a_room_sends_204_and_closes_its_window() {
         "no 204 went out"
     );
     assert!(!room_open(&ui, 1, 0), "the tab stayed");
-    // The last tab going takes the whole Chat window with it.
+    // The Chat window stays: the public chat's tab is still in it.
     assert!(
-        ui.windows().window(ids::CHAT_WIN).is_none(),
-        "the Chat window should close when its last tab leaves"
+        ui.windows().window(ids::CHAT_WIN).is_some(),
+        "the Chat window closed even though the public tab remains"
     );
     assert!(
         !c.server(1).unwrap().chats.contains_key(&MADE),
@@ -497,7 +497,7 @@ fn a_topic_goes_out_as_209_and_only_the_210_writes_anything() {
     assert_eq!(room.topic_by, "wren");
     assert!(room.rows.len() > before, "the 210 says so in the transcript");
     assert_eq!(
-        label_of(&ui, ids::server_win(1), ids::srv_topic(1)),
+        label_of(&ui, ids::CHAT_WIN, ids::srv_topic(1)),
         "Topic: be civil — set by wren"
     );
 
@@ -506,7 +506,7 @@ fn a_topic_goes_out_as_209_and_only_the_210_writes_anything() {
     inbound(&mut c, &mut ui, topic_push(PUBLIC_CHAT, 41, "wren", ""));
     assert_eq!(c.server(1).unwrap().chats[&PUBLIC_CHAT].topic, "");
     assert_eq!(
-        label_of(&ui, ids::server_win(1), ids::srv_topic(1)),
+        label_of(&ui, ids::CHAT_WIN, ids::srv_topic(1)),
         "No topic"
     );
 }
@@ -669,8 +669,8 @@ fn an_invitation_lands_in_the_public_transcript_and_opens_nothing() {
     assert!(said.contains("The Snug"), "{said}");
     assert!(said.contains(&MADE.to_string()), "the id is what Join needs: {said}");
     assert!(
-        !room_open(&ui, 1, 0) && ui.windows().window(ids::CHAT_WIN).is_none(),
-        "nothing may be opened by somebody else's click"
+        !room_open(&ui, 1, 0),
+        "no room tab may be opened by somebody else's click"
     );
     assert!(ui.windows().window(ids::rooms_win(1)).is_none());
 }
@@ -703,9 +703,9 @@ fn a_room_named_by_a_hostile_peer_does_not_stall_the_thread() {
     );
     assert!(room_open(&ui, 1, 0), "no room tab");
     assert!(
-        tab_label(&ui, 0).chars().count() <= kdx_gui::text::CLIP_CELL + 2,
+        tab_label(&ui, 1).chars().count() <= kdx_gui::text::CLIP_CELL + 2,
         "the tab label is clipped (the two-char lamp slot aside): {} chars",
-        tab_label(&ui, 0).chars().count()
+        tab_label(&ui, 1).chars().count()
     );
     assert!(
         c.server(1).unwrap().room_name(MADE).chars().count() <= kdx_gui::text::CLIP_CELL,
@@ -783,12 +783,21 @@ fn a_rooms_lines_are_wrapped_to_its_own_window() {
     let st = c.server(1).unwrap();
     let in_room = st.chats[&MADE].rows.len();
     let in_public = st.chats[&PUBLIC_CHAT].rows.len();
-    assert!(
-        in_room > in_public,
-        "the room's window is narrower, so the same line folds into MORE rows \
-         there: room {in_room}, public {in_public}"
+    // The room and the public chat are both tabs in the one Chat window now, but
+    // their logs are different widths — a named room's member list is not the
+    // same width as the server's user list — so the SAME line folds into a
+    // different number of rows in each. The point the test is for stands: each
+    // transcript is wrapped to ITS OWN width, not the other's.
+    assert!(in_room > 0 && in_public > 0, "both folded to something");
+    assert_ne!(
+        in_room, in_public,
+        "the same line folded to the same count, so the two share a width"
     );
-    assert!(chatwin::log_width(&ui, 1, 0) < kdx_gui::serverwin::log_width(&ui, 1));
+    assert_ne!(
+        chatwin::log_width(&ui, 1, 0),
+        kdx_gui::serverwin::log_width(&ui, 1),
+        "the room and the public chat wrap to the same width"
+    );
 }
 
 /// **Three of the four are built now; the fourth is voice.**
@@ -923,8 +932,8 @@ fn a_background_room_lights_its_tab_lamp() {
     inbound(&mut c, &mut ui, NetEvent::UserChanged(user(41, "wren")));
     open_rooms(&mut c, &mut ui);
 
-    // Two rooms: MADE on tab 0, chat id 2 on tab 1 — tab 1 opened last, so it
-    // is the one in front.
+    // The public chat is tab 0. Two named rooms follow: MADE on tab 1, chat id
+    // 2 on tab 2 — tab 2 opened last, so it is the one in front.
     select(&mut c, &mut ui, ids::rooms_win(1), ids::rooms_list(1), 3);
     click(&mut c, &mut ui, ids::rooms_btn(1, 0));
     inbound(&mut c, &mut ui, info(MADE, "The Snug", &[41]));
@@ -932,9 +941,9 @@ fn a_background_room_lights_its_tab_lamp() {
     click(&mut c, &mut ui, ids::rooms_btn(1, 0));
 
     let dot = '\u{25CF}';
-    assert!(!tab_label(&ui, 0).starts_with(dot), "nothing is unread yet");
+    assert!(!tab_label(&ui, 1).starts_with(dot), "MADE is not unread yet");
 
-    // A line arrives for the BACKGROUND room (MADE, tab 0).
+    // A line arrives for the BACKGROUND room (MADE, tab 1).
     inbound(
         &mut c,
         &mut ui,
@@ -945,22 +954,22 @@ fn a_background_room_lights_its_tab_lamp() {
         },
     );
     assert!(
-        tab_label(&ui, 0).starts_with(dot),
+        tab_label(&ui, 1).starts_with(dot),
         "the background tab did not light: {:?}",
-        tab_label(&ui, 0)
+        tab_label(&ui, 1)
     );
     assert!(
-        !tab_label(&ui, 1).starts_with(dot),
+        !tab_label(&ui, 2).starts_with(dot),
         "the front tab must never light: {:?}",
-        tab_label(&ui, 1)
+        tab_label(&ui, 2)
     );
 
     // Coming to the tab puts its lamp out.
-    click(&mut c, &mut ui, ids::chat_tab(0));
+    click(&mut c, &mut ui, ids::chat_tab(1));
     assert!(
-        !tab_label(&ui, 0).starts_with(dot),
+        !tab_label(&ui, 1).starts_with(dot),
         "selecting the tab did not clear its lamp: {:?}",
-        tab_label(&ui, 0)
+        tab_label(&ui, 1)
     );
 }
 
@@ -982,10 +991,11 @@ fn two_rooms_are_two_tabs_in_one_window() {
     click(&mut c, &mut ui, ids::rooms_btn(1, 0));
     assert!(room_open(&ui, 1, 1), "the second room opened no tab");
 
-    // One Chat window, two tab buttons — the second did not spawn a window.
+    // One Chat window; the public chat is tab 0 and the two rooms are tabs 1
+    // and 2 — the second room did not spawn a window.
     assert!(ui.windows().window(ids::CHAT_WIN).is_some());
-    assert!(!tab_label(&ui, 0).is_empty(), "no first tab button");
-    assert!(!tab_label(&ui, 1).is_empty(), "no second tab button");
+    assert!(!tab_label(&ui, 1).is_empty(), "no first room tab");
+    assert!(!tab_label(&ui, 2).is_empty(), "no second room tab");
     // Two rooms, two slots, and the slots are not reused within the run.
     let st = c.server(1).unwrap();
     assert_eq!(st.room_at(0), Some(MADE));

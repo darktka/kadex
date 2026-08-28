@@ -105,9 +105,29 @@ fn pm_in(from: u32, text: &str) -> NetEvent {
 /// The window's own position is no longer added: every KDX window is a real
 /// operating-system window, input arrives per window, and the content panel is
 /// `(0, 0, w, h)`.
-fn centre(ui: &Ui, win: kdx_ui::WidgetId, widget: kdx_ui::WidgetId) -> Point {
+/// A widget's absolute rect in its window's content coordinates, origin
+/// accumulated through the tree (a chat tab's widgets sit in a nested panel).
+fn abs_rect(ui: &Ui, win: kdx_ui::WidgetId, id: kdx_ui::WidgetId) -> kdx_ui::Rect {
+    use kdx_ui::Widget;
+    fn walk(node: &dyn Widget, id: kdx_ui::WidgetId, ox: i32, oy: i32) -> Option<kdx_ui::Rect> {
+        let r = node.base().rect;
+        let (ax, ay) = (ox + r.x, oy + r.y);
+        if node.base().id == id {
+            return Some(kdx_ui::Rect::new(ax, ay, r.w, r.h));
+        }
+        for c in node.base().children.iter() {
+            if let Some(f) = walk(c.as_ref(), id, ax, ay) {
+                return Some(f);
+            }
+        }
+        None
+    }
     let w = ui.windows().window(win).expect("the window");
-    let r = find(&w.content, widget).expect("the widget").base().rect;
+    walk(&w.content, id, 0, 0).expect("the widget")
+}
+
+fn centre(ui: &Ui, win: kdx_ui::WidgetId, widget: kdx_ui::WidgetId) -> Point {
+    let r = abs_rect(ui, win, widget);
     Point::new(r.x + r.w / 2, r.y + r.h / 2)
 }
 
@@ -133,7 +153,10 @@ fn row_point(ui: &Ui, win: kdx_ui::WidgetId, list: kdx_ui::WidgetId, row: i32) -
         .as_any()
         .downcast_ref::<ListView>()
         .expect("a ListView");
-    let r = lv.base().rect;
+    // The header/no-header question comes from the widget; the position from its
+    // ABSOLUTE rect, so a list nested in a chat tab is clicked where it is drawn.
+    let _ = lv.base().rect;
+    let r = abs_rect(ui, win, list);
     // `ListView` does not report whether it has a header band, so this is
     // derived from the only thing that can be seen from outside: a headerless
     // list is built with `Column::new("", …)` and every headed one names its
@@ -278,7 +301,7 @@ fn a_message_for_a_server_with_no_window_still_arrives() {
     let _rx = attach_silent(&mut c, 1, "127.0.0.1", 10600);
 
     // Nothing of this server's is on screen, and that is the point.
-    assert!(ui.windows().window(ids::server_win(1)).is_none());
+    assert!(ui.windows().window(ids::CHAT_WIN).is_none());
     assert!(!pm::is_inbox_open(&ui));
     assert!(!lamp_is_alerting(&ui));
 
@@ -583,7 +606,7 @@ fn new_with_no_selection_says_what_to_do() {
 
     // Select a user in the server window, and now it opens a conversation with
     // them — the Python's fallback, driven the way a person drives it.
-    click_row(&mut c, &mut ui, ids::server_win(1), ids::user_list(1), 0);
+    click_row(&mut c, &mut ui, ids::CHAT_WIN, ids::user_list(1), 0);
     // Selecting in the server window raised it over the inbox, and the inbox's
     // buttons are under it. Bring it back the way a person would.
     click(&mut c, &mut ui, ids::SIDEBAR_WIN, ids::sb_item(3));
@@ -610,7 +633,7 @@ fn double_clicking_a_user_opens_a_conversation_with_them() {
     c.on_frame(&mut ui, &[]);
     assert!(ui.windows().window(ids::pm_win(1, 0)).is_none());
 
-    double_click_row(&mut c, &mut ui, ids::server_win(1), ids::user_list(1), 0);
+    double_click_row(&mut c, &mut ui, ids::CHAT_WIN, ids::user_list(1), 0);
     let w = ui
         .windows()
         .window(ids::pm_win(1, 0))
@@ -640,7 +663,7 @@ fn double_clicking_yourself_says_so_rather_than_opening_a_window() {
     );
     c.on_frame(&mut ui, &[]);
 
-    double_click_row(&mut c, &mut ui, ids::server_win(1), ids::user_list(1), 0);
+    double_click_row(&mut c, &mut ui, ids::CHAT_WIN, ids::user_list(1), 0);
     assert!(
         ui.windows().window(ids::pm_win(1, 0)).is_none(),
         "it opened a conversation with the user themselves"

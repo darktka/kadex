@@ -40,13 +40,16 @@ use kdx_ui::{Point, Rect, Widget, WidgetId};
 use crate::ids;
 use crate::text::{self, CLIP_CELL};
 
-/// The window's declared size, and the smallest it may be dragged.
-const WIN_W: i32 = 560;
-const WIN_H: i32 = 380;
+/// The window's declared size, and the smallest it may be dragged. Sized for
+/// the roomier of its tabs — a server's public chat, whose user list is wider
+/// than a room's membership — so `content` is 658 wide and the public tab's
+/// layout lands on `serverwin`'s own design widths.
+const WIN_W: i32 = 658;
+const WIN_H: i32 = 458;
 const MIN_W: i32 = 360;
-const MIN_H: i32 = 220;
-const ORIGIN_X: i32 = 340;
-const ORIGIN_Y: i32 = 120;
+const MIN_H: i32 = 240;
+const ORIGIN_X: i32 = 300;
+const ORIGIN_Y: i32 = 96;
 
 /// The tab strip along the top: its height, and one tab button's size.
 pub const STRIP_H: i32 = 26;
@@ -80,6 +83,11 @@ pub fn ensure_window(ui: &mut Ui) -> WidgetId {
     );
     win.min_w = MIN_W;
     win.min_h = MIN_H;
+    // The chat window's own commands (Clear Text, Leave Chat, …) belong to this
+    // one window now; they act on whichever tab is in front — `Leave Chat` is
+    // live here and refused for a public tab in the handler, so the menu offers
+    // it either way. `crate::serverwin` and `crate::chatwin` used to carry it.
+    win.extra_menu = crate::menu::chat_window_menu(false);
     {
         let strip = Panel::new(ids::CHAT_TABS, Rect::new(0, 0, WIN_W, STRIP_H));
         win.content_mut().base_mut().add(Box::new(strip));
@@ -206,12 +214,23 @@ pub fn relayout(ui: &mut Ui, tabs: &[Tab], selected: usize) {
         }
     }
     // Every panel's own layout (member-list height, entry growth, the rows
-    // below) is chatwin's to fix from the panel's new rect. All of them, not
-    // just the front one: a background tab laid out at the live width wraps its
-    // incoming lines to the width it will be read at, not the design width.
+    // below) is its module's to fix from the panel's new rect — a public-chat
+    // tab is `serverwin`'s, a named room's is `chatwin`'s, told apart by the
+    // block its panel id decodes to. All of them, not just the front one: a
+    // background tab laid out at the live width wraps its incoming lines to the
+    // width it will be read at, not the design width.
     let _ = selected;
     for tab in tabs {
-        crate::chatwin::fit_panel(ui, tab.panel_id);
+        fit_one(ui, tab.panel_id);
+    }
+}
+
+/// Lay out one tab's panel, dispatching by whether it is a server's public chat
+/// or a named room.
+fn fit_one(ui: &mut Ui, panel_id: WidgetId) {
+    match ids::block_of(panel_id).map(|(_, b)| b) {
+        Some(ids::Block::Server) => crate::serverwin::fit_panel(ui, panel_id),
+        _ => crate::chatwin::fit_panel(ui, panel_id),
     }
 }
 

@@ -177,7 +177,7 @@ fn abs_rect(ui: &Ui, win: kdx_ui::WidgetId, id: kdx_ui::WidgetId) -> Rect {
 /// What one server window's status label says — where the announced name and
 /// the link state live now that the title is the stable `Chat: host:port`.
 fn status_of(ui: &Ui, s: kdx_gui::session::ServerId) -> String {
-    let Some(w) = ui.windows().window(ids::server_win(s)) else {
+    let Some(w) = ui.windows().window(ids::CHAT_WIN) else {
         return String::new();
     };
     find(&w.content, ids::srv_status(s))
@@ -187,7 +187,7 @@ fn status_of(ui: &Ui, s: kdx_gui::session::ServerId) -> String {
 }
 
 fn rows(ui: &Ui, list: kdx_ui::WidgetId, server: kdx_gui::session::ServerId) -> Vec<String> {
-    let Some(w) = ui.windows().window(ids::server_win(server)) else {
+    let Some(w) = ui.windows().window(ids::CHAT_WIN) else {
         return Vec::new();
     };
     find(&w.content, list)
@@ -244,15 +244,15 @@ fn the_client_logs_into_our_own_kdxd_and_holds_a_conversation() {
 
     // --- 1. the handshake --------------------------------------------------
     assert!(
-        pump_until(&mut c, &mut ui, "the server window", |_, ui| ui
+        pump_until(&mut c, &mut ui, "the chat window", |_, ui| ui
             .windows()
-            .window(ids::server_win(1))
-            .is_some()),
+            .window(ids::CHAT_WIN)
+            .map_or(false, |w| find(&w.content, ids::server_win(1)).is_some())),
         "the client never opened a window for the connection"
     );
     let title = ui
         .windows()
-        .window(ids::server_win(1))
+        .window(ids::CHAT_WIN)
         .unwrap()
         .title
         .clone();
@@ -297,8 +297,8 @@ fn the_client_logs_into_our_own_kdxd_and_holds_a_conversation() {
     // Through `Ui`, so the WindowSet does the hit-testing and the focus, and what
     // is exercised is the routing rather than a direct call to a handler.
     let said = "the quick brown fox — **ünïcödé**";
-    let entry = abs_rect(&ui, ids::server_win(1), ids::chat_entry(1));
-    let win = ids::server_win(1);
+    let entry = abs_rect(&ui, ids::CHAT_WIN, ids::chat_entry(1));
+    let win = ids::CHAT_WIN;
     let mut ev: Vec<Event> = Vec::new();
     let p = Point::new(entry.x + 8, entry.y + 8);
     ui.mouse_move(win, p, &mut ev);
@@ -310,7 +310,7 @@ fn the_client_logs_into_our_own_kdxd_and_holds_a_conversation() {
     c.on_frame(&mut ui, &ev);
 
     let before = rows(&ui, ids::chat_log(1), 1).len();
-    let send = abs_rect(&ui, ids::server_win(1), ids::send_btn(1));
+    let send = abs_rect(&ui, ids::CHAT_WIN, ids::send_btn(1));
     let mut ev: Vec<Event> = Vec::new();
     let p = Point::new(send.x + 20, send.y + 8);
     ui.mouse_move(win, p, &mut ev);
@@ -408,10 +408,11 @@ fn the_client_logs_into_our_own_kdxd_and_holds_a_conversation() {
             .contains("disconnected")),
         "the window never said it was disconnected"
     );
+    let _ = port;
     assert_eq!(
-        ui.windows().window(ids::server_win(1)).map(|w| w.title.clone()),
-        Some(format!("Chat: 127.0.0.1:{port}")),
-        "the title must be the address, and must not have moved"
+        ui.windows().window(ids::CHAT_WIN).map(|w| w.title.clone()),
+        Some("Chat".to_string()),
+        "the Chat window's own title is the constant; the address is on the tab"
     );
     // The window and everything in it STAY. Losing a conversation because the
     // socket went is worse than leaving it there to be read.
@@ -548,15 +549,15 @@ fn the_client_makes_a_room_on_our_own_kdxd_and_talks_in_it() {
         },
     );
     assert!(
-        pump_until(&mut c, &mut ui, "the server window", |_, ui| ui
+        pump_until(&mut c, &mut ui, "the chat window", |_, ui| ui
             .windows()
-            .window(ids::server_win(1))
-            .is_some()),
+            .window(ids::CHAT_WIN)
+            .map_or(false, |w| find(&w.content, ids::server_win(1)).is_some())),
         "the client never opened a window for the connection"
     );
 
     // --- 1. the room list, from the chat window's own Rooms… button --------
-    let srv = ids::server_win(1);
+    let srv = ids::CHAT_WIN;
     press(&mut c, &mut ui, srv, ids::srv_btn(1, 0));
     let rooms_win = ids::rooms_win(1);
     assert!(
@@ -710,8 +711,17 @@ fn the_client_makes_a_room_on_our_own_kdxd_and_talks_in_it() {
     // --- 6. and leave -----------------------------------------------------
     press(&mut c, &mut ui, chat, room + ids::CHAT_BTN + 3);
     assert!(
-        ui.windows().window(chat).is_none(),
-        "Leave left the Chat window open when its last tab went"
+        find(
+            &ui.windows().window(chat).expect("the Chat window").content,
+            room
+        )
+        .is_none(),
+        "Leave left the room's tab in the Chat window"
+    );
+    // The Chat window itself stays: the server's public chat is still a tab.
+    assert!(
+        ui.windows().window(chat).is_some(),
+        "the Chat window closed even though the public tab remains"
     );
     assert!(
         c.server(1).is_some_and(|s| !s.chats.contains_key(&made)),

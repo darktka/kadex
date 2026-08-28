@@ -509,9 +509,11 @@ pub fn choose_target(
 /// so there is nowhere else it could be read from. `ids::user_list` is the
 /// whole of the coupling.
 pub fn new_target(ui: &Ui, st: &ServerState, me: Option<u32>) -> Result<u32, String> {
+    // The server's user list is a tab in the one Chat window now; `find`
+    // recurses to it inside the public-chat tab's panel.
     let selected = ui
         .windows()
-        .window(ids::server_win(st.id))
+        .window(ids::CHAT_WIN)
         .and_then(|w| find(&w.content, ids::user_list(st.id)))
         .and_then(|w| w.as_any().downcast_ref::<ListView>())
         .and_then(|lv| lv.selected());

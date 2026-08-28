@@ -93,8 +93,24 @@ const RD_OK: WidgetId = ROOM_DEL + 0x03;
 const RD_CANCEL: WidgetId = ROOM_DEL + 0x04;
 
 fn rect_of(ui: &Ui, win: WidgetId, id: WidgetId) -> Rect {
+    // Absolute rect, origin accumulated through the tree — a chat tab's widgets
+    // live in a nested panel inside the one Chat window.
+    use kdx_ui::Widget;
+    fn walk(node: &dyn Widget, id: WidgetId, ox: i32, oy: i32) -> Option<Rect> {
+        let r = node.base().rect;
+        let (ax, ay) = (ox + r.x, oy + r.y);
+        if node.base().id == id {
+            return Some(Rect::new(ax, ay, r.w, r.h));
+        }
+        for c in node.base().children.iter() {
+            if let Some(f) = walk(c.as_ref(), id, ax, ay) {
+                return Some(f);
+            }
+        }
+        None
+    }
     let w = ui.windows().window(win).expect("window");
-    find(&w.content, id).expect("widget").base().rect
+    walk(&w.content, id, 0, 0).expect("widget")
 }
 
 fn click_in(c: &mut Client, ui: &mut Ui, win: WidgetId, id: WidgetId) {
@@ -348,7 +364,7 @@ fn invite_to_new_chat_is_a_200_then_a_211_into_the_216s_token() {
     let _ = sent(&rx);
 
     // Second-click the user list and pick the command.
-    let win = ids::server_win(1);
+    let win = ids::CHAT_WIN;
     let list = ids::user_list(1);
     let r = rect_of(&ui, win, list);
     let h = ui.theme().row_h;

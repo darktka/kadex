@@ -1,13 +1,14 @@
 
-// Re-baselined for native OS windows. Every one of the four was RENDERED AND
-// LOOKED AT before its hash was changed, which is the only thing that makes a
-// golden worth having: the drawn title bars, borders and desktop background are
-// gone because the window manager supplies them now, and nothing else moved —
-// markdown still styles the message and not the nickname, the user colours are
-// the ones each user announced, "two lines\nin one message" is still two lines,
-// and the Commands menu still shows exactly Connect/Address Book/Messages/File
-// Browser/File Transfers/News/Settings live with History/Appearance/Voice
-// Controls/Show Greeting grey.
+// Re-baselined for the tabbed Chat window. Every golden was RENDERED AND LOOKED
+// AT before its hash was changed, which is the only thing that makes a golden
+// worth having: each server's public chat is a TAB in the one Chat window now,
+// not a window of its own, so `gui-server` shows the "Chat" window with a tab
+// strip (the board's name on the tab) above the transcript-and-user-list it
+// always had, and nothing inside moved — markdown still styles the message and
+// not the nickname, the user colours are the ones each user announced, "two
+// lines\nin one message" is still two lines, and the Commands menu still shows
+// exactly Connect/Address Book/Messages/File Browser/File Transfers/News/
+// Settings live with History/Appearance/Voice Controls/Show Greeting grey.
 //! The client, driven with no screen and no network.
 //!
 //! Two layers, and between them everything except "does a window appear" is
@@ -221,7 +222,7 @@ fn inbound(c: &mut Client, ui: &mut Ui, server: ServerId, ev: NetEvent) {
 /// gave both up so that the OS title could be the stable `Chat: host:port` the
 /// vendor writes and a window manager can be searched for.
 fn status_of(ui: &Ui, s: ServerId) -> String {
-    let Some(w) = ui.windows().window(ids::server_win(s)) else {
+    let Some(w) = ui.windows().window(ids::CHAT_WIN) else {
         return String::new();
     };
     find(&w.content, ids::srv_status(s))
@@ -231,7 +232,7 @@ fn status_of(ui: &Ui, s: ServerId) -> String {
 }
 
 fn chat_on_screen(ui: &Ui, s: ServerId) -> Vec<String> {
-    let Some(w) = ui.windows().window(ids::server_win(s)) else {
+    let Some(w) = ui.windows().window(ids::CHAT_WIN) else {
         return Vec::new();
     };
     find(&w.content, ids::chat_log(s))
@@ -247,7 +248,7 @@ fn chat_on_screen(ui: &Ui, s: ServerId) -> Vec<String> {
 
 /// Every name in a server's user list, as it is drawn.
 fn users_on_screen(ui: &Ui, s: ServerId) -> Vec<String> {
-    let Some(w) = ui.windows().window(ids::server_win(s)) else {
+    let Some(w) = ui.windows().window(ids::CHAT_WIN) else {
         return Vec::new();
     };
     find(&w.content, ids::user_list(s))
@@ -269,8 +270,24 @@ fn users_on_screen(ui: &Ui, s: ServerId) -> Vec<String> {
 /// `(0, 0, w, h)`, so a widget's parent-relative rect IS its client rect. That
 /// is the offset arithmetic §3 said would disappear.
 fn abs_rect(ui: &Ui, win: kdx_ui::WidgetId, id: kdx_ui::WidgetId) -> Rect {
+    // Origin accumulated through the tree — a chat tab's widgets live in a
+    // nested panel and their own rects are relative to it.
+    use kdx_ui::Widget;
+    fn walk(node: &dyn Widget, id: kdx_ui::WidgetId, ox: i32, oy: i32) -> Option<Rect> {
+        let r = node.base().rect;
+        let (ax, ay) = (ox + r.x, oy + r.y);
+        if node.base().id == id {
+            return Some(Rect::new(ax, ay, r.w, r.h));
+        }
+        for c in node.base().children.iter() {
+            if let Some(f) = walk(c.as_ref(), id, ax, ay) {
+                return Some(f);
+            }
+        }
+        None
+    }
     let w = ui.windows().window(win).expect("window");
-    find(&w.content, id).expect("widget").base().rect
+    walk(&w.content, id, 0, 0).expect("widget")
 }
 
 /// A real press and release inside one window, through its own routing.
@@ -325,13 +342,13 @@ fn a_line_for_a_closed_window_is_kept_and_appears_when_it_is_reopened() {
         1,
         NetEvent::Users(vec![user(7, "wren", [0xFF, 0xFF, 0xFF], [0, 0, 0], "")]),
     );
-    assert!(ui.windows().window(ids::server_win(1)).is_some());
+    assert!(ui.windows().window(ids::CHAT_WIN).is_some());
 
     // Close the window the way a person does.
     let mut ev = Vec::new();
-    ui.windows_mut().close_window(ids::server_win(1), &mut ev);
+    ui.windows_mut().close_window(ids::CHAT_WIN, &mut ev);
     c.on_frame(&mut ui, &ev);
-    assert!(ui.windows().window(ids::server_win(1)).is_none());
+    assert!(ui.windows().window(ids::CHAT_WIN).is_none());
 
     inbound(
         &mut c,
@@ -413,6 +430,36 @@ fn a_second_servers_users_never_reach_the_firsts_list() {
     assert!(chat_on_screen(&ui, 2).iter().any(|t| t.contains("on b")));
 }
 
+/// Two connections are two public-chat tabs in the ONE Chat window — the whole
+/// point of the fold: six connections would be six tabs, not six windows.
+#[test]
+fn two_servers_are_two_public_tabs_in_one_window() {
+    home("two_servers_are_two_public_tabs_in_one_window");
+    let mut ui = ui();
+    let mut c = client(&mut ui);
+    let _a = connect_fake(&mut c, &mut ui, 1, "a.example", 10700);
+    let _b = connect_fake(&mut c, &mut ui, 2, "b.example", 10700);
+
+    let w = ui.windows().window(ids::CHAT_WIN).expect("the Chat window");
+    assert!(
+        find(&w.content, ids::server_win(1)).is_some(),
+        "server 1 has no public tab"
+    );
+    assert!(
+        find(&w.content, ids::server_win(2)).is_some(),
+        "server 2 has no public tab"
+    );
+    // And it is exactly ONE window, not two.
+    assert_eq!(
+        ui.windows()
+            .iter()
+            .filter(|win| win.id() == ids::CHAT_WIN)
+            .count(),
+        1,
+        "the two public chats did not share one window"
+    );
+}
+
 /// An `Inbound` for an id nobody has is dropped, silently and deliberately:
 /// ids are never reused, so it can only be a frame that raced its own teardown.
 #[test]
@@ -464,13 +511,13 @@ fn send_produces_one_command_clears_the_box_and_does_not_echo() {
 
     // Click into the entry, type, and click Send — all through the window set's
     // own hit-testing, so this exercises the routing and not a shortcut.
-    let entry = abs_rect(&ui, ids::server_win(1), ids::chat_entry(1));
-    click(&mut c, &mut ui, ids::server_win(1), Point::new(entry.x + 8, entry.y + 8));
-    type_text(&mut c, &mut ui, ids::server_win(1), "hello there");
+    let entry = abs_rect(&ui, ids::CHAT_WIN, ids::chat_entry(1));
+    click(&mut c, &mut ui, ids::CHAT_WIN, Point::new(entry.x + 8, entry.y + 8));
+    type_text(&mut c, &mut ui, ids::CHAT_WIN, "hello there");
 
     let before = chat_on_screen(&ui, 1).len();
-    let send = abs_rect(&ui, ids::server_win(1), ids::send_btn(1));
-    click(&mut c, &mut ui, ids::server_win(1), Point::new(send.x + 20, send.y + 8));
+    let send = abs_rect(&ui, ids::CHAT_WIN, ids::send_btn(1));
+    click(&mut c, &mut ui, ids::CHAT_WIN, Point::new(send.x + 20, send.y + 8));
 
     let cmds: Vec<NetCmd> = rx.try_iter().collect();
     assert_eq!(cmds.len(), 1, "{cmds:?}");
@@ -483,7 +530,7 @@ fn send_produces_one_command_clears_the_box_and_does_not_echo() {
     }
 
     // The box is empty and the log has not grown.
-    let w = ui.windows().window(ids::server_win(1)).unwrap();
+    let w = ui.windows().window(ids::CHAT_WIN).unwrap();
     let t = find(&w.content, ids::chat_entry(1))
         .unwrap()
         .as_any()
@@ -525,13 +572,13 @@ fn return_sends_and_an_empty_line_does_not() {
     let mut c = client(&mut ui);
     let rx = connect_fake(&mut c, &mut ui, 1, "127.0.0.1", 10600);
 
-    let entry = abs_rect(&ui, ids::server_win(1), ids::chat_entry(1));
-    click(&mut c, &mut ui, ids::server_win(1), Point::new(entry.x + 8, entry.y + 8));
-    press(&mut c, &mut ui, ids::server_win(1), Key::Enter);
+    let entry = abs_rect(&ui, ids::CHAT_WIN, ids::chat_entry(1));
+    click(&mut c, &mut ui, ids::CHAT_WIN, Point::new(entry.x + 8, entry.y + 8));
+    press(&mut c, &mut ui, ids::CHAT_WIN, Key::Enter);
     assert!(rx.try_iter().next().is_none(), "an empty line was sent");
 
-    type_text(&mut c, &mut ui, ids::server_win(1), "   spaced   ");
-    press(&mut c, &mut ui, ids::server_win(1), Key::Enter);
+    type_text(&mut c, &mut ui, ids::CHAT_WIN, "   spaced   ");
+    press(&mut c, &mut ui, ids::CHAT_WIN, Key::Enter);
     let cmds: Vec<NetCmd> = rx.try_iter().collect();
     assert_eq!(cmds.len(), 1);
     match &cmds[0] {
@@ -574,18 +621,17 @@ fn a_closed_link_disables_send_and_keeps_the_log() {
         },
     );
 
-    let w = ui.windows().window(ids::server_win(1)).expect("kept");
-    // §5: the OS title is `Chat: host:port` and does NOT move when the link
-    // drops — a title the window manager can be searched for is worth more
-    // than a title that narrates. It used to end with "(disconnected)"; that
-    // fact is on the window's own status line now, and in the log below.
-    assert_eq!(w.title, "Chat: The Board:10600", "{}", w.title);
+    let w = ui.windows().window(ids::CHAT_WIN).expect("kept");
+    // The public chat is a tab now: the Chat window's own title is the constant
+    // `Chat` and does NOT move when the link drops. The address lives on the
+    // tab, and the disconnected state on the status line (checked below).
+    assert_eq!(w.title, "Chat", "{}", w.title);
     assert!(
         status_of(&ui, 1).contains("disconnected"),
         "the status line must say the link is down: {:?}",
         status_of(&ui, 1)
     );
-    let w = ui.windows().window(ids::server_win(1)).expect("kept");
+    let w = ui.windows().window(ids::CHAT_WIN).expect("kept");
     let enabled = |id| find(&w.content, id).unwrap().base().enabled;
     assert!(!enabled(ids::send_btn(1)));
     assert!(!enabled(ids::chat_entry(1)));
@@ -596,10 +642,10 @@ fn a_closed_link_disables_send_and_keeps_the_log() {
 
     // And typing into it sends nothing. `TextArea` does not honour `enabled`
     // itself — see `serverwin::send` — so this is the refusal that matters.
-    let entry = abs_rect(&ui, ids::server_win(1), ids::chat_entry(1));
-    click(&mut c, &mut ui, ids::server_win(1), Point::new(entry.x + 8, entry.y + 8));
-    type_text(&mut c, &mut ui, ids::server_win(1), "anyone there");
-    press(&mut c, &mut ui, ids::server_win(1), Key::Enter);
+    let entry = abs_rect(&ui, ids::CHAT_WIN, ids::chat_entry(1));
+    click(&mut c, &mut ui, ids::CHAT_WIN, Point::new(entry.x + 8, entry.y + 8));
+    type_text(&mut c, &mut ui, ids::CHAT_WIN, "anyone there");
+    press(&mut c, &mut ui, ids::CHAT_WIN, Key::Enter);
     assert!(rx.try_iter().next().is_none(), "a dead link took a line");
 }
 
@@ -646,7 +692,7 @@ fn a_rooms_history_is_replayed_once_and_marked_as_history() {
     // Dimmed, so it cannot be mistaken for something said now. Asserted on the
     // colour rather than on a picture: a golden would agree with whatever the
     // theme happens to be.
-    let w = ui.windows().window(ids::server_win(1)).unwrap();
+    let w = ui.windows().window(ids::CHAT_WIN).unwrap();
     let lv = find(&w.content, ids::chat_log(1))
         .unwrap()
         .as_any()
@@ -658,7 +704,7 @@ fn a_rooms_history_is_replayed_once_and_marked_as_history() {
     // which is `self._replayed`.
     let before = chat_on_screen(&ui, 1).len();
     let mut ev = Vec::new();
-    ui.windows_mut().close_window(ids::server_win(1), &mut ev);
+    ui.windows_mut().close_window(ids::CHAT_WIN, &mut ev);
     c.on_frame(&mut ui, &ev);
     inbound(
         &mut c,
@@ -978,7 +1024,7 @@ fn golden_server() {
     // `No topic` because this fixture's room has none. The log, the user list
     // and the entry are untouched: the 22 px came off the bottom of the frame
     // and not off the transcript. That change IS the slice.
-    assert_golden("gui-server", &buf, 0xaba393a1c5eea85c);
+    assert_golden("gui-server", &buf, 0x5f3f7a8bf6ee61e6);
 }
 
 #[test]
@@ -1010,7 +1056,7 @@ fn golden_menu() {
     // last one, and slice 22 built it. The one grey row left is `Show Greeting`,
     // and that is a *state* rather than a deferral — this server sent no 107, so
     // there is nothing to show.
-    assert_golden("gui-menu", &buf, 0x8ecc0423d658e32b);
+    assert_golden("gui-menu", &buf, 0xe4ef8928f5337482);
 }
 
 /// The whole client drawn twice as big: a doubled contact sheet at
@@ -1047,7 +1093,7 @@ fn golden_scale_2x() {
     // The button row and the topic line are the new things to check here, and
     // they are drawn at exactly twice the size with the same layout — which is
     // what this picture is for.
-    assert_golden("gui-scale-2x", &buf, 0x07e1c020b8cecb9e);
+    assert_golden("gui-scale-2x", &buf, 0xa8b324ce61e90c74);
 }
 
 /// The layouts are the same at both scales, which is the property the picture
@@ -1062,8 +1108,8 @@ fn the_layout_is_identical_at_every_scale() {
         let _rx = connect_fake(&mut c, &mut ui, 1, "127.0.0.1", 10600);
         shapes.push((
             scale,
-            abs_rect(&ui, ids::server_win(1), ids::chat_log(1)),
-            abs_rect(&ui, ids::server_win(1), ids::user_list(1)),
+            abs_rect(&ui, ids::CHAT_WIN, ids::chat_log(1)),
+            abs_rect(&ui, ids::CHAT_WIN, ids::user_list(1)),
             abs_rect(&ui, ids::SIDEBAR_WIN, ids::sb_item(0)),
         ));
     }

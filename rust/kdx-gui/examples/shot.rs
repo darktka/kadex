@@ -38,7 +38,7 @@ use kdx_gui::session::{LinkState, ServerId};
 use kdx_gui::shell::Client;
 use kdx_gui::state::{ChatRoom, ServerState};
 use kdx_gui::text::Measurer;
-use kdx_gui::{ids, serverwin, Args};
+use kdx_gui::{chattabs, ids, serverwin, Args};
 use kdx_net::messages::{self, UserRecord, PUBLIC_CHAT};
 use kdx_ui::app::Ui;
 use kdx_ui::list::TextArea;
@@ -59,7 +59,7 @@ fn main() {
     // Through the real seam: with no window open this is the design width,
     // which is exactly the case a line arriving for a closed window hits.
     let st = sample(&th, serverwin::log_width(&ui, 1));
-    let win = serverwin::open(&mut ui, &st, 0);
+    let win = open_server(&mut ui, &st);
     ui.render_sheet(Some(&out("gui-server")));
 
     // --- the same window, dragged to the smallest size it allows -----------
@@ -68,19 +68,17 @@ fn main() {
     // `reflow` runs exactly as it would under the mouse; then `relayout`, which
     // is what the shell calls on the `WindowResized` that follows.
     {
-        if let Some(w) = ui.windows_mut().window_mut(win) {
-            w.resize(320, 200);
-        }
-        serverwin::relayout(&mut ui, win);
+        resize_server(&mut ui, win, 360, 240);
         ui.render_sheet(Some(&out("gui-server-narrow")));
     }
 
     // --- a four-line entry -------------------------------------------------
     let mut ui = ui_at(1.0);
-    let win = serverwin::open(&mut ui, &st, 0);
+    let win = open_server(&mut ui, &st);
     {
         let text = "four lines of it, typed with alt-Return between each\nsecond line\nthird line\nand the fourth, which is where a chat box stops growing";
-        if let Some(w) = ui.windows_mut().window_mut(win) {
+        let _ = win;
+        if let Some(w) = ui.windows_mut().window_mut(ids::CHAT_WIN) {
             if let Some(t) = widget_mut::<TextArea>(w.content_mut(), ids::chat_entry(st.id)) {
                 t.set_text(text);
             }
@@ -99,7 +97,7 @@ fn main() {
     // untouched. A picture that is merely bigger is the point: if a layout
     // changed, the scaling seam is wrong.
     let mut ui = ui_at(2.0);
-    serverwin::open(&mut ui, &st, 0);
+    open_server(&mut ui, &st);
     ui.render_sheet(Some(&out("gui-scale2x")));
 
     // --- the two pictures of the whole CLIENT ------------------------------
@@ -190,6 +188,37 @@ fn furnish(c: &mut Client, ui: &mut Ui, st: &ServerState) {
 /// The clock is pinned before anything is drawn, always: the flashing title bar
 /// is a function of `now`, and a picture of an animation taken at whatever time
 /// it happened to be is not reproducible.
+/// Open a server's public chat as the one tab of the Chat window and lay it
+/// out — the shot equivalent of `Client::open_server_window`.
+fn open_server(ui: &mut Ui, st: &ServerState) -> kdx_ui::WidgetId {
+    let pid = ids::server_win(st.id);
+    chattabs::ensure_window(ui);
+    let panel = serverwin::build_panel(ui, st);
+    chattabs::attach_panel(ui, panel);
+    let tabs = vec![chattabs::Tab {
+        panel_id: pid,
+        label: st.name.clone(),
+        unread: false,
+    }];
+    chattabs::select(ui, &tabs, 0);
+    chattabs::relayout(ui, &tabs, 0);
+    serverwin::refresh(ui, pid, st, serverwin::initial_change());
+    pid
+}
+
+/// Resize the Chat window and re-lay its one tab out.
+fn resize_server(ui: &mut Ui, pid: kdx_ui::WidgetId, w: i32, h: i32) {
+    if let Some(cw) = ui.windows_mut().window_mut(ids::CHAT_WIN) {
+        cw.resize(w, h);
+    }
+    let tabs = vec![chattabs::Tab {
+        panel_id: pid,
+        label: String::new(),
+        unread: false,
+    }];
+    chattabs::relayout(ui, &tabs, 0);
+}
+
 fn ui_at(scale: f32) -> Ui {
     // The LOGICAL screen, whatever the scale. `Ui::new` used to take a pixel
     // size, which is why this was multiplied; it takes the screen the windows

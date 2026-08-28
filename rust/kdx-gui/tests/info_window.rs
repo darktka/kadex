@@ -125,8 +125,24 @@ fn sent(rx: &Receiver<NetCmd>) -> Vec<(u32, Vec<u8>)> {
 }
 
 fn rect_of(ui: &Ui, win: WidgetId, id: WidgetId) -> Rect {
+    // Absolute rect, origin accumulated — a chat tab's widgets sit in a nested
+    // panel inside the one Chat window.
+    use kdx_ui::Widget;
+    fn walk(node: &dyn Widget, id: WidgetId, ox: i32, oy: i32) -> Option<Rect> {
+        let r = node.base().rect;
+        let (ax, ay) = (ox + r.x, oy + r.y);
+        if node.base().id == id {
+            return Some(Rect::new(ax, ay, r.w, r.h));
+        }
+        for c in node.base().children.iter() {
+            if let Some(f) = walk(c.as_ref(), id, ax, ay) {
+                return Some(f);
+            }
+        }
+        None
+    }
     let w = ui.windows().window(win).expect("window");
-    find(&w.content, id).expect("widget").base().rect
+    walk(&w.content, id, 0, 0).expect("widget")
 }
 
 fn row_y(ui: &Ui, win: WidgetId, list: WidgetId, row: usize) -> i32 {
@@ -343,7 +359,7 @@ fn get_info_on_a_user_asks_152_and_shows_the_153() {
     let _ = sent(&rx);
 
     // Second-click the user list and pick the same command.
-    let win = ids::server_win(1);
+    let win = ids::CHAT_WIN;
     let list = ids::user_list(1);
     second_click_row(&mut c, &mut ui, win, list, 0);
     let items = menu::user_context_menu(Some(0));

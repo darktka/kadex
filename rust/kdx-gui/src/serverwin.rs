@@ -58,11 +58,10 @@ use kdx_net::messages::{UserRecord, PUBLIC_CHAT};
 use kdx_ui::app::Ui;
 use kdx_ui::list::{Cell, Column, ListView, RowStyle, TextArea};
 use kdx_ui::widgets::{find, widget_mut, Button, Label, Panel};
-use kdx_ui::window::Window;
 use kdx_ui::{Event, EventKind, Point, Rect, Widget, WidgetId};
 
+use crate::chattabs;
 use crate::ids;
-use crate::menu;
 use crate::session::{LinkState, ServerId};
 use crate::state::{Change, ServerState};
 use crate::text::{self, CLIP_CELL};
@@ -83,13 +82,6 @@ const WIN_W: i32 = 658;
 /// this slice adds — see [`BOTTOM_RESERVE`]. The log keeps the height it had.
 const WIN_H: i32 = 432;
 
-/// Each new window is offset by this much, wrapping after six, so the sixth
-/// connection does not open exactly under the fifth — `_make_chat_window`'s
-/// `off = 18 * (len(self.chat_logs) % 6)`.
-const STAGGER: i32 = 18;
-const STAGGER_WRAP: usize = 6;
-const ORIGIN_X: i32 = 300;
-const ORIGIN_Y: i32 = 96;
 
 /// The gap between things, and the left/top margin. `THEME.pad` is 6 and so is
 /// every margin in the Python's chat window.
@@ -182,7 +174,6 @@ const MAX_ENTRY_ROWS: usize = 4;
 /// cope with it, but a window you can drag into nonsense is a window somebody
 /// will drag into nonsense.
 const MIN_W: i32 = 318;
-const MIN_H: i32 = 180;
 
 /// The chat log's one column.
 ///
@@ -216,32 +207,20 @@ const DEFAULT_LOG_W: i32 = LOG_COL_W - CELL_MARGIN;
 /// The keyboard goes to the entry straight away. A chat window that makes you
 /// click before you can type is a chat window that feels broken, and the
 /// toolkit's `add_window` deliberately does not guess where focus belongs.
-pub fn open(ui: &mut Ui, st: &ServerState, nth: usize) -> WidgetId {
+pub fn build_panel(ui: &Ui, st: &ServerState) -> Panel {
     let th = ui.theme().clone();
     let s = st.id;
-    let off = STAGGER * (nth % STAGGER_WRAP) as i32;
-    let mut win = Window::new(
+    // The public-chat tab panel: id `server_win(s)`, its children the server's
+    // own ids. Built at the design size; `chattabs::relayout` hands it the live
+    // area and `fit` lays its children out within it.
+    let mut panel = Panel::new(
         ids::server_win(s),
-        Rect::new(ORIGIN_X + off, ORIGIN_Y + off, WIN_W, WIN_H),
-        title_for(st),
+        Rect::new(0, chattabs::STRIP_H, WIN_W, WIN_H),
     );
-    win.min_w = MIN_W;
-    win.min_h = MIN_H;
-    // The vendor client keeps a chat window's own commands on its window menu,
-    // and so does `_make_chat_window`'s `win.extra_menu`. `menu.rs` builds
-    // them; the toolkit prepends them to Maximize / Minimize / Close.
-    //
-    // `Clear Text` arrives as a bare `act::CLEAR_CHAT` with no server in it —
-    // `EventKind::MenuPicked` carries the popup's id, not the window the popup
-    // was asked for — so the shell has to answer it against the ACTIVE server.
-    // That is correct here rather than merely convenient: `WindowSet::on_context`
-    // raises the window under the pointer before it opens its menu, so the
-    // window whose menu you are looking at is the active one. It is stated
-    // because it is the one path by which a second server's transcript could be
-    // cleared instead of this one.
-    // `true` — this window is the PUBLIC room, and `Leave Chat` is greyed in
-    // it for the reason `menu::chat_window_menu` gives.
-    win.extra_menu = menu::chat_window_menu(true);
+    // The chat window's own commands (Clear Text, Leave Chat greyed, …) used to
+    // be this window's `extra_menu`; they belong to the one Chat window now and
+    // `chattabs::ensure_window` sets them there, acting on whichever tab is in
+    // front — see `Client::focused_chat`.
 
     // The chat log: one column, no header band. It is prose, not a table, and
     // `ListView` only filters lists that have headers for exactly that reason.
@@ -307,7 +286,7 @@ pub fn open(ui: &mut Ui, st: &ServerState, nth: usize) -> WidgetId {
         .font(th.font_small)
         .max_w(640);
 
-    let c = win.content_mut().base_mut();
+    let c = panel.base_mut();
     c.add(Box::new(log));
     c.add(Box::new(users));
     c.add(Box::new(entry));
@@ -328,25 +307,19 @@ pub fn open(ui: &mut Ui, st: &ServerState, nth: usize) -> WidgetId {
     }
     c.add(Box::new(topic));
     c.add(Box::new(status));
+    panel
+}
 
-    let id = ui.windows_mut().add_window(win);
-    ui.windows_mut().set_focus(Some(ids::chat_entry(s)));
-    refresh(
-        ui,
-        id,
-        st,
-        // Not `Change::all()`: `banner` is the SIDEBAR's flag and this window
-        // does not draw one. Naming the four it does read is what makes the
-        // compiler point here if a fifth is ever one of ours.
-        Change {
-            users: true,
-            chat: true,
-            title: true,
-            status: true,
-            ..Change::default()
-        },
-    );
-    id
+/// The `Change` a freshly-built public-chat tab wants copied into it: the user
+/// list, the transcript, the status line. Not `banner` — that is the sidebar's.
+pub fn initial_change() -> Change {
+    Change {
+        users: true,
+        chat: true,
+        title: true,
+        status: true,
+        ..Change::default()
+    }
 }
 
 /// What the OPERATING SYSTEM's title bar says: `Chat: host:port`.
@@ -438,13 +411,15 @@ pub fn topic_line(st: &ServerState) -> String {
 /// be connected to a server that hung up. Only one of those is worth a flag.
 pub fn refresh(ui: &mut Ui, win: WidgetId, st: &ServerState, what: Change) {
     let th = ui.theme().clone();
-    let Some(w) = ui.windows_mut().window_mut(win) else {
+    let Some(cw) = ui.windows_mut().window_mut(ids::CHAT_WIN) else {
         return;
     };
-    w.title = title_for(st);
+    // `win` is the public-chat tab's panel id (`server_win(s)`), inside CHAT_WIN.
+    let Some(c) = widget_mut::<Panel>(cw.content_mut(), win) else {
+        return;
+    };
     let live = matches!(st.link, LinkState::Up);
-    let cap = (w.content_mut().base().rect.w - 2 * GAP).max(40);
-    let c = w.content_mut();
+    let cap = (c.base().rect.w - 2 * GAP).max(40);
 
     if what.users {
         set_user_rows(c, st);
@@ -592,23 +567,26 @@ fn set_chat_rows(content: &mut Panel, st: &ServerState) {
 /// Overwritten by the next [`refresh`], deliberately: the label belongs to the
 /// server, and anything worth keeping belongs in `ServerState::status`.
 pub fn set_status(ui: &mut Ui, server: ServerId, text: &str) {
-    let Some(w) = ui.windows_mut().window_mut(ids::server_win(server)) else {
+    let Some(cw) = ui.windows_mut().window_mut(ids::CHAT_WIN) else {
         return;
     };
-    set_status_in(w, server, text);
+    let Some(panel) = widget_mut::<Panel>(cw.content_mut(), ids::server_win(server)) else {
+        return;
+    };
+    set_status_in(panel, server, text);
 }
 
-/// The same, for a caller that is already holding the window.
-fn set_status_in(w: &mut Window, server: ServerId, line: &str) {
-    // The theme is not to hand here — `set_status_in` is called with the window
+/// The same, for a caller that is already holding the tab panel.
+fn set_status_in(c: &mut Panel, server: ServerId, line: &str) {
+    // The theme is not to hand here — `set_status_in` is called with the panel
     // already borrowed — so the two values `relabel` needs are taken from the
-    // label that is there, which is where they were put by `open`.
-    let cap = (w.content_mut().base().rect.w - 2 * GAP).max(40);
+    // label that is there, which is where they were put by `build_panel`.
+    let cap = (c.base().rect.w - 2 * GAP).max(40);
     let (color, font) = {
         let th = kdx_ui::theme::Theme::default();
         (th.text_dim, th.font_small)
     };
-    text::relabel(w.content_mut(), ids::srv_status(server), line, color, font, cap);
+    text::relabel(c, ids::srv_status(server), line, color, font, cap);
 }
 
 // =============================================================================
@@ -633,16 +611,25 @@ fn set_status_in(w: &mut Window, server: ServerId, line: &str) {
 /// Both are handled by `fit`, which computes from the content height and is
 /// therefore idempotent — this may be called twice for one drag and must not
 /// walk anything down the window.
-pub fn relayout(ui: &mut Ui, win: WidgetId) {
-    let Some(s) = ids::server_of(win) else {
+pub fn fit_panel(ui: &mut Ui, panel_id: WidgetId) {
+    let Some(s) = ids::server_of(panel_id) else {
         return;
     };
     let th = ui.theme().clone();
-    let Some(w) = ui.windows_mut().window_mut(win) else {
+    let Some(cw) = ui.windows_mut().window_mut(ids::CHAT_WIN) else {
         return;
     };
-    fit(w, s);
-    recap(w, s, &th);
+    let Some(panel) = widget_mut::<Panel>(cw.content_mut(), panel_id) else {
+        return;
+    };
+    fit(panel, s);
+    recap(panel, s, &th);
+}
+
+/// The transcript column's drawable width for a log `log_w` px wide — the
+/// runtime twin of [`LOG_COL_W`], for a tab that resizes with the window.
+fn log_col_w(log_w: i32) -> i32 {
+    (log_w - kdx_ui::widgets::Scrollbar::W - 8).max(60)
 }
 
 /// Re-elide the topic and status lines for the width the window has now.
@@ -651,16 +638,16 @@ pub fn relayout(ui: &mut Ui, win: WidgetId) {
 /// message is a cap that is wrong for as long as nobody says anything, and a
 /// label whose cap is too wide is drawn OUT of the window — `text::relabel` has
 /// the picture.
-fn recap(w: &mut Window, s: ServerId, th: &kdx_ui::theme::Theme) {
-    let cap = (w.content_mut().base().rect.w - 2 * GAP).max(40);
+fn recap(c: &mut Panel, s: ServerId, th: &kdx_ui::theme::Theme) {
+    let cap = (c.base().rect.w - 2 * GAP).max(40);
     for (id, color) in [
         (ids::srv_topic(s), th.text),
         (ids::srv_status(s), th.text_dim),
     ] {
-        let now = widget_mut::<Label>(w.content_mut(), id)
+        let now = widget_mut::<Label>(c, id)
             .map(|l| l.text().to_string())
             .unwrap_or_default();
-        text::relabel(w.content_mut(), id, &now, color, th.font_small, cap);
+        text::relabel(c, id, &now, color, th.font_small, cap);
     }
 }
 
@@ -676,14 +663,17 @@ fn recap(w: &mut Window, s: ServerId, th: &kdx_ui::theme::Theme) {
 /// screen, which is the whole point of a box that grows.
 pub fn on_grew(ui: &mut Ui, server: ServerId, rows: usize) {
     let th = ui.theme().clone();
-    let Some(w) = ui.windows_mut().window_mut(ids::server_win(server)) else {
+    let Some(cw) = ui.windows_mut().window_mut(ids::CHAT_WIN) else {
+        return;
+    };
+    let Some(panel) = widget_mut::<Panel>(cw.content_mut(), ids::server_win(server)) else {
         return;
     };
     let h = th.row_h * rows.clamp(1, MAX_ENTRY_ROWS) as i32 + 6;
-    if let Some(t) = widget_mut::<TextArea>(w.content_mut(), ids::chat_entry(server)) {
+    if let Some(t) = widget_mut::<TextArea>(panel, ids::chat_entry(server)) {
         t.base_mut().rect.h = h;
     }
-    fit(w, server);
+    fit(panel, server);
 }
 
 /// Place the entry against the bottom and give the two lists what is left.
@@ -691,9 +681,16 @@ pub fn on_grew(ui: &mut Ui, server: ServerId, rows: usize) {
 /// Everything is measured from the content panel's height, so calling this
 /// twice changes nothing the second time. `Window::reflow` has already set
 /// every x and every width; this only ever writes heights and the entry's y.
-fn fit(w: &mut Window, s: ServerId) {
-    let content_h = w.content_mut().base().rect.h;
-    let c = w.content_mut();
+fn fit(c: &mut Panel, s: ServerId) {
+    // A tab panel has no `Window::reflow` behind it, so this sets every x and
+    // width as well as the heights `reflow` used to leave to us. The log fills
+    // what the fixed-width user list leaves, exactly as `chatwin::fit` does for
+    // a room.
+    let (content_w, content_h) = {
+        let r = c.base().rect;
+        (r.w, r.h)
+    };
+    let users_w = USERS.w;
 
     let entry_h = find(&*c, ids::chat_entry(s))
         .map(|t| t.base().rect.h)
@@ -703,9 +700,13 @@ fn fit(w: &mut Window, s: ServerId) {
     // still see what you are typing in a box that is one line short.
     let entry_y = (content_h - BOTTOM_RESERVE - entry_h).max(LOG.y + MIN_LOG_H + GAP);
     let log_h = (entry_y - GAP - LOG.y).max(MIN_LOG_H);
+    let log_w = (content_w - 2 * GAP - users_w - GAP).max(80);
 
     if let Some(t) = widget_mut::<TextArea>(c, ids::chat_entry(s)) {
-        t.base_mut().rect.y = entry_y;
+        let r = &mut t.base_mut().rect;
+        r.x = GAP;
+        r.y = entry_y;
+        r.w = log_w;
     }
     // The chat log goes back to the end of the conversation. **Always**, and
     // unlike [`set_chat_rows`], which only sticks when it was already there.
@@ -724,16 +725,27 @@ fn fit(w: &mut Window, s: ServerId) {
     // 320x200 read `top=0 vis=5 len=17` and concluded "not at the bottom" from
     // the size it had just become.
     if let Some(lv) = widget_mut::<ListView>(c, ids::chat_log(s)) {
-        lv.base_mut().rect.h = log_h;
+        let r = &mut lv.base_mut().rect;
+        r.x = LOG.x;
+        r.y = LOG.y;
+        r.w = log_w;
+        r.h = log_h;
+        if let Some(col) = lv.columns_mut().first_mut() {
+            col.w = log_col_w(log_w);
+        }
         // The scrollbar is a child at a fixed offset inside the list's own
-        // rect, so it does not follow a height written straight into that
+        // rect, so it does not follow a size written straight into that
         // rect. `on_stretch(0, 0)` is the toolkit's own "you moved me, fix
         // your bar", and it takes its numbers from the rect it is given.
         lv.on_stretch(0, 0);
         lv.scroll_to_bottom();
     }
     if let Some(lv) = widget_mut::<ListView>(c, ids::user_list(s)) {
-        lv.base_mut().rect.h = log_h;
+        let r = &mut lv.base_mut().rect;
+        r.x = LOG.x + log_w + GAP;
+        r.y = LOG.y;
+        r.w = users_w;
+        r.h = log_h;
         lv.on_stretch(0, 0);
         // Not the same rule: a user list has no "end" to follow, so a
         // selection stays where it is. It is only clamped, in case the list
@@ -743,11 +755,14 @@ fn fit(w: &mut Window, s: ServerId) {
             lv.scroll_to_bottom();
         }
     }
+    // Send, beside the entry and above the user list — moved here from
+    // `reflow`'s keeping.
+    if let Some(b) = kdx_ui::widgets::find_mut(c, ids::send_btn(s)) {
+        let h = b.base().rect.h;
+        b.base_mut().rect = Rect::new(LOG.x + log_w + GAP, entry_y, SEND_W, h);
+    }
     // The three rows under the entry, all measured from the entry's bottom so
-    // that this stays idempotent. `Window::reflow` moves a bottom-anchored
-    // child by the frame's growth, which is right for one row and wrong for a
-    // stack of three that has a grown entry above it — so all three are written
-    // outright rather than adjusted.
+    // that this stays idempotent.
     let buttons_y = entry_y + entry_h + GAP;
     for i in 0..ids::CHAT_BUTTONS.len() {
         if let Some(b) = kdx_ui::widgets::find_mut(c, ids::srv_btn(s, i)) {
@@ -760,7 +775,10 @@ fn fit(w: &mut Window, s: ServerId) {
         (ids::srv_status(s), buttons_y + BTN_H + 4 + 16),
     ] {
         if let Some(l) = widget_mut::<Label>(c, id) {
-            l.base_mut().rect.y = y;
+            let r = &mut l.base_mut().rect;
+            r.x = GAP;
+            r.y = y;
+            r.w = (content_w - 2 * GAP).max(40);
         }
     }
 }
@@ -784,7 +802,7 @@ fn fit(w: &mut Window, s: ServerId) {
 /// the last column on every drag.
 pub fn log_width(ui: &Ui, server: ServerId) -> i32 {
     ui.windows()
-        .window(ids::server_win(server))
+        .window(ids::CHAT_WIN)
         .and_then(|w| find(&w.content, ids::chat_log(server)))
         .and_then(|w| w.as_any().downcast_ref::<ListView>())
         .and_then(|lv| lv.columns().first().map(|c| c.w - CELL_MARGIN))
@@ -921,22 +939,24 @@ fn send(ui: &mut Ui, st: &ServerState) -> Option<Action> {
     let th = ui.theme().clone();
     let body;
     {
-        let w = ui.windows_mut().window_mut(ids::server_win(s))?;
-        let t = widget_mut::<TextArea>(w.content_mut(), ids::chat_entry(s))?;
-        // `TextArea` does not test `Base::enabled` anywhere. `Button` honours
-        // it and so does `WindowSet`'s default-button search; the text widgets do
-        // not, so a link that has gone down leaves a box you can still type
-        // into. Refusing here is what keeps the typing out of a socket that is
-        // not there. The toolkit-side fix is one line in `kdx-ui/src/list.rs`
-        // and is not ours to make — it is named in the report.
-        if !t.base().enabled {
-            set_status_in(w, s, "not connected");
-            return None;
+        let cw = ui.windows_mut().window_mut(ids::CHAT_WIN)?;
+        let panel = widget_mut::<Panel>(cw.content_mut(), ids::server_win(s))?;
+        {
+            let t = widget_mut::<TextArea>(panel, ids::chat_entry(s))?;
+            // `TextArea` does not test `Base::enabled` anywhere. `Button` honours
+            // it and so does `WindowSet`'s default-button search; the text widgets
+            // do not, so a link that has gone down leaves a box you can still type
+            // into. Refusing here is what keeps the typing out of a socket that
+            // is not there.
+            if !t.base().enabled {
+                set_status_in(panel, s, "not connected");
+                return None;
+            }
+            body = t.text().trim().to_string();
+            t.set_text("");
+            t.base_mut().rect.h = th.row_h + 6;
         }
-        body = t.text().trim().to_string();
-        t.set_text("");
-        t.base_mut().rect.h = th.row_h + 6;
-        fit(w, s);
+        fit(panel, s);
     }
     if body.is_empty() {
         return None;
@@ -965,6 +985,7 @@ fn chat_line(st: &ServerState, row: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::menu;
     use kdx_net::messages::{ICON_H, ICON_W};
     use kdx_ui::list::ListView;
     use std::collections::BTreeMap;
@@ -1023,9 +1044,48 @@ mod tests {
         ui
     }
 
-    /// `(chat log, user list, entry)` rects, in content coordinates.
+    /// Open the public chat as the one tab of the Chat window and lay it out —
+    /// what `Client::open_server_window` does. Returns the tab's panel id, which
+    /// is `server_win(s)`, so the layout tests read like the window tests they
+    /// replace.
+    fn open(ui: &mut Ui, st: &ServerState, _nth: usize) -> WidgetId {
+        let pid = ids::server_win(st.id);
+        chattabs::ensure_window(ui);
+        let panel = build_panel(ui, st);
+        chattabs::attach_panel(ui, panel);
+        let tabs = vec![chattabs::Tab {
+            panel_id: pid,
+            label: String::new(),
+            unread: false,
+        }];
+        chattabs::select(ui, &tabs, 0);
+        chattabs::relayout(ui, &tabs, 0);
+        refresh(ui, pid, st, initial_change());
+        pid
+    }
+
+    /// Re-lay the public tab out — what the shell does on a CHAT_WIN resize.
+    fn relayout(ui: &mut Ui, panel_id: WidgetId) {
+        fit_panel(ui, panel_id);
+    }
+
+    /// Resize the Chat window and re-lay the tab out — `chattabs::relayout`
+    /// gives the panel the new tab area, which `fit` then lays out within.
+    fn resize_chat(ui: &mut Ui, panel_id: WidgetId, w: i32, h: i32) {
+        if let Some(cw) = ui.windows_mut().window_mut(ids::CHAT_WIN) {
+            cw.resize(w, h);
+        }
+        let tabs = vec![chattabs::Tab {
+            panel_id,
+            label: String::new(),
+            unread: false,
+        }];
+        chattabs::relayout(ui, &tabs, 0);
+    }
+
+    /// `(chat log, user list, entry)` rects, in the tab panel's coordinates.
     fn rects(ui: &Ui, s: ServerId) -> (Rect, Rect, Rect) {
-        let w = ui.windows().window(ids::server_win(s)).unwrap();
+        let w = ui.windows().window(ids::CHAT_WIN).unwrap();
         let get = |id| find(&w.content, id).unwrap().base().rect;
         (
             get(ids::chat_log(s)),
@@ -1034,14 +1094,10 @@ mod tests {
         )
     }
 
+    /// The tab panel's own height, which is what `fit` measures from.
     fn content_h(ui: &Ui, s: ServerId) -> i32 {
-        ui.windows()
-            .window(ids::server_win(s))
-            .unwrap()
-            .content
-            .base()
-            .rect
-            .h
+        let w = ui.windows().window(ids::CHAT_WIN).unwrap();
+        find(&w.content, ids::server_win(s)).unwrap().base().rect.h
     }
 
     /// Everything [`fit`] promises, checked against whatever size the window is.
@@ -1071,17 +1127,23 @@ mod tests {
         invariants(&ui, st.id);
     }
 
-    /// The stagger, so the sixth window does not open exactly under the fifth.
+    /// The public chat is a tab in the one Chat window — no window of its own to
+    /// stagger. One window holds it, whichever server it is.
     #[test]
-    fn windows_stagger_and_wrap() {
+    fn the_public_chat_is_a_tab_not_a_window() {
         let mut ui = ui();
-        for (nth, want) in [(0usize, 0i32), (1, 18), (5, 90), (6, 0)] {
-            let mut st = state(LinkState::Up);
-            st.id = nth as ServerId + 1;
-            let id = open(&mut ui, &st, nth);
-            let r = ui.windows().window(id).unwrap().rect();
-            assert_eq!((r.x, r.y), (ORIGIN_X + want, ORIGIN_Y + want));
-        }
+        let st = state(LinkState::Up);
+        let id = open(&mut ui, &st, 0);
+        assert!(
+            ui.windows().window(ids::server_win(st.id)).is_none(),
+            "the public chat opened a window of its own"
+        );
+        assert!(
+            ui.windows()
+                .window(ids::CHAT_WIN)
+                .is_some_and(|w| find(&w.content, id).is_some()),
+            "the public chat is not a tab in the Chat window"
+        );
     }
 
     #[test]
@@ -1127,8 +1189,7 @@ mod tests {
             (400, 210),
             (320, 200),
         ] {
-            ui.windows_mut().window_mut(id).unwrap().resize(w, h);
-            relayout(&mut ui, id);
+            resize_chat(&mut ui, id, w, h);
             invariants(&ui, st.id);
             let r = rects(&ui, st.id);
             assert!(r.0.w > 0 && r.1.w > 0 && r.2.w > 0, "nothing inverted");
@@ -1160,7 +1221,7 @@ mod tests {
 
         let id = open(&mut ui, &st, 0);
         refresh(&mut ui, id, &st, everything());
-        let w = ui.windows().window(id).unwrap();
+        let w = ui.windows().window(ids::CHAT_WIN).unwrap();
         let lv = find(&w.content, ids::user_list(1))
             .unwrap()
             .as_any()
@@ -1197,7 +1258,7 @@ mod tests {
         let mut ui = ui();
         let st = state(LinkState::Up);
         let id = open(&mut ui, &st, 0);
-        let w = ui.windows().window(id).unwrap();
+        let w = ui.windows().window(ids::CHAT_WIN).unwrap();
         let lv = find(&w.content, ids::user_list(1))
             .unwrap()
             .as_any()
@@ -1224,11 +1285,7 @@ mod tests {
         let mut ui = ui();
         let st = state(LinkState::Up);
         let id = open(&mut ui, &st, 0);
-        ui.windows_mut()
-            .window_mut(id)
-            .unwrap()
-            .resize(500, 300);
-        relayout(&mut ui, id);
+        resize_chat(&mut ui, id, 500, 300);
         on_grew(&mut ui, st.id, 3);
         let before = rects(&ui, st.id);
         relayout(&mut ui, id);
@@ -1289,17 +1346,15 @@ mod tests {
         st.link = LinkState::Down("the server closed the connection".into());
         refresh(&mut ui, id, &st, Change::default());
 
-        // The title is now STABLE — `Chat: <host>:<port>`, the vendor's own
-        // form — and deliberately carries neither the announced name nor the
-        // link state. `title_for` says why: once the window belongs to the
-        // window manager, a title that changes when the operator renames the
-        // board, or when the link drops, is a title nothing can search for.
-        // This used to assert "board (disconnected)", which was right only
-        // while we painted the title bar ourselves.
+        // The Chat window's own title is the constant `Chat`; the board's name
+        // and the link state reach the tab label and the status line, not a
+        // window title. `title_for` says why the name never lived in a title:
+        // 105 renames a board under us and a title that moves cannot be searched
+        // for. The status assertion below proves the name/state are not lost.
+        let _ = id;
         assert_eq!(
-            ui.windows().window(id).unwrap().title,
-            format!("Chat: {}:{}", st.host, st.port),
-            "the title is the address and stays put"
+            ui.windows().window(ids::CHAT_WIN).unwrap().title,
+            "Chat",
         );
         // Neither fact is lost, and this test already proves the second one
         // further down: `status(&ui, st.id)` is "not connected". The announced
@@ -1356,14 +1411,10 @@ mod tests {
         // frame, and that survives whoever owns the border.
         let before = log_width(&ui, st.id);
         let (was_w, was_h) = {
-            let w = ui.windows().window(id).unwrap();
+            let w = ui.windows().window(ids::CHAT_WIN).unwrap();
             (w.rect().w, w.rect().h)
         };
-        ui.windows_mut()
-            .window_mut(id)
-            .unwrap()
-            .resize(was_w + 200, was_h);
-        relayout(&mut ui, id);
+        resize_chat(&mut ui, id, was_w + 200, was_h);
         assert_eq!(
             log_width(&ui, st.id),
             before + 200,
@@ -1377,7 +1428,7 @@ mod tests {
         let mut ui = ui();
         let st = state(LinkState::Up);
         let id = open(&mut ui, &st, 0);
-        let w = ui.windows_mut().window_mut(id).unwrap();
+        let w = ui.windows_mut().window_mut(ids::CHAT_WIN).unwrap();
         let lv = widget_mut::<ListView>(w.content_mut(), ids::user_list(1)).unwrap();
         assert_eq!(lv.rows().len(), 2);
         assert_eq!(lv.rows()[0][0].as_str(), "sysop");
@@ -1496,14 +1547,14 @@ mod tests {
     // --- small helpers ----------------------------------------------------
 
     fn set_entry(ui: &mut Ui, s: ServerId, t: &str) {
-        let w = ui.windows_mut().window_mut(ids::server_win(s)).unwrap();
+        let w = ui.windows_mut().window_mut(ids::CHAT_WIN).unwrap();
         widget_mut::<TextArea>(w.content_mut(), ids::chat_entry(s))
             .unwrap()
             .set_text(t);
     }
 
     fn entry_text(ui: &Ui, s: ServerId) -> String {
-        let w = ui.windows().window(ids::server_win(s)).unwrap();
+        let w = ui.windows().window(ids::CHAT_WIN).unwrap();
         find(&w.content, ids::chat_entry(s))
             .unwrap()
             .as_any()
@@ -1513,7 +1564,7 @@ mod tests {
     }
 
     fn status(ui: &Ui, s: ServerId) -> String {
-        let w = ui.windows().window(ids::server_win(s)).unwrap();
+        let w = ui.windows().window(ids::CHAT_WIN).unwrap();
         find(&w.content, ids::srv_status(s))
             .unwrap()
             .as_any()
@@ -1524,7 +1575,7 @@ mod tests {
     }
 
     fn chat_rows_on_screen(ui: &Ui, s: ServerId) -> usize {
-        let w = ui.windows().window(ids::server_win(s)).unwrap();
+        let w = ui.windows().window(ids::CHAT_WIN).unwrap();
         find(&w.content, ids::chat_log(s))
             .unwrap()
             .as_any()

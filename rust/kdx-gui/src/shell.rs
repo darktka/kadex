@@ -1134,14 +1134,21 @@ impl Client {
     /// `window_mut` is the authority and the only place "is it on screen" is
     /// ever asked.
     fn refresh(&mut self, ui: &mut Ui, id: ServerId, what: Change) {
-        let Some(win) = self.registry.win(ui, Role::Server(id)) else {
+        // The public chat is a tab now: refresh it only when the Chat window is
+        // open and this server has a public tab in it.
+        if !chattabs::is_open(ui)
+            || !self
+                .chat_tabs
+                .iter()
+                .any(|&(s, c, _)| s == id && c == PUBLIC_CHAT)
+        {
             return;
-        };
+        }
         let Some(st) = self.server(id) else { return };
         // `st` is borrowed out of `self.servers` and `ui` is a separate value,
         // so this needs no clone.
         let st: &ServerState = st;
-        serverwin::refresh(ui, win, st, what);
+        serverwin::refresh(ui, ids::server_win(id), st, what);
     }
 
 
@@ -1188,7 +1195,10 @@ impl Client {
     fn room_widths(&self, ui: &Ui, id: ServerId) -> BTreeMap<u32, i32> {
         let mut out = BTreeMap::new();
         for &(s, cid, slot) in &self.chat_tabs {
-            if s == id {
+            // Named rooms only: the public chat's own width is the `Writer`'s
+            // fallback (`serverwin::log_width`), and asking `chatwin` for it
+            // would read a room's log at the same slot instead.
+            if s == id && cid != PUBLIC_CHAT {
                 out.insert(cid, chatwin::log_width(ui, id, slot));
             }
         }
@@ -1434,7 +1444,7 @@ impl Client {
             // the routing table (§3.4), written once.
             (EventKind::WindowResized, id) if ids::server_of(id).is_some() => {
                 match ids::block_of(id) {
-                    Some((_, ids::Block::Server)) => serverwin::relayout(ui, id),
+                    // The public chat is a tab in CHAT_WIN now, resized below.
                     Some((_, ids::Block::Files)) => files::relayout(ui, id),
                     Some((_, ids::Block::Pm(_))) => pm::relayout(ui, id),
                     Some((_, ids::Block::Rooms)) => rooms::relayout(ui, id),
@@ -2542,21 +2552,33 @@ impl Client {
 
     /// Open a server's window, or raise it if it is already there.
     fn open_server_window(&mut self, ui: &mut Ui, s: ServerId) {
-        if let Some(win) = self.registry.win(ui, Role::Server(s)) {
+        // Already a public tab? Raise the Chat window and bring the tab forward.
+        if let Some(idx) = self
+            .chat_tabs
+            .iter()
+            .position(|&(ts, tc, _)| ts == s && tc == PUBLIC_CHAT)
+        {
+            chattabs::ensure_window(ui);
             let mut ev = Vec::new();
-            ui.windows_mut().raise_window(win, &mut ev);
+            ui.windows_mut().raise_window(ids::CHAT_WIN, &mut ev);
             self.scratch.append(&mut ev);
+            self.select_tab(ui, idx);
             return;
         }
         let Some(i) = self.servers.iter().position(|x| x.id == s) else {
             return;
         };
-        let nth = self.opened;
         self.opened += 1;
-        let win = serverwin::open(ui, &self.servers[i], nth);
-        self.registry.remember(Role::Server(s), win);
+        chattabs::ensure_window(ui);
+        // A server's public chat is its FIRST tab. Build it, attach it, then
+        // put it in front.
+        let panel = serverwin::build_panel(ui, &self.servers[i]);
+        chattabs::attach_panel(ui, panel);
+        self.chat_tabs.push((s, PUBLIC_CHAT, 0));
+        let idx = self.chat_tabs.len() - 1;
         self.replay(ui, s, PUBLIC_CHAT);
         self.refresh(ui, s, Change::all());
+        self.select_tab(ui, idx);
     }
 
     fn raise_server(&mut self, ui: &mut Ui, s: ServerId) {
@@ -4159,6 +4181,17 @@ impl Client {
         let tabs = self.chat_tab_list();
         chattabs::select(ui, &tabs, idx);
         chattabs::relayout(ui, &tabs, idx);
+        // The front tab is which server the sidebar acts on — the tab
+        // equivalent of "the connection whose window is in front".
+        if self.server(s).is_some() {
+            self.active = Some(s);
+            self.refresh_sidebar(ui);
+        }
+    }
+
+    /// The server whose tab is in front of the Chat window, if any.
+    fn front_tab_server(&self) -> Option<ServerId> {
+        self.chat_tabs.get(self.chat_selected).map(|&(s, _, _)| s)
     }
 
     /// The tabs, as [`chattabs`] wants them: a panel id, a label and a lamp for
@@ -4168,7 +4201,24 @@ impl Client {
         self.chat_tabs
             .iter()
             .map(|&(s, cid, slot)| {
-                let name = self.server(s).map(|st| st.room_name(cid)).unwrap_or_default();
+                // A server's public chat is labelled by the board's name (the
+                // window the user used to check); a named room by its own name.
+                let (panel_id, name) = if cid == PUBLIC_CHAT {
+                    let name = self
+                        .server(s)
+                        .map(|st| {
+                            if st.name.is_empty() {
+                                st.host.clone()
+                            } else {
+                                st.name.clone()
+                            }
+                        })
+                        .unwrap_or_default();
+                    (ids::server_win(s), name)
+                } else {
+                    let name = self.server(s).map(|st| st.room_name(cid)).unwrap_or_default();
+                    (ids::room_win(s, slot), name)
+                };
                 // The host is added only when there is more than one connection,
                 // the same rule `pm` uses to tell two people of the same name
                 // apart across servers.
@@ -4179,7 +4229,7 @@ impl Client {
                     name
                 };
                 chattabs::Tab {
-                    panel_id: ids::room_win(s, slot),
+                    panel_id,
                     label,
                     unread: self.chat_unread.contains(&(s, cid)),
                 }
@@ -4200,6 +4250,18 @@ impl Client {
                 let tabs = self.chat_tab_list();
                 let sel = self.chat_selected.min(tabs.len().saturating_sub(1));
                 chattabs::relayout(ui, &tabs, sel);
+                true
+            }
+            // Looking at the Chat window makes its front tab's server the
+            // active one — the sidebar acts on it, as it did on a raised server
+            // window.
+            EventKind::WindowActivated => {
+                if let Some(s) = self.front_tab_server() {
+                    if self.server(s).is_some() {
+                        self.active = Some(s);
+                        self.refresh_sidebar(ui);
+                    }
+                }
                 true
             }
             _ => false,
@@ -6872,8 +6934,10 @@ mod tests {
             c.open_server_window(&mut ui, 1);
 
             // What a window manager does: `Moved` and `Resized` arrive as the
-            // person drags, and the client only ever mirrors them.
-            let win = ids::server_win(1);
+            // person drags, and the client only ever mirrors them. The public
+            // chat is a tab in the one Chat window now, so it is CHAT_WIN's
+            // geometry that is remembered.
+            let win = ids::CHAT_WIN;
             let mut ev = Vec::new();
             ui.windows_mut().os_moved(win, 123, 45);
             ui.windows_mut().os_resized(win, 500, 320, &mut ev);
@@ -6886,7 +6950,7 @@ mod tests {
         // The file itself, so this is not a test of an in-memory map.
         let g = store::Geometry::load();
         assert_eq!(
-            g.get("chat", &store::history_key("kdx.example", 10700)),
+            g.get("chat.tabs", ""),
             Some(store::Geom { x: 123, y: 45, w: 500, h: 320 })
         );
 
@@ -6898,7 +6962,7 @@ mod tests {
         c.attach_for_test(st, link);
         c.open_server_window(&mut ui, 1);
         c.on_frame(&mut ui, &[]);
-        let r = ui.windows().window(ids::server_win(1)).unwrap().rect();
+        let r = ui.windows().window(ids::CHAT_WIN).unwrap().rect();
         assert_eq!((r.x, r.y, r.w, r.h), (123, 45, 500, 320));
     }
 
@@ -6915,8 +6979,8 @@ mod tests {
         home("restoring_a_size_reports_it_as_a_resize");
         let mut g = store::Geometry::default();
         g.set(
-            "chat",
-            &store::history_key("kdx.example", 10700),
+            "chat.tabs",
+            "",
             store::Geom { x: 120, y: 80, w: 520, h: 340 },
         );
         g.save().expect("write");
@@ -6930,7 +6994,7 @@ mod tests {
         c.scratch.clear();
         c.place_new(&mut ui);
         assert!(
-            c.scratch.iter().any(|e| e.id == ids::server_win(1)
+            c.scratch.iter().any(|e| e.id == ids::CHAT_WIN
                 && e.kind == EventKind::WindowResized),
             "the restore did not report a resize: {:?}",
             c.scratch
@@ -6974,8 +7038,8 @@ mod tests {
         // rule exists for.
         let mut g = store::Geometry::default();
         g.set(
-            "chat",
-            &store::history_key("kdx.example", 10700),
+            "chat.tabs",
+            "",
             store::Geom { x: 4000, y: -600, w: 520, h: 340 },
         );
         g.save().expect("write");
@@ -6987,7 +7051,7 @@ mod tests {
         c.attach_for_test(st, link);
         c.open_server_window(&mut ui, 1);
         c.place_new(&mut ui);
-        let r = ui.windows().window(ids::server_win(1)).unwrap().rect();
+        let r = ui.windows().window(ids::CHAT_WIN).unwrap().rect();
         assert_eq!((r.w, r.h), (520, 340), "the size is not what put it out of reach");
         assert_ne!((r.x, r.y), (4000, -600), "a window nobody can grab was restored");
         assert!(
@@ -7104,7 +7168,9 @@ mod tests {
         assert_eq!(title(ids::MESSAGES_WIN), "KDX Private Messages");
         assert_eq!(title(ids::TRANSFERS_WIN), "KDX File Transfers");
         assert_eq!(title(ids::NEWS_WIN), "KDX News");
-        assert_eq!(title(ids::server_win(1)), "Chat: host.docker.internal:10799");
+        // The public chat is a tab in the one Chat window now, titled by what
+        // it is; the board's address lives on its tab, not a window title.
+        assert_eq!(title(ids::CHAT_WIN), "Chat");
         assert_eq!(title(ids::files_win(1)), "Files @ host.docker.internal:10799");
     }
 
@@ -7128,20 +7194,22 @@ mod tests {
         let st = ServerState::new(1, "127.0.0.1", 10600);
         let (link, _rx) = session::fake_link(1);
         c.attach_for_test(st, link);
+        // The public chat is a tab now, tracked in `chat_tabs`, not the
+        // registry. Opening it makes the Chat window and a tab; closing the
+        // window forgets the tabs.
         c.open_server_window(&mut ui, 1);
-        assert!(c.registry.win(&ui, Role::Server(1)).is_some());
+        assert!(ui.windows().window(ids::CHAT_WIN).is_some());
+        assert!(!c.chat_tabs.is_empty(), "no public tab was opened");
 
         let mut ev = Vec::new();
-        ui.windows_mut().close_window(ids::server_win(1), &mut ev);
-        assert!(
-            c.registry.win(&ui, Role::Server(1)).is_none(),
-            "the window set is the authority, not the map"
-        );
-        // And the `WindowClosed` clears the entry, so the next open builds one.
+        ui.windows_mut().close_window(ids::CHAT_WIN, &mut ev);
         for e in &ev {
             c.on_event(&mut ui, e);
         }
-        assert!(c.registry.map.is_empty());
+        assert!(
+            c.chat_tabs.is_empty(),
+            "closing the Chat window did not forget its tabs"
+        );
     }
 
     /// The command line beats the settings file, and does not overwrite it.

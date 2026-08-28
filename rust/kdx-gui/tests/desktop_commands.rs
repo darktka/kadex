@@ -169,8 +169,25 @@ fn sent(rx: &Receiver<NetCmd>) -> Vec<(u32, Vec<u8>)> {
 }
 
 fn rect_of(ui: &Ui, win: WidgetId, id: WidgetId) -> Rect {
+    // The absolute rect in the window's content coordinates. The origin is
+    // accumulated through the tree because a chat tab's widgets live in a nested
+    // panel and their own rects are relative to it.
+    use kdx_ui::Widget;
+    fn walk(node: &dyn Widget, id: WidgetId, ox: i32, oy: i32) -> Option<Rect> {
+        let r = node.base().rect;
+        let (ax, ay) = (ox + r.x, oy + r.y);
+        if node.base().id == id {
+            return Some(Rect::new(ax, ay, r.w, r.h));
+        }
+        for c in node.base().children.iter() {
+            if let Some(found) = walk(c.as_ref(), id, ax, ay) {
+                return Some(found);
+            }
+        }
+        None
+    }
     let w = ui.windows().window(win).expect("window");
-    find(&w.content, id).expect("widget").base().rect
+    walk(&w.content, id, 0, 0).expect("widget")
 }
 
 /// The chat log's row height, and the user list's — **they are not the same**,
@@ -285,7 +302,7 @@ fn read_when_written(path: &Path) -> String {
 #[test]
 fn copy_all_copies_the_whole_transcript() {
     let (mut ui, mut c, rx, clip, _opened) = board("desktop-copy-all");
-    let win = ids::server_win(1);
+    let win = ids::CHAT_WIN;
     second_click_row(&mut c, &mut ui, win, ids::chat_log(1), 0);
     let items = menu::chat_context_menu(Some(0), Some("<sysop> welcome"));
     pick(&mut c, &mut ui, &items, "Copy All");
@@ -309,7 +326,7 @@ fn copy_all_copies_the_whole_transcript() {
 #[test]
 fn copy_description_copies_that_persons_status() {
     let (mut ui, mut c, rx, clip, _opened) = board("desktop-copy-desc");
-    let win = ids::server_win(1);
+    let win = ids::CHAT_WIN;
     // Row 1 is `thistle`. The list is sorted the way the window sorts it, so
     // the assertion below is on WHAT WAS COPIED and not on an index: if the
     // command read the selection or the wrong row, it would copy the operator's
@@ -327,7 +344,7 @@ fn copy_description_copies_that_persons_status() {
 #[test]
 fn copying_an_empty_description_says_so() {
     let (mut ui, mut c, _rx, clip, _opened) = board("desktop-copy-empty");
-    let win = ids::server_win(1);
+    let win = ids::CHAT_WIN;
     second_click_row(&mut c, &mut ui, win, ids::user_list(1), 2); // marrow, ""
     let items = menu::user_context_menu(Some(2));
     pick(&mut c, &mut ui, &items, "Copy Description");
@@ -350,7 +367,7 @@ fn copying_an_empty_description_says_so() {
 #[test]
 fn open_url_opens_the_url_that_was_picked() {
     let (mut ui, mut c, rx, _clip, opened) = board("desktop-open-url");
-    let win = ids::server_win(1);
+    let win = ids::CHAT_WIN;
     second_click_row(&mut c, &mut ui, win, ids::chat_log(1), 1);
     let items = menu::chat_context_menu(Some(1), Some(LINE_WITH_URLS));
 
@@ -394,7 +411,7 @@ fn the_chat_menu_with_two_urls_is_drawn() {
     let (mut ui, mut c, _rx, _clip, _opened) = board("desktop-shot");
     let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../captures/rust23");
     let _ = std::fs::create_dir_all(&d);
-    second_click_row(&mut c, &mut ui, ids::server_win(1), ids::chat_log(1), 1);
+    second_click_row(&mut c, &mut ui, ids::CHAT_WIN, ids::chat_log(1), 1);
     assert!(ui.windows().menu_open());
     let buf = ui.render_sheet(Some(&d.join("gui-chat-urls.png")));
     assert!(buf.w > 0 && buf.h > 0);
@@ -405,7 +422,7 @@ fn the_chat_menu_with_two_urls_is_drawn() {
 #[test]
 fn a_line_with_no_url_offers_nothing_to_open() {
     let (mut ui, mut c, _rx, _clip, _opened) = board("desktop-no-url");
-    second_click_row(&mut c, &mut ui, ids::server_win(1), ids::chat_log(1), 0);
+    second_click_row(&mut c, &mut ui, ids::CHAT_WIN, ids::chat_log(1), 0);
     let items = menu::chat_context_menu(Some(0), Some("<sysop> welcome"));
     assert!(
         !items.iter().any(|i| i.label.starts_with("Open ")),
@@ -424,7 +441,7 @@ fn a_line_with_no_url_offers_nothing_to_open() {
 #[test]
 fn refresh_user_list_sends_nothing_and_says_what_it_drew() {
     let (mut ui, mut c, rx, _clip, _opened) = board("desktop-refresh");
-    let win = ids::server_win(1);
+    let win = ids::CHAT_WIN;
     second_click_row(&mut c, &mut ui, win, ids::user_list(1), 0);
     let items = menu::user_context_menu(Some(0));
     pick(&mut c, &mut ui, &items, "Refresh User List");
@@ -449,7 +466,7 @@ fn a_missing_clipboard_helper_is_reported_on_the_status_line() {
         }],
         Vec::new(),
     )));
-    let win = ids::server_win(1);
+    let win = ids::CHAT_WIN;
     second_click_row(&mut c, &mut ui, win, ids::chat_log(1), 0);
     let items = menu::chat_context_menu(Some(0), Some("<sysop> welcome"));
     pick(&mut c, &mut ui, &items, "Copy All");
