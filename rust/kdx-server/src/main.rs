@@ -687,6 +687,11 @@ Options:
   --admin-password PASS   its password. Required with --admin; pass an empty
                           string to mean an empty password, and read the
                           warning that comes back.
+  --admin-password-file PATH
+                          the same password, read from a file; one trailing
+                          newline is dropped. Not with --admin-password. The
+                          form for a service manager or a container secret,
+                          which keeps the password out of `ps`.
   --account L:P:CLASS     seed an ordinary account: login, password, and a
                           class (admin, user, guest, or a number 0-11). May be
                           given more than once. The password may contain
@@ -743,6 +748,7 @@ fn parse(args: &[String]) -> Result<Action, String> {
     let mut greeting_file: Option<String> = None;
     let mut admin: Option<String> = None;
     let mut admin_password: Option<String> = None;
+    let mut admin_password_file: Option<String> = None;
     let mut accounts: Vec<SeedAccount> = Vec::new();
     let mut max_sessions_per_ip: Option<usize> = None;
     let mut max_sessions_per_account: Option<usize> = None;
@@ -789,6 +795,9 @@ fn parse(args: &[String]) -> Result<Action, String> {
             "--greeting-file" => greeting_file = Some(value("--greeting-file")?),
             "--admin" => admin = Some(value("--admin")?),
             "--admin-password" => admin_password = Some(value("--admin-password")?),
+            "--admin-password-file" => {
+                admin_password_file = Some(value("--admin-password-file")?)
+            }
             "--account" => accounts.push(parse_account(&value("--account")?)?),
             "--store" => store = Some(value("--store")?),
             "--store-passphrase-file" => {
@@ -812,6 +821,28 @@ fn parse(args: &[String]) -> Result<Action, String> {
         i += 1;
     }
 
+    // The admin password may come from a file instead, for the same reason the
+    // store passphrase may: a service manager or a container runtime hands a
+    // secret over as a file, and an argument is on show in `ps`. Read the way
+    // `--store-passphrase-file` is read — one trailing newline dropped, nothing
+    // else touched — so the two files are written the same way. One source or
+    // none: with both, one of them would silently lose.
+    let admin_password = match (admin_password, admin_password_file) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "--admin-password and --admin-password-file both set the same password; pass one"
+                    .to_string(),
+            )
+        }
+        (Some(pw), None) => Some(pw),
+        (None, Some(p)) => {
+            let text = std::fs::read_to_string(&p)
+                .map_err(|e| format!("--admin-password-file {p:?}: {e}"))?;
+            Some(text.strip_suffix('\n').unwrap_or(&text).to_string())
+        }
+        (None, None) => None,
+    };
+
     // Both or neither. One without the other is always a mistake, and the two
     // mistakes fail differently: a login with no password would create an
     // account anyone can use, and a password with no login would be silently
@@ -829,11 +860,11 @@ fn parse(args: &[String]) -> Result<Action, String> {
             Some((login, password))
         }
         (Some(_), None) => {
-            return Err("--admin needs --admin-password (use --admin-password '' \
-                        to mean an empty password)"
+            return Err("--admin needs --admin-password or --admin-password-file (use \
+                        --admin-password '' to mean an empty password)"
                 .to_string())
         }
-        (None, Some(_)) => return Err("--admin-password without --admin".to_string()),
+        (None, Some(_)) => return Err("a password was given without --admin".to_string()),
         (None, None) => None,
     };
 
@@ -1026,7 +1057,10 @@ fn run(a: Args) -> Result<(), String> {
     // unreadable file is a start that failed rather than a server that came up
     // and then could not save. `FileStore::open` does the trial decrypt for
     // exactly that.
-    let state = Arc::new(match &a.store {
+    //
+    // `loaded` is whether the store held accounts from an earlier run, and it
+    // decides what a seed flag means below.
+    let (state, loaded) = match &a.store {
         Some((path, passphrase)) => {
             let store = store::FileStore::open(path, passphrase.as_bytes())
                 .map_err(|e| format!("--store {}: {e}", path.display()))?;
@@ -1038,20 +1072,44 @@ fn run(a: Args) -> Result<(), String> {
                 path.display(),
                 if fresh { "new" } else { "loaded" }
             ));
-            state
+            (Arc::new(state), !fresh)
         }
         None => {
             warn("no --store: accounts, classes, news and chats are forgotten on exit");
-            State::in_memory(cfg)
+            (Arc::new(State::in_memory(cfg)), false)
         }
-    });
+    };
+
+    // A seed flag on a store that already holds that login is **not an
+    // error**: a service manager runs the same command line on every start,
+    // and the second start of `--store s --admin root --admin-password-file f`
+    // used to die at the door with "account exists" — a persistent server that
+    // could be started exactly once. The account in the store is what the
+    // operator has been administering since; the flag seeded it and is done.
+    // It is a note and not silence so a changed password in the file is seen to
+    // do nothing. On a fresh store or no store the flag creates the account,
+    // and a login given twice on one command line is still refused.
+    let already = |login: &str| loaded && state.account(login).is_some();
 
     for acct in &a.accounts {
+        if already(&acct.login) {
+            note(&format!(
+                "account {:?} is already in the store; --account left it as it is",
+                acct.login
+            ));
+            continue;
+        }
         seed_account(&state, acct)?;
     }
 
     if let Some((login, password)) = a.admin {
-        seed_admin(&state, &login, &password)?;
+        if already(&login) {
+            note(&format!(
+                "owner account {login:?} is already in the store; --admin left it as it is"
+            ));
+        } else {
+            seed_admin(&state, &login, &password)?;
+        }
         // **A guard against a regression, not a live fault.** `Account::owner`
         // used to take `privileges::ALL` and nothing else, and one bit in that
         // fold is a restriction rather than a grant: §7.5 byte 7 `0x02`, *Dont
@@ -2554,6 +2612,41 @@ mod tests {
         for flag in ["--store", "--store-passphrase-file"] {
             assert!(parse(&args(&[flag])).is_err(), "{flag} took no value");
         }
+    }
+
+    /// `--admin-password-file` reads the way the passphrase file does: one
+    /// trailing newline dropped and nothing else, and never beside the
+    /// argument form.
+    #[test]
+    fn the_admin_password_may_come_from_a_file() {
+        for (body, want) in [("pw\n", "pw"), ("pw", "pw"), ("pw\n\n", "pw\n"), (" pw \n", " pw ")] {
+            let f = TempFile::new("adminpw", body);
+            let a = parsed(&["--admin", "root", "--admin-password-file", &f.path()]);
+            assert_eq!(
+                a.admin,
+                Some(("root".to_string(), want.to_string())),
+                "from a file holding {body:?}"
+            );
+        }
+        let f = TempFile::new("adminpw-both", "pw\n");
+        // Both forms at once: one would silently lose.
+        let e = parse(&args(&[
+            "--admin",
+            "root",
+            "--admin-password",
+            "pw",
+            "--admin-password-file",
+            &f.path(),
+        ]))
+        .expect_err("both forms");
+        assert!(e.contains("pass one"), "{e}");
+        // The file without --admin is the same mistake as the argument without.
+        assert!(parse(&args(&["--admin-password-file", &f.path()])).is_err());
+        // A file that is not there names itself.
+        let e = parse(&args(&["--admin", "root", "--admin-password-file", "/nonexistent/pw"]))
+            .expect_err("no such file");
+        assert!(e.contains("--admin-password-file"), "{e}");
+        assert!(parse(&args(&["--admin-password-file"])).is_err(), "took no value");
     }
 
     #[test]
