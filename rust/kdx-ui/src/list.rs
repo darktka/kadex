@@ -187,9 +187,30 @@ pub struct ListView {
     /// made; harmless in practice because the first assignment shadows it per
     /// instance, but not what was meant.
     last_click: (Option<usize>, f64),
+    /// A live column drag: `(column, pointer-x at grab, column width at grab)`.
+    ///
+    /// Set when a press lands on a column boundary in the header band and read
+    /// on every move until the release. The vendor's lists resize this way; the
+    /// toolkit had fixed widths and only [`ListView::on_stretch`] to grow the
+    /// last one with the window.
+    resize: Option<(usize, i32, i32)>,
+    /// `true` once a person has dragged a column boundary. A window whose
+    /// relayout recomputes proportional widths on every resize (`rooms.rs`,
+    /// `files.rs`) reads this to leave a hand-sized list alone — touching a
+    /// divider is the opt-out from automatic layout, exactly as it is in the
+    /// vendor's client.
+    user_sized: bool,
 }
 
 impl ListView {
+    /// How near a boundary the pointer must be to grab it, in logical pixels.
+    /// Small on purpose: a wider zone eats the header click that sorts the
+    /// column next to the divider.
+    const GRAB: i32 = 4;
+    /// The narrowest a column may be dragged, matching [`ListView::on_stretch`]'s
+    /// floor for the last column so the two agree.
+    const MIN_COL_W: i32 = 20;
+
     pub fn new(id: WidgetId, rect: Rect, columns: Vec<Column>, th: &Theme) -> ListView {
         let mut lv = ListView {
             base: Base::new(id, rect),
@@ -207,6 +228,8 @@ impl ListView {
             has_bar: false,
             bar_pushed: 0,
             last_click: (None, 0.0),
+            resize: None,
+            user_sized: false,
         };
         lv.attach_bar();
         lv
@@ -375,6 +398,13 @@ impl ListView {
         &self.columns
     }
 
+    /// Whether a person has hand-sized the columns by dragging a divider. A
+    /// relayout that assigns proportional widths should skip the assignment
+    /// when this is true and leave the widths where the drag left them.
+    pub fn user_sized(&self) -> bool {
+        self.user_sized
+    }
+
     /// The display order, for tests and for anything that wants to know what is
     /// on screen. Indices into `rows`.
     pub fn view(&self) -> &[usize] {
@@ -486,6 +516,29 @@ impl ListView {
             return None;
         }
         self.view.get(pos as usize).copied()
+    }
+
+    /// Which column boundary the pointer is within grabbing distance of, if
+    /// any — the column whose *right* edge is under `p`, so a drag resizes the
+    /// column to the left of the divider (the vendor's rule, and everyone's).
+    ///
+    /// Only in the header band, only when the list has headers, and never the
+    /// scrollbar's own edge: a list without a header row is prose or a plain
+    /// name column, and neither invites a divider. The last column's right edge
+    /// counts, which is how a person widens the rightmost column past the view.
+    fn edge_at(&self, p: Point, at: Point, th: &Theme) -> Option<usize> {
+        let hh = self.header_h(th);
+        if !self.headers || !(at.y < p.y && p.y < at.y + hh) {
+            return None;
+        }
+        let mut cx = at.x + 4;
+        for (j, c) in self.columns.iter().enumerate() {
+            cx += c.w;
+            if (p.x - cx).abs() <= Self::GRAB {
+                return Some(j);
+            }
+        }
+        None
     }
 
     /// Which column header was clicked, if any.
@@ -647,6 +700,15 @@ impl Widget for ListView {
                     Anchor::West,
                 );
                 cx_px += col.w;
+                // A faint groove at the column's right edge, which is both a
+                // divider between headings and the handle `edge_at` grabs to
+                // resize the column. Clipped with the header band, so a groove
+                // past the right edge simply is not drawn.
+                s.line(
+                    Point::new(cx_px, at.y + 2),
+                    Point::new(cx_px, at.y + hh - 2),
+                    th.border,
+                );
             }
             s.pop_clip();
         }
@@ -799,6 +861,14 @@ impl Widget for ListView {
             return;
         }
 
+        // A press on a column boundary begins a resize, and must be tested
+        // before the header-sort click so grabbing the divider does not also
+        // reorder the list under the pointer.
+        if let Some(col) = self.edge_at(p, at, cx.theme) {
+            self.resize = Some((col, p.x, self.columns[col].w));
+            return;
+        }
+
         if let Some(col) = self.header_at(p, at, cx.theme) {
             self.set_sort(Some(col));
             return;
@@ -832,6 +902,8 @@ impl Widget for ListView {
         ev: &mut Vec<Event>,
     ) {
         let at = origin.offset(self.base.rect.x, self.base.rect.y);
+        // Whatever the release lands on, a column drag ends here.
+        self.resize = None;
         if let Some(bar) = self.bar_mut() {
             bar.on_mouse_up(p, at, b, cx, ev);
         }
@@ -839,6 +911,19 @@ impl Widget for ListView {
 
     fn on_mouse_move(&mut self, p: Point, origin: Point, cx: &Ctx, ev: &mut Vec<Event>) {
         let at = origin.offset(self.base.rect.x, self.base.rect.y);
+        // A live column drag owns the move: set the width from how far the
+        // pointer has travelled since the grab, floored so a column cannot be
+        // dragged shut. The window set has already marked us dirty for the move.
+        if let Some((col, sx, sw)) = self.resize {
+            if let Some(c) = self.columns.get_mut(col) {
+                c.w = (sw + (p.x - sx)).max(Self::MIN_COL_W);
+            }
+            // A divider dragged is an opt-out from any window's proportional
+            // relayout — see the field doc.
+            self.user_sized = true;
+            self.sync_bar();
+            return;
+        }
         if let Some(bar) = self.bar_mut() {
             bar.on_mouse_move(p, at, cx, ev);
         }
@@ -2577,6 +2662,91 @@ mod tests {
         assert!(area(10, 10).focusable());
     }
 
+    // --- resizable columns ---
+    //
+    // `list()` is Name=140, ID=60 at origin (0,0) with row_h=18, so the header
+    // band is y in 1..18 and column 0's right edge — the grab boundary — is at
+    // x = 4 + 140 = 144. The last column's right edge is at x = 204.
+
+    fn press(lv: &mut ListView, th: &Theme, x: i32, y: i32, ev: &mut Vec<Event>) {
+        lv.on_mouse_down(
+            Point::new(x, y),
+            Point::default(),
+            MouseButton::Primary,
+            &ctx(th, 0.0),
+            ev,
+        );
+    }
+    fn drag(lv: &mut ListView, th: &Theme, x: i32, y: i32, ev: &mut Vec<Event>) {
+        lv.on_mouse_move(Point::new(x, y), Point::default(), &ctx(th, 0.0), ev);
+    }
+    fn release(lv: &mut ListView, th: &Theme, x: i32, y: i32, ev: &mut Vec<Event>) {
+        lv.on_mouse_up(
+            Point::new(x, y),
+            Point::default(),
+            MouseButton::Primary,
+            &ctx(th, 0.0),
+            ev,
+        );
+    }
+
+    #[test]
+    fn a_press_on_a_column_boundary_resizes_and_neither_sorts_nor_selects() {
+        let th = theme();
+        let mut ev = Vec::new();
+        let mut lv = list(&th);
+        lv.set_rows(text_rows(&[&["a", "1"], &["b", "2"]]), vec![]);
+        // Grab column 0's right edge in the header band.
+        press(&mut lv, &th, 144, 3, &mut ev);
+        assert!(ev.is_empty(), "the grab neither selected a row nor sorted");
+        assert_eq!(lv.sort(), (None, false));
+        assert!(!lv.user_sized(), "a grab with no movement is not yet a resize");
+        // Drag 30px to the right.
+        drag(&mut lv, &th, 174, 3, &mut ev);
+        assert_eq!(lv.columns()[0].w, 170);
+        assert!(lv.user_sized());
+        // The release ends the drag; a later stray move must not move the edge.
+        release(&mut lv, &th, 174, 3, &mut ev);
+        drag(&mut lv, &th, 250, 3, &mut ev);
+        assert_eq!(lv.columns()[0].w, 170);
+        assert!(ev.is_empty());
+    }
+
+    #[test]
+    fn a_column_cannot_be_dragged_below_the_minimum() {
+        let th = theme();
+        let mut ev = Vec::new();
+        let mut lv = list(&th);
+        press(&mut lv, &th, 144, 3, &mut ev);
+        drag(&mut lv, &th, 10, 3, &mut ev); // far past the left edge
+        assert_eq!(lv.columns()[0].w, ListView::MIN_COL_W);
+    }
+
+    #[test]
+    fn a_header_press_off_the_boundary_still_sorts() {
+        let th = theme();
+        let mut ev = Vec::new();
+        let mut lv = list(&th);
+        lv.set_rows(text_rows(&[&["a", "1"], &["b", "2"]]), vec![]);
+        // Well inside column 0's heading, more than GRAB from x=144.
+        press(&mut lv, &th, 120, 3, &mut ev);
+        assert_eq!(lv.sort(), (Some(0), false));
+        assert!(!lv.user_sized());
+    }
+
+    #[test]
+    fn the_last_columns_right_edge_is_a_resize_handle() {
+        // This client keeps the last column grabbable (the vendor's is too);
+        // the bar-forward check in on_mouse_down protects the scrollbar's edge,
+        // which is elsewhere.
+        let th = theme();
+        let mut ev = Vec::new();
+        let mut lv = list(&th);
+        press(&mut lv, &th, 204, 3, &mut ev); // ID's right edge
+        drag(&mut lv, &th, 224, 3, &mut ev);
+        assert_eq!(lv.columns()[1].w, 80);
+    }
+
     // --- goldens ---
 
     /// A list showing everything the contract asks a golden to show, plus two
@@ -2684,6 +2854,6 @@ mod tests {
         //
         // TEXT-BEARING: pinned to the `ab_glyph` version and the DejaVu bytes
         // together, so a bump to either invalidates it.
-        assert_golden("list_sheet", &draw_sheet(), 0x1d43_ff91_01a4_6362);
+        assert_golden("list_sheet", &draw_sheet(), 0xab39_5a62_fc44_d5c5);
     }
 }

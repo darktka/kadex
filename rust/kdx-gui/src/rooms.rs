@@ -381,11 +381,16 @@ pub fn relayout(ui: &mut Ui, win: WidgetId) {
     if let Some(lv) = widget_mut::<ListView>(c, ids::rooms_list(s)) {
         lv.base_mut().rect.w = list_w;
         lv.base_mut().rect.h = list_h;
-        let widths = columns(list_w);
-        let cols = lv.columns_mut();
-        if cols.len() == widths.len() {
-            for (col, w) in cols.iter_mut().zip(widths) {
-                col.w = w;
+        // Proportional widths follow the window's width — unless the reader has
+        // dragged a divider, which opts this list out of automatic layout so a
+        // later window resize does not undo their sizing.
+        if !lv.user_sized() {
+            let widths = columns(list_w);
+            let cols = lv.columns_mut();
+            if cols.len() == widths.len() {
+                for (col, w) in cols.iter_mut().zip(widths) {
+                    col.w = w;
+                }
             }
         }
         // The scrollbar is a child at a fixed offset inside the list's rect, so

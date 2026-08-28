@@ -996,11 +996,15 @@ fn fit(ui: &mut Ui, window: WidgetId, s: ServerId) {
     if let Some(lv) = widget_mut::<ListView>(c, ids::files_list(s)) {
         lv.base_mut().rect.w = list_w;
         lv.base_mut().rect.h = list_h;
-        let widths = columns(list_w);
-        let cols = lv.columns_mut();
-        if cols.len() == 4 {
-            for (c, w) in cols.iter_mut().zip(widths) {
-                c.w = w;
+        // Skip the proportional widths once the reader has dragged a divider,
+        // so a window resize keeps their sizing — see `rooms::relayout`.
+        if !lv.user_sized() {
+            let widths = columns(list_w);
+            let cols = lv.columns_mut();
+            if cols.len() == 4 {
+                for (c, w) in cols.iter_mut().zip(widths) {
+                    c.w = w;
+                }
             }
         }
         // The scrollbar is a child at a fixed offset inside the list's own
