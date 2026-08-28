@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["kdx-proto", "kdx-net", "kdx-cli", "kdx-server", "kdx-ui", "kdx-gui", "kdx-irc"]
+members = [
+    "kdx-proto", "kdx-net", "kdx-cli", "kdx-server", "kdx-ui", "kdx-gui", "kdx-irc",
+    "hotline-proto", "hotline-net",
+]
 
 [workspace.package]
 edition = "2021"

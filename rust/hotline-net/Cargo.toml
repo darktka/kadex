@@ -1,0 +1,11 @@
+[package]
+name = "hotline-net"
+version = "0.1.0"
+description = "A Hotline client connection: the handshake, the login sequence, and what arrives"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# Still no third-party crates: std sockets are enough for this protocol too.
+[dependencies]
+hotline-proto = { path = "../hotline-proto" }
