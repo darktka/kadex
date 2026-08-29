@@ -1073,8 +1073,10 @@ impl Client {
             // spawned here rather than in the worker, for `transfer.rs`'s
             // reason: a transfer is not a protocol event on the control link.
             match &msg.ev {
-                NetEvent::TransferTicket { id, dir, reference, transfer_size, resume_from, folder, items, .. } => {
-                    self.on_ticket(msg.server, *id, *dir, *reference, *transfer_size, *resume_from, *folder, *items);
+                NetEvent::TransferTicket { id, dir, reference, transfer_size, file_size, waiting, resume_from, folder, items } => {
+                    self.on_ticket(
+                        msg.server, *id, *dir, *reference, *transfer_size, *file_size, *waiting, *resume_from, *folder, *items,
+                    );
                 }
                 NetEvent::TransferRefused { id, why } => {
                     let _ = self.xfer_tx.send(XferMsg {
@@ -4023,6 +4025,8 @@ impl Client {
         dir: transfer::Dir,
         reference: u32,
         transfer_size: u32,
+        file_size: u32,
+        waiting: u16,
         resume_from: Option<u32>,
         folder: bool,
         items: u16,
@@ -4043,7 +4047,8 @@ impl Client {
         let waker = self.waker.clone();
         let started = match (dir, folder) {
             (transfer::Dir::Down, false) => transfer::spawn_hotline_download(
-                id, host, port, reference, transfer_size, local, resume_from, done, cancel, pause, out, waker,
+                id, host, port, reference, transfer_size, file_size, waiting, local, resume_from, done, cancel, pause, out,
+                waker,
             ),
             (transfer::Dir::Up, false) => transfer::spawn_hotline_upload(
                 id, host, port, reference, local, resume_from, done, cancel, pause, out, waker,

@@ -476,6 +476,8 @@ pub enum NetEvent {
         transfer_size: u32,
         /// The 207 of a download: the data fork's bytes.
         file_size: u32,
+        /// The 116: transfers queued ahead of this one on the server.
+        waiting: u16,
         /// The 203 of an upload reply: where to resume from.
         resume_from: Option<u32>,
         /// A folder transfer (§9.7): a conversation per item on the second

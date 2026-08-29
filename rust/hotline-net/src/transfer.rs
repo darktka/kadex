@@ -38,6 +38,11 @@ pub struct Ticket {
     /// The 207 of a download reply: the data fork's bytes. Zero on an
     /// upload reply.
     pub file_size: u32,
+    /// The 116: how many transfers are queued ahead of this one. A server
+    /// that limits transfers per user or in all still hands out the ticket
+    /// and takes the second connection, and sends nothing on it until the
+    /// turn comes (§9.4); Mobius always says 0.
+    pub waiting: u16,
     /// The 203 of an upload reply: the data fork offset to resume from.
     pub resume_from: Option<u32>,
 }
@@ -53,6 +58,7 @@ impl Ticket {
             reference,
             transfer_size: t.field(field::TRANSFER_SIZE).and_then(Field::as_int).unwrap_or(0),
             file_size: t.field(field::FILE_SIZE).and_then(Field::as_int).unwrap_or(0),
+            waiting: t.field(field::WAITING_COUNT).and_then(Field::as_int).unwrap_or(0).min(u16::MAX as u32) as u16,
             resume_from: t
                 .field(field::FILE_RESUME_DATA)
                 .and_then(|f| hotline_proto::files::resume_offset(&f.data)),
@@ -384,7 +390,7 @@ mod tests {
             ],
         );
         let t = Ticket::from_reply(&reply).unwrap();
-        assert_eq!(t, Ticket { reference: 0x0102_0304, transfer_size: 200, file_size: 150, resume_from: None });
+        assert_eq!(t, Ticket { reference: 0x0102_0304, transfer_size: 200, file_size: 150, waiting: 0, resume_from: None });
         assert!(Ticket::from_reply(&Transaction::reply(1, vec![])).is_err());
         let resumed = Transaction::reply(
             1,

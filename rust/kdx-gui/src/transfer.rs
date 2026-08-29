@@ -748,7 +748,9 @@ impl From<&Creds> for Link {
 /// Start a Hotline download. **Returns at once**; see [`spawn_download`].
 /// `port` is the transfer port, the transaction port plus one. `resume_from`
 /// is the offset the 202 asked to continue from: the `.part` holds that
-/// many bytes already and the server sends the rest.
+/// many bytes already and the server sends the rest. `file_size` and
+/// `waiting` are the ticket's 207 and 116: the size the row shows before
+/// the container says, and whether the server has queued this one.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_hotline_download(
     id: TransferId,
@@ -756,6 +758,8 @@ pub fn spawn_hotline_download(
     port: u16,
     reference: u32,
     transfer_size: u32,
+    file_size: u32,
+    waiting: u16,
     local: PathBuf,
     resume_from: Option<u32>,
     done: Arc<AtomicU64>,
@@ -769,7 +773,8 @@ pub fn spawn_hotline_download(
         .name(format!("hotline-xfer-{id}"))
         .spawn(move || {
             let outcome = run_hotline_download(
-                &host, port, reference, transfer_size, &local, resume_from, id, &done, &cancel, &pause, &out, &waker,
+                &host, port, reference, transfer_size, file_size, waiting, &local, resume_from, id, &done, &cancel, &pause,
+                &out, &waker,
             );
             finish(id, outcome, &done, &cancel, &out, &waker);
         });
@@ -822,6 +827,8 @@ fn run_hotline_download(
     port: u16,
     reference: u32,
     transfer_size: u32,
+    file_size: u32,
+    waiting: u16,
     local: &Path,
     resume_from: Option<u32>,
     id: TransferId,
@@ -855,6 +862,23 @@ fn run_hotline_download(
     }
     let mut s = hx::connect((host, port), reference, transfer_size)
         .map_err(|e| format!("cannot open the transfer connection to {host}:{port}: {e}"))?;
+    // `Started` before a byte has arrived, with the ticket's 207 for the
+    // size: it is what hands the shell the socket that Cancel shuts down,
+    // and a queued transfer (below) may sit here for a long time.
+    let sock = s.try_clone().map_err(|e| format!("cannot duplicate the transfer socket: {e}"))?;
+    let _ = out.send(XferMsg {
+        id,
+        what: TransferEvent::Started {
+            size: u64::from(if file_size > 0 { file_size } else { transfer_size }),
+            sock,
+        },
+    });
+    waker.wake();
+    // A server that queues transfers (§9.4's 116) takes the connection and
+    // sends nothing until the turn comes. Waiting for the first byte here,
+    // one read timeout at a time, is what keeps a queued download from
+    // failing at the first timeout — and what keeps Cancel answering.
+    wait_for_first_byte(&s, cancel, waiting)?;
     // The container first: what the file is called and how many data bytes
     // there are (§9.5) — the whole fork even on a resume, of which the
     // server sends what is past the offset (§9.4).
@@ -866,12 +890,6 @@ fn run_hotline_download(
             part.display()
         ));
     }
-    let sock = s.try_clone().map_err(|e| format!("cannot duplicate the transfer socket: {e}"))?;
-    let _ = out.send(XferMsg {
-        id,
-        what: TransferEvent::Started { size, sock },
-    });
-    waker.wake();
 
     let file = if offset > 0 {
         fs::OpenOptions::new().append(true).open(&part)
@@ -906,6 +924,44 @@ fn run_hotline_download(
         format!("the file arrived but {} could not be renamed to {}: {e}", part.display(), local.display())
     })?;
     Ok(())
+}
+
+/// How long a Hotline download waits for its first byte before giving up
+/// on the queue it was put in. A busy server's queue is minutes, not
+/// seconds; Cancel is the way out before this.
+const QUEUE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Block until the server has written something on the transfer
+/// connection, the transfer is cancelled, or [`QUEUE_PATIENCE`] runs out.
+/// Each wait is one read timeout ([`hotline_net::transfer::TRANSFER_TIMEOUT`]),
+/// so a cancel is noticed within one of those.
+fn wait_for_first_byte(s: &TcpStream, cancel: &Arc<AtomicBool>, waiting: u16) -> Result<(), String> {
+    let began = std::time::Instant::now();
+    let mut probe = [0u8; 1];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".to_string());
+        }
+        match s.peek(&mut probe) {
+            Ok(0) => {
+                return Err(if waiting > 0 {
+                    format!("the server closed the transfer connection while this was queued behind {waiting}")
+                } else {
+                    "the server closed the transfer connection before sending anything".to_string()
+                })
+            }
+            Ok(_) => return Ok(()),
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                if began.elapsed() > QUEUE_PATIENCE {
+                    return Err(format!(
+                        "nothing arrived on the transfer connection in {} minutes (the ticket said {waiting} ahead in the queue)",
+                        QUEUE_PATIENCE.as_secs() / 60
+                    ));
+                }
+            }
+            Err(e) => return Err(format!("the transfer connection failed before anything arrived: {e}")),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1927,6 +1983,8 @@ mod tests {
             port,
             7,
             0,
+            10,
+            0,
             &local,
             Some(4),
             1,
@@ -1948,6 +2006,38 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A queued transfer waits through read timeouts for its first byte,
+    /// and a cancel ends the wait at the next one.
+    #[test]
+    fn a_queued_download_waits_for_its_first_byte_and_a_cancel_ends_the_wait() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let addr = listener.local_addr().expect("addr");
+        let server = thread::spawn(move || {
+            let (mut a, _) = listener.accept().expect("accept");
+            thread::sleep(std::time::Duration::from_millis(150));
+            a.write_all(b"F").expect("the first byte");
+            let (_b, _) = listener.accept().expect("accept the second");
+            thread::sleep(std::time::Duration::from_millis(300));
+        });
+        // Three read timeouts of silence, then a byte: still Ok.
+        let s = TcpStream::connect(addr).expect("connect");
+        s.set_read_timeout(Some(std::time::Duration::from_millis(40))).unwrap();
+        assert_eq!(wait_for_first_byte(&s, &Arc::new(AtomicBool::new(false)), 3), Ok(()));
+        // Cancelled while queued: out at the next timeout, not at the byte.
+        let s2 = TcpStream::connect(addr).expect("connect");
+        s2.set_read_timeout(Some(std::time::Duration::from_millis(40))).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        thread::spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(60));
+            flag.store(true, Ordering::Relaxed);
+        });
+        let t0 = std::time::Instant::now();
+        assert_eq!(wait_for_first_byte(&s2, &cancel, 1), Err("cancelled".to_string()));
+        assert!(t0.elapsed() < std::time::Duration::from_millis(250), "{:?}", t0.elapsed());
+        server.join().expect("the fake server");
+    }
+
     /// The offset in the 202 is a promise about the `.part`; one that no
     /// longer holds is refused before a byte is asked for.
     #[test]
@@ -1961,6 +2051,8 @@ mod tests {
             "127.0.0.1",
             1,
             7,
+            0,
+            0,
             0,
             &local,
             Some(4),

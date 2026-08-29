@@ -1027,6 +1027,7 @@ impl Session {
                         reference: tk.reference,
                         transfer_size: tk.transfer_size,
                         file_size: tk.file_size,
+                        waiting: tk.waiting,
                         resume_from: tk.resume_from.or(resume),
                         folder,
                         items: int(&t, field::FOLDER_ITEM_COUNT).unwrap_or(0) as u16,
