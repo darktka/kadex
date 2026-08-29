@@ -111,6 +111,10 @@ pub struct Conn {
     /// Where a hex trace of both directions goes, if anywhere (`--trace`):
     /// the text artifact §13 asks for.
     trace: Option<Box<dyn Write + Send>>,
+    /// The server's eight handshake bytes, kept so a trace armed after
+    /// [`connect`](Conn::connect) — which is the only time it can be — still
+    /// begins with the handshake. §13 item 1 is those bytes.
+    handshake: [u8; SERVER_HANDSHAKE_LEN],
 }
 
 impl fmt::Debug for Conn {
@@ -143,16 +147,20 @@ impl Conn {
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(DEFAULT_TIMEOUT))?;
         stream.set_write_timeout(Some(DEFAULT_TIMEOUT))?;
-        let mut conn = Conn { stream, next_id: 1, trace: None };
+        let mut conn = Conn { stream, next_id: 1, trace: None, handshake: [0; SERVER_HANDSHAKE_LEN] };
         conn.stream.write_all(&CLIENT_HANDSHAKE)?;
-        let mut reply = [0u8; SERVER_HANDSHAKE_LEN];
-        conn.stream.read_exact(&mut reply)?;
-        check_server_handshake(&reply)?;
+        conn.stream.read_exact(&mut conn.handshake)?;
+        check_server_handshake(&conn.handshake)?;
         Ok(conn)
     }
 
-    /// Send a hex trace of everything from here on to `w`.
-    pub fn set_trace(&mut self, w: Box<dyn Write + Send>) {
+    /// Send a hex trace to `w`: the handshake that already happened, then
+    /// everything from here on.
+    pub fn set_trace(&mut self, mut w: Box<dyn Write + Send>) {
+        let _ = writeln!(w, "> handshake");
+        let _ = writeln!(w, "  {}", hex(&CLIENT_HANDSHAKE));
+        let _ = writeln!(w, "< handshake");
+        let _ = writeln!(w, "  {}", hex(&self.handshake));
         self.trace = Some(w);
     }
 
@@ -221,11 +229,14 @@ impl Conn {
         let Some(w) = self.trace.as_mut() else { return };
         let _ = writeln!(w, "{dir} {t:?}");
         for chunk in bytes.chunks(16) {
-            let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
-            let _ = writeln!(w, "  {}", hex.join(" "));
+            let _ = writeln!(w, "  {}", hex(chunk));
         }
         let _ = w.flush();
     }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
 }
 
 /// Who to log in as (§4.2, §4.4).
@@ -509,6 +520,41 @@ mod tests {
         // Ids count from 1 on this connection.
         let ids: Vec<u32> = got.iter().map(|t| t.id).collect();
         assert_eq!(ids, [1, 2, 3, 4]);
+    }
+
+    /// A trace armed after the handshake still begins with it (§13 item 1).
+    #[test]
+    fn the_trace_begins_with_the_handshake() {
+        use std::sync::{Arc, Mutex};
+
+        struct Shared(Arc<Mutex<Vec<u8>>>);
+        impl Write for Shared {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (addr, server) = fake_server(None);
+        let mut conn = Conn::connect(addr).unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        conn.set_trace(Box::new(Shared(log.clone())));
+        let who = Login { login: "admin".into(), password: "pw".into(), name: "wren".into(), icon: 145 };
+        login(&mut conn, &who).unwrap();
+        send_chat(&mut conn, "x", false).unwrap();
+        let _ = conn.read().unwrap();
+        server.join().unwrap();
+
+        let text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "> handshake");
+        assert_eq!(lines[1], "  54 52 54 50 48 4f 54 4c 00 01 00 02");
+        assert_eq!(lines[2], "< handshake");
+        assert_eq!(lines[3], "  54 52 54 50 00 00 00 00");
+        assert!(lines[4].starts_with("> 107 Login #1"), "{}", lines[4]);
     }
 
     #[test]
