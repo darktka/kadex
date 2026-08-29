@@ -145,6 +145,15 @@ fn sent(rx: &Receiver<NetCmd>) -> Vec<(u32, Vec<u8>)> {
                 kdx_net::news::op::GET_NEWSGROUP_LIST,
                 kdx_net::news::GET_NEWSGROUP_LIST_PAYLOAD.to_vec(),
             )),
+            // The editor's two, as the 600/604 and the 601 the KDX worker makes.
+            NetCmd::NewsGroupSave { spec } => out.push((
+                if spec.group_id == 0 { kdx_net::news::op::CREATE_NEWSGROUP } else { kdx_net::news::op::SET_NEWSGROUP },
+                kdx_net::news::build_newsgroup(&spec),
+            )),
+            NetCmd::NewsGroupDelete { group_id } => out.push((
+                kdx_net::news::op::DELETE_NEWSGROUP,
+                kdx_net::news::build_delete_newsgroup(group_id).to_vec(),
+            )),
             _ => {}
         }
     }

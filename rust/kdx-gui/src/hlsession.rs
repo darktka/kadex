@@ -339,6 +339,8 @@ pub(crate) enum Asked {
     NewsArt { group: u32, id: u32 },
     /// A 410 or 411; the group is re-read when the reply lands.
     NewsChanged(u32),
+    /// A 382 or 380; the tree is walked again when the reply lands.
+    NewsTreeChanged,
     KeepAlive,
     /// Anything else whose reply is not read specially.
     Other,
@@ -610,6 +612,30 @@ impl Session {
                 )?;
                 self.asked.insert(id, Asked::NewsChanged(group));
             }
+            // §10.3: a category at the root, by name. Nothing else in the
+            // §7.6 record has a counterpart, and a category cannot be edited.
+            NetCmd::NewsGroupSave { spec } => {
+                if spec.group_id != 0 {
+                    evs.push(NetEvent::Error {
+                        opcode: tran::NEW_NEWS_CAT as u32,
+                        text: "a Hotline news category cannot be edited; delete it and make another".to_string(),
+                    });
+                    return Ok(evs);
+                }
+                let id = conn.send(
+                    tran::NEW_NEWS_CAT,
+                    vec![Field::text(field::NEWS_CAT_NAME, &spec.name), Field::new(field::NEWS_PATH, encode_path(&[]))],
+                )?;
+                self.asked.insert(id, Asked::NewsTreeChanged);
+            }
+            NetCmd::NewsGroupDelete { group_id } => {
+                let Some(path) = self.news.paths.get(group_id as usize - 1).cloned() else {
+                    evs.push(NetEvent::Error { opcode: tran::DEL_NEWS_ITEM as u32, text: "no such newsgroup".to_string() });
+                    return Ok(evs);
+                };
+                let id = conn.send(tran::DEL_NEWS_ITEM, vec![Field::new(field::NEWS_PATH, news_path(&path))])?;
+                self.asked.insert(id, Asked::NewsTreeChanged);
+            }
             NetCmd::NewsDelete { group, message } => {
                 let Some(path) = self.news.paths.get(group as usize - 1).cloned() else {
                     evs.push(NetEvent::Error { opcode: tran::DEL_NEWS_ART as u32, text: "no such newsgroup".to_string() });
@@ -866,6 +892,16 @@ impl Session {
                     push_path(&mut fields, field::FILE_PATH, &refresh);
                     let req = conn.send(tran::GET_FILE_NAME_LIST, fields)?;
                     self.asked.insert(req, Asked::List);
+                    Vec::new()
+                }
+                // A category was made or removed: the tree is walked again,
+                // which is how the News window learns (§10.5's rule for
+                // articles holds for categories too).
+                Some(Asked::NewsTreeChanged) => {
+                    if self.news.walking == 0 {
+                        self.news.found.clear();
+                        self.ask_cats(conn, Vec::new())?;
+                    }
                     Vec::new()
                 }
                 // A post or a delete went through: nothing is pushed for it

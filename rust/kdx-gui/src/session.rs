@@ -75,7 +75,7 @@ use std::{fmt, io};
 use kdx_net::conn::{self, Conn, ConnError, Dir, Trace};
 use kdx_net::files::FileItem;
 use kdx_net::messages::{self, op, ChatListEntry, Icon, UserRecord, PUBLIC_CHAT};
-use kdx_net::news::{NewsMessage, Newsgroup};
+use kdx_net::news::{NewsMessage, Newsgroup, NewsgroupSpec};
 use kdx_proto::keyderive::MASTER_LEN;
 use kdx_ui::app::Waker;
 
@@ -279,6 +279,13 @@ pub enum NetCmd {
     NewsPost { group: u32, title: String, body: String, reply_to: Option<u32> },
     /// 612 on KDX; 411 on Hotline.
     NewsDelete { group: u32, message: u32 },
+    /// Make or edit a newsgroup: 600 (`group_id` 0) or 604 on KDX, the
+    /// whole §7.6 record; on Hotline a 382 New News Category at the root
+    /// with the name — the rest of the record has no counterpart there, and
+    /// an edit is refused, since a category cannot be renamed (§10.3).
+    NewsGroupSave { spec: Box<NewsgroupSpec> },
+    /// 601 on KDX; 380 Delete News Item on Hotline, articles and all.
+    NewsGroupDelete { group_id: u32 },
     /// The seam every deferred feature uses: files, news and accounts all
     /// send a built payload and read the answer out of [`NetEvent::Frame`].
     /// **KDX only**: a Hotline worker answers one with a [`NetEvent::Error`]
@@ -1157,6 +1164,19 @@ fn send_cmd(conn: &mut Conn, c: NetCmd) -> Result<(), ConnError> {
         NetCmd::NewsDelete { group, message } => conn.send_message(
             kdx_net::news::op::DELETE_NEWS_MESSAGE,
             &kdx_net::news::build_delete_news_message(group, message),
+        ),
+        // 600 and 604 are one record (§7.6): the opcode follows the id.
+        NetCmd::NewsGroupSave { spec } => conn.send_message(
+            if spec.group_id == 0 {
+                kdx_net::news::op::CREATE_NEWSGROUP
+            } else {
+                kdx_net::news::op::SET_NEWSGROUP
+            },
+            &kdx_net::news::build_newsgroup(&spec),
+        ),
+        NetCmd::NewsGroupDelete { group_id } => conn.send_message(
+            kdx_net::news::op::DELETE_NEWSGROUP,
+            &kdx_net::news::build_delete_newsgroup(group_id),
         ),
         // Handled by `drain_cmds`, which never gets here with one.
         NetCmd::NewPrivateChat { .. }

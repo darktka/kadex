@@ -89,7 +89,7 @@ use kdx_ui::window::Window;
 use kdx_ui::{Point, Rect, Widget, WidgetId};
 
 use crate::ids;
-use crate::session::ServerId;
+use crate::session::{NetCmd, ServerId};
 use crate::text as gtext;
 
 // =============================================================================
@@ -810,20 +810,10 @@ impl Action {
     /// says *"the same record with the group id filled in"*, and
     /// [`news::build_newsgroup`] is the one builder for both. Choosing the
     /// opcode off the id here is what makes the window a single form.
-    pub fn request(&self) -> Option<(u32, Vec<u8>)> {
+    pub fn command(&self) -> Option<NetCmd> {
         match self {
-            Action::Save { spec, .. } => Some((
-                if spec.group_id == 0 {
-                    news::op::CREATE_NEWSGROUP
-                } else {
-                    news::op::SET_NEWSGROUP
-                },
-                news::build_newsgroup(spec),
-            )),
-            Action::Delete { group_id, .. } => Some((
-                news::op::DELETE_NEWSGROUP,
-                news::build_delete_newsgroup(*group_id).to_vec(),
-            )),
+            Action::Save { spec, .. } => Some(NetCmd::NewsGroupSave { spec: spec.clone() }),
+            Action::Delete { group_id, .. } => Some(NetCmd::NewsGroupDelete { group_id: *group_id }),
             _ => None,
         }
     }
@@ -1177,37 +1167,40 @@ mod tests {
     /// else edits. §7.6's *"the same record with the group id filled in"*.
     #[test]
     fn the_opcode_follows_the_group_id() {
+        // The action is one command either way; the KDX worker picks 600 or
+        // 604 off the id, and the record it sends is `build_newsgroup`'s.
         let spec = |group_id| newsgroup_spec(group_id);
-        let (op, body) = Action::Save {
+        let create = Action::Save {
             server: 1,
             spec: Box::new(spec(0)),
+        };
+        match create.command() {
+            Some(NetCmd::NewsGroupSave { spec }) => {
+                assert_eq!(spec.group_id, 0, "0 creates");
+                assert_eq!(&news::build_newsgroup(&spec)[0..4], &[0, 0, 0, 0]);
+            }
+            other => panic!("{other:?}"),
         }
-        .request()
-        .expect("a frame");
-        assert_eq!(op, news::op::CREATE_NEWSGROUP);
-        assert_eq!(&body[0..4], &[0, 0, 0, 0]);
-
-        let (op, body) = Action::Save {
+        let edit = Action::Save {
             server: 1,
             spec: Box::new(spec(9)),
+        };
+        match edit.command() {
+            Some(NetCmd::NewsGroupSave { spec }) => {
+                assert_eq!(spec.group_id, 9, "anything else edits");
+                assert_eq!(&news::build_newsgroup(&spec)[0..4], &9u32.to_be_bytes());
+            }
+            other => panic!("{other:?}"),
         }
-        .request()
-        .expect("a frame");
-        assert_eq!(op, news::op::SET_NEWSGROUP);
-        assert_eq!(&body[0..4], &9u32.to_be_bytes());
+        assert!(matches!(
+            Action::Delete { server: 1, group_id: 9 }.command(),
+            Some(NetCmd::NewsGroupDelete { group_id: 9 })
+        ));
+        assert_eq!(news::build_delete_newsgroup(9), 9u32.to_be_bytes(), "601 is a bare u32be");
 
-        let (op, body) = Action::Delete {
-            server: 1,
-            group_id: 9,
-        }
-        .request()
-        .expect("a frame");
-        assert_eq!(op, news::op::DELETE_NEWSGROUP);
-        assert_eq!(body, 9u32.to_be_bytes(), "601 is a bare u32be");
-
-        assert!(Action::Close.request().is_none());
-        assert!(Action::CloseDelete.request().is_none());
-        assert!(Action::None.request().is_none());
+        assert!(Action::Close.command().is_none());
+        assert!(Action::CloseDelete.command().is_none());
+        assert!(Action::None.command().is_none());
     }
 
     fn newsgroup_spec(group_id: u32) -> NewsgroupSpec {

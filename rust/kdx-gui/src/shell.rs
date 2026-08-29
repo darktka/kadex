@@ -3414,14 +3414,14 @@ impl Client {
     fn on_newsgroup_action(&mut self, ui: &mut Ui, act: newsgroup::Action) {
         // Taken before `act` is consumed, as `on_news_action` does: the frame
         // belongs to the action and the shell decides only who gets it.
-        let req = act.request();
+        let req = act.command();
         match act {
             newsgroup::Action::None => {}
             newsgroup::Action::Close => self.close_window(ui, newsgroup::WIN),
             newsgroup::Action::CloseDelete => self.close_window(ui, newsgroup::DELETE_WIN),
             newsgroup::Action::Save { server, spec } => {
-                let Some((op, payload)) = req else { return };
-                if !self.send_raw(server, op, payload) {
+                let Some(cmd) = req else { return };
+                if !self.send_cmd(server, cmd) {
                     newsgroup::set_status(ui, "not connected to that server");
                     return;
                 }
@@ -3430,8 +3430,8 @@ impl Client {
                 self.after_newsgroup_change(ui, server, note);
             }
             newsgroup::Action::Delete { server, group_id } => {
-                let Some((op, payload)) = req else { return };
-                if !self.send_raw(server, op, payload) {
+                let Some(cmd) = req else { return };
+                if !self.send_cmd(server, cmd) {
                     news::set_status(ui, news::WIN, "not connected to that server");
                     self.close_window(ui, newsgroup::DELETE_WIN);
                     return;

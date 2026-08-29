@@ -206,6 +206,14 @@ fn a_newsgroup_made_by_this_client_is_readable_and_postable() {
         );
     };
 
+    // The editor's own commands go through the worker that renders them, so
+    // the 600/604/601 on the wire are the ones a click would make.
+    let command = |act: newsgroup::Action, what: &str| {
+        let cmd = act.command().unwrap_or_else(|| panic!("{what}"));
+        println!("  -> {cmd:?}");
+        assert!(link.send(cmd), "the worker is gone");
+    };
+
     // --- 600 Create Newsgroup, exactly as the editor builds it --------------
     //
     // Class 0 reads and posts, class 1 reads. Two distinguishable masks, so a
@@ -219,14 +227,13 @@ fn a_newsgroup_made_by_this_client_is_readable_and_postable() {
         post_mask: wire::class_mask(&[0]),
         unknown_30: 0,
     };
-    let (op, payload) = newsgroup::Action::Save {
-        server: 1,
-        spec: Box::new(spec.clone()),
-    }
-    .request()
-    .expect("a 600");
-    assert_eq!(op, 600);
-    send(op, payload);
+    command(
+        newsgroup::Action::Save {
+            server: 1,
+            spec: Box::new(spec.clone()),
+        },
+        "a 600",
+    );
 
     // --- 605, straight behind it on the same link ---------------------------
     //
@@ -302,14 +309,13 @@ fn a_newsgroup_made_by_this_client_is_readable_and_postable() {
         read_mask: wire::READ_ALL,
         ..spec.clone()
     };
-    let (op, payload) = newsgroup::Action::Save {
-        server: 1,
-        spec: Box::new(edited.clone()),
-    }
-    .request()
-    .expect("a 604");
-    assert_eq!(op, 604, "an edit is a 604");
-    send(op, payload);
+    command(
+        newsgroup::Action::Save {
+            server: 1,
+            spec: Box::new(edited.clone()),
+        },
+        "a 604",
+    );
     send(602, wire::build_get_newsgroup(made.group_id).to_vec());
     let info = wire::parse_newsgroup_info(&until_frame(&rx, 603)).expect("a 603");
     assert_eq!(info.name, edited.name, "the rename did not take");
@@ -322,14 +328,13 @@ fn a_newsgroup_made_by_this_client_is_readable_and_postable() {
     );
 
     // --- 601 Delete Newsgroup, and the 605 behind it ------------------------
-    let (op, payload) = newsgroup::Action::Delete {
-        server: 1,
-        group_id: made.group_id,
-    }
-    .request()
-    .expect("a 601");
-    assert_eq!(op, 601);
-    send(op, payload);
+    command(
+        newsgroup::Action::Delete {
+            server: 1,
+            group_id: made.group_id,
+        },
+        "a 601",
+    );
     send(605, wire::GET_NEWSGROUP_LIST_PAYLOAD.to_vec());
     let list = wire::parse_newsgroup_list(&until_frame(&rx, 606));
     assert!(
