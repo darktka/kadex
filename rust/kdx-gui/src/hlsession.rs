@@ -60,13 +60,19 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+use hotline_net::transfer::{self as hx, Ticket};
 use hotline_net::{self as hl, Conn, Error, Login};
+use hotline_proto::files::{encode_file_path, type_for_name, FileEntry, InfoFork};
 use hotline_proto::{field, tran, Field, Transaction, UserEntry};
+use kdx_net::files::{
+    FileItem, FOLDER_SIZE, FOLDER_WORD, KIND_FILE, KIND_FOLDER, SUBTYPE_FILE, SUBTYPE_PLAIN_FOLDER,
+};
 use kdx_net::messages::{
     ChatListEntry, UserRecord, CHAT_FLAG_PRIVATE, DEFAULT_BACKGROUND, DEFAULT_FOREGROUND, PUBLIC_CHAT,
 };
 
 use crate::session::{Dial, NetCmd, NetEvent, Out, Wake, FRAME_TIMEOUT, MAX_BURST, POLL};
+use crate::transfer::Dir;
 
 /// How often a 500 Keep Alive goes out (`hotline-protocol.md` §4.5).
 pub const KEEPALIVE: Duration = Duration::from_secs(300);
@@ -303,6 +309,10 @@ pub(crate) enum Asked {
     Join(u32),
     /// A 112, inviting this user into the room it makes.
     NewChat(u32),
+    /// A 200, for a folder's listing.
+    List,
+    /// A 202 or 203, for the transfer the shell numbered `id`.
+    Transfer { id: u64, dir: Dir },
     KeepAlive,
     /// Anything else whose reply is not read specially.
     Other,
@@ -396,6 +406,58 @@ impl Session {
             }
             // No wire exchange: the list is what this worker knows.
             NetCmd::RoomList => evs.push(NetEvent::ChatList(self.known.clone())),
+            // §9.2: a 200, with a 202 for anything but the root.
+            NetCmd::ListFiles { path } => {
+                let mut fields = Vec::new();
+                if !path.is_empty() {
+                    let parts: Vec<&[u8]> = path.iter().map(String::as_bytes).collect();
+                    match encode_file_path(&parts) {
+                        Ok(p) => fields.push(Field::new(field::FILE_PATH, p)),
+                        Err(_) => {
+                            evs.push(NetEvent::Error {
+                                opcode: tran::GET_FILE_NAME_LIST as u32,
+                                text: "a folder name over 255 bytes cannot be asked for (§9.1)".to_string(),
+                            });
+                            return Ok(evs);
+                        }
+                    }
+                }
+                let id = conn.send(tran::GET_FILE_NAME_LIST, fields)?;
+                self.asked.insert(id, Asked::List);
+            }
+            // §9.4: a 202; the ticket comes back as a reply.
+            NetCmd::Download { id, path, name } => {
+                let parts: Vec<&[u8]> = path.iter().map(String::as_bytes).collect();
+                match hx::download_fields(&parts, name.as_bytes(), None) {
+                    Ok(fields) => {
+                        let req = conn.send(tran::DOWNLOAD_FILE, fields)?;
+                        self.asked.insert(req, Asked::Transfer { id, dir: Dir::Down });
+                    }
+                    Err(e) => evs.push(NetEvent::TransferRefused { id, why: format!("{e}") }),
+                }
+            }
+            // §9.6: a 203 declaring the container this client will write.
+            NetCmd::Upload { id, dest, name, size } => {
+                let Ok(data_size) = u32::try_from(size) else {
+                    evs.push(NetEvent::TransferRefused {
+                        id,
+                        why: "a Hotline file is at most 4 GiB (§9.2)".to_string(),
+                    });
+                    return Ok(evs);
+                };
+                let (type_code, creator) = type_for_name(name.as_bytes());
+                // The dates do not change the 108; the transfer thread fills
+                // them in from the file.
+                let info = InfoFork::new(name.as_bytes(), type_code, creator, 0);
+                let parts: Vec<&[u8]> = dest.iter().map(String::as_bytes).collect();
+                match hx::upload_fields(&parts, name.as_bytes(), &info, data_size) {
+                    Ok(fields) => {
+                        let req = conn.send(tran::UPLOAD_FILE, fields)?;
+                        self.asked.insert(req, Asked::Transfer { id, dir: Dir::Up });
+                    }
+                    Err(e) => evs.push(NetEvent::TransferRefused { id, why: format!("{e}") }),
+                }
+            }
             // KDX bytes for a KDX feature. Not sent — a Hotline server would
             // read them as a malformed transaction — and not dropped silently
             // either: the window that asked gets a refusal it can show.
@@ -416,9 +478,33 @@ impl Session {
         if t.is_reply {
             let asked = self.asked.remove(&t.id);
             if let Some(text) = t.error_text() {
-                return vec![NetEvent::Error { opcode: 0, text }];
+                // A refused transfer is the row's to show, not the status
+                // line's.
+                return match asked {
+                    Some(Asked::Transfer { id, .. }) => vec![NetEvent::TransferRefused { id, why: text }],
+                    _ => vec![NetEvent::Error { opcode: 0, text }],
+                };
             }
             return match asked {
+                // §9.2: one 200 per entry, as the records the browser draws.
+                Some(Asked::List) => vec![NetEvent::Listing(
+                    t.each(field::FILE_NAME_WITH_INFO)
+                        .filter_map(|f| FileEntry::decode(&f.data).ok())
+                        .map(|e| item_of(&e))
+                        .collect(),
+                )],
+                // §9.4, §9.6: the ticket for the second connection.
+                Some(Asked::Transfer { id, dir }) => match Ticket::from_reply(&t) {
+                    Ok(tk) => vec![NetEvent::TransferTicket {
+                        id,
+                        dir,
+                        reference: tk.reference,
+                        transfer_size: tk.transfer_size,
+                        file_size: tk.file_size,
+                        resume_from: tk.resume_from,
+                    }],
+                    Err(e) => vec![NetEvent::TransferRefused { id, why: format!("{e}") }],
+                },
                 // §8: the subject, and one 300 per member.
                 Some(Asked::Join(chat_id)) => {
                     let subject = text(&t, field::CHAT_SUBJECT);
@@ -599,6 +685,26 @@ fn user_of(t: &Transaction) -> Option<UserRecord> {
         name: t.field(field::USER_NAME).map(|f| f.data.clone()).unwrap_or_default(),
     };
     Some(record(&entry))
+}
+
+/// A 200 entry (§9.2) as the record the file browser draws. A folder's
+/// size on the wire is its entry count; the browser expects KDX's
+/// `FOLDER_SIZE` on a folder, and no dates — a listing carries none here,
+/// and 0 is the "no timestamp" the browser already knows.
+pub(crate) fn item_of(e: &FileEntry) -> FileItem {
+    let folder = e.is_folder();
+    FileItem {
+        size: if folder { FOLDER_SIZE } else { e.size as u64 },
+        created: 0,
+        modified: 0,
+        kind_word: if folder { KIND_FOLDER } else { KIND_FILE },
+        folder_word: if folder { FOLDER_WORD } else { 0 },
+        id: 0,
+        subtype: if folder { SUBTYPE_PLAIN_FOLDER } else { SUBTYPE_FILE },
+        name: e.name(),
+        type_tag: if folder { String::new() } else { e.type_text() },
+        extra: String::new(),
+    }
 }
 
 /// A 300 entry as the record the user list draws.
@@ -917,7 +1023,7 @@ mod tests {
         assert!(seen.closed);
         // A burst of pushes woke the UI a handful of times, not once per event.
         let n = *wakes.lock().unwrap();
-        assert!(n >= 1 && n < 8, "{n} wakes");
+        assert!((1..8).contains(&n), "{n} wakes");
     }
 
     /// §8 end to end through the worker: we make a room and invite, we are

@@ -10,6 +10,29 @@ pub const FLDR: [u8; 4] = *b"fldr";
 /// The Mac epoch, 1904-01-01 00:00, as Unix seconds (§9.3a).
 pub const MAC_EPOCH_UNIX: i64 = -2_082_844_800;
 
+/// A type and creator for a file name, by its extension — the table Mobius
+/// uses (§9.2), so a file this client uploads is typed the way the server
+/// would have typed it. `TEXT`/`TTXT` for anything else.
+pub fn type_for_name(name: &[u8]) -> ([u8; 4], [u8; 4]) {
+    let lower = String::from_utf8_lossy(name).to_ascii_lowercase();
+    let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    let (t, c): (&[u8; 4], &[u8; 4]) = match ext {
+        "sit" => (b"SIT!", b"SIT!"),
+        "pdf" => (b"PDF ", b"CARO"),
+        "gif" => (b"GIFf", b"ogle"),
+        "txt" => (b"TEXT", b"ttxt"),
+        "zip" => (b"ZIP ", b"SITx"),
+        "tgz" => (b"Gzip", b"SITx"),
+        "hqx" => (b"TEXT", b"SITx"),
+        "jpg" | "jpeg" => (b"JPEG", b"ogle"),
+        "img" => (b"rohd", b"ddsk"),
+        "sea" => (b"APPL", b"aust"),
+        "mov" => (b"MooV", b"TVOD"),
+        _ => (b"TEXT", b"TTXT"),
+    };
+    (*t, *c)
+}
+
 // ===========================================================================
 // §9.1 paths
 // ===========================================================================

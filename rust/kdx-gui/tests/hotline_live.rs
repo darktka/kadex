@@ -133,7 +133,7 @@ fn the_client_logs_into_mobius_and_holds_a_conversation() {
         pump_until(&mut c, &mut ui, "the chat window", |_, ui| ui
             .windows()
             .window(ids::CHAT_WIN)
-            .map_or(false, |w| find(&w.content, ids::server_win(1)).is_some())),
+            .is_some_and(|w| find(&w.content, ids::server_win(1)).is_some())),
         "the client never opened a window for the connection"
     );
     assert!(!kdx_gui::connect::is_open(&ui), "the connect box stayed open");
@@ -304,7 +304,74 @@ fn the_client_logs_into_mobius_and_holds_a_conversation() {
     for (t, _) in &c.server(1).unwrap().chats[&chat].rows {
         log.push_str(&format!("  | {t}\n"));
     }
+
+    // --- 4b. a file, through the browser ------------------------------------
+    //
+    // B makes sure the probe file is on the server (§9.6, raw), then the
+    // client opens its File Browser, sees the listing, double-clicks the
+    // file, and the bytes land in KDX-Downloads through the Hotline transfer
+    // thread — the same rows, the same transfers window, as a KDX download.
+    const PROBE: &str = "kdx probe.txt";
+    const PROBE_BODY: &[u8] = b"Hello from the KDX client.\rThis is a small text file with a space in its name.\r";
+    {
+        use hotline_net::transfer as hx;
+        use hotline_proto::files::{InfoFork, FileEntry};
+        let id = b.send(hotline_proto::tran::GET_FILE_NAME_LIST, vec![]).unwrap();
+        let listing = b.read_reply(id, &mut aside).expect("B's listing");
+        let present = listing
+            .each(hotline_proto::field::FILE_NAME_WITH_INFO)
+            .filter_map(|f| FileEntry::decode(&f.data).ok())
+            .any(|e| e.name == PROBE.as_bytes());
+        if !present {
+            let info = InfoFork::new(PROBE.as_bytes(), *b"TEXT", *b"ttxt", 1_787_961_600);
+            let fields = hx::upload_fields(&[], PROBE.as_bytes(), &info, PROBE_BODY.len() as u32).unwrap();
+            let declared = fields.iter().find(|f| f.id == hotline_proto::field::TRANSFER_SIZE).and_then(hotline_proto::Field::as_int).unwrap();
+            let id = b.send(hotline_proto::tran::UPLOAD_FILE, fields).unwrap();
+            let ticket = b.read_reply(id, &mut aside).and_then(|r| hx::Ticket::from_reply(&r)).expect("an upload ticket");
+            let mut up = hx::connect((("127.0.0.1"), 5501u16), ticket.reference, declared).expect("the transfer connection");
+            hx::write_prefix(&mut up, &info, PROBE_BODY.len() as u32).unwrap();
+            std::io::Write::write_all(&mut up, PROBE_BODY).unwrap();
+            drop(up);
+            std::thread::sleep(Duration::from_millis(500));
+            log.push_str("B put the probe file on the server\n");
+        }
+    }
     drop(b);
+
+    c.on_frame(&mut ui, &[Event { id: ids::sb_item(5), kind: kdx_ui::EventKind::Clicked }]);
+    assert!(ui.windows().window(ids::files_win(1)).is_some(), "File Browser opened nothing");
+    assert!(
+        pump_until(&mut c, &mut ui, "the listing", |c, _| c
+            .server(1)
+            .is_some_and(|s| s.listing.iter().any(|it| it.name == PROBE))),
+        "the probe file is not in the listing: {:?}",
+        c.server(1).map(|s| s.listing.iter().map(|it| it.name.clone()).collect::<Vec<_>>())
+    );
+    let listing = &c.server(1).unwrap().listing;
+    log.push_str(&format!(
+        "the listing: {:?}\n",
+        listing.iter().map(|it| format!("{} ({} bytes, {})", it.name, it.size, if it.is_folder() { "folder" } else { &it.type_tag })).collect::<Vec<_>>()
+    ));
+    let item = listing.iter().position(|it| it.name == PROBE).unwrap();
+    assert_eq!(listing[item].size, PROBE_BODY.len() as u64);
+    assert!(!listing[item].is_folder());
+
+    let target = kdx_gui::transfer::downloads_dir().join(PROBE);
+    let _ = std::fs::remove_file(&target);
+    // A double-click on the row is `Activated`, which is Download for a file.
+    c.on_frame(&mut ui, &[Event { id: ids::files_list(1), kind: kdx_ui::EventKind::Activated(item) }]);
+    assert!(
+        pump_until(&mut c, &mut ui, "the download", |_, _| std::fs::metadata(&target).map(|m| m.len() == PROBE_BODY.len() as u64).unwrap_or(false)),
+        "the file did not arrive at {}",
+        target.display()
+    );
+    let got = std::fs::read(&target).unwrap();
+    assert_eq!(got, PROBE_BODY, "the bytes are the bytes");
+    assert!(
+        ui.windows().window(kdx_gui::xferwin::WIN).is_some(),
+        "a download the person asked for opens the transfers window"
+    );
+    log.push_str(&format!("downloaded {PROBE} to {}: {} bytes, equal\n", target.display(), got.len()));
 
     // --- 5. the picture ------------------------------------------------------
     let shot = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../captures/hotline/gui-hotline.png");

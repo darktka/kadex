@@ -232,6 +232,9 @@ fn describe(ev: &NetEvent) -> String {
         }
         NetEvent::ChatLine { chat_id, text } => format!("ChatLine in {chat_id}: {text:?}"),
         NetEvent::Hotline(t) => format!("Hotline {t:?}"),
+        NetEvent::Listing(items) => format!("Listing of {} items", items.len()),
+        NetEvent::TransferTicket { id, reference, .. } => format!("TransferTicket {id} ref {reference}"),
+        NetEvent::TransferRefused { id, why } => format!("TransferRefused {id}: {why}"),
         NetEvent::Closed { why } => {
             if why.is_empty() {
                 "Closed (we asked)".to_string()

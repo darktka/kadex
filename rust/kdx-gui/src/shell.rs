@@ -1033,6 +1033,25 @@ impl Client {
                 pm::flash(ui, msg.server, slot);
             }
 
+            // A Hotline transfer's ticket, or its refusal. The thread is
+            // spawned here rather than in the worker, for `transfer.rs`'s
+            // reason: a transfer is not a protocol event on the control link.
+            match &msg.ev {
+                NetEvent::TransferTicket { id, dir, reference, transfer_size, resume_from, .. } => {
+                    self.on_ticket(msg.server, *id, *dir, *reference, *transfer_size, *resume_from);
+                }
+                NetEvent::TransferRefused { id, why } => {
+                    let _ = self.xfer_tx.send(XferMsg {
+                        id: *id,
+                        what: transfer::TransferEvent::Failed {
+                            why: why.clone(),
+                            bytes: 0,
+                        },
+                    });
+                }
+                _ => {}
+            }
+
             // A room's info is the answer to OUR OWN join (a 203 follows a 202,
             // a Hotline 115 reply follows a 115, a 112 reply makes us a member
             // of the room we asked for), so a tab for it is a person's click
@@ -2213,7 +2232,8 @@ impl Client {
         let id = self.next_id;
         self.next_id += 1;
 
-        let st = ServerState::new(id, &d.host, d.port);
+        let mut st = ServerState::new(id, &d.host, d.port);
+        st.protocol = d.protocol;
         self.servers.push(st);
         let handle = session::dial(
             id,
@@ -3694,17 +3714,9 @@ impl Client {
     /// arrives leaves the browser saying which folder it is waiting for.
     fn browse(&mut self, ui: &mut Ui, s: ServerId, path: Vec<String>) {
         let win = ids::files_win(s);
-        let payload = match netfiles::build_get_file_list(&path) {
-            Ok(p) => p,
-            // §7.3 declares a component with a `u8`, so a name off a hostile
-            // listing can be one this client cannot ask for again. Said rather
-            // than swallowed.
-            Err(e) => {
-                files::set_status(ui, win, &format!("that folder cannot be asked for: {e}"));
-                return;
-            }
-        };
-        if !self.send_raw(s, netfiles::op::GET_FILE_LIST, payload) {
+        // A `ListFiles`: the worker builds the 400 (or the 200), and a path
+        // it cannot carry comes back as an `Error` it shows.
+        if !self.send_cmd(s, NetCmd::ListFiles { path: path.clone() }) {
             files::set_status(ui, win, "not connected");
             return;
         }
@@ -3726,7 +3738,9 @@ impl Client {
             files::set_status(ui, win, "that file is no longer in the listing");
             return;
         };
-        if st.transfer.is_none() {
+        // A KDX transfer needs the 105's credentials; a Hotline one asks its
+        // worker for a ticket and needs nothing up front.
+        if st.protocol == session::Protocol::Kdx && st.transfer.is_none() {
             files::set_status(ui, win, NO_CREDS_YET);
             return;
         }
@@ -3784,11 +3798,16 @@ impl Client {
                 // dialog: §7.4 sends a file as one frame and this build holds
                 // it twice, which is a fact about this client and not about the
                 // person's file.
-                if let Err(why) = transfer::check_upload_size(size) {
-                    files::set_upload_message(ui, s, &why);
-                    return;
+                let hotline = self.server(s).is_some_and(|st| st.protocol == session::Protocol::Hotline);
+                // §7.4's one-frame ceiling is KDX's; a Hotline upload streams
+                // and is bounded only by its 32-bit size (§9.2).
+                if !hotline {
+                    if let Err(why) = transfer::check_upload_size(size) {
+                        files::set_upload_message(ui, s, &why);
+                        return;
+                    }
                 }
-                if !self.server(s).is_some_and(|st| st.transfer.is_some()) {
+                if !hotline && !self.server(s).is_some_and(|st| st.transfer.is_some()) {
                     files::set_upload_message(ui, s, NO_CREDS_YET);
                     return;
                 }
@@ -3843,6 +3862,33 @@ impl Client {
         let (id, server, dir) = (t.id, t.server, t.dir);
         let remote = t.remote.clone();
         let local = t.local.clone();
+        // A Hotline transfer is two steps: the worker asks for a ticket now,
+        // and `on_ticket` spawns the thread when the reply lands. A Retry takes
+        // this road too, and gets a fresh ticket.
+        if self.server(server).is_some_and(|st| st.protocol == session::Protocol::Hotline) {
+            let size = t.size;
+            let cmd = match dir {
+                transfer::Dir::Down => {
+                    let mut path = remote.clone();
+                    let name = path.pop().unwrap_or_default();
+                    NetCmd::Download { id, path, name }
+                }
+                transfer::Dir::Up => NetCmd::Upload {
+                    id,
+                    dest: remote.clone(),
+                    name: local
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                    size,
+                },
+            };
+            return if self.send_cmd(server, cmd) {
+                Ok(())
+            } else {
+                Err("not connected".to_string())
+            };
+        }
         let done = t.counter();
         let cancel = t.cancel_flag();
         let pause = t.pause_flag();
@@ -3864,6 +3910,45 @@ impl Client {
             }
         };
         started.map_err(|e| format!("could not start it: {e}"))
+    }
+
+    /// A Hotline server agreed to a transfer: open its second connection on
+    /// a thread of its own, as `spawn_at` would have for a KDX one.
+    #[allow(clippy::too_many_arguments)]
+    fn on_ticket(
+        &mut self,
+        s: ServerId,
+        id: TransferId,
+        dir: transfer::Dir,
+        reference: u32,
+        transfer_size: u32,
+        resume_from: Option<u32>,
+    ) {
+        let Some(t) = self.transfers.iter().find(|t| t.id == id && t.server == s) else {
+            // A ticket for a row that is gone — cancelled while the 202 was in
+            // flight. The server will time its half out.
+            return;
+        };
+        let local = t.local.clone();
+        let done = t.counter();
+        let cancel = t.cancel_flag();
+        let pause = t.pause_flag();
+        let Some((host, port)) = self.server(s).map(|st| (st.host.clone(), st.port.wrapping_add(1))) else {
+            return;
+        };
+        let out = self.xfer_tx.clone();
+        let waker = self.waker.clone();
+        let started = match dir {
+            transfer::Dir::Down => transfer::spawn_hotline_download(
+                id, host, port, reference, transfer_size, local, done, cancel, pause, out, waker,
+            ),
+            transfer::Dir::Up => transfer::spawn_hotline_upload(
+                id, host, port, reference, local, resume_from, done, cancel, pause, out, waker,
+            ),
+        };
+        // A spawn failure has already been reported on the channel as a
+        // `Failed`, so the row says it; nothing more to do here.
+        let _ = started;
     }
 
     /// What a click in the transfers window meant.

@@ -73,6 +73,7 @@ use std::time::Duration;
 use std::{fmt, io};
 
 use kdx_net::conn::{self, Conn, ConnError, Dir, Trace};
+use kdx_net::files::FileItem;
 use kdx_net::messages::{self, op, ChatListEntry, Icon, UserRecord, PUBLIC_CHAT};
 use kdx_proto::keyderive::MASTER_LEN;
 use kdx_ui::app::Waker;
@@ -232,6 +233,19 @@ pub enum NetCmd {
     /// server has no room list; its worker answers from what it knows —
     /// the private chats it has been invited to or made.
     RoomList,
+    /// List a folder: 400 on KDX (§7.3), 200 Get File Name List on
+    /// Hotline (`hotline-protocol.md` §9.2). The KDX answer is a 401
+    /// `Frame`; the Hotline one a [`NetEvent::Listing`].
+    ListFiles { path: Vec<String> },
+    /// Ask a Hotline server for a download ticket (§9.4): the 202 whose
+    /// reply is a [`NetEvent::TransferTicket`] for the transfer `id` the
+    /// shell already has a row for. **Hotline only** — a KDX transfer needs
+    /// no ticket; the shell opens its §7.4 link itself with the credentials
+    /// the 105 gave it.
+    Download { id: u64, path: Vec<String>, name: String },
+    /// The upload twin: a 203 for a file of `size` bytes named `name`,
+    /// into the folder `dest` (§9.6).
+    Upload { id: u64, dest: Vec<String>, name: String, size: u64 },
     /// The seam every deferred feature uses: files, news and accounts all
     /// send a built payload and read the answer out of [`NetEvent::Frame`].
     /// **KDX only**: a Hotline worker answers one with a [`NetEvent::Error`]
@@ -390,6 +404,28 @@ pub enum NetEvent {
     /// collide with them. A Hotline 301 delivered as `Frame { msgtype: 301 }`
     /// would be read as a KDX private message.
     Hotline(hotline_proto::Transaction),
+    /// A folder's listing, already decoded — Hotline's 200 reply
+    /// (`hotline-protocol.md` §9.2) as the records the browser draws. KDX's
+    /// 401 stays a [`NetEvent::Frame`] for the reason `state::apply` gives
+    /// at its arm; both land in the same `listing` through the same sort.
+    Listing(Vec<FileItem>),
+    /// A Hotline server agreed to a transfer (§9.4, §9.6): the reference the
+    /// second connection is opened with, for the transfer the shell asked
+    /// for as `id`. The shell spawns the thread; the worker only asked.
+    TransferTicket {
+        id: u64,
+        dir: crate::transfer::Dir,
+        reference: u32,
+        /// The 108: what the second connection carries (a download), or what
+        /// this client declared (an upload).
+        transfer_size: u32,
+        /// The 207 of a download: the data fork's bytes.
+        file_size: u32,
+        /// The 203 of an upload reply: where to resume from.
+        resume_from: Option<u32>,
+    },
+    /// The server refused the transfer `id` (§3.5), in its own words.
+    TransferRefused { id: u64, why: String },
     /// The credentials a §7.4 transfer link needs, lifted off the [`Conn`].
     ///
     /// Emitted from [`pump`] and **not** from [`decode`], immediately after the
@@ -948,6 +984,31 @@ fn drain_cmds<W: Wake>(
                 }
                 *invitee = Some(invite);
             }
+            // §7.3 declares a component with a `u8`, so a name off a hostile
+            // listing can be one this client cannot ask for again. Said
+            // rather than swallowed, and the link is not the worse for it.
+            Ok(NetCmd::ListFiles { path }) => match kdx_net::files::build_get_file_list(&path) {
+                Ok(payload) => {
+                    if let Err(e) = conn.send_message(kdx_net::files::op::GET_FILE_LIST, &payload) {
+                        return CmdOutcome::Broken(format!("{e}"));
+                    }
+                }
+                Err(e) => {
+                    out.send(NetEvent::Error {
+                        opcode: kdx_net::files::op::GET_FILE_LIST,
+                        text: format!("that folder cannot be asked for: {e}"),
+                    });
+                }
+            },
+            // A KDX transfer is the shell's own §7.4 link; nothing asks a KDX
+            // worker for a ticket. Answered rather than dropped, so a shell
+            // that did would see it.
+            Ok(NetCmd::Download { id, .. }) | Ok(NetCmd::Upload { id, .. }) => {
+                out.send(NetEvent::TransferRefused {
+                    id,
+                    why: "a KDX transfer needs no ticket; the shell opens the link itself".to_string(),
+                });
+            }
             Ok(c) => {
                 if let Err(e) = send_cmd(conn, c) {
                     return CmdOutcome::Broken(format!("{e}"));
@@ -971,7 +1032,9 @@ fn send_cmd(conn: &mut Conn, c: NetCmd) -> Result<(), ConnError> {
         }
         NetCmd::RoomList => conn.send_message(GET_CHAT_LIST, &messages::build_get_chat_list()),
         // Handled by `drain_cmds`, which never gets here with one.
-        NetCmd::NewPrivateChat { .. } => Ok(()),
+        NetCmd::NewPrivateChat { .. } | NetCmd::ListFiles { .. } | NetCmd::Download { .. } | NetCmd::Upload { .. } => {
+            Ok(())
+        }
         NetCmd::Chat { chat_id, text } => conn.send_message(
             op::SEND_CHAT_TEXT,
             &messages::build_chat_text(chat_id, &text),

@@ -67,7 +67,7 @@ const RCV_BROADCAST: u32 = 155;
 const DISCONNECT_MESSAGE: u32 = 151;
 use crate::files;
 use crate::text as gtext;
-use crate::session::{LinkState, NetEvent, Secret32, ServerId};
+use crate::session::{LinkState, NetEvent, Protocol, Secret32, ServerId};
 use crate::store::LogKind;
 
 // =============================================================================
@@ -324,6 +324,11 @@ pub struct ServerState {
     /// wordmark stays up either way. See [`crate::banner`].
     pub banner: Option<Banner>,
     pub link: LinkState,
+    /// Which protocol this server speaks. Set by the shell when it dials;
+    /// read where the two differ above the seam — a KDX transfer opens its
+    /// own §7.4 link with the 105's credentials, a Hotline one asks the
+    /// worker for a ticket first.
+    pub protocol: Protocol,
     /// The SERVER's users (101/102/103/104).
     pub users: Vec<UserRecord>,
     /// Each user's §6.1 icon as something the toolkit can blit, by user id.
@@ -465,6 +470,7 @@ impl ServerState {
             greeting: String::new(),
             banner: None,
             link: LinkState::Dialling,
+            protocol: Protocol::Kdx,
             users: Vec::new(),
             icons: BTreeMap::new(),
             chats: BTreeMap::new(),
@@ -1289,6 +1295,25 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
                 ..Change::default()
             }
         }
+
+        // A listing already decoded (Hotline's 200 reply), into the browser's
+        // order by the same sort the 401 goes through below.
+        NetEvent::Listing(items) => {
+            let mut items = items.clone();
+            crate::files::sort_listing(&mut items);
+            st.listing = items;
+            st.listing_note = None;
+            st.fileop_note = None;
+            Change {
+                status: true,
+                ..Change::default()
+            }
+        }
+
+        // A ticket is the shell's to act on — it spawns the thread — and a
+        // refusal is a transfer row's to show; neither is a fact about the
+        // server that this state keeps.
+        NetEvent::TransferTicket { .. } | NetEvent::TransferRefused { .. } => Change::default(),
 
         // 401 File List.
         //

@@ -302,11 +302,20 @@ fn label_text(ui: &Ui, win: WidgetId, id: WidgetId) -> String {
 }
 
 /// Every frame the fake worker was handed, drained.
+/// What went to the link, as the frames the KDX worker makes of it: a raw
+/// command as it is, and a `ListFiles` as the 400 it becomes — the same
+/// bytes `session::drain_cmds` builds, so a path assertion here is an
+/// assertion about the wire.
 fn sent(rx: &Receiver<NetCmd>) -> Vec<(u32, Vec<u8>)> {
     let mut out = Vec::new();
     while let Ok(cmd) = rx.try_recv() {
-        if let NetCmd::Raw { msgtype, payload } = cmd {
-            out.push((msgtype, payload));
+        match cmd {
+            NetCmd::Raw { msgtype, payload } => out.push((msgtype, payload)),
+            NetCmd::ListFiles { path } => {
+                let payload = kdx_net::files::build_get_file_list(&path).expect("a §7.3 path");
+                out.push((kdx_net::files::op::GET_FILE_LIST, payload));
+            }
+            _ => {}
         }
     }
     out

@@ -316,6 +316,7 @@ fn sample(th: &Theme, width: i32) -> ServerState {
         // has the real 106 to put in it.
         banner: None,
         link: LinkState::Up,
+        protocol: kdx_gui::session::Protocol::Kdx,
         icons: users
             .iter()
             .filter_map(|u| u.icon.as_ref().map(|i| (u.user_id, kdx_gui::icon::to_image(i))))

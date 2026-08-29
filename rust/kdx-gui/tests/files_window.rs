@@ -212,14 +212,13 @@ fn open_browser(c: &mut Client, ui: &mut Ui, s: ServerId) {
     );
 }
 
-/// Every 400 Get File List that reached the fake link, as its path.
+/// Every folder asked for over the fake link, as its path — a `ListFiles`
+/// now, which the KDX worker sends as the 400 this used to read.
 fn browsed(rx: &Receiver<NetCmd>) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     while let Ok(cmd) = rx.try_recv() {
-        if let NetCmd::Raw { msgtype, payload } = cmd {
-            if msgtype == netfiles::op::GET_FILE_LIST {
-                out.push(netfiles::parse_path_strict(&payload).unwrap_or_default());
-            }
+        if let NetCmd::ListFiles { path } = cmd {
+            out.push(path);
         }
     }
     out

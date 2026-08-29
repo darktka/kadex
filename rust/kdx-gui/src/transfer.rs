@@ -722,6 +722,221 @@ impl From<&Creds> for Link {
     }
 }
 
+// =============================================================================
+// Hotline transfers (hotline-protocol.md §9.4–§9.6)
+// =============================================================================
+//
+// The same engine — the sink, the atomics, the `XferMsg`s, the `.part` and
+// the rename — on the other protocol's second connection. What differs is
+// what is on the wire: no key, a 16-byte HTXF header with a ticket the
+// session worker fetched (`NetEvent::TransferTicket`), and a flattened file
+// object around the data instead of a §7.4 frame.
+
+/// Start a Hotline download. **Returns at once**; see [`spawn_download`].
+/// `port` is the transfer port, the transaction port plus one.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_hotline_download(
+    id: TransferId,
+    host: String,
+    port: u16,
+    reference: u32,
+    transfer_size: u32,
+    local: PathBuf,
+    done: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
+    out: Sender<XferMsg>,
+    waker: Waker,
+) -> io::Result<()> {
+    let spare = (out.clone(), waker.clone());
+    let spawned = thread::Builder::new()
+        .name(format!("hotline-xfer-{id}"))
+        .spawn(move || {
+            let outcome = run_hotline_download(
+                &host, port, reference, transfer_size, &local, id, &done, &cancel, &pause, &out, &waker,
+            );
+            finish(id, outcome, &done, &cancel, &out, &waker);
+        });
+    match spawned {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            spawn_failed(id, &e, &spare.0, &spare.1);
+            Err(e)
+        }
+    }
+}
+
+/// Start a Hotline upload. **Returns at once**. `resume_from` is the 203
+/// of the ticket: how much the server already holds.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_hotline_upload(
+    id: TransferId,
+    host: String,
+    port: u16,
+    reference: u32,
+    local: PathBuf,
+    resume_from: Option<u32>,
+    done: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
+    out: Sender<XferMsg>,
+    waker: Waker,
+) -> io::Result<()> {
+    let spare = (out.clone(), waker.clone());
+    let spawned = thread::Builder::new()
+        .name(format!("hotline-xfer-{id}"))
+        .spawn(move || {
+            let outcome = run_hotline_upload(
+                &host, port, reference, &local, resume_from, id, &done, &cancel, &pause, &out, &waker,
+            );
+            finish(id, outcome, &done, &cancel, &out, &waker);
+        });
+    match spawned {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            spawn_failed(id, &e, &spare.0, &spare.1);
+            Err(e)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_hotline_download(
+    host: &str,
+    port: u16,
+    reference: u32,
+    transfer_size: u32,
+    local: &Path,
+    id: TransferId,
+    done: &Arc<AtomicU64>,
+    cancel: &Arc<AtomicBool>,
+    pause: &Arc<AtomicBool>,
+    out: &Sender<XferMsg>,
+    waker: &Waker,
+) -> Result<(), String> {
+    use hotline_net::transfer as hx;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled before the link was opened".to_string());
+    }
+    let part = part_path(local);
+    if let Some(dir) = part.parent() {
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
+    }
+    let mut s = hx::connect((host, port), reference, transfer_size)
+        .map_err(|e| format!("cannot open the transfer connection to {host}:{port}: {e}"))?;
+    // The container first: what the file is called and how many data bytes
+    // follow. §9.5.
+    let inc = hx::read_container(&mut s).map_err(|e| format!("the transfer did not begin with a file: {e}"))?;
+    let size = inc.data_size as u64;
+    let sock = s.try_clone().map_err(|e| format!("cannot duplicate the transfer socket: {e}"))?;
+    let _ = out.send(XferMsg {
+        id,
+        what: TransferEvent::Started { size, sock },
+    });
+    waker.wake();
+
+    let file = File::create(&part).map_err(|e| format!("cannot create {}: {e}", part.display()))?;
+    let mut sink = Sink {
+        inner: BufWriter::new(file),
+        done: Arc::clone(done),
+        cancel: Arc::clone(cancel),
+        pause: Arc::clone(pause),
+        n: 0,
+    };
+    // The sink is what stops a cancelled copy and what parks a paused one;
+    // the step has nothing to add.
+    let copied = hx::copy_fork(&mut s, &mut sink, size, |_| true);
+    let flushed = sink.flush();
+    drop(sink);
+    copied.map_err(|e| format!("the transfer failed after {} bytes: {e}", done_of(done)))?;
+    flushed.map_err(|e| format!("cannot write to {}: {e}", part.display()))?;
+    // The MACR header and any resource fork after the data (§9.4): read and
+    // dropped, and not worth failing over — the data is complete.
+    let _ = hx::skip_trailer(&mut s, inc.fork_count);
+    let _ = s.shutdown(Shutdown::Both);
+
+    fs::rename(&part, local).map_err(|e| {
+        format!("the file arrived but {} could not be renamed to {}: {e}", part.display(), local.display())
+    })?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_hotline_upload(
+    host: &str,
+    port: u16,
+    reference: u32,
+    local: &Path,
+    resume_from: Option<u32>,
+    id: TransferId,
+    done: &Arc<AtomicU64>,
+    cancel: &Arc<AtomicBool>,
+    pause: &Arc<AtomicBool>,
+    out: &Sender<XferMsg>,
+    waker: &Waker,
+) -> Result<(), String> {
+    use hotline_net::transfer as hx;
+    use hotline_proto::files::{type_for_name, upload_transfer_size, InfoFork};
+    use std::io::{Read, Seek, SeekFrom};
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled before the link was opened".to_string());
+    }
+    let meta: Metadata = fs::metadata(local).map_err(|e| format!("cannot read {}: {e}", local.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a file", local.display()));
+    }
+    let size = meta.len();
+    let data_size = u32::try_from(size).map_err(|_| "a Hotline file is at most 4 GiB (§9.2)".to_string())?;
+    let name = local
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("{} has no file name to upload it under", local.display()))?
+        .to_string();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    // The same INFO fork the session worker sized the 108 by: the name and
+    // the type decide its length, the dates do not.
+    let (type_code, creator) = type_for_name(name.as_bytes());
+    let info = InfoFork::new(name.as_bytes(), type_code, creator, mtime);
+    let offset = resume_from.map(u64::from).unwrap_or(0).min(size);
+    let remaining = (size - offset) as u32;
+
+    let mut s = hx::connect((host, port), reference, upload_transfer_size(&info, data_size))
+        .map_err(|e| format!("cannot open the transfer connection to {host}:{port}: {e}"))?;
+    let sock = s.try_clone().map_err(|e| format!("cannot duplicate the transfer socket: {e}"))?;
+    done.store(offset, Ordering::Relaxed);
+    let _ = out.send(XferMsg {
+        id,
+        what: TransferEvent::Started { size, sock },
+    });
+    waker.wake();
+
+    let mut file = File::open(local).map_err(|e| format!("cannot read {}: {e}", local.display()))?;
+    file.seek(SeekFrom::Start(offset)).map_err(|e| format!("cannot seek {}: {e}", local.display()))?;
+    hx::write_prefix(&mut s, &info, remaining).map_err(|e| format!("the upload failed at the start: {e}"))?;
+    let mut reader = (&mut file).take(remaining as u64);
+    let copied = hx::copy_fork(&mut reader, &mut s, remaining as u64, |d| {
+        // Parked here on a pause, for the sink's reasons; cancelled on the
+        // next slice.
+        while pause.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+            std::thread::sleep(PAUSE_TICK);
+        }
+        done.store(offset + d, Ordering::Relaxed);
+        !cancel.load(Ordering::Relaxed)
+    });
+    copied.map_err(|e| format!("the upload failed after {} bytes: {e}", done_of(done)))?;
+    done.store(size, Ordering::Relaxed);
+    let _ = s.shutdown(Shutdown::Write);
+    Ok(())
+}
+
 /// Turn the run's result into the one terminal event, and wake the UI.
 ///
 /// **Cancelled versus Failed is decided by re-reading the flag and never by

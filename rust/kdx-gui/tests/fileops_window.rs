@@ -123,11 +123,18 @@ const FOLDER_ROW: usize = 1;
 const AB_ROW: usize = 2;
 const CDEFG_ROW: usize = 3;
 
+/// What went to the link, as the frames the KDX worker makes of it: a raw
+/// command as it is, and a `ListFiles` as the 400 it becomes.
 fn sent(rx: &Receiver<NetCmd>) -> Vec<(u32, Vec<u8>)> {
     let mut out = Vec::new();
     while let Ok(cmd) = rx.try_recv() {
-        if let NetCmd::Raw { msgtype, payload } = cmd {
-            out.push((msgtype, payload));
+        match cmd {
+            NetCmd::Raw { msgtype, payload } => out.push((msgtype, payload)),
+            NetCmd::ListFiles { path } => {
+                let payload = netfiles::build_get_file_list(&path).expect("a §7.3 path");
+                out.push((netfiles::op::GET_FILE_LIST, payload));
+            }
+            _ => {}
         }
     }
     out
