@@ -207,9 +207,10 @@ fn the_client_logs_into_mobius_and_holds_a_conversation() {
     // its leaving says so.
     std::thread::sleep(Duration::from_secs(3));
     let mut b = hotline_net::Conn::connect(MOBIUS).expect("a second connection");
+    // As `admin` too: B makes a news category later, which a guest may not.
     let wb = hotline_net::login(
         &mut b,
-        &hotline_net::Login { login: "guest".into(), password: String::new(), name: "kdx-b".into(), icon: 128 },
+        &hotline_net::Login { login: "admin".into(), password: "admin".into(), name: "kdx-b".into(), icon: 128 },
     )
     .expect("B logged in");
     let b_id = wb.users.iter().find(|u| u.name == b"kdx-b").map(|u| u.id).expect("B's id");
@@ -303,6 +304,74 @@ fn the_client_logs_into_mobius_and_holds_a_conversation() {
     log.push_str("the room's transcript:\n");
     for (t, _) in &c.server(1).unwrap().chats[&chat].rows {
         log.push_str(&format!("  | {t}\n"));
+    }
+
+    // --- 4a'. news, through the News window --------------------------------
+    //
+    // B makes a category and posts an article in it (§10, raw); the client
+    // opens its News window, the tree lists the category as a group, and
+    // selecting it loads the board — a 371 and a 400 — with the article's
+    // title, poster and body.
+    const NEWS_CAT: &str = "kdx gui news";
+    {
+        use hotline_proto::news::TEXT_PLAIN;
+        let path = hotline_proto::encode_path(&[NEWS_CAT.as_bytes()]);
+        // Tidy from an earlier run, then make it.
+        let id = b.send(hotline_proto::tran::DEL_NEWS_ITEM, vec![hotline_proto::Field::new(hotline_proto::field::NEWS_PATH, path.clone())]).unwrap();
+        let _ = b.read_reply(id, &mut aside);
+        let id = b
+            .send(
+                hotline_proto::tran::NEW_NEWS_CAT,
+                vec![hotline_proto::Field::text(hotline_proto::field::NEWS_CAT_NAME, NEWS_CAT), hotline_proto::Field::new(hotline_proto::field::NEWS_PATH, hotline_proto::encode_path(&[]))],
+            )
+            .unwrap();
+        b.read_reply(id, &mut aside).expect("the category");
+        let id = b
+            .send(
+                hotline_proto::tran::POST_NEWS_ART,
+                vec![
+                    hotline_proto::Field::new(hotline_proto::field::NEWS_PATH, path),
+                    hotline_proto::Field::int(hotline_proto::field::NEWS_ART_ID, 0),
+                    hotline_proto::Field::text(hotline_proto::field::NEWS_ART_TITLE, "gui probe"),
+                    hotline_proto::Field::new(hotline_proto::field::NEWS_ART_DATA_FLAV, TEXT_PLAIN),
+                    hotline_proto::Field::text(hotline_proto::field::NEWS_ART_DATA, "read me\rin the News window"),
+                ],
+            )
+            .unwrap();
+        b.read_reply(id, &mut aside).expect("the article");
+        log.push_str("B made a news category with one article\n");
+    }
+    c.on_frame(&mut ui, &[Event { id: ids::sb_item(7), kind: kdx_ui::EventKind::Clicked }]);
+    assert!(ui.windows().window(kdx_gui::news::WIN).is_some(), "News opened nothing");
+    assert!(
+        pump_until(&mut c, &mut ui, "the newsgroups", |c, _| c
+            .server(1)
+            .is_some_and(|s| s.newsgroups.iter().any(|g| g.name == NEWS_CAT))),
+        "the category is not a group: {:?}",
+        c.server(1).map(|s| s.newsgroups.iter().map(|g| g.name.clone()).collect::<Vec<_>>())
+    );
+    let group = c.server(1).unwrap().newsgroups.iter().find(|g| g.name == NEWS_CAT).map(|g| g.group_id).unwrap();
+    let row = 1 + c.server(1).unwrap().newsgroups.iter().position(|g| g.group_id == group).unwrap();
+    log.push_str(&format!("the news tree: {:?}\n", c.server(1).unwrap().newsgroups.iter().map(|g| (g.group_id, g.name.clone(), g.messages)).collect::<Vec<_>>()));
+    // Selecting the group's row in the tree loads its board.
+    c.on_frame(&mut ui, &[Event { id: kdx_gui::news::WIN + 0x01, kind: kdx_ui::EventKind::Selected(row) }]);
+    assert!(
+        pump_until(&mut c, &mut ui, "the board", |c, _| c
+            .server(1)
+            .and_then(|s| s.news_msgs.get(&group))
+            .is_some_and(|m| m.iter().any(|p| p.title == "gui probe"))),
+        "the board did not load: {:?}",
+        c.server(1).and_then(|s| s.news_msgs.get(&group)).map(|m| m.iter().map(|p| p.title.clone()).collect::<Vec<_>>())
+    );
+    let post = c.server(1).unwrap().news_msgs[&group].iter().find(|p| p.title == "gui probe").unwrap().clone();
+    assert_eq!(post.from, "kdx-b");
+    assert_eq!(post.body, "read me\nin the News window");
+    assert!(post.timestamp > 0, "a news date");
+    log.push_str(&format!("the board: {} by {}: {:?}\n", post.title, post.from, post.body));
+    {
+        let path = hotline_proto::encode_path(&[NEWS_CAT.as_bytes()]);
+        let id = b.send(hotline_proto::tran::DEL_NEWS_ITEM, vec![hotline_proto::Field::new(hotline_proto::field::NEWS_PATH, path)]).unwrap();
+        let _ = b.read_reply(id, &mut aside);
     }
 
     // --- 4b. a file, through the browser ------------------------------------

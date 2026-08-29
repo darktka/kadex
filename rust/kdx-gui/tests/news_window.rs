@@ -22,7 +22,7 @@
 
 use kdx_gui::news::{self, Notice, TreeRow};
 use kdx_gui::newspost;
-use kdx_gui::session::{LinkState, ServerId};
+use kdx_gui::session::{LinkState, NetCmd, ServerId};
 use kdx_gui::state::ServerState;
 use kdx_gui::text;
 use kdx_net::news as wire;
@@ -228,9 +228,8 @@ fn expanding_an_empty_server_asks_for_its_groups_with_a_605() {
             fetch: true
         }
     );
-    let (op, payload) = act.request().expect("a 605");
-    assert_eq!(op, 605);
-    assert!(payload.is_empty(), "605 takes an empty payload");
+    // A `NewsGroups`, which the KDX worker sends as an empty 605.
+    assert!(matches!(act.command(), Some(NetCmd::NewsGroups)), "{act:?}");
 
     // And a server whose link is down is not asked anything. The tree has to
     // be drawn for it first: row 0 means whatever the last refresh put there.
@@ -248,7 +247,7 @@ fn expanding_an_empty_server_asks_for_its_groups_with_a_605() {
             fetch: false
         }
     );
-    assert!(act.request().is_none());
+    assert!(act.command().is_none());
 }
 
 // =============================================================================
@@ -278,7 +277,7 @@ fn the_board_is_newest_first_and_capped_with_a_note() {
             group: 1
         }
     );
-    assert!(act.request().is_none());
+    assert!(act.command().is_none());
     news::refresh(&mut ui, win, &[&a]);
 
     let rows = list(&ui, win, POSTS).rows();
@@ -315,9 +314,8 @@ fn a_board_that_disagrees_with_the_count_is_re_read() {
             group: 1
         }
     );
-    let (op, payload) = act.request().expect("a 607");
-    assert_eq!(op, 607);
-    assert_eq!(payload, wire::build_get_news_messages(1).to_vec());
+    // A `NewsLoad`, which the KDX worker sends as the 607 for that group.
+    assert!(matches!(act.command(), Some(NetCmd::NewsLoad { group: 1 })), "{act:?}");
 }
 
 // =============================================================================
@@ -644,6 +642,7 @@ fn a_reply_opens_quoted_and_refuses_what_the_wire_would_cut() {
         group,
         title,
         body,
+        reply_to,
     } = act.clone()
     else {
         panic!("{act:?}")
@@ -651,9 +650,14 @@ fn a_reply_opens_quoted_and_refuses_what_the_wire_would_cut() {
     assert_eq!((server, group), (1, 3));
     assert_eq!(title, "Re: The Question");
     assert!(body.starts_with("> <wren> wrote:\n> line one\n> line two"));
-    let (op, payload) = act.request().unwrap();
-    assert_eq!(op, 611);
-    assert_eq!(payload, wire::build_post_news(3, &title, &body));
+    // The reply target rides on the command for a Hotline worker; the KDX
+    // worker's 611 has no field for it (`newspost.rs`).
+    assert!(reply_to.is_some(), "a reply names what it answers");
+    assert!(
+        matches!(act.command(), Some(NetCmd::NewsPost { group: 3, .. })),
+        "{act:?}"
+    );
+    let payload = wire::build_post_news(3, &title, &body);
     // And it round-trips: what the server will read back is what was typed.
     let got = wire::parse_post_news(&payload).expect("a 611");
     assert_eq!(got.group_id, 3);

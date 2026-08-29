@@ -1315,6 +1315,11 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
         // server that this state keeps.
         NetEvent::TransferTicket { .. } | NetEvent::TransferRefused { .. } => Change::default(),
 
+        // News is the shell's, for `apply_news_frame`'s reasons: the tree
+        // spans servers and a change to it has no `Change` flag. The shell
+        // folds these in beside the 606 and 608 it parses itself.
+        NetEvent::NewsGroups(_) | NetEvent::NewsMessages { .. } => Change::default(),
+
         // 401 File List.
         //
         // It stays a `Frame` on the session side deliberately, against this

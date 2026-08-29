@@ -63,13 +63,16 @@ use std::time::{Duration, Instant};
 use hotline_net::transfer::{self as hx, Ticket};
 use hotline_net::{self as hl, Conn, Error, Login};
 use hotline_proto::files::{encode_file_path, type_for_name, FileEntry, InfoFork};
-use hotline_proto::{field, tran, Field, Transaction, UserEntry};
+use hotline_proto::news::{decode_article_list, news_time_to_unix, ArticleEntry, NewsCategory, TEXT_PLAIN};
+use hotline_proto::{encode_path, field, tran, Field, Transaction, UserEntry};
 use kdx_net::files::{
     FileItem, FOLDER_SIZE, FOLDER_WORD, KIND_FILE, KIND_FOLDER, SUBTYPE_FILE, SUBTYPE_PLAIN_FOLDER,
 };
 use kdx_net::messages::{
-    ChatListEntry, UserRecord, CHAT_FLAG_PRIVATE, DEFAULT_BACKGROUND, DEFAULT_FOREGROUND, PUBLIC_CHAT,
+    ChatListEntry, UserRecord, CHAT_FLAG_PRIVATE, DEFAULT_BACKGROUND, DEFAULT_FOREGROUND, KDX_EPOCH_TO_UNIX_MS,
+    PUBLIC_CHAT,
 };
+use kdx_net::news::{NewsMessage, Newsgroup};
 
 use crate::session::{Dial, NetCmd, NetEvent, Out, Wake, FRAME_TIMEOUT, MAX_BURST, POLL};
 use crate::transfer::Dir;
@@ -176,8 +179,17 @@ pub(crate) fn worker<W: Wake>(d: Dial, cmds: &Receiver<NetCmd>, mut out: Out<W>,
     // Whatever arrived during the login sequence — a 301 for somebody who
     // came in meanwhile, the 122 banner — in the order it came.
     for t in welcome.pending {
-        for ev in session.handle(t) {
-            out.send(ev);
+        match session.handle(&mut conn, t) {
+            Ok(evs) => {
+                for ev in evs {
+                    out.send(ev);
+                }
+            }
+            Err(e) => {
+                out.send(NetEvent::Failed { why: format!("{e}") });
+                out.flush();
+                return;
+            }
         }
     }
     out.flush();
@@ -281,9 +293,9 @@ pub(crate) fn pump<W: Wake>(mut conn: Conn, cmds: &Receiver<NetCmd>, out: &mut O
             out.flush();
             return;
         }
-        match conn.read() {
-            Ok(t) => {
-                for ev in session.handle(t) {
+        match conn.read().and_then(|t| session.handle(&mut conn, t)) {
+            Ok(evs) => {
+                for ev in evs {
                     out.send(ev);
                     burst += 1;
                 }
@@ -303,7 +315,7 @@ pub(crate) fn pump<W: Wake>(mut conn: Conn, cmds: &Receiver<NetCmd>, out: &mut O
 
 /// What a request in flight was, so its reply — which carries no type — can
 /// be read (§3.2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Asked {
     /// A 115 for this chat.
     Join(u32),
@@ -313,6 +325,14 @@ pub(crate) enum Asked {
     List,
     /// A 202 or 203, for the transfer the shell numbered `id`.
     Transfer { id: u64, dir: Dir },
+    /// A 370 for the items under this path, one step of a walk (§10.3).
+    NewsCats(Vec<String>),
+    /// A 371 for this group's articles (§10.4).
+    NewsList(u32),
+    /// A 400 for one article of a board being assembled (§10.5).
+    NewsArt { group: u32, id: u32 },
+    /// A 410 or 411; the group is re-read when the reply lands.
+    NewsChanged(u32),
     KeepAlive,
     /// Anything else whose reply is not read specially.
     Other,
@@ -329,6 +349,33 @@ pub(crate) struct Session {
     /// Our own user id, learned from the first 112 reply (its 103). Not
     /// needed for anything the login tells us.
     pub(crate) my_id: Option<u32>,
+    pub(crate) news: News,
+}
+
+/// How many articles a board fetches bodies for, newest first (§10.7): a
+/// 400 per article is the price of a window that shows posts, and a
+/// category with thousands is not something to page through anyway.
+pub const NEWS_BOARD_MAX: usize = 100;
+
+/// The news tree as this worker knows it (§10.7): the categories it has
+/// found, numbered as the shell's groups, and the boards it is assembling.
+#[derive(Default)]
+pub(crate) struct News {
+    /// Group id − 1 → the category's path. A path keeps its number across
+    /// refreshes, so a board stays keyed the same way.
+    pub(crate) paths: Vec<Vec<String>>,
+    /// 370s outstanding in the walk that is running.
+    walking: usize,
+    /// What the walk has found so far: a category's path and its count.
+    found: Vec<(Vec<String>, u16)>,
+    /// Boards waiting for their 400s, by group.
+    loading: HashMap<u32, Loading>,
+}
+
+struct Loading {
+    entries: Vec<ArticleEntry>,
+    bodies: HashMap<u32, String>,
+    outstanding: usize,
 }
 
 impl Session {
@@ -458,6 +505,50 @@ impl Session {
                     Err(e) => evs.push(NetEvent::TransferRefused { id, why: format!("{e}") }),
                 }
             }
+            // §10.3: the walk begins at the root. One at a time.
+            NetCmd::NewsGroups => {
+                if self.news.walking == 0 {
+                    self.news.found.clear();
+                    self.ask_cats(conn, Vec::new())?;
+                }
+            }
+            // §10.4: the list; the bodies follow in `handle`.
+            NetCmd::NewsLoad { group } => {
+                self.ask_list(conn, group)?;
+            }
+            // §10.5: a 410, threaded under `reply_to` when there is one.
+            NetCmd::NewsPost { group, title, body, reply_to } => {
+                let Some(path) = self.news.paths.get(group as usize - 1).cloned() else {
+                    evs.push(NetEvent::Error { opcode: tran::POST_NEWS_ART as u32, text: "no such newsgroup".to_string() });
+                    return Ok(evs);
+                };
+                let id = conn.send(
+                    tran::POST_NEWS_ART,
+                    vec![
+                        Field::new(field::NEWS_PATH, news_path(&path)),
+                        Field::int(field::NEWS_ART_ID, reply_to.unwrap_or(0)),
+                        Field::text(field::NEWS_ART_TITLE, &title),
+                        Field::new(field::NEWS_ART_DATA_FLAV, TEXT_PLAIN),
+                        Field::text(field::NEWS_ART_DATA, &body.replace('\n', "\r")),
+                    ],
+                )?;
+                self.asked.insert(id, Asked::NewsChanged(group));
+            }
+            NetCmd::NewsDelete { group, message } => {
+                let Some(path) = self.news.paths.get(group as usize - 1).cloned() else {
+                    evs.push(NetEvent::Error { opcode: tran::DEL_NEWS_ART as u32, text: "no such newsgroup".to_string() });
+                    return Ok(evs);
+                };
+                let id = conn.send(
+                    tran::DEL_NEWS_ART,
+                    vec![
+                        Field::new(field::NEWS_PATH, news_path(&path)),
+                        Field::int(field::NEWS_ART_ID, message),
+                        Field::u16(field::NEWS_ART_RECURSE_DEL, 0),
+                    ],
+                )?;
+                self.asked.insert(id, Asked::NewsChanged(group));
+            }
             // KDX bytes for a KDX feature. Not sent — a Hotline server would
             // read them as a malformed transaction — and not dropped silently
             // either: the window that asked gets a refusal it can show.
@@ -472,20 +563,187 @@ impl Session {
         Ok(evs)
     }
 
-    /// One transaction as the events it means. Nothing returns nothing: a
-    /// transaction with no arm is a [`NetEvent::Hotline`].
-    pub(crate) fn handle(&mut self, t: Transaction) -> Vec<NetEvent> {
+    /// A 370 for `path`, counted into the walk.
+    fn ask_cats(&mut self, conn: &mut Conn, path: Vec<String>) -> Result<(), Error> {
+        let mut fields = Vec::new();
+        if !path.is_empty() {
+            fields.push(Field::new(field::NEWS_PATH, news_path(&path)));
+        }
+        let id = conn.send(tran::GET_NEWS_CAT_NAME_LIST, fields)?;
+        self.asked.insert(id, Asked::NewsCats(path));
+        self.news.walking += 1;
+        Ok(())
+    }
+
+    /// A 371 for one group.
+    fn ask_list(&mut self, conn: &mut Conn, group: u32) -> Result<(), Error> {
+        let Some(path) = self.news.paths.get(group as usize - 1).cloned() else {
+            return Ok(());
+        };
+        let id = conn.send(tran::GET_NEWS_ART_NAME_LIST, vec![Field::new(field::NEWS_PATH, news_path(&path))])?;
+        self.asked.insert(id, Asked::NewsList(group));
+        Ok(())
+    }
+
+    /// The walk is over: number the categories and hand the tree up.
+    fn groups_found(&mut self) -> NetEvent {
+        let found = std::mem::take(&mut self.news.found);
+        let mut groups = Vec::with_capacity(found.len());
+        for (path, count) in found {
+            let idx = match self.news.paths.iter().position(|p| *p == path) {
+                Some(i) => i,
+                None => {
+                    self.news.paths.push(path.clone());
+                    self.news.paths.len() - 1
+                }
+            };
+            groups.push(Newsgroup {
+                group_id: idx as u32 + 1,
+                timestamp: 0,
+                messages: count,
+                name: path.join(" / "),
+                description: String::new(),
+            });
+        }
+        NetEvent::NewsGroups(groups)
+    }
+
+    /// A board's bodies are all in: the posts, oldest first, as the shell's
+    /// records.
+    fn board_done(&mut self, group: u32) -> Option<NetEvent> {
+        let l = self.news.loading.remove(&group)?;
+        let mut entries = l.entries;
+        entries.sort_by_key(|e| e.id);
+        let messages = entries
+            .into_iter()
+            .map(|e| NewsMessage {
+                id: e.id,
+                timestamp: news_time_to_unix(&e.date)
+                    .map(|s| (s * 1000 + KDX_EPOCH_TO_UNIX_MS as i64).max(0) as u64)
+                    .unwrap_or(0),
+                group_id: group,
+                from: e.poster(),
+                login: String::new(),
+                title: if e.parent != 0 && !e.title().starts_with("Re:") {
+                    format!("Re: {}", e.title())
+                } else {
+                    e.title()
+                },
+                body: l.bodies.get(&e.id).cloned().unwrap_or_default(),
+            })
+            .collect();
+        Some(NetEvent::NewsMessages { group_id: group, messages })
+    }
+
+    /// One transaction as the events it means, sending whatever it calls
+    /// for next (the next 370 of a walk, the 400s of a board, the re-read
+    /// after a post). Nothing returns nothing: a transaction with no arm is
+    /// a [`NetEvent::Hotline`].
+    pub(crate) fn handle(&mut self, conn: &mut Conn, t: Transaction) -> Result<Vec<NetEvent>, Error> {
         if t.is_reply {
             let asked = self.asked.remove(&t.id);
             if let Some(text) = t.error_text() {
                 // A refused transfer is the row's to show, not the status
-                // line's.
-                return match asked {
+                // line's; a refused step of a walk or a board still ends it.
+                return Ok(match asked {
                     Some(Asked::Transfer { id, .. }) => vec![NetEvent::TransferRefused { id, why: text }],
+                    Some(Asked::NewsCats(_)) => {
+                        self.news.walking = self.news.walking.saturating_sub(1);
+                        let mut evs = vec![NetEvent::Error { opcode: tran::GET_NEWS_CAT_NAME_LIST as u32, text }];
+                        if self.news.walking == 0 {
+                            evs.push(self.groups_found());
+                        }
+                        evs
+                    }
+                    Some(Asked::NewsArt { group, .. }) => {
+                        let mut evs = Vec::new();
+                        if let Some(l) = self.news.loading.get_mut(&group) {
+                            l.outstanding = l.outstanding.saturating_sub(1);
+                            if l.outstanding == 0 {
+                                evs.extend(self.board_done(group));
+                            }
+                        }
+                        evs
+                    }
                     _ => vec![NetEvent::Error { opcode: 0, text }],
-                };
+                });
             }
-            return match asked {
+            return Ok(match asked {
+                // §10.3: categories are found, bundles are walked into.
+                Some(Asked::NewsCats(path)) => {
+                    self.news.walking = self.news.walking.saturating_sub(1);
+                    for f in t.each(field::NEWS_CAT_LIST_DATA15) {
+                        let Ok(cat) = NewsCategory::decode(&f.data) else { continue };
+                        let mut sub = path.clone();
+                        sub.push(cat.name());
+                        if cat.is_bundle() {
+                            self.ask_cats(conn, sub)?;
+                        } else {
+                            self.news.found.push((sub, cat.count));
+                        }
+                    }
+                    if self.news.walking == 0 {
+                        vec![self.groups_found()]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                // §10.4: the list, then a 400 per article, newest first
+                // and no more than NEWS_BOARD_MAX of them.
+                Some(Asked::NewsList(group)) => {
+                    let mut entries = t
+                        .field(field::NEWS_ART_LIST_DATA)
+                        .and_then(|f| decode_article_list(&f.data).ok())
+                        .map(|l| l.articles)
+                        .unwrap_or_default();
+                    entries.sort_by_key(|e| std::cmp::Reverse(e.id));
+                    entries.truncate(NEWS_BOARD_MAX);
+                    if entries.is_empty() {
+                        vec![NetEvent::NewsMessages { group_id: group, messages: Vec::new() }]
+                    } else {
+                        let path = self.news.paths.get(group as usize - 1).cloned().unwrap_or_default();
+                        let ids: Vec<u32> = entries.iter().map(|e| e.id).collect();
+                        self.news.loading.insert(
+                            group,
+                            Loading { outstanding: entries.len(), entries, bodies: HashMap::new() },
+                        );
+                        for aid in ids {
+                            let req = conn.send(
+                                tran::GET_NEWS_ART_DATA,
+                                vec![
+                                    Field::new(field::NEWS_PATH, news_path(&path)),
+                                    Field::int(field::NEWS_ART_ID, aid),
+                                    Field::new(field::NEWS_ART_DATA_FLAV, TEXT_PLAIN),
+                                ],
+                            )?;
+                            self.asked.insert(req, Asked::NewsArt { group, id: aid });
+                        }
+                        Vec::new()
+                    }
+                }
+                // §10.5: one body of a board.
+                Some(Asked::NewsArt { group, id }) => {
+                    let body = mac_lines(&text(&t, field::NEWS_ART_DATA));
+                    let mut evs = Vec::new();
+                    if let Some(l) = self.news.loading.get_mut(&group) {
+                        l.bodies.insert(id, body);
+                        l.outstanding = l.outstanding.saturating_sub(1);
+                        if l.outstanding == 0 {
+                            evs.extend(self.board_done(group));
+                        }
+                    }
+                    evs
+                }
+                // A post or a delete went through: nothing is pushed for it
+                // (§10.5), so the board and the counts are read again.
+                Some(Asked::NewsChanged(group)) => {
+                    self.ask_list(conn, group)?;
+                    if self.news.walking == 0 {
+                        self.news.found.clear();
+                        self.ask_cats(conn, Vec::new())?;
+                    }
+                    Vec::new()
+                }
                 // §9.2: one 200 per entry, as the records the browser draws.
                 Some(Asked::List) => vec![NetEvent::Listing(
                     t.each(field::FILE_NAME_WITH_INFO)
@@ -505,6 +763,7 @@ impl Session {
                     }],
                     Err(e) => vec![NetEvent::TransferRefused { id, why: format!("{e}") }],
                 },
+                // The rest of the reply arms return through `Ok` below.
                 // §8: the subject, and one 300 per member.
                 Some(Asked::Join(chat_id)) => {
                     let subject = text(&t, field::CHAT_SUBJECT);
@@ -545,9 +804,9 @@ impl Session {
                     None => vec![NetEvent::Hotline(t)],
                 },
                 _ => vec![NetEvent::Hotline(t)],
-            };
+            });
         }
-        match t.ty {
+        let evs = match t.ty {
             // §8: somebody asking us in. A notice, nothing opened, and the
             // room offered in the list.
             tran::INVITE_TO_CHAT => match (int(&t, field::CHAT_ID), int(&t, field::USER_ID)) {
@@ -591,7 +850,8 @@ impl Session {
                 None => vec![NetEvent::Hotline(t)],
             },
             _ => vec![decode(t)],
-        }
+        };
+        Ok(evs)
     }
 
     /// Add or update a room in the list this worker keeps.
@@ -613,6 +873,12 @@ impl Session {
             }),
         }
     }
+}
+
+/// A category's path as a 325 (§10.2): two-byte lengths, unlike a file's.
+fn news_path(path: &[String]) -> Vec<u8> {
+    let parts: Vec<&[u8]> = path.iter().map(String::as_bytes).collect();
+    encode_path(&parts)
 }
 
 /// A 119, or a 115 reply's subject, as the topic of the room.

@@ -235,6 +235,8 @@ fn describe(ev: &NetEvent) -> String {
         NetEvent::Listing(items) => format!("Listing of {} items", items.len()),
         NetEvent::TransferTicket { id, reference, .. } => format!("TransferTicket {id} ref {reference}"),
         NetEvent::TransferRefused { id, why } => format!("TransferRefused {id}: {why}"),
+        NetEvent::NewsGroups(groups) => format!("NewsGroups: {}", groups.len()),
+        NetEvent::NewsMessages { group_id, messages } => format!("NewsMessages in {group_id}: {}", messages.len()),
         NetEvent::Closed { why } => {
             if why.is_empty() {
                 "Closed (we asked)".to_string()

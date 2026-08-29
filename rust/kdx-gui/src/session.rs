@@ -75,6 +75,7 @@ use std::{fmt, io};
 use kdx_net::conn::{self, Conn, ConnError, Dir, Trace};
 use kdx_net::files::FileItem;
 use kdx_net::messages::{self, op, ChatListEntry, Icon, UserRecord, PUBLIC_CHAT};
+use kdx_net::news::{NewsMessage, Newsgroup};
 use kdx_proto::keyderive::MASTER_LEN;
 use kdx_ui::app::Waker;
 
@@ -246,6 +247,18 @@ pub enum NetCmd {
     /// The upload twin: a 203 for a file of `size` bytes named `name`,
     /// into the folder `dest` (§9.6).
     Upload { id: u64, dest: Vec<String>, name: String, size: u64 },
+    /// The list of newsgroups: 605 on KDX (§7.6), answered by a 606
+    /// `Frame`; a walk of 370s on Hotline (`hotline-protocol.md` §10.3),
+    /// answered by a [`NetEvent::NewsGroups`].
+    NewsGroups,
+    /// One group's board: 607 on KDX (a 608 `Frame` back); a 371 and a 400
+    /// per article on Hotline (a [`NetEvent::NewsMessages`] back).
+    NewsLoad { group: u32 },
+    /// Post to a group: 611 on KDX, which has no parent field and ignores
+    /// `reply_to`; a 410 on Hotline, threaded under it (§10.5).
+    NewsPost { group: u32, title: String, body: String, reply_to: Option<u32> },
+    /// 612 on KDX; 411 on Hotline.
+    NewsDelete { group: u32, message: u32 },
     /// The seam every deferred feature uses: files, news and accounts all
     /// send a built payload and read the answer out of [`NetEvent::Frame`].
     /// **KDX only**: a Hotline worker answers one with a [`NetEvent::Error`]
@@ -426,6 +439,13 @@ pub enum NetEvent {
     },
     /// The server refused the transfer `id` (§3.5), in its own words.
     TransferRefused { id: u64, why: String },
+    /// The newsgroups, already decoded — a Hotline worker's walk of the
+    /// category tree (§10.3) as the records the News window's tree draws.
+    /// KDX's 606 stays a [`NetEvent::Frame`], parsed by the shell.
+    NewsGroups(Vec<Newsgroup>),
+    /// One group's posts, oldest first, already decoded — a Hotline 371
+    /// and its 400s (§10.4, §10.5). KDX's 608 stays a `Frame`.
+    NewsMessages { group_id: u32, messages: Vec<NewsMessage> },
     /// The credentials a §7.4 transfer link needs, lifted off the [`Conn`].
     ///
     /// Emitted from [`pump`] and **not** from [`decode`], immediately after the
@@ -1031,6 +1051,24 @@ fn send_cmd(conn: &mut Conn, c: NetCmd) -> Result<(), ConnError> {
             conn.send_message(CHAT_INVITE, &messages::build_chat_invite(chat_id, &users))
         }
         NetCmd::RoomList => conn.send_message(GET_CHAT_LIST, &messages::build_get_chat_list()),
+        NetCmd::NewsGroups => conn.send_message(
+            kdx_net::news::op::GET_NEWSGROUP_LIST,
+            kdx_net::news::GET_NEWSGROUP_LIST_PAYLOAD,
+        ),
+        NetCmd::NewsLoad { group } => conn.send_message(
+            kdx_net::news::op::GET_NEWS_MESSAGES,
+            &kdx_net::news::build_get_news_messages(group),
+        ),
+        // §7.6: 611 has no parent field, so `reply_to` is the compose
+        // window's own note and never the wire's (`newspost.rs`).
+        NetCmd::NewsPost { group, title, body, .. } => conn.send_message(
+            kdx_net::news::op::POST_NEWS_MESSAGE,
+            &kdx_net::news::build_post_news(group, &title, &body),
+        ),
+        NetCmd::NewsDelete { group, message } => conn.send_message(
+            kdx_net::news::op::DELETE_NEWS_MESSAGE,
+            &kdx_net::news::build_delete_news_message(group, message),
+        ),
         // Handled by `drain_cmds`, which never gets here with one.
         NetCmd::NewPrivateChat { .. } | NetCmd::ListFiles { .. } | NetCmd::Download { .. } | NetCmd::Upload { .. } => {
             Ok(())

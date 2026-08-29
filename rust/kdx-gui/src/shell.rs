@@ -1033,6 +1033,20 @@ impl Client {
                 pm::flash(ui, msg.server, slot);
             }
 
+            // A Hotline server's news, already decoded, into the same two
+            // tables the 606 and 608 fill above — and the same tree refresh.
+            match &msg.ev {
+                NetEvent::NewsGroups(groups) => {
+                    self.servers[i].newsgroups = groups.clone();
+                    news_touched = true;
+                }
+                NetEvent::NewsMessages { group_id, messages } => {
+                    self.servers[i].news_msgs.insert(*group_id, messages.clone());
+                    news_touched = true;
+                }
+                _ => {}
+            }
+
             // A Hotline transfer's ticket, or its refusal. The thread is
             // spawned here rather than in the worker, for `transfer.rs`'s
             // reason: a transfer is not a protocol event on the control link.
@@ -3102,7 +3116,7 @@ impl Client {
     fn on_news_action(&mut self, ui: &mut Ui, act: news::Action) {
         // Taken before `act` is consumed by the match: the frame an action
         // wants belongs to the action, and the shell decides only who gets it.
-        let req = act.request();
+        let req = act.command();
         let mut note: Option<String> = None;
         match act {
             // `Show` is the board that is already right — the window has drawn
@@ -3134,10 +3148,10 @@ impl Client {
             // 605 to every live server at once. This is the tree's own refresh
             // and it is also what opening the window does.
             news::Action::RefreshAll => {
-                let Some((op, payload)) = req else { return };
+                let Some(cmd) = req else { return };
                 let mut n = 0;
                 for s in self.live() {
-                    if self.send_raw(s, op, payload.clone()) {
+                    if self.send_cmd(s, cmd.clone()) {
                         n += 1;
                     }
                 }
@@ -3157,16 +3171,16 @@ impl Client {
                     st.news_open = open;
                 }
                 if fetch {
-                    if let Some((op, p)) = req {
-                        if !self.send_raw(server, op, p) {
+                    if let Some(cmd) = req {
+                        if !self.send_cmd(server, cmd) {
                             note = Some("not connected to that server".to_string());
                         }
                     }
                 }
             }
             news::Action::Load { server, .. } => {
-                if let Some((op, p)) = req {
-                    if !self.send_raw(server, op, p) {
+                if let Some(cmd) = req {
+                    if !self.send_cmd(server, cmd) {
                         note = Some("not connected to that server".to_string());
                     }
                 }
@@ -3180,8 +3194,15 @@ impl Client {
             // The 612 goes out through `req` below like every other request;
             // what is left here is the line, because a delete whose 614 has not
             // arrived yet shows nothing at all otherwise.
-            news::Action::Delete { message, .. } => {
-                note = Some(format!("deleting message {message}…"));
+            news::Action::Delete { server, message, .. } => {
+                if let Some(cmd) = req {
+                    if !self.send_cmd(server, cmd) {
+                        note = Some("not connected to that server".to_string());
+                    }
+                }
+                if note.is_none() {
+                    note = Some(format!("deleting message {message}…"));
+                }
             }
         }
         // The window first and the line afterwards, because `news::refresh`
@@ -3445,13 +3466,13 @@ impl Client {
 
     /// What the Post button meant.
     fn on_compose_action(&mut self, ui: &mut Ui, act: newspost::Action) {
-        let req = act.request();
+        let req = act.command();
         match act {
             newspost::Action::None => {}
             newspost::Action::Close => self.close_window(ui, newspost::WIN),
             newspost::Action::Post { server, .. } => {
-                let Some((op, payload)) = req else { return };
-                if !self.send_raw(server, op, payload) {
+                let Some(cmd) = req else { return };
+                if !self.send_cmd(server, cmd) {
                     newspost::set_status(ui, newspost::WIN, "not connected to that server");
                     return;
                 }
@@ -7529,12 +7550,11 @@ mod tests {
 
         c.open_news(&mut ui);
         assert!(ui.windows().window(news::WIN).is_some());
-        let want = (
-            wirenews::op::GET_NEWSGROUP_LIST,
-            wirenews::GET_NEWSGROUP_LIST_PAYLOAD.to_vec(),
-        );
-        assert_eq!(raws(&a), vec![want.clone()]);
-        assert_eq!(raws(&b), vec![want]);
+        // A `NewsGroups` to each, which the KDX worker sends as the 605.
+        let sent_a: Vec<NetCmd> = a.try_iter().collect();
+        let sent_b: Vec<NetCmd> = b.try_iter().collect();
+        assert!(matches!(sent_a.as_slice(), [NetCmd::NewsGroups]), "{sent_a:?}");
+        assert!(matches!(sent_b.as_slice(), [NetCmd::NewsGroups]), "{sent_b:?}");
 
         // Raising it must not re-ask: the tree is already there and a person
         // who wants it again has a Refresh button.

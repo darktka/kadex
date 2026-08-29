@@ -315,6 +315,23 @@ fn sent(rx: &Receiver<NetCmd>) -> Vec<(u32, Vec<u8>)> {
                 let payload = kdx_net::files::build_get_file_list(&path).expect("a §7.3 path");
                 out.push((kdx_net::files::op::GET_FILE_LIST, payload));
             }
+            // The news commands, as the KDX worker's 605/607/611/612.
+            NetCmd::NewsGroups => out.push((
+                kdx_net::news::op::GET_NEWSGROUP_LIST,
+                kdx_net::news::GET_NEWSGROUP_LIST_PAYLOAD.to_vec(),
+            )),
+            NetCmd::NewsLoad { group } => out.push((
+                kdx_net::news::op::GET_NEWS_MESSAGES,
+                kdx_net::news::build_get_news_messages(group).to_vec(),
+            )),
+            NetCmd::NewsPost { group, title, body, .. } => out.push((
+                kdx_net::news::op::POST_NEWS_MESSAGE,
+                kdx_net::news::build_post_news(group, &title, &body),
+            )),
+            NetCmd::NewsDelete { group, message } => out.push((
+                kdx_net::news::op::DELETE_NEWS_MESSAGE,
+                kdx_net::news::build_delete_news_message(group, message).to_vec(),
+            )),
             _ => {}
         }
     }

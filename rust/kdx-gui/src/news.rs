@@ -100,7 +100,7 @@ use kdx_ui::{Point, Rect, Theme, Widget, WidgetId};
 
 use crate::ids;
 use crate::markdown;
-use crate::session::{LinkState, ServerId};
+use crate::session::{LinkState, NetCmd, ServerId};
 use crate::state::ServerState;
 use crate::text::{self, Measurer};
 
@@ -1140,24 +1140,16 @@ pub enum Action {
 }
 
 impl Action {
-    /// The frame this action wants on the wire, if it wants one. The shell
-    /// sends it as `NetCmd::Raw { msgtype, payload }`.
-    pub fn request(&self) -> Option<(u32, Vec<u8>)> {
+    /// What this action asks the session for, if anything. A command and
+    /// not a frame: the KDX worker sends a 605/607/612 for these, a Hotline
+    /// worker its own transactions (`hotline-protocol.md` §10).
+    pub fn command(&self) -> Option<NetCmd> {
         match *self {
-            Action::Expand { fetch: true, .. } | Action::RefreshAll => Some((
-                news::op::GET_NEWSGROUP_LIST,
-                news::GET_NEWSGROUP_LIST_PAYLOAD.to_vec(),
-            )),
-            Action::Load { group, .. } => Some((
-                news::op::GET_NEWS_MESSAGES,
-                news::build_get_news_messages(group).to_vec(),
-            )),
+            Action::Expand { fetch: true, .. } | Action::RefreshAll => Some(NetCmd::NewsGroups),
+            Action::Load { group, .. } => Some(NetCmd::NewsLoad { group }),
             // The 614 that follows is already parsed and already applied —
             // `notice_action` and `drop_post` — so this sends and nothing else.
-            Action::Delete { group, message, .. } => Some((
-                news::op::DELETE_NEWS_MESSAGE,
-                news::build_delete_news_message(group, message).to_vec(),
-            )),
+            Action::Delete { group, message, .. } => Some(NetCmd::NewsDelete { group, message }),
             _ => None,
         }
     }

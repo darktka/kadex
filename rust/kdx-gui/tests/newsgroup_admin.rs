@@ -130,11 +130,22 @@ fn class_list(names: &[&str]) -> Vec<u8> {
     out
 }
 
+/// What went to the link, as the frames the KDX worker makes of it: a raw
+/// command as it is, and a `NewsLoad` as the 607 it becomes.
 fn sent(rx: &Receiver<NetCmd>) -> Vec<(u32, Vec<u8>)> {
     let mut out = Vec::new();
     while let Ok(cmd) = rx.try_recv() {
-        if let NetCmd::Raw { msgtype, payload } = cmd {
-            out.push((msgtype, payload));
+        match cmd {
+            NetCmd::Raw { msgtype, payload } => out.push((msgtype, payload)),
+            NetCmd::NewsLoad { group } => out.push((
+                kdx_net::news::op::GET_NEWS_MESSAGES,
+                kdx_net::news::build_get_news_messages(group).to_vec(),
+            )),
+            NetCmd::NewsGroups => out.push((
+                kdx_net::news::op::GET_NEWSGROUP_LIST,
+                kdx_net::news::GET_NEWSGROUP_LIST_PAYLOAD.to_vec(),
+            )),
+            _ => {}
         }
     }
     out

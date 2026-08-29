@@ -51,7 +51,7 @@ use kdx_ui::window::Window;
 use kdx_ui::{Point, Rect, Widget, WidgetId};
 
 use crate::ids;
-use crate::session::ServerId;
+use crate::session::{NetCmd, ServerId};
 use crate::text;
 
 // =============================================================================
@@ -484,20 +484,33 @@ pub enum Action {
         group: u32,
         title: String,
         body: String,
+        /// The post this answers, if any. **Not on the KDX wire** — 611 has
+        /// no parent field, and the module comment says why a reply is an
+        /// ordinary post there. Carried for the Hotline worker, whose 410
+        /// threads under it (`hotline-protocol.md` §10.5).
+        reply_to: Option<u32>,
     },
     Close,
 }
 
 impl Action {
-    /// The frame this action wants on the wire, if it wants one.
-    pub fn request(&self) -> Option<(u32, Vec<u8>)> {
+    /// What this action asks the session for, if anything: a `NewsPost`,
+    /// which the KDX worker sends as the 611 `kdx_net::news::build_post_news`
+    /// makes and a Hotline worker as a 410.
+    pub fn command(&self) -> Option<NetCmd> {
         match self {
             Action::Post {
-                group, title, body, ..
-            } => Some((
-                news::op::POST_NEWS_MESSAGE,
-                news::build_post_news(*group, title, body),
-            )),
+                group,
+                title,
+                body,
+                reply_to,
+                ..
+            } => Some(NetCmd::NewsPost {
+                group: *group,
+                title: title.clone(),
+                body: body.clone(),
+                reply_to: *reply_to,
+            }),
             _ => None,
         }
     }
@@ -579,6 +592,7 @@ fn submit(ui: &mut Ui) -> Action {
         group: t.group,
         title,
         body,
+        reply_to: t.reply_to,
     }
 }
 
@@ -730,10 +744,17 @@ mod tests {
             group: 3,
             title: "hello".into(),
             body: "world".into(),
+            reply_to: Some(9),
         };
-        let (op, payload) = a.request().unwrap();
-        assert_eq!(op, 611);
-        assert_eq!(payload, news::build_post_news(3, "hello", "world"));
-        assert!(Action::Close.request().is_none());
+        // A `NewsPost`; the KDX worker makes the 611 of it and drops the
+        // reply target, which 611 cannot carry.
+        match a.command().unwrap() {
+            NetCmd::NewsPost { group, title, body, reply_to } => {
+                assert_eq!((group, title.as_str(), body.as_str(), reply_to), (3, "hello", "world", Some(9)));
+                assert_eq!(news::build_post_news(group, &title, &body), news::build_post_news(3, "hello", "world"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(Action::Close.command().is_none());
     }
 }
