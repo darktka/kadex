@@ -129,6 +129,10 @@ pub type ServerId = u32;
 /// reason to also scatter them through the diagnostics.
 #[derive(Clone)]
 pub struct Dial {
+    /// Which wire protocol the server at `host:port` speaks. The KDX worker
+    /// below or [`crate::hlsession`]'s; everything above this seam is the
+    /// same either way.
+    pub protocol: Protocol,
     pub host: String,
     pub port: u16,
     pub login: String,
@@ -154,9 +158,24 @@ pub struct Dial {
     pub icon: Option<Icon>,
 }
 
+/// The two protocols a [`Dial`] can mean.
+///
+/// A Hotline server is `hotline://host[:port]` in the connect window and on
+/// `--connect`; a bare address is KDX, as it always was. The event vocabulary
+/// ([`NetEvent`], [`NetCmd`]) is shared: a Hotline session's worker speaks
+/// `hotline-net` on one side and exactly this on the other, which is what
+/// lets a Hotline connection sit in the same tabbed window as a KDX one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Protocol {
+    #[default]
+    Kdx,
+    Hotline,
+}
+
 impl fmt::Debug for Dial {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Dial")
+            .field("protocol", &self.protocol)
             .field("host", &self.host)
             .field("port", &self.port)
             .field("login", &self.login)
@@ -191,8 +210,15 @@ pub enum NetCmd {
     Join { chat_id: u32 },
     /// 204 Leave Chat.
     Leave { chat_id: u32 },
-    /// The seam every deferred feature uses: files, news, PMs and accounts all
+    /// A private message to one user: 300 Send Private Message on KDX
+    /// (§7.7), 108 Send Instant Message on Hotline. The one command that
+    /// used to travel as a [`NetCmd::Raw`] and had to stop, because a raw
+    /// KDX payload means nothing to a Hotline server.
+    Pm { to: u32, text: String },
+    /// The seam every deferred feature uses: files, news and accounts all
     /// send a built payload and read the answer out of [`NetEvent::Frame`].
+    /// **KDX only**: a Hotline worker answers one with a [`NetEvent::Error`]
+    /// rather than sending KDX bytes to a server that cannot read them.
     Raw { msgtype: u32, payload: Vec<u8> },
     /// Hang up deliberately. The worker shuts the socket down and ends, and the
     /// [`NetEvent::Closed`] it sends back carries an empty `why`.
@@ -277,6 +303,14 @@ pub enum NetEvent {
         sender: u32,
         text: String,
     },
+    /// A chat line the **server** has already formatted, shown as it is —
+    /// no `<who> ` prefix is added, because the name is inside the text.
+    ///
+    /// Hotline's 106 Chat Message is this (`hotline-protocol.md` §6.1: the
+    /// server writes `name:  text` and the emote form, and a client that
+    /// composed its own would show every name twice). KDX never sends one;
+    /// its 208 carries a sender id and is [`NetEvent::Chat`].
+    ChatLine { chat_id: u32, text: String },
     /// 215 Chat List (§6.8) — every room this account may see.
     ///
     /// A **reply and never a push**: a stock server sends one only in answer to
@@ -330,7 +364,15 @@ pub enum NetEvent {
     Error { opcode: u32, text: String },
     /// Anything that had no arm above, verbatim. Deferred features read these
     /// (§9), and a message type nobody has decoded yet still reaches the app.
+    /// **KDX frames only** — see [`NetEvent::Hotline`].
     Frame { msgtype: u32, payload: Vec<u8> },
+    /// A Hotline transaction that [`crate::hlsession::decode`] has no arm
+    /// for, verbatim — the same rule as [`NetEvent::Frame`], kept apart from
+    /// it on purpose: the shell's `apply_*_frame` handlers dispatch on KDX
+    /// opcode numbers, and Hotline's transaction types (301, 410, 500 …)
+    /// collide with them. A Hotline 301 delivered as `Frame { msgtype: 301 }`
+    /// would be read as a KDX private message.
+    Hotline(hotline_proto::Transaction),
     /// The credentials a §7.4 transfer link needs, lifted off the [`Conn`].
     ///
     /// Emitted from [`pump`] and **not** from [`decode`], immediately after the
@@ -431,9 +473,14 @@ pub fn dial(
     // so the sink inside it is gone by the time an error comes back.
     let spare = (out.clone(), waker.clone());
     let sink = Out::new(id, out, waker);
-    let spawned = thread::Builder::new()
-        .name(format!("kdx-net-{id}"))
-        .spawn(move || worker(d, &rx, sink, trace));
+    let spawned = match d.protocol {
+        Protocol::Kdx => thread::Builder::new()
+            .name(format!("kdx-net-{id}"))
+            .spawn(move || worker(d, &rx, sink, trace)),
+        Protocol::Hotline => thread::Builder::new()
+            .name(format!("hotline-net-{id}"))
+            .spawn(move || crate::hlsession::worker(d, &rx, sink, trace)),
+    };
 
     if let Err(e) = spawned {
         // Out of threads, or a limit the process has hit. The UI asked for a
@@ -869,6 +916,10 @@ fn send_cmd(conn: &mut Conn, c: NetCmd) -> Result<(), ConnError> {
         NetCmd::Leave { chat_id } => {
             conn.send_message(op::LEAVE_CHAT, &messages::build_leave_chat(chat_id))
         }
+        NetCmd::Pm { to, text } => conn.send_message(
+            SEND_PRIVATE_MESSAGE,
+            &messages::build_private_message(to, &text),
+        ),
         NetCmd::Raw { msgtype, payload } => conn.send_message(msgtype, &payload),
         // Handled by `drain_cmds`, which never gets here.
         NetCmd::Close => Ok(()),
@@ -1265,6 +1316,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let waker = kdx_ui::app::App::new(1, 1).waker();
         let d = Dial {
+            protocol: Protocol::Kdx,
             host: host.to_string(),
             port,
             login: "tester".to_string(),
@@ -1368,6 +1420,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let waker = kdx_ui::app::App::new(1, 1).waker();
         let d = Dial {
+            protocol: Protocol::Kdx,
             host: "127.0.0.1".to_string(),
             // Port 1 is not listening; if this ever dialled, the test would
             // still pass on the message but would take a connect timeout to do
@@ -1407,6 +1460,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let waker = kdx_ui::app::App::new(1, 1).waker();
         let d = Dial {
+            protocol: Protocol::Kdx,
             host: "127.0.0.1".to_string(),
             port,
             login: "tester".to_string(),
@@ -1728,6 +1782,7 @@ mod tests {
     #[test]
     fn a_password_is_never_in_the_debug_output() {
         let d = Dial {
+            protocol: Protocol::Kdx,
             host: "h".to_string(),
             port: 1,
             login: "l".to_string(),

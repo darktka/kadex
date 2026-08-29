@@ -174,6 +174,18 @@ impl Conn {
         self.stream.peer_addr().ok()
     }
 
+    /// A second handle on the socket, for a reader that wants to `peek`
+    /// without consuming — a `dup(2)`; the two share every socket option.
+    pub fn try_clone_stream(&self) -> io::Result<TcpStream> {
+        self.stream.try_clone()
+    }
+
+    /// Close both directions. There is no logout transaction (§4.6): this
+    /// is how a client leaves.
+    pub fn shutdown(&self) -> io::Result<()> {
+        self.stream.shutdown(std::net::Shutdown::Both)
+    }
+
     /// Send a request and return the id it went out under — what its reply
     /// will carry. Ids count from 1 and never repeat on a connection.
     pub fn send(&mut self, ty: u16, fields: Vec<Field>) -> Result<u32, Error> {

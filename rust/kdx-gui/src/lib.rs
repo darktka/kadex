@@ -69,6 +69,7 @@ pub mod fileops;
 pub mod files;
 pub mod folderacl;
 pub mod gate;
+pub mod hlsession;
 pub mod icon;
 pub mod info;
 pub mod identity;
@@ -127,6 +128,9 @@ pub struct Args {
     /// test go down the same road a person does, rather than down a second one
     /// that could quietly diverge from it.
     pub connect: Option<(String, u16)>,
+    /// Which protocol `--connect` named: `hotline://host` is Hotline, a bare
+    /// address KDX (`connect::parse_target`). Meaningless without `connect`.
+    pub protocol: session::Protocol,
     /// `--login L`. Left empty by default on purpose — see `connect.rs` on why
     /// the Python's pre-filled `admin` is wrong for a shipped client.
     pub login: Option<String>,

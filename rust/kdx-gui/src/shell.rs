@@ -208,14 +208,6 @@ fn reachable(x: i32, y: i32, w: i32, screen: (i32, i32)) -> bool {
     ix >= GRAB_MIN_W && iy >= GRAB_MIN_H
 }
 
-/// 300 Send Private Message (§7.7).
-///
-/// A number here rather than in `kdx-net` because `kdx-net` has no 300/301 at
-/// all — app contract §8.2 names that gap and asks for
-/// `messages::op::SEND_PRIVATE_MESSAGE` plus the two codec functions. When they
-/// land, this constant and `state.rs`'s banner block are deleted together.
-const OP_SEND_PRIVATE_MESSAGE: u32 = 300;
-
 /// What a transfer is refused with before the server's 105 has arrived.
 ///
 /// Without the §7.4 master key the transfer handshake is refused with the
@@ -780,7 +772,12 @@ impl Client {
         // opens it too.
         let ident = c.identity();
         let pre = args.connect.as_ref().map(|(host, port)| connect::Prefill {
-            address: format!("{host}:{port}"),
+            // The scheme is how the box says which protocol (`parse_target`),
+            // so a `--connect hotline://…` is put back the way it was typed.
+            address: match args.protocol {
+                session::Protocol::Hotline => format!("hotline://{host}:{port}"),
+                session::Protocol::Kdx => format!("{host}:{port}"),
+            },
             login: args.login.clone().unwrap_or_default(),
             password: args.password.clone().unwrap_or_default(),
             nick: args.name.clone().unwrap_or_default(),
@@ -3594,11 +3591,15 @@ impl Client {
             return;
         };
         let slot = self.servers[i].pm_slot(uid);
-        if !self.send_raw(
-            s,
-            OP_SEND_PRIVATE_MESSAGE,
-            state::build_private_message(uid, body),
-        ) {
+        // A `NetCmd::Pm` and not a raw 300: the worker builds the wire form,
+        // which is a 300 on KDX and a 108 on Hotline.
+        let sent = self.link(s).is_some_and(|l| {
+            l.send(NetCmd::Pm {
+                to: uid,
+                text: body.to_string(),
+            })
+        });
+        if !sent {
             if let Some(slot) = slot {
                 pm::set_status(ui, ids::pm_win(s, slot), "not connected");
             }

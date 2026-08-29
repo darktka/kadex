@@ -68,10 +68,11 @@ use kdx_gui::Args;
 /// The version this binary reports; `Cargo.toml` is the one place it lives.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// protocol.md §3: the default listen port is 10700/tcp, and the vendor
-/// server's own `setport` usage text reads `setport 10700`. Same constant and
-/// same reason as `kdx-cli`'s.
-const DEFAULT_PORT: u16 = 10700;
+/// protocol.md §3: the default listen port is 10700/tcp. `connect.rs` owns
+/// it now, along with the address parsing; the tests below still say it by
+/// this name.
+#[cfg(test)]
+const DEFAULT_PORT: u16 = kdx_gui::connect::DEFAULT_PORT;
 
 /// The SCREEN the client lays its windows out on, in logical pixels.
 ///
@@ -261,7 +262,9 @@ fn parse(args: &[String]) -> Result<Action, String> {
             }
             "connect" => {
                 let v = take_value(args, &mut i, name, inline)?;
-                out.connect = Some(parse_address(&v, DEFAULT_PORT)?);
+                let (protocol, host, port) = kdx_gui::connect::parse_target(&v)?;
+                out.connect = Some((host, port));
+                out.protocol = protocol;
             }
             "login" => out.login = Some(take_value(args, &mut i, name, inline)?),
             "password" => out.password = Some(take_value(args, &mut i, name, inline)?),
@@ -309,59 +312,10 @@ fn no_value(name: &str, inline: &Option<String>) -> Result<(), String> {
     }
 }
 
-/// Split `HOST`, `HOST:PORT` or `[v6]:PORT` into the two.
-///
-/// Ported from `kdx-cli/src/main.rs::parse_server`, brackets and all, so that
-/// the two clients accept exactly the same addresses. The bracket rule is not
-/// decoration: `::1` is a legal host and `::1:10700` cannot be told from it, so
-/// an unbracketed address with two or more colons is an IPv6 literal carrying
-/// no port and is treated as one.
-fn parse_address(spec: &str, default_port: u16) -> Result<(String, u16), String> {
-    let spec = spec.trim();
-    if spec.is_empty() {
-        return Err("the server address is empty".to_string());
-    }
-
-    if let Some(rest) = spec.strip_prefix('[') {
-        let Some((host, after)) = rest.split_once(']') else {
-            return Err(format!(
-                "{spec}: an address opening with '[' needs a closing ']'"
-            ));
-        };
-        if host.is_empty() {
-            return Err(format!("{spec}: the brackets hold no address"));
-        }
-        return match after {
-            "" => Ok((host.to_string(), default_port)),
-            _ => match after.strip_prefix(':') {
-                Some(p) => Ok((host.to_string(), parse_port(p)?)),
-                None => Err(format!("{spec}: expected ':port' after ']', got '{after}'")),
-            },
-        };
-    }
-
-    match spec.split_once(':') {
-        Some((_, tail)) if tail.contains(':') => Ok((spec.to_string(), default_port)),
-        Some((host, port)) => {
-            if host.is_empty() {
-                return Err(format!("{spec}: no host before the ':'"));
-            }
-            Ok((host.to_string(), parse_port(port)?))
-        }
-        None => Ok((spec.to_string(), default_port)),
-    }
-}
-
-/// A port number, refusing 0 — `kdx-cli::parse_port`, ported.
-fn parse_port(text: &str) -> Result<u16, String> {
-    if text.is_empty() {
-        return Err("the address ends in ':' with no port after it".to_string());
-    }
-    match text.parse::<u16>() {
-        Ok(0) | Err(_) => Err(format!("'{text}' is not a port number in 1-65535")),
-        Ok(p) => Ok(p),
-    }
-}
+// `--connect`'s address is read by `kdx_gui::connect::parse_target`, the same
+// function the connect window's box goes through — brackets, ports and the
+// `hotline://` scheme included — so the two cannot drift apart. The parser
+// that used to live here was a copy of that one.
 
 /// The text size.
 ///

@@ -121,6 +121,7 @@ fn split(addr: &str) -> (String, u16) {
 fn dial_of(addr: &str, nick: &str) -> Dial {
     let (host, port) = split(addr);
     Dial {
+        protocol: kdx_gui::session::Protocol::Kdx,
         host,
         port,
         login: "admin".to_string(),
@@ -229,6 +230,8 @@ fn describe(ev: &NetEvent) -> String {
         NetEvent::Frame { msgtype, payload } => {
             format!("Frame {msgtype} len={}", payload.len())
         }
+        NetEvent::ChatLine { chat_id, text } => format!("ChatLine in {chat_id}: {text:?}"),
+        NetEvent::Hotline(t) => format!("Hotline {t:?}"),
         NetEvent::Closed { why } => {
             if why.is_empty() {
                 "Closed (we asked)".to_string()

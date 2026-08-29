@@ -113,6 +113,7 @@ fn start_kdxd() -> Option<Kdxd> {
 fn dial_of(addr: &str) -> Dial {
     let (h, p) = addr.rsplit_once(':').expect("host:port");
     Dial {
+        protocol: kdx_gui::session::Protocol::Kdx,
         host: h.to_string(),
         port: p.parse().expect("a port"),
         login: "admin".to_string(),

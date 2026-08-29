@@ -418,17 +418,20 @@ fn a_typed_message_goes_out_as_a_300_and_is_echoed_locally() {
     ui.key(win, Key::Enter, None, Mods::default(), &mut ev);
     c.on_frame(&mut ui, &ev);
 
+    // A `NetCmd::Pm`, which the KDX worker sends as a 300 and a Hotline
+    // worker as a 108 — the shell no longer builds the KDX bytes itself.
     let sent: Vec<NetCmd> = rx.try_iter().collect();
-    let raw = sent
+    let pm = sent
         .iter()
         .find_map(|c| match c {
-            NetCmd::Raw { msgtype, payload } => Some((*msgtype, payload.clone())),
+            NetCmd::Pm { to, text } => Some((*to, text.clone())),
             _ => None,
         })
-        .expect("no 300 reached the link");
-    assert_eq!(raw.0, 300);
+        .expect("no private message reached the link");
+    assert_eq!(pm, (41, "yes, here".to_string()));
+    // And the wire form the KDX worker makes of it is still the 300 it was.
     assert_eq!(
-        state::parse_private_message(&raw.1),
+        state::parse_private_message(&state::build_private_message(pm.0, &pm.1)),
         Some((41, "yes, here".to_string()))
     );
 

@@ -25,6 +25,8 @@ path = "src/main.rs"
 kdx-ui = { path = "../kdx-ui" }
 kdx-net = { path = "../kdx-net" }
 kdx-proto = { path = "../kdx-proto" }
+hotline-net = { path = "../hotline-net" }
+hotline-proto = { path = "../hotline-proto" }
 
 # -----------------------------------------------------------------------------
 # The ONE new dependency in slice 7 — the PNG decoder behind the user icon

@@ -1167,6 +1167,31 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
         }
 
 
+        // A line the server formatted itself (Hotline's 106,
+        // `hotline-protocol.md` §6.1). No prefix, no markdown: the name is in
+        // the text, and an emote line begins `*** `, which the markdown would
+        // read as emphasis. Bounded like `Chat`'s body, for the same reason.
+        NetEvent::ChatLine { chat_id, text } => {
+            let trimmed = text.trim_end_matches(['\r', '\n']);
+            let body = if trimmed.chars().count() > crate::text::CLIP_PROSE {
+                crate::text::clip(trimmed, crate::text::CLIP_PROSE)
+            } else {
+                trimmed.to_string()
+            };
+            let name = st.room_log_name(*chat_id);
+            c.log(&name, LogKind::Msg, "", &body);
+            let rows = c.rows(*chat_id, &body, "", false);
+            st.push_rows(*chat_id, rows);
+            Change {
+                chat: true,
+                ..Change::default()
+            }
+        }
+
+        // A Hotline transaction nothing decodes yet. Kept for the Hotline
+        // features to come, the way `Frame` is kept for KDX's.
+        NetEvent::Hotline(_) => Change::default(),
+
         // --- somebody wrote to us privately (§7.7) ---------------------------
         //
         // **This arm runs for every server, whether or not any window exists.**

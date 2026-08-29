@@ -263,6 +263,7 @@ fn login(addr: &str) -> (SessionHandle, Receiver<Inbound>, Creds) {
     let (host, port) = split(addr);
     let (tx, rx) = mpsc::channel();
     let d = Dial {
+        protocol: kdx_gui::session::Protocol::Kdx,
         host: host.clone(),
         port,
         login: "admin".to_string(),
@@ -650,6 +651,7 @@ fn upload_against_a_vendor_server() {
     let (host, port) = split(&addr);
     let (tx, rx) = mpsc::channel();
     let d = Dial {
+        protocol: kdx_gui::session::Protocol::Kdx,
         host: host.clone(),
         port,
         login: login_name,

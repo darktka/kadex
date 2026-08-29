@@ -64,7 +64,7 @@ use kdx_ui::window::Window;
 use kdx_ui::{Point, Rect, Widget};
 
 use crate::ids;
-use crate::session::Dial;
+use crate::session::{Dial, Protocol};
 
 // =============================================================================
 // Ids
@@ -532,7 +532,7 @@ pub fn read_dial(ui: &mut Ui, ident: &Identity) -> Result<Dial, String> {
     } else {
         address
     };
-    let (host, port) = parse_address(address, DEFAULT_PORT)?;
+    let (protocol, host, port) = parse_target(address)?;
 
     let login = resolve_login(login_typed.trim())?;
 
@@ -558,6 +558,7 @@ pub fn read_dial(ui: &mut Ui, ident: &Identity) -> Result<Dial, String> {
     }
 
     Ok(Dial {
+        protocol,
         host,
         port,
         login,
@@ -579,6 +580,40 @@ pub fn read_dial(ui: &mut Ui, ident: &Identity) -> Result<Dial, String> {
 
 /// Where a KDX server listens. `kdx-cli/src/main.rs::DEFAULT_PORT`.
 pub const DEFAULT_PORT: u16 = 10700;
+
+/// An address with an optional scheme in front: `hotline://host[:port]` is
+/// a Hotline server (default port 5500, `hotline-protocol.md` §1), `kdx://`
+/// says KDX out loud, and a bare address is KDX as it always was. The scheme
+/// is the whole protocol selector — one more thing to type in the box that
+/// is already there, and no new widget.
+pub fn parse_target(spec: &str) -> Result<(Protocol, String, u16), String> {
+    let spec = spec.trim();
+    let lower = spec.to_ascii_lowercase();
+    const SCHEMES: [(&str, Protocol, u16); 3] = [
+        ("hotline://", Protocol::Hotline, hotline_net::DEFAULT_PORT),
+        ("hl://", Protocol::Hotline, hotline_net::DEFAULT_PORT),
+        ("kdx://", Protocol::Kdx, DEFAULT_PORT),
+    ];
+    for (scheme, protocol, port) in SCHEMES {
+        if lower.starts_with(scheme) {
+            let rest = &spec[scheme.len()..];
+            if rest.trim().is_empty() {
+                return Err(format!("{spec}: nothing after the '{scheme}'"));
+            }
+            let (host, port) = parse_address(rest, port)?;
+            return Ok((protocol, host, port));
+        }
+    }
+    // A scheme this client does not speak is refused by name, not read as a
+    // host called `ftp` with a port of `//x`.
+    if let Some((scheme, _)) = spec.split_once("://") {
+        return Err(format!(
+            "{spec}: '{scheme}://' is not a protocol this client speaks; use hotline:// or kdx://"
+        ));
+    }
+    let (host, port) = parse_address(spec, DEFAULT_PORT)?;
+    Ok((Protocol::Kdx, host, port))
+}
 
 /// The account an empty Login box means.
 ///
@@ -780,9 +815,43 @@ mod tests {
         assert_eq!(d.password, "");
         assert_eq!(d.host, "127.0.0.1");
         assert_eq!(d.port, DEFAULT_PORT);
+        assert_eq!(d.protocol, Protocol::Kdx);
         // Both colours travel to `100 Set Identity` untouched.
         assert_eq!(d.foreground, [1, 2, 3]);
         assert_eq!(d.background, [4, 5, 6]);
+    }
+
+    /// The scheme is the protocol selector: `hotline://` means Hotline and
+    /// its own default port, a bare address stays KDX.
+    #[test]
+    fn a_scheme_picks_the_protocol_and_its_port() {
+        let hl = hotline_net::DEFAULT_PORT;
+        assert_eq!(
+            parse_target("hotline://hl.example").unwrap(),
+            (Protocol::Hotline, "hl.example".to_string(), hl)
+        );
+        assert_eq!(
+            parse_target("HOTLINE://hl.example:5600").unwrap(),
+            (Protocol::Hotline, "hl.example".to_string(), 5600)
+        );
+        assert_eq!(
+            parse_target("hl://[::1]").unwrap(),
+            (Protocol::Hotline, "::1".to_string(), hl)
+        );
+        assert_eq!(
+            parse_target("kdx://kdx.example").unwrap(),
+            (Protocol::Kdx, "kdx.example".to_string(), DEFAULT_PORT)
+        );
+        assert_eq!(
+            parse_target("kdx.example:9999").unwrap(),
+            (Protocol::Kdx, "kdx.example".to_string(), 9999)
+        );
+        // The scheme alone is not an address, and a bad port is still bad.
+        assert!(parse_target("hotline://").is_err());
+        assert!(parse_target("hotline://h:0").is_err());
+        // An unknown scheme is refused by name.
+        let e = parse_target("ftp://x").unwrap_err();
+        assert!(e.contains("ftp://") && e.contains("hotline://"), "{e}");
     }
 
     #[test]
