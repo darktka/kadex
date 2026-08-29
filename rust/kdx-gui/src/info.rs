@@ -84,10 +84,7 @@ impl Subject {
     pub fn command(&self) -> Option<NetCmd> {
         match self {
             Subject::File { path, .. } => Some(NetCmd::FileInfo { path: path.clone() }),
-            Subject::User { user_id, .. } => Some(NetCmd::Raw {
-                msgtype: 152,
-                payload: kdx_net::messages::build_get_user_info(*user_id).to_vec(),
-            }),
+            Subject::User { user_id, .. } => Some(NetCmd::UserInfo { user_id: *user_id }),
         }
     }
 }
@@ -229,6 +226,19 @@ pub fn show_file(ui: &mut Ui, path: &[String], item: &FileItem) {
         ],
     );
     set_message(ui, "410 File/Folder Info");
+}
+
+/// Fill the window from a Hotline 303 (`hotline-protocol.md` §5.3): the
+/// name, and then the server's own text one line per row — it is composed
+/// by the server (login, address, uptime, transfers) in no shape this
+/// client can name the rows of, so the rows carry it as it came.
+pub fn show_user_text(ui: &mut Ui, user_id: u32, name: &str, text: &str) {
+    let mut rows = vec![("Nickname", name.to_string()), ("User id", user_id.to_string())];
+    for line in text.replace("\r\n", "\n").replace('\r', "\n").lines() {
+        rows.push(("", line.to_string()));
+    }
+    put(ui, rows);
+    set_message(ui, "303 Get Client Info Text");
 }
 
 /// Fill the window from a 153.

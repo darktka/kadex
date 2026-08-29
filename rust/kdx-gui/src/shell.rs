@@ -1044,6 +1044,16 @@ impl Client {
                     }
                 }
             }
+            // And a 303's, the person's, the same way.
+            if let NetEvent::UserInfo { user_id, name, text } = &msg.ev {
+                let wanted = info::Subject::User { server: msg.server, user_id: *user_id };
+                if info::asked().as_ref() == Some(&wanted) && info::is_open(ui) {
+                    match text {
+                        Ok(text) => info::show_user_text(ui, *user_id, name, text),
+                        Err(why) => info::set_message(ui, why),
+                    }
+                }
+            }
 
             // A Hotline server's news, already decoded, into the same two
             // tables the 606 and 608 fill above — and the same tree refresh.
@@ -3769,7 +3779,13 @@ impl Client {
             return;
         }
         if let Some(st) = self.servers.iter_mut().find(|x| x.id == s) {
-            st.path = path;
+            // Where to step back to if this one is refused: the folder that
+            // was listed, kept across a second ask made before the first is
+            // answered — the oldest known-good folder is the one to return to.
+            let before = std::mem::replace(&mut st.path, path);
+            if st.path_before.is_none() {
+                st.path_before = Some(before);
+            }
             // The note belonged to the listing that is about to be replaced.
             st.listing_note = None;
         }

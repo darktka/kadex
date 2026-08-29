@@ -551,6 +551,34 @@ fn the_client_logs_into_mobius_and_holds_a_conversation() {
     log.push_str(&format!("info on {PROBE}: {info_rows:?}\n"));
     assert!(info_rows.iter().any(|r| r.contains("79")), "no size in {info_rows:?}");
 
+    // --- 4c'. Get Info on a person: a 303 (§5.3) into the same window ------
+    let someone = c.server(1).and_then(|s| s.users.first().map(|u| u.user_id)).expect("a user in the list");
+    {
+        let mut ev = Vec::new();
+        kdx_gui::info::open(&mut ui, kdx_gui::info::Subject::User { server: 1, user_id: someone }, "asking…", &mut ev);
+        c.on_frame(&mut ui, &ev);
+    }
+    assert!(c.send_command(1, kdx_gui::session::NetCmd::UserInfo { user_id: someone }), "not connected");
+    assert!(
+        pump_until(&mut c, &mut ui, "the user info", |_, ui| {
+            ui.windows()
+                .window(ids::INFO_WIN)
+                .and_then(|w| find(&w.content, ids::INFO_WIN + 0x01))
+                .and_then(|w| w.as_any().downcast_ref::<ListView>())
+                .is_some_and(|lv| lv.rows().iter().any(|r| r.iter().any(|cell| cell.as_str().contains("Nickname"))))
+        }),
+        "the info window never filled in for user {someone}"
+    );
+    let who_rows: Vec<String> = ui
+        .windows()
+        .window(ids::INFO_WIN)
+        .and_then(|w| find(&w.content, ids::INFO_WIN + 0x01))
+        .and_then(|w| w.as_any().downcast_ref::<ListView>())
+        .map(|lv| lv.rows().iter().map(|r| r.iter().map(|c| c.as_str().to_string()).collect::<Vec<_>>().join(": ")).collect())
+        .unwrap_or_default();
+    log.push_str(&format!("info on user {someone}: {who_rows:?}\n"));
+    assert!(who_rows.len() > 2, "the 303's text is missing: {who_rows:?}");
+
     // --- 4d. the file operations, through their forms ----------------------
     //
     // §9.3: New Folder (205), Rename (207 with a 211), Delete (204), each

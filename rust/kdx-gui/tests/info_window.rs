@@ -121,6 +121,9 @@ fn sent(rx: &Receiver<NetCmd>) -> Vec<(u32, Vec<u8>)> {
     while let Ok(cmd) = rx.try_recv() {
         match cmd {
             NetCmd::Raw { msgtype, payload } => out.push((msgtype, payload)),
+            NetCmd::UserInfo { user_id } => {
+                out.push((152, kdx_net::messages::build_get_user_info(user_id).to_vec()))
+            }
             NetCmd::FileInfo { path } => out.push((
                 netfiles::op::GET_FILE_INFO,
                 netfiles::build_path(&path).expect("a §7.3 path"),

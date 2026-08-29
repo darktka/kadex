@@ -260,6 +260,10 @@ pub enum NetCmd {
     FileMove { parent: Vec<String>, name: String, dest: Vec<String>, alias: bool },
     /// Delete `name` in `parent`: 405 Move To Trash on KDX, 204 on Hotline.
     FileTrash { parent: Vec<String>, name: String },
+    /// Ask about a person: 152 on KDX (a 153 record back, which the shell
+    /// reads as a frame), 303 on Hotline (`hotline-protocol.md` §5.3, a
+    /// [`NetEvent::UserInfo`] back).
+    UserInfo { user_id: u32 },
     /// Ask about the item at `path` (its own full path): 409 on KDX, whose
     /// 410 is a `Frame` the info window reads; 206 on Hotline, answered by
     /// a [`NetEvent::FileInfo`].
@@ -451,6 +455,15 @@ pub enum NetEvent {
     /// 401 stays a [`NetEvent::Frame`] for the reason `state::apply` gives
     /// at its arm; both land in the same `listing` through the same sort.
     Listing(Vec<FileItem>),
+    /// The server would not list the folder just asked for, in its words:
+    /// the browser steps back to the folder it came from, since standing
+    /// in a folder the server refuses makes every path under it refused
+    /// too. A KDX refusal of a 400 arrives as an [`NetEvent::Error`] with
+    /// that opcode and `state::apply` treats it the same way.
+    ListingRefused { why: String },
+    /// A Hotline 303's answer about `user_id` (`hotline-protocol.md` §5.3):
+    /// the name and the free text the server composed, or its refusal.
+    UserInfo { user_id: u32, name: String, text: Result<String, String> },
     /// A Hotline server agreed to a transfer (§9.4, §9.6): the reference the
     /// second connection is opened with, for the transfer the shell asked
     /// for as `id`. The shell spawns the thread; the worker only asked.
@@ -1163,6 +1176,9 @@ fn send_cmd(conn: &mut Conn, c: NetCmd) -> Result<(), ConnError> {
             kdx_net::news::op::POST_NEWS_MESSAGE,
             &kdx_net::news::build_post_news(group, &title, &body),
         ),
+        NetCmd::UserInfo { user_id } => {
+            conn.send_message(152, &kdx_net::messages::build_get_user_info(user_id))
+        }
         NetCmd::NewsDelete { group, message } => conn.send_message(
             kdx_net::news::op::DELETE_NEWS_MESSAGE,
             &kdx_net::news::build_delete_news_message(group, message),

@@ -434,6 +434,12 @@ pub struct ServerState {
     /// and the disagreement is the diagnostic, not the length.
     pub listing_note: Option<String>,
 
+    /// The folder the browser stood in before the listing now in flight was
+    /// asked for — `path` is written when the request goes out (`Client::
+    /// browse`), and this is where it goes back to if the server refuses.
+    /// Cleared when a listing lands.
+    pub path_before: Option<Vec<String>>,
+
     /// What the last §7.3 write said, for the browser's status line.
     ///
     /// **Its own field and not [`listing_note`](Self::listing_note)**, which
@@ -457,6 +463,19 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    /// The server refused to list the folder the browser stands in: back to
+    /// the one before it ([`path_before`](Self::path_before)), or one level
+    /// up when nothing was recorded — a folder that cannot be listed cannot
+    /// be stood in, since every path under it would be refused too.
+    pub fn step_back_from_refused_folder(&mut self) {
+        match self.path_before.take() {
+            Some(before) => self.path = before,
+            None => {
+                self.path.pop();
+            }
+        }
+    }
+
     /// A fresh state for a connection that has been asked for and not yet made.
     pub fn new(id: ServerId, host: &str, port: u16) -> ServerState {
         let label = format!("{host}:{port}");
@@ -487,6 +506,7 @@ impl ServerState {
             path: Vec::new(),
             listing: Vec::new(),
             listing_note: None,
+            path_before: None,
             fileop_note: None,
             transfer: None,
         }
@@ -1259,6 +1279,11 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
         // acknowledgement is NOT one of these — `session::decode` delivers it
         // as a `Frame` — so anything arriving here is worth showing.
         NetEvent::Error { opcode, text } => {
+            // A refused 400 is a refused folder: step back out of it, as the
+            // `ListingRefused` arm does for a Hotline 200.
+            if *opcode == kdx_net::files::op::GET_FILE_LIST {
+                st.step_back_from_refused_folder();
+            }
             // The ACT and not the opcode. `crate::text::refused` says why, and
             // the number is still in the trace file for anybody who wants it.
             let what = crate::text::refused(*opcode);
@@ -1304,11 +1329,29 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
             st.listing = items;
             st.listing_note = None;
             st.fileop_note = None;
+            st.path_before = None;
             Change {
                 status: true,
                 ..Change::default()
             }
         }
+
+        // The folder was refused: back to the one before it, with the
+        // server's reason on the browser's line. See `path_before`.
+        NetEvent::ListingRefused { why } => {
+            st.step_back_from_refused_folder();
+            let note = format!("the server would not list that folder: {why}");
+            st.fileop_note = Some(note.clone());
+            st.status = note;
+            Change {
+                status: true,
+                sound: Some(crate::sounds::Effect::Error),
+                ..Change::default()
+            }
+        }
+
+        // A person's info is the info window's, by identity, like `FileInfo`.
+        NetEvent::UserInfo { .. } => Change::default(),
 
         // A ticket is the shell's to act on — it spawns the thread — and a
         // refusal is a transfer row's to show; neither is a fact about the
@@ -1352,6 +1395,7 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
             let (items, desync) = files::listing_from_401(payload);
             st.listing = items;
             st.listing_note = desync;
+            st.path_before = None;
             // A fresh listing answers whatever the last write did, so the note
             // about it has served its purpose.
             st.fileop_note = None;
@@ -2000,6 +2044,42 @@ mod tests {
             &mut c,
         );
         assert_eq!(ch.sound, None, "a 101 chirped");
+    }
+
+    /// A folder the server would not list is stepped back out of — to the
+    /// folder listed before it, or one up — so the browser is never left
+    /// standing in a path every request under which would be refused. This
+    /// is the drop box on a public Hotline server, after which nothing
+    /// could be browsed.
+    #[test]
+    fn a_refused_folder_is_stepped_back_out_of() {
+        let mut s = st();
+        let mut c = Plain::default();
+        // `Client::browse`'s own order: the path is written as the request
+        // goes out, and the folder before it is kept.
+        s.path = vec!["Files".into()];
+        s.path_before = Some(vec![]);
+        let ch = apply(&mut s, &NetEvent::ListingRefused { why: "no permission".into() }, &mut c);
+        assert_eq!(s.path, Vec::<String>::new());
+        assert_eq!(s.path_before, None);
+        assert!(s.status.contains("no permission"), "{}", s.status);
+        assert_eq!(ch.sound, Some(crate::sounds::Effect::Error));
+
+        // Nothing recorded: one level up.
+        s.path = vec!["Files".into(), "Drop Box".into()];
+        apply(&mut s, &NetEvent::ListingRefused { why: "no".into() }, &mut c);
+        assert_eq!(s.path, vec!["Files".to_string()]);
+
+        // KDX says it as a refused 400, and the same happens.
+        s.path = vec!["Files".into(), "Drop Box".into()];
+        s.path_before = Some(vec!["Files".into()]);
+        apply(&mut s, &NetEvent::Error { opcode: 400, text: "Access Denied".into() }, &mut c);
+        assert_eq!(s.path, vec!["Files".to_string()]);
+
+        // A listing that lands clears the record: the folder is good.
+        s.path_before = Some(vec![]);
+        apply(&mut s, &NetEvent::Listing(Vec::new()), &mut c);
+        assert_eq!(s.path_before, None);
     }
 
     /// A private message and a refusal, and the two that are silent.

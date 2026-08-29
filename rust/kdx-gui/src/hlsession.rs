@@ -334,6 +334,8 @@ pub(crate) enum Asked {
     FileOp { verb: &'static str, refresh: Vec<String> },
     /// A 206 about the item at this path (§9.3).
     FileInfo(Vec<String>),
+    /// A 303 about this user (§5.3).
+    UserInfo(u32),
     /// A 370 for the items under this path, one step of a walk (§10.3).
     NewsCats(Vec<String>),
     /// A 371 for this group's articles (§10.4).
@@ -494,6 +496,11 @@ impl Session {
                 }
                 let id = conn.send(tran::GET_FILE_NAME_LIST, fields)?;
                 self.asked.insert(id, Asked::List);
+            }
+            // §5.3: a 303; the text comes back as a reply.
+            NetCmd::UserInfo { user_id } => {
+                let id = conn.send(tran::GET_CLIENT_INFO_TEXT, vec![Field::u16(field::USER_ID, user_id as u16)])?;
+                self.asked.insert(id, Asked::UserInfo(user_id));
             }
             // §9.4: a 202; the ticket comes back as a reply.
             NetCmd::Download { id, path, name, resume_from } => {
@@ -815,6 +822,14 @@ impl Session {
                     Some(Asked::FileInfo(path)) => {
                         vec![NetEvent::FileInfo { path, item: Err(format!("the server refused: {text}")) }]
                     }
+                    Some(Asked::UserInfo(user_id)) => vec![NetEvent::UserInfo {
+                        user_id,
+                        name: String::new(),
+                        text: Err(format!("the server refused: {text}")),
+                    }],
+                    // A folder this account may not look into (a drop box,
+                    // §9.3): the browser's to step back out of.
+                    Some(Asked::List) => vec![NetEvent::ListingRefused { why: text }],
                     Some(Asked::NewsCats(_)) => {
                         self.news.walking = self.news.walking.saturating_sub(1);
                         let mut evs = vec![NetEvent::Error { opcode: tran::GET_NEWS_CAT_NAME_LIST as u32, text }];
@@ -917,6 +932,12 @@ impl Session {
                     }
                     evs
                 }
+                // §5.3: the name and the server's text about a person.
+                Some(Asked::UserInfo(user_id)) => vec![NetEvent::UserInfo {
+                    user_id,
+                    name: text(&t, field::USER_NAME),
+                    text: Ok(mac_lines(&text(&t, field::DATA))),
+                }],
                 // §9.3: the item's record, as the info window shows one.
                 Some(Asked::FileInfo(path)) => {
                     let type_code: [u8; 4] = t
