@@ -329,6 +329,8 @@ pub(crate) enum Asked {
     /// A 204/205/207/208/209 (§9.3): what it was for, and the folder to
     /// list again when it went through.
     FileOp { verb: &'static str, refresh: Vec<String> },
+    /// A 206 about the item at this path (§9.3).
+    FileInfo(Vec<String>),
     /// A 370 for the items under this path, one step of a walk (§10.3).
     NewsCats(Vec<String>),
     /// A 371 for this group's articles (§10.4).
@@ -519,6 +521,17 @@ impl Session {
                 push_path(&mut fields, field::FILE_PATH, &parent);
                 let req = conn.send(tran::DELETE_FILE, fields)?;
                 self.asked.insert(req, Asked::FileOp { verb: "delete it", refresh: parent });
+            }
+            // §9.3: a 206 on the item.
+            NetCmd::FileInfo { path } => {
+                let mut parent = path.clone();
+                let Some(name) = parent.pop() else {
+                    return Ok(evs);
+                };
+                let mut fields = vec![Field::text(field::FILE_NAME, &name)];
+                push_path(&mut fields, field::FILE_PATH, &parent);
+                let req = conn.send(tran::GET_FILE_INFO, fields)?;
+                self.asked.insert(req, Asked::FileInfo(path));
             }
             // §9.7: a 210; the ticket carries the item count.
             NetCmd::DownloadFolder { id, path, name } => {
@@ -713,6 +726,9 @@ impl Session {
                     Some(Asked::FileOp { verb, .. }) => {
                         vec![NetEvent::FileOpNote(format!("the server would not {verb}: {text}"))]
                     }
+                    Some(Asked::FileInfo(path)) => {
+                        vec![NetEvent::FileInfo { path, item: Err(format!("the server refused: {text}")) }]
+                    }
                     Some(Asked::NewsCats(_)) => {
                         self.news.walking = self.news.walking.saturating_sub(1);
                         let mut evs = vec![NetEvent::Error { opcode: tran::GET_NEWS_CAT_NAME_LIST as u32, text }];
@@ -799,6 +815,49 @@ impl Session {
                         }
                     }
                     evs
+                }
+                // §9.3: the item's record, as the info window shows one.
+                Some(Asked::FileInfo(path)) => {
+                    let type_code: [u8; 4] = t
+                        .field(field::FILE_TYPE)
+                        .and_then(|f| f.data.as_slice().try_into().ok())
+                        .unwrap_or([0; 4]);
+                    let folder = type_code == hotline_proto::files::FLDR;
+                    let friendly = text(&t, field::FILE_TYPE_STRING);
+                    let creator = text(&t, field::FILE_CREATOR_STRING);
+                    let code = String::from_utf8_lossy(&type_code).trim_end().to_string();
+                    let stamp = |id: u16| {
+                        t.field(id)
+                            .and_then(|f| hotline_proto::files::time_to_unix(&f.data))
+                            .map(|s| (s * 1000 + KDX_EPOCH_TO_UNIX_MS as i64).max(0) as u64)
+                            .unwrap_or(0)
+                    };
+                    let item = FileItem {
+                        size: if folder { FOLDER_SIZE } else { int(&t, field::FILE_SIZE).unwrap_or(0) as u64 },
+                        created: stamp(field::FILE_CREATE_DATE),
+                        modified: stamp(field::FILE_MODIFY_DATE),
+                        kind_word: if folder { KIND_FOLDER } else { KIND_FILE },
+                        folder_word: if folder { FOLDER_WORD } else { 0 },
+                        id: 0,
+                        subtype: if folder { SUBTYPE_PLAIN_FOLDER } else { SUBTYPE_FILE },
+                        name: text(&t, field::FILE_NAME),
+                        // The friendly name and the four letters, the creator
+                        // beside them, and the comment when there is one —
+                        // everything a 206 says that the record has no slot for.
+                        type_tag: {
+                            let mut tag = if friendly.is_empty() || friendly == code { code.clone() } else { format!("{friendly} ({code})") };
+                            if !creator.is_empty() {
+                                tag.push_str(&format!(", by {creator}"));
+                            }
+                            let comment = text(&t, field::FILE_COMMENT);
+                            if !comment.is_empty() {
+                                tag.push_str(&format!(" — {comment}"));
+                            }
+                            tag
+                        },
+                        extra: String::new(),
+                    };
+                    vec![NetEvent::FileInfo { path, item: Ok(item) }]
                 }
                 // A write went through: no push says so (§9.3), so the folder
                 // is listed again, which is how the browser learns.

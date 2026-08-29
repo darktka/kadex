@@ -1315,6 +1315,10 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
         // server that this state keeps.
         NetEvent::TransferTicket { .. } | NetEvent::TransferRefused { .. } => Change::default(),
 
+        // An item's info is the info window's, which the shell fills by
+        // identity (`info::asked`); no state keeps it.
+        NetEvent::FileInfo { .. } => Change::default(),
+
         // A file operation's outcome, into STATE for the browser's status
         // line — the shell's own reason at its type-1 arm: the label is
         // rewritten from state on every redraw.

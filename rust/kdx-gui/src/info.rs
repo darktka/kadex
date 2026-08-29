@@ -39,7 +39,7 @@ use kdx_ui::window::Window;
 use kdx_ui::{Point, Rect, Widget, WidgetId};
 
 use crate::ids;
-use crate::session::ServerId;
+use crate::session::{NetCmd, ServerId};
 use crate::files::fmt_time;
 use crate::text as gtext;
 
@@ -77,20 +77,17 @@ impl Subject {
         }
     }
 
-    /// The frame that asks the question.
-    pub fn request(&self) -> Option<(u32, Vec<u8>)> {
+    /// The command that asks the question: a `FileInfo` for an item — the
+    /// KDX worker's 409 (not a 400: its empty payload means the root, and
+    /// the root is not an item) or a Hotline worker's 206 — and KDX's own
+    /// 152 for a person.
+    pub fn command(&self) -> Option<NetCmd> {
         match self {
-            Subject::File { path, .. } => Some((
-                kdx_net::files::op::GET_FILE_INFO,
-                // Not `build_get_file_list`, whose empty-payload special case
-                // means "the root" for a 400. A 409 asks about an item, and the
-                // root is not one.
-                kdx_net::files::build_path(path).ok()?,
-            )),
-            Subject::User { user_id, .. } => Some((
-                152,
-                kdx_net::messages::build_get_user_info(*user_id).to_vec(),
-            )),
+            Subject::File { path, .. } => Some(NetCmd::FileInfo { path: path.clone() }),
+            Subject::User { user_id, .. } => Some(NetCmd::Raw {
+                msgtype: 152,
+                payload: kdx_net::messages::build_get_user_info(*user_id).to_vec(),
+            }),
         }
     }
 }

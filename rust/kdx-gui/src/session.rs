@@ -258,6 +258,10 @@ pub enum NetCmd {
     FileMove { parent: Vec<String>, name: String, dest: Vec<String>, alias: bool },
     /// Delete `name` in `parent`: 405 Move To Trash on KDX, 204 on Hotline.
     FileTrash { parent: Vec<String>, name: String },
+    /// Ask about the item at `path` (its own full path): 409 on KDX, whose
+    /// 410 is a `Frame` the info window reads; 206 on Hotline, answered by
+    /// a [`NetEvent::FileInfo`].
+    FileInfo { path: Vec<String> },
     /// A whole folder down: a 210 (§9.7). Hotline only, like `Download`.
     DownloadFolder { id: u64, path: Vec<String>, name: String },
     /// A whole folder up: a 213 declaring its files' `total` bytes and how
@@ -459,6 +463,9 @@ pub enum NetEvent {
     },
     /// The server refused the transfer `id` (§3.5), in its own words.
     TransferRefused { id: u64, why: String },
+    /// A Hotline 206's answer for the item at `path`, as the record the info
+    /// window shows — or the server's refusal, in its words.
+    FileInfo { path: Vec<String>, item: Result<FileItem, String> },
     /// What became of a file operation, for the browser's status line: the
     /// server's refusal in its words. A KDX write's outcome arrives as the
     /// type-1 ack the shell reads; a Hotline one as this, and a success is
@@ -1073,6 +1080,14 @@ fn drain_cmds<W: Wake>(
                     return o;
                 }
             }
+            // Not `build_get_file_list`, whose empty payload means the root:
+            // a 409 asks about an item, and the root is not one (`info.rs`).
+            Ok(NetCmd::FileInfo { path }) => {
+                let body = kdx_net::files::build_path(&path);
+                if let Err(o) = file_write(conn, out, kdx_net::files::op::GET_FILE_INFO, body) {
+                    return o;
+                }
+            }
             // A KDX transfer is the shell's own §7.4 link; nothing asks a KDX
             // worker for a ticket. Answered rather than dropped, so a shell
             // that did would see it.
@@ -1153,7 +1168,8 @@ fn send_cmd(conn: &mut Conn, c: NetCmd) -> Result<(), ConnError> {
         | NetCmd::FileNewFolder { .. }
         | NetCmd::FileRename { .. }
         | NetCmd::FileMove { .. }
-        | NetCmd::FileTrash { .. } => Ok(()),
+        | NetCmd::FileTrash { .. }
+        | NetCmd::FileInfo { .. } => Ok(()),
         NetCmd::Chat { chat_id, text } => conn.send_message(
             op::SEND_CHAT_TEXT,
             &messages::build_chat_text(chat_id, &text),

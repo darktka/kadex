@@ -236,6 +236,7 @@ fn describe(ev: &NetEvent) -> String {
         NetEvent::TransferTicket { id, reference, .. } => format!("TransferTicket {id} ref {reference}"),
         NetEvent::TransferRefused { id, why } => format!("TransferRefused {id}: {why}"),
         NetEvent::FileOpNote(text) => format!("FileOpNote: {text}"),
+        NetEvent::FileInfo { path, item } => format!("FileInfo {path:?}: {}", item.is_ok()),
         NetEvent::NewsGroups(groups) => format!("NewsGroups: {}", groups.len()),
         NetEvent::NewsMessages { group_id, messages } => format!("NewsMessages in {group_id}: {}", messages.len()),
         NetEvent::Closed { why } => {

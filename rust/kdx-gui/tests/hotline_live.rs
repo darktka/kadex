@@ -515,6 +515,42 @@ fn the_client_logs_into_mobius_and_holds_a_conversation() {
     );
     log.push_str(&format!("downloaded the folder to {}: three files, equal\n", target_dir.display()));
 
+    // --- 4c'. Get Info on the probe file, through the info window ----------
+    //
+    // §9.3: a 206, answered with the name, the friendly type and the code,
+    // the dates and the size, into the same window a KDX 410 fills.
+    {
+        let mut ev = Vec::new();
+        kdx_gui::info::open(
+            &mut ui,
+            kdx_gui::info::Subject::File { server: 1, path: vec![PROBE.to_string()] },
+            "asking…",
+            &mut ev,
+        );
+        c.on_frame(&mut ui, &ev);
+    }
+    // The command the menu would have sent, straight to the link.
+    assert!(c.send_command(1, kdx_gui::session::NetCmd::FileInfo { path: vec![PROBE.to_string()] }), "not connected");
+    assert!(
+        pump_until(&mut c, &mut ui, "the info", |_, ui| {
+            ui.windows()
+                .window(ids::INFO_WIN)
+                .and_then(|w| find(&w.content, ids::INFO_WIN + 0x01))
+                .and_then(|w| w.as_any().downcast_ref::<ListView>())
+                .is_some_and(|lv| lv.rows().iter().any(|r| r.iter().any(|cell| cell.as_str().contains("Text File"))))
+        }),
+        "the info window never filled in"
+    );
+    let info_rows: Vec<String> = ui
+        .windows()
+        .window(ids::INFO_WIN)
+        .and_then(|w| find(&w.content, ids::INFO_WIN + 0x01))
+        .and_then(|w| w.as_any().downcast_ref::<ListView>())
+        .map(|lv| lv.rows().iter().map(|r| r.iter().map(|c| c.as_str().to_string()).collect::<Vec<_>>().join(": ")).collect())
+        .unwrap_or_default();
+    log.push_str(&format!("info on {PROBE}: {info_rows:?}\n"));
+    assert!(info_rows.iter().any(|r| r.contains("79")), "no size in {info_rows:?}");
+
     // --- 4d. the file operations, through their forms ----------------------
     //
     // §9.3: New Folder (205), Rename (207 with a 211), Delete (204), each

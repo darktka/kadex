@@ -1033,6 +1033,18 @@ impl Client {
                 pm::flash(ui, msg.server, slot);
             }
 
+            // A Hotline 206's answer: into the info window, by identity, the
+            // way `apply_info_frame` puts a 410 there.
+            if let NetEvent::FileInfo { path, item } = &msg.ev {
+                let wanted = info::Subject::File { server: msg.server, path: path.clone() };
+                if info::asked().as_ref() == Some(&wanted) && info::is_open(ui) {
+                    match item {
+                        Ok(it) => info::show_file(ui, path, it),
+                        Err(why) => info::set_message(ui, why),
+                    }
+                }
+            }
+
             // A Hotline server's news, already decoded, into the same two
             // tables the 606 and 608 fill above — and the same tree refresh.
             match &msg.ev {
@@ -5368,11 +5380,11 @@ impl Client {
             return;
         };
         let server = subject.server();
-        let Some((msgtype, payload)) = subject.request() else {
+        let Some(cmd) = subject.command() else {
             self.status(ui, "that name is too long to ask about");
             return;
         };
-        if !self.send_raw(server, msgtype, payload) {
+        if !self.send_cmd(server, cmd) {
             self.status(ui, "not connected");
             return;
         }
@@ -6847,6 +6859,12 @@ impl Client {
     /// mock of the channel — it *is* the channel.
     pub fn sender(&self) -> Sender<Inbound> {
         self.tx.clone()
+    }
+
+    /// The other half of the same seam: hand one command to a server's
+    /// worker, as a window's click would. False once the link is gone.
+    pub fn send_command(&mut self, s: ServerId, cmd: NetCmd) -> bool {
+        self.send_cmd(s, cmd)
     }
 
     /// Attach a session that has no worker behind it — [`session::fake_link`]'s
