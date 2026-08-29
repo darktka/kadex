@@ -74,6 +74,9 @@ pub enum Event {
 pub struct Tracker {
     pub host: String,
     pub port: u16,
+    /// Which directory this is, and therefore which scheme a server picked
+    /// out of it is dialled with: a Hotline tracker lists Hotline servers.
+    pub protocol: crate::session::Protocol,
     tx: Sender<Ask>,
     rx: Receiver<Event>,
     /// What the last question was, so a window can say "asking…" against the
@@ -97,6 +100,33 @@ impl Tracker {
         Tracker {
             host: host.to_string(),
             port,
+            protocol: crate::session::Protocol::Kdx,
+            tx: ask_tx,
+            rx: ev_rx,
+            asking: None,
+            open: false,
+        }
+    }
+
+    /// The same browser on a **Hotline** tracker (`hotline-protocol.md` §11).
+    ///
+    /// A Hotline tracker is one flat listing over one short connection —
+    /// hello, the batches, close — with no groups and no link to hold. So
+    /// the worker answers `Groups` by fetching the listing and offering it as
+    /// **one group** named for the tracker, and `Servers` for that group from
+    /// what it fetched; a Refresh fetches again. The events are the KDX
+    /// ones, so the window is untouched.
+    pub fn dial_hotline(host: &str, port: u16) -> Tracker {
+        let (ask_tx, ask_rx) = channel();
+        let (ev_tx, ev_rx) = channel();
+        let (h, p) = (host.to_string(), port);
+        let _ = thread::Builder::new()
+            .name("hotline-tracker".to_string())
+            .spawn(move || run_hotline(&h, p, ask_rx, ev_tx));
+        Tracker {
+            host: host.to_string(),
+            port,
+            protocol: crate::session::Protocol::Hotline,
             tx: ask_tx,
             rx: ev_rx,
             asking: None,
@@ -149,6 +179,74 @@ impl Drop for Tracker {
         // times out. Dropping the sender would do it too; saying so explicitly
         // is what makes the intent readable.
         let _ = self.tx.send(Ask::Close);
+    }
+}
+
+/// What a Hotline tracker's whole listing is called as a group.
+pub const HOTLINE_GROUP: &str = "All servers";
+
+/// The Hotline worker: no held link — each `Groups` is a fresh listing
+/// (§11.1), kept for the `Servers` that follows.
+fn run_hotline(host: &str, port: u16, asks: Receiver<Ask>, out: Sender<Event>) {
+    let addr = format!("{host}:{port}");
+    let mut listing: Vec<hotline_proto::tracker::TrackerEntry> = Vec::new();
+    // There is no handshake to fail before a question; the first listing is
+    // what says whether this is a tracker at all.
+    let _ = out.send(Event::Open);
+    while let Ok(ask) = asks.recv() {
+        match ask {
+            Ask::Close => break,
+            Ask::Groups => match hotline_net::tracker::listing(addr.as_str()) {
+                Ok(list) => {
+                    listing = list;
+                    let group = tracker::TrackerGroup {
+                        name: HOTLINE_GROUP.to_string(),
+                        description: addr.clone(),
+                        servers: listing.len().min(u16::MAX as usize) as u16,
+                    };
+                    let _ = out.send(Event::Groups(Box::new(GroupList {
+                        groups: vec![group],
+                        declared: 1,
+                        desync: None,
+                    })));
+                }
+                Err(e) => {
+                    // A tracker that cannot be reached at all is a dead link;
+                    // one that answered badly is a note against the question.
+                    let _ = out.send(match e {
+                        hotline_net::Error::Io(_) | hotline_net::Error::Closed | hotline_net::Error::Timeout => {
+                            Event::Closed(format!("{addr}: {e}"))
+                        }
+                        other => Event::Note(format!("the listing: {other}")),
+                    });
+                }
+            },
+            Ask::Servers(group) => {
+                let servers = listing
+                    .iter()
+                    .map(|e| tracker::TrackerServer {
+                        name: e.name(),
+                        description: e.description(),
+                        address: e.address,
+                        port: e.port,
+                        users: e.users,
+                        // A Hotline listing carries no time: the column is
+                        // blank, as `trackerwin` draws a zero.
+                        timestamp: 0,
+                        field18: 0,
+                        field1b: 0,
+                    })
+                    .collect();
+                let _ = out.send(Event::Servers {
+                    group,
+                    list: Box::new(ServerList {
+                        servers,
+                        declared: listing.len() as u32,
+                        desync: None,
+                    }),
+                });
+            }
+        }
     }
 }
 

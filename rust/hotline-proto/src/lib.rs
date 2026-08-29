@@ -22,6 +22,7 @@ use std::fmt;
 
 pub mod files;
 pub mod news;
+pub mod tracker;
 
 // ===========================================================================
 // §3.1 handshake

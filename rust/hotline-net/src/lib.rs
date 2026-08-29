@@ -18,6 +18,7 @@
 //! an error and not a hang; a caller that wants to wait for pushes sets a
 //! long one and treats [`Error::Timeout`] as "nothing yet".
 
+pub mod tracker;
 pub mod transfer;
 
 use std::fmt;

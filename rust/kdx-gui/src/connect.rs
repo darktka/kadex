@@ -200,7 +200,7 @@ pub enum Action {
     Connect(Box<Dial>),
     /// **Not a server.** Open the browser on this tracker (§7.9a). It carries
     /// no login because a tracker takes none.
-    Tracker { host: String, port: u16 },
+    Tracker { host: String, port: u16, protocol: Protocol },
 }
 
 // =============================================================================
@@ -478,10 +478,10 @@ pub fn submit(ui: &mut Ui, ident: &Identity) -> Action {
         let address = field_text(ui, F_ADDRESS);
         let address = address.trim();
         let address = if address.is_empty() { "127.0.0.1" } else { address };
-        return match parse_address(address, kdx_net::tracker::TRACKER_PORT) {
-            Ok((host, port)) => {
+        return match parse_tracker_target(address) {
+            Ok((protocol, host, port)) => {
                 set_message(ui, &format!("asking the tracker at {host}:{port} ..."), Tone::Info);
-                Action::Tracker { host, port }
+                Action::Tracker { host, port, protocol }
             }
             Err(why) => {
                 set_message(ui, &why, Tone::Error);
@@ -587,14 +587,25 @@ pub const DEFAULT_PORT: u16 = 10700;
 /// is the whole protocol selector — one more thing to type in the box that
 /// is already there, and no new widget.
 pub fn parse_target(spec: &str) -> Result<(Protocol, String, u16), String> {
+    parse_target_with(spec, DEFAULT_PORT, hotline_net::DEFAULT_PORT)
+}
+
+/// [`parse_target`] for a tracker address: the same schemes, the trackers'
+/// default ports (10800 for KDX, `protocol.md` §7.9a; 5498 for Hotline,
+/// `hotline-protocol.md` §11).
+pub fn parse_tracker_target(spec: &str) -> Result<(Protocol, String, u16), String> {
+    parse_target_with(spec, kdx_net::tracker::TRACKER_PORT, hotline_net::tracker::DEFAULT_PORT)
+}
+
+fn parse_target_with(spec: &str, kdx_port: u16, hotline_port: u16) -> Result<(Protocol, String, u16), String> {
     let spec = spec.trim();
     let lower = spec.to_ascii_lowercase();
-    const SCHEMES: [(&str, Protocol, u16); 3] = [
-        ("hotline://", Protocol::Hotline, hotline_net::DEFAULT_PORT),
-        ("hl://", Protocol::Hotline, hotline_net::DEFAULT_PORT),
-        ("kdx://", Protocol::Kdx, DEFAULT_PORT),
+    let schemes: [(&str, Protocol, u16); 3] = [
+        ("hotline://", Protocol::Hotline, hotline_port),
+        ("hl://", Protocol::Hotline, hotline_port),
+        ("kdx://", Protocol::Kdx, kdx_port),
     ];
-    for (scheme, protocol, port) in SCHEMES {
+    for (scheme, protocol, port) in schemes {
         if lower.starts_with(scheme) {
             let rest = &spec[scheme.len()..];
             if rest.trim().is_empty() {
@@ -611,7 +622,7 @@ pub fn parse_target(spec: &str) -> Result<(Protocol, String, u16), String> {
             "{spec}: '{scheme}://' is not a protocol this client speaks; use hotline:// or kdx://"
         ));
     }
-    let (host, port) = parse_address(spec, DEFAULT_PORT)?;
+    let (host, port) = parse_address(spec, kdx_port)?;
     Ok((Protocol::Kdx, host, port))
 }
 
@@ -1110,7 +1121,7 @@ mod tests {
             },
         );
         match submit(&mut ui, &ident()) {
-            Action::Tracker { host, port } => {
+            Action::Tracker { host, port, .. } => {
                 assert_eq!((host.as_str(), port), ("tracker.example", 10800));
             }
             other => panic!("expected a tracker, got {other:?}"),

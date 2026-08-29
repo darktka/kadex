@@ -290,6 +290,112 @@ fn a_tracker_is_browsed_from_the_connect_box() {
     assert!(status(&ui).contains("General"), "status was {:?}", status(&ui));
 }
 
+/// A **Hotline** tracker in the same browser (`hotline-protocol.md` §11):
+/// `hotline://` with the Tracker box ticked, one group for the whole
+/// listing, and the servers in it read across two batches. Picking one
+/// fills the connect box with a `hotline://` address, so Connect dials
+/// the right protocol.
+#[test]
+fn a_hotline_tracker_is_browsed_as_one_group() {
+    use hotline_proto::tracker::{encode_batch_header, BatchHeader, TrackerEntry, CLIENT_HELLO};
+    use std::io::Write;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    // Serves the same listing to every asker until told to stop.
+    std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        while !stopped.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let mut hello = [0u8; 6];
+                    if s.read_exact(&mut hello).is_err() || hello != CLIENT_HELLO {
+                        continue;
+                    }
+                    let _ = s.write_all(b"HTRK\x00\x01");
+                    let a = TrackerEntry {
+                        address: std::net::Ipv4Addr::new(127, 0, 0, 1),
+                        port: 5500,
+                        users: 3,
+                        tls_port: 0,
+                        name: b"Board One".to_vec(),
+                        description: b"the first".to_vec(),
+                    };
+                    let b = TrackerEntry { port: 5600, users: 0, name: b"Board Two".to_vec(), description: Vec::new(), ..a.clone() };
+                    // Two servers as two batches of one: §11.1's batching.
+                    let _ = s.write_all(&encode_batch_header(&BatchHeader { message_type: 1, data_size: 0, server_count: 2, batch_size: 1 }));
+                    let _ = s.write_all(&a.encode());
+                    let _ = s.write_all(&encode_batch_header(&BatchHeader { message_type: 1, data_size: 0, server_count: 2, batch_size: 1 }));
+                    let _ = s.write_all(&b.encode());
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    });
+
+    home("tracker-hotline");
+    let mut ui = ui();
+    let mut c = Client::new_headless(&mut ui, Args::default());
+    {
+        let w = ui.windows_mut().window_mut(ids::CONNECT_WIN).expect("connect");
+        widget_mut::<TextField>(w.content_mut(), C_ADDRESS)
+            .expect("the address field")
+            .set_value(format!("hotline://127.0.0.1:{port}"));
+        widget_mut::<CheckBox>(w.content_mut(), C_TRACKER)
+            .expect("the tracker box")
+            .set_checked(true);
+    }
+    click(&mut c, &mut ui, ids::CONNECT_WIN, C_CONNECT);
+    assert!(ui.windows().window(WIN).is_some(), "the browser did not open");
+
+    assert!(
+        pump(&mut c, &mut ui, 15, |ui| rows(ui, T_GROUPS).len() == 1),
+        "the group never arrived; status is {:?}",
+        status(&ui)
+    );
+    let g = rows(&ui, T_GROUPS);
+    assert_eq!(g[0][0], kdx_gui::trackers::HOTLINE_GROUP);
+    assert_eq!(g[0][1], "2", "the whole listing's count");
+
+    click_row(&mut c, &mut ui, T_GROUPS, 0);
+    assert!(
+        pump(&mut c, &mut ui, 15, |ui| rows(ui, T_SERVERS).len() == 2),
+        "the servers never arrived; status is {:?}",
+        status(&ui)
+    );
+    let s = rows(&ui, T_SERVERS);
+    assert_eq!(s[0][0], "Board One");
+    assert_eq!(s[0][1], "127.0.0.1:5500");
+    assert_eq!(s[0][2], "3");
+    assert_eq!(s[0][3], "", "a Hotline listing carries no time");
+    assert_eq!(s[1][0], "Board Two");
+    assert_eq!(s[1][1], "127.0.0.1:5600");
+
+    // Picking Board Two fills the connect box with a hotline:// address.
+    let r = rect_of(&ui, WIN, T_SERVERS);
+    let row_h = ui.theme().row_h;
+    let p = Point::new(r.x + 20, r.y + row_h + 1 + row_h + row_h / 2);
+    let mut ev: Vec<Event> = Vec::new();
+    ui.mouse_move(WIN, p, &mut ev);
+    ui.mouse_down(WIN, p, MouseButton::Primary, &mut ev);
+    ui.mouse_up(WIN, p, MouseButton::Primary, &mut ev);
+    ui.mouse_down(WIN, p, MouseButton::Primary, &mut ev);
+    ui.mouse_up(WIN, p, MouseButton::Primary, &mut ev);
+    c.on_frame(&mut ui, &ev);
+    let address = {
+        let w = ui.windows().window(ids::CONNECT_WIN).expect("the connect box");
+        find(&w.content, C_ADDRESS)
+            .and_then(|f| f.as_any().downcast_ref::<TextField>())
+            .map(|f| f.value().to_string())
+            .unwrap_or_default()
+    };
+    assert_eq!(address, "hotline://127.0.0.1:5600", "the scheme travels with the address");
+    stop.store(true, Ordering::Relaxed);
+}
+
 /// Double-clicking a server hands it to the connect box rather than dialling.
 #[test]
 fn a_server_is_connected_through_the_connect_box() {

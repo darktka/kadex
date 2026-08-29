@@ -2207,7 +2207,7 @@ impl Client {
                 self.scratch.append(&mut ev);
             }
             connect::Action::Connect(dial) => self.dial(ui, *dial),
-            connect::Action::Tracker { host, port } => self.open_tracker(ui, &host, port),
+            connect::Action::Tracker { host, port, protocol } => self.open_tracker(ui, &host, port, protocol),
         }
     }
 
@@ -5749,7 +5749,7 @@ impl Client {
     /// **Not a server session.** A tracker is a third program on its own port
     /// with its own two messages; `trackers::Tracker` holds the link and this
     /// holds the window, and neither goes near `self.servers`.
-    fn open_tracker(&mut self, ui: &mut Ui, host: &str, port: u16) {
+    fn open_tracker(&mut self, ui: &mut Ui, host: &str, port: u16, protocol: session::Protocol) {
         let mut ev = Vec::new();
         trackerwin::open(ui, &format!("{host}:{port}"), &mut ev);
         self.scratch.append(&mut ev);
@@ -5758,11 +5758,26 @@ impl Client {
         trackerwin::set_groups(ui, &[]);
         trackerwin::set_servers(ui, &[]);
         // Dropping the old one closes its link, which is what should happen to
-        // a directory nobody is looking at any more.
-        let mut t = trackers::Tracker::dial(host, port);
+        // a directory nobody is looking at any more. A Hotline tracker is the
+        // same window on the other worker (`trackers::Tracker::dial_hotline`).
+        let mut t = match protocol {
+            session::Protocol::Kdx => trackers::Tracker::dial(host, port),
+            session::Protocol::Hotline => trackers::Tracker::dial_hotline(host, port),
+        };
         t.groups();
         self.tracker = Some(t);
         trackerwin::set_status(ui, &format!("asking {host}:{port} for its groups\u{2026}"));
+    }
+
+    /// A listed server as the address the connect box dials it by: bare for
+    /// a KDX tracker's, `hotline://` for a Hotline tracker's — the scheme is
+    /// the protocol selector (`connect::parse_target`), and a directory
+    /// lists servers of its own kind.
+    fn tracker_dial_addr(&self, s: &kdx_net::tracker::TrackerServer) -> String {
+        match self.tracker.as_ref().map(|t| t.protocol) {
+            Some(session::Protocol::Hotline) => format!("hotline://{}", s.addr()),
+            _ => s.addr().to_string(),
+        }
     }
 
     /// One click in the browser.
@@ -5808,7 +5823,7 @@ impl Client {
                 // they dial a server they have never seen.
                 let ident = self.identity();
                 let pre = connect::Prefill {
-                    address: s.addr().to_string(),
+                    address: self.tracker_dial_addr(&s),
                     ..connect::Prefill::default()
                 };
                 let mut ev = Vec::new();
@@ -5827,7 +5842,7 @@ impl Client {
                 let Some(s) = self.tracker_servers.get(row).cloned() else {
                     return;
                 };
-                let addr = s.addr().to_string();
+                let addr = self.tracker_dial_addr(&s);
                 // The tracker gives a name, an address and a description — the
                 // three fields a book entry keeps; the rest (login, password,
                 // nick) are the person's to fill in when they first dial it.
