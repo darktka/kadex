@@ -3363,6 +3363,20 @@ impl Client {
         self.scratch.append(&mut ev);
         self.registry.remember(Role::Newsgroup, win);
 
+        // A Hotline category is a name and nothing else (`hotline-protocol.md`
+        // §10.3): no class list, no record to fetch, and the status line says
+        // what the form's other boxes will come to instead of a refusal.
+        if self.servers[i].protocol == session::Protocol::Hotline {
+            newsgroup::set_status(
+                ui,
+                if group.is_some() {
+                    "a Hotline category cannot be edited; delete it and make another"
+                } else {
+                    "a Hotline category has a name only; the rest is not sent"
+                },
+            );
+            return;
+        }
         // The class list is what puts NAMES beside the access levels, and it is
         // asked for once per connection: 505 is gated on §7.5's byte 9 `0x40`,
         // so an ordinary account is refused and the grid says so rather than
