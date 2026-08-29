@@ -885,12 +885,16 @@ pub fn refresh(ui: &mut Ui, window: WidgetId, st: &ServerState) {
     // the blanket `0x01`, which names no cause and reads exactly like a wrong
     // password. `kdx-cli::do_files_get` checks the same thing before it opens a
     // socket; here the two buttons that would need the key are simply off.
-    let can_transfer = live && st.transfer.is_some();
+    // A Hotline server has no 105 and no key: its transfers are ticketed by
+    // the worker when asked (`hotline-protocol.md` §9.4), so the link being
+    // up is all the buttons wait for.
+    let ready = st.transfer.is_some() || st.protocol == crate::session::Protocol::Hotline;
+    let can_transfer = live && ready;
 
     // A write's own answer wins the line while it is there: somebody who just
     // pressed Delete is waiting to be told what happened to it, and "14 items"
     // is not that. `state::apply` clears it when the next listing lands.
-    let note = match (&st.fileop_note, &st.listing_note, live, st.transfer.is_some()) {
+    let note = match (&st.fileop_note, &st.listing_note, live, ready) {
         (Some(n), _, _, _) => text::clip(n, CLIP_PROSE),
         (None, Some(n), _, _) => format!("listing incomplete: {}", text::clip(n, CLIP_CELL)),
         (None, None, false, _) => "not connected".to_string(),
