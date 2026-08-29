@@ -79,6 +79,11 @@ fn main() -> ExitCode {
     };
     println!("A in as admin: {} users, agreement {}", wa.users.len(), describe_agreement(&wa.agreement));
 
+    // Mobius admits one connection per address every two seconds (§12) and
+    // closes a faster one at the handshake; B waits its turn.
+    println!("waiting 3 s for the server's per-address connection limit");
+    std::thread::sleep(Duration::from_secs(3));
+
     // B, with the guest account (empty login means the guest, §4.2 — but
     // Mobius's guest is named `guest`, so say so) and the long name.
     let mut b = match connect(&addr, trace_dir.as_deref(), "pair-b") {
