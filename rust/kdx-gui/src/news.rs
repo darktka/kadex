@@ -465,10 +465,12 @@ pub fn reading_of(m: &NewsMessage) -> Reading {
         (false, true) => format!("<{who}> ({login})"),
         (false, false) => format!("<{who}> ({login})  {stamp}"),
     };
+    // `clip_prose`, not `clip`: `read_rows` splits the body into paragraphs
+    // on `\n`, and `clip` would have turned every one into a space first.
     Reading {
         title,
         byline,
-        body: text::clip(&m.body, text::CLIP_PROSE),
+        body: text::clip_prose(&m.body, text::CLIP_PROSE),
     }
 }
 
@@ -1577,6 +1579,20 @@ mod tests {
         // anything. Precision here buys nothing and costs a suite people can
         // trust.
         assert!(dt.as_secs_f32() < 5.0, "{dt:?}");
+    }
+
+    /// A post's line breaks reach the pane as rows. This was lost once: the
+    /// body went through `text::clip`, which makes a space of every control
+    /// character, and every post read as one paragraph.
+    #[test]
+    fn a_posts_line_breaks_are_rows_in_the_reader() {
+        let th = Theme::default();
+        let mut m = Measurer::new(1.0);
+        let r = reading_of(&msg(1, 1000, "t", "first line\nsecond line\n\nsecond paragraph"));
+        assert_eq!(r.body, "first line\nsecond line\n\nsecond paragraph");
+        let rows: Vec<String> = read_rows(&mut m, &th, &r, 600).into_iter().map(|(s, _)| s).collect();
+        // The title, the byline, the blank row, then the body's four.
+        assert_eq!(&rows[3..], ["first line", "second line", "", "second paragraph"], "{rows:?}");
     }
 
     /// A post with no title, no login and no timestamp still reads as a post

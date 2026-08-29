@@ -115,6 +115,26 @@ pub fn clip(s: &str, max_chars: usize) -> String {
     out
 }
 
+/// [`clip`] for prose that keeps its line breaks: `\n` and `\r` pass, every
+/// other control character becomes a space as in [`clip`]. For a body that
+/// a pane then splits into paragraphs — a news post, where `"a\nb"` reading
+/// as `"a b"` was the line breaks of every post going missing. Same cost.
+pub fn clip_prose(s: &str, max_chars: usize) -> String {
+    let cap = s.len().min(max_chars.saturating_mul(4)) + ELLIPSIS.len_utf8();
+    let mut out = String::with_capacity(cap);
+    let mut rest = s.chars();
+    for _ in 0..max_chars {
+        match rest.next() {
+            Some(c) => out.push(if c.is_control() && c != '\n' && c != '\r' { ' ' } else { c }),
+            None => return out,
+        }
+    }
+    if rest.next().is_some() {
+        out.push(ELLIPSIS);
+    }
+    out
+}
+
 /// What [`clip`] marks a truncation with. One character, so the caps below are
 /// "characters kept", not "characters drawn".
 const ELLIPSIS: char = '…';
@@ -1130,6 +1150,15 @@ mod clip_tests {
     /// The ratio is the assertion rather than a wall-clock number: 100x the
     /// work for 100x the input is a per-character scan, which is what a
     /// `s.chars().count()` or a `s.replace(..)` first would reintroduce.
+    /// A body's line breaks survive `clip_prose`; the rest of the control
+    /// characters do not, and the cap and the ellipsis are `clip`'s.
+    #[test]
+    fn clip_prose_keeps_line_breaks_and_nothing_else_controlling() {
+        assert_eq!(clip_prose("a\nb\r\nc\td\u{7}e", 100), "a\nb\r\nc d e");
+        assert_eq!(clip_prose("abcdef", 3), "abc…");
+        assert_eq!(clip("a\nb", 100), "a b", "clip itself still flattens");
+    }
+
     #[test]
     fn clip_is_linear_in_what_it_keeps() {
         let short = "x".repeat(500);
