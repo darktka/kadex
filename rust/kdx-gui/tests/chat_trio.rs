@@ -334,21 +334,30 @@ fn delete_room_asks_and_then_sends_a_201() {
     c.on_frame(&mut ui, &ev);
     let _ = sent(&rx);
     click_in(&mut c, &mut ui, ROOM_DEL, RD_OK);
-    let out = sent(&rx);
-    let (t, body) = &out[0];
-    assert_eq!(*t, 201);
-    assert_eq!(body.as_slice(), &9u32.to_be_bytes(), "a bare u32be chat id");
+    let out: Vec<NetCmd> = rx.try_iter().collect();
+    match &out[0] {
+        NetCmd::Raw { msgtype, payload } => {
+            assert_eq!(*msgtype, 201);
+            assert_eq!(payload.as_slice(), &9u32.to_be_bytes(), "a bare u32be chat id");
+        }
+        other => panic!("expected a raw 201 first, got {other:?}"),
+    }
     // A 221 goes to the room's MEMBERS only, so a client that was not in it has
-    // to re-list.
+    // to re-list — a `RoomList`, which the KDX worker sends as a 214.
     assert!(
-        out.iter().any(|(t, _)| *t == 214),
-        "no 214 followed the 201: {out:?}"
+        out.iter().any(|c| matches!(c, NetCmd::RoomList)),
+        "no room-list request followed the 201: {out:?}"
     );
 }
 
-/// **The 216's token is what a 211 is addressed by**, and the pair is one flow.
+/// Invite To New Chat… is one command to the session, naming the person.
+///
+/// The 200 → 216 → 211 dance — **the 216's token is what the 211 is
+/// addressed by** — is the KDX worker's now (`session::drain_cmds`, tested
+/// there with a loopback server), because the worker is the one thing that
+/// sees the 216; a Hotline worker makes a single 112 of the same command.
 #[test]
-fn invite_to_new_chat_is_a_200_then_a_211_into_the_216s_token() {
+fn invite_to_new_chat_is_one_command_naming_the_person() {
     let (mut ui, mut c, rx) = client("private_chat");
     c.sender()
         .send(Inbound {
@@ -395,25 +404,19 @@ fn invite_to_new_chat_is_a_200_then_a_211_into_the_216s_token() {
     ui.popup_down(Point::new(20, y), MouseButton::Primary, &mut ev);
     c.on_frame(&mut ui, &ev);
 
-    let out = sent(&rx);
-    assert_eq!(out.len(), 1, "one frame: {out:?}");
-    assert_eq!(out[0].0, 200, "a 200 Create Private Chat");
-    assert!(out[0].1.is_empty(), "which carries no payload at all");
-
-    // The 216 comes back with a token, and the 211 goes into it.
+    let out: Vec<NetCmd> = rx.try_iter().collect();
+    assert_eq!(out.len(), 1, "one command: {out:?}");
+    assert!(
+        matches!(out[0], NetCmd::NewPrivateChat { invite: 12 }),
+        "a private room for the person who was clicked: {out:?}"
+    );
+    // Nothing is sent by the shell when the 216 lands: that half moved to
+    // the worker with the first.
     deliver(
         &mut c,
         &mut ui,
         216,
         kdx_net::messages::build_chat_window_info(0xDEAD_BEEF, "Private", &[], 0),
     );
-    let out = sent(&rx);
-    assert_eq!(out.len(), 1, "one frame: {out:?}");
-    assert_eq!(out[0].0, 211, "a 211 Chat Invite");
-    let inv = kdx_net::messages::parse_chat_invite(&out[0].1).expect("parses");
-    assert_eq!(
-        inv.0, 0xDEAD_BEEF,
-        "the 211 is addressed by the 216's token, not by a chat id"
-    );
-    assert_eq!(inv.1, vec![12], "and it names the person who was clicked");
+    assert!(sent(&rx).is_empty(), "the shell answered a 216 itself");
 }

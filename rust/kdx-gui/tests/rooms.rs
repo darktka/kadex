@@ -323,14 +323,14 @@ fn opening_the_room_list_asks_for_it_and_so_does_refresh() {
     let _ = cmds(&rx);
 
     open_rooms(&mut c, &mut ui);
-    let sent = raws(&rx);
-    assert_eq!(sent.len(), 1, "one 214 and nothing else: {sent:?}");
-    assert_eq!(sent[0].0, session::GET_CHAT_LIST);
-    assert!(sent[0].1.is_empty(), "214's payload is empty");
+    // A `RoomList`, which the KDX worker sends as an empty 214.
+    let sent = cmds(&rx);
+    assert_eq!(sent.len(), 1, "one room-list request and nothing else: {sent:?}");
+    assert!(matches!(sent[0], NetCmd::RoomList), "{sent:?}");
 
     click(&mut c, &mut ui, ids::rooms_btn(1, 3));
-    let sent = raws(&rx);
-    assert_eq!(sent.iter().filter(|f| f.0 == session::GET_CHAT_LIST).count(), 1);
+    let sent = cmds(&rx);
+    assert_eq!(sent.iter().filter(|c| matches!(c, NetCmd::RoomList)).count(), 1);
 }
 
 /// A join is a 202 and a window, and **the window's title is the address and
@@ -471,13 +471,13 @@ fn a_topic_goes_out_as_209_and_only_the_210_writes_anything() {
     }
     click(&mut c, &mut ui, ids::TOPIC_WIN + 0x03);
 
-    let sent = raws(&rx);
-    assert_eq!(sent.len(), 1, "one 209 and nothing else: {sent:?}");
-    assert_eq!(sent[0].0, session::SET_CHAT_TOPIC);
-    assert_eq!(
-        sent[0].1,
-        messages::build_set_chat_topic(PUBLIC_CHAT, "be civil"),
-        "the payload is kdx-net's, byte for byte"
+    // A `NetCmd::Topic`, which the KDX worker sends as a 209 and a Hotline
+    // worker as a 120; the shell no longer chooses the bytes.
+    let sent = cmds(&rx);
+    assert_eq!(sent.len(), 1, "one topic and nothing else: {sent:?}");
+    assert!(
+        matches!(&sent[0], NetCmd::Topic { chat_id, topic } if *chat_id == PUBLIC_CHAT && topic == "be civil"),
+        "{sent:?}"
     );
     assert!(!rooms::is_topic_open(&ui), "the box stayed open");
     assert_eq!(
@@ -541,13 +541,11 @@ fn an_invitation_goes_out_as_211_and_offers_only_outsiders() {
     }
     click(&mut c, &mut ui, ids::INVITE_WIN + 0x03);
 
-    let sent = raws(&rx);
-    assert_eq!(sent.len(), 1, "one 211 and nothing else: {sent:?}");
-    assert_eq!(sent[0].0, session::CHAT_INVITE);
-    assert_eq!(
-        sent[0].1,
-        messages::build_chat_invite(PUBLIC_CHAT, &[44]),
-        "the payload is kdx-net's, byte for byte"
+    let sent = cmds(&rx);
+    assert_eq!(sent.len(), 1, "one invitation and nothing else: {sent:?}");
+    assert!(
+        matches!(&sent[0], NetCmd::Invite { chat_id, users } if *chat_id == PUBLIC_CHAT && users == &[44]),
+        "{sent:?}"
     );
     assert!(!rooms::is_invite_open(&ui));
 }
@@ -585,16 +583,16 @@ fn creating_a_room_sends_217_and_then_asks_for_the_list_again() {
     }
     click(&mut c, &mut ui, ids::NEW_ROOM_WIN + 0x04);
 
-    let sent = raws(&rx);
-    assert_eq!(
-        sent.iter().map(|f| f.0).collect::<Vec<_>>(),
-        vec![session::CREATE_CHAT, session::GET_CHAT_LIST],
-        "a 217 and then a 214, in that order"
-    );
-    assert_eq!(
-        sent[0].1,
-        messages::build_create_chat("The Snug", "somewhere quieter")
-    );
+    let sent = cmds(&rx);
+    assert_eq!(sent.len(), 2, "a 217 and then a room-list request: {sent:?}");
+    match &sent[0] {
+        NetCmd::Raw { msgtype, payload } => {
+            assert_eq!(*msgtype, session::CREATE_CHAT);
+            assert_eq!(*payload, messages::build_create_chat("The Snug", "somewhere quieter"));
+        }
+        other => panic!("expected a raw 217 first, got {other:?}"),
+    }
+    assert!(matches!(sent[1], NetCmd::RoomList), "then the list is asked for: {sent:?}");
     assert!(!rooms::is_new_open(&ui));
 }
 

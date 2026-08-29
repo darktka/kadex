@@ -61,7 +61,7 @@ use kdx_ui::window::Window;
 use kdx_ui::{Event, EventKind, Point, Rect, Widget, WidgetId};
 
 use crate::ids;
-use crate::session::{self, ServerId};
+use crate::session::{self, NetCmd, ServerId};
 use crate::state::ServerState;
 use crate::text::{self, CLIP_CELL, CLIP_TITLE};
 
@@ -993,33 +993,34 @@ pub enum DialogAction {
 }
 
 impl DialogAction {
-    /// The frame this action wants on the wire, if it wants one.
+    /// What this action asks the session for, if anything.
     ///
     /// Here rather than in the shell for `newspost::Action::request`'s reason:
-    /// the module that decided to ask is the module that chooses the bytes; the
-    /// shell chooses only whether and to whom.
-    pub fn request(&self) -> Option<(u32, Vec<u8>)> {
+    /// the module that decided to ask is the module that chooses what is
+    /// asked; the shell chooses only whether and to whom. The topic, the
+    /// invitation and the private room are protocol-neutral commands that
+    /// each worker renders in its own wire form (a Hotline server has no 209);
+    /// creating and deleting a permanent room are KDX's alone and stay raw.
+    pub fn command(&self) -> Option<NetCmd> {
         match self {
-            DialogAction::Create { name, description, .. } => Some((
-                session::CREATE_CHAT,
-                messages::build_create_chat(name, description),
-            )),
-            DialogAction::SetTopic { chat_id, topic, .. } => Some((
-                session::SET_CHAT_TOPIC,
-                messages::build_set_chat_topic(*chat_id, topic),
-            )),
-            DialogAction::Invite { chat_id, users, .. } => Some((
-                session::CHAT_INVITE,
-                messages::build_chat_invite(*chat_id, users),
-            )),
-            DialogAction::DeleteRoom { chat_id, .. } => Some((
-                session::DELETE_CHAT,
-                messages::build_delete_chat(*chat_id).to_vec(),
-            )),
-            // Empty, and that is the whole request: §7.6's table gives 200 no
-            // payload at all. Who to invite is remembered by the shell.
-            DialogAction::PrivateChat { .. } => {
-                Some((session::CREATE_PRIVATE_CHAT, Vec::new()))
+            DialogAction::Create { name, description, .. } => Some(NetCmd::Raw {
+                msgtype: session::CREATE_CHAT,
+                payload: messages::build_create_chat(name, description),
+            }),
+            DialogAction::SetTopic { chat_id, topic, .. } => Some(NetCmd::Topic {
+                chat_id: *chat_id,
+                topic: topic.clone(),
+            }),
+            DialogAction::Invite { chat_id, users, .. } => Some(NetCmd::Invite {
+                chat_id: *chat_id,
+                users: users.clone(),
+            }),
+            DialogAction::DeleteRoom { chat_id, .. } => Some(NetCmd::Raw {
+                msgtype: session::DELETE_CHAT,
+                payload: messages::build_delete_chat(*chat_id).to_vec(),
+            }),
+            DialogAction::PrivateChat { user_id, .. } => {
+                Some(NetCmd::NewPrivateChat { invite: *user_id })
             }
             DialogAction::None | DialogAction::Close(_) => None,
         }

@@ -471,14 +471,6 @@ pub struct Client {
     context: Option<Context>,
 
     /// Who a 200 Create Private Chat was sent for, until its 216 comes back.
-    ///
-    /// **A 200 carries no payload at all** (§7.6), so the request says nothing
-    /// about who it is for; the 216 names the room and this names the person.
-    /// One at a time, because a second 200 before the first 216 would leave two
-    /// replies and no way to tell which is which — the reply carries no
-    /// reference to the request beyond the frame's own.
-    pending_invite: Option<(ServerId, u32)>,
-
     /// The hits the last 453 carried, for the search window's own list.
     ///
     /// **Held here rather than in a `ServerState`** because the search window
@@ -742,7 +734,6 @@ impl Client {
             xfer_rx,
             xfer_shown: Vec::new(),
             context: None,
-            pending_invite: None,
             search_hits: Vec::new(),
             geometry: store::Geometry::load(),
             geom_pending: false,
@@ -1024,7 +1015,6 @@ impl Client {
                 self.apply_fileops_frame(ui, msg.server, *msgtype, payload);
                 self.apply_info_frame(ui, msg.server, *msgtype, payload);
                 self.apply_folderacl_frame(ui, msg.server, *msgtype, payload);
-                self.apply_private_chat_frame(ui, msg.server, *msgtype, payload);
                 self.apply_roomedit_frame(ui, msg.server, *msgtype, payload);
                 self.apply_monitor_frame(ui, msg.server, *msgtype, payload);
                 self.apply_accounts_frame(ui, msg.server, *msgtype, payload);
@@ -1041,6 +1031,18 @@ impl Client {
             if let NetEvent::Pm { from, .. } = &msg.ev {
                 let slot = self.server(msg.server).and_then(|st| st.pm_slot(*from));
                 pm::flash(ui, msg.server, slot);
+            }
+
+            // A room's info is the answer to OUR OWN join (a 203 follows a 202,
+            // a Hotline 115 reply follows a 115, a 112 reply makes us a member
+            // of the room we asked for), so a tab for it is a person's click
+            // landing, not a window opened because somebody else typed. The
+            // KDX join path opens the tab before the 203 comes; for it this is
+            // a raise of a tab already there.
+            if let NetEvent::ChatInfo { chat_id, .. } = &msg.ev {
+                if *chat_id != PUBLIC_CHAT {
+                    self.open_room_window(ui, msg.server, *chat_id);
+                }
             }
 
             if let NetEvent::Opened { .. } = &msg.ev {
@@ -4099,9 +4101,14 @@ impl Client {
     /// because **no 215 is ever pushed** — see `rooms.rs`'s module comment,
     /// which has the measurement.
     fn ask_chat_list(&mut self, ui: &mut Ui, s: ServerId) {
-        if !self.send_raw(s, session::GET_CHAT_LIST, wiremsg::build_get_chat_list().to_vec()) {
+        if !self.send_cmd(s, NetCmd::RoomList) {
             rooms::set_status(ui, s, "not connected");
         }
+    }
+
+    /// Hand one command to a session's worker. False once the link is gone.
+    fn send_cmd(&mut self, s: ServerId, cmd: NetCmd) -> bool {
+        self.link(s).is_some_and(|l| l.send(cmd))
     }
 
     /// Open (or raise) one room's own window.
@@ -4457,13 +4464,13 @@ impl Client {
     /// this client does; a refusal keeps the window up with the reason on its
     /// own message line, so that what was typed is still there to be corrected.
     fn on_dialog_action(&mut self, ui: &mut Ui, act: rooms::DialogAction) {
-        let request = act.request();
+        let command = act.command();
         match act {
             rooms::DialogAction::None => {}
             rooms::DialogAction::Close(win) => self.close_window(ui, win),
             rooms::DialogAction::Create { server, name, .. } => {
-                let Some((op, payload)) = request else { return };
-                if !self.send_raw(server, op, payload) {
+                let Some(cmd) = command else { return };
+                if !self.send_cmd(server, cmd) {
                     self.status(ui, "not connected");
                     return;
                 }
@@ -4481,8 +4488,8 @@ impl Client {
             // learns nothing from the wire and would go on listing a room that
             // is gone.
             rooms::DialogAction::DeleteRoom { server, chat_id } => {
-                let Some((op, payload)) = request else { return };
-                if !self.send_raw(server, op, payload) {
+                let Some(cmd) = command else { return };
+                if !self.send_cmd(server, cmd) {
                     self.status(ui, "not connected");
                     return;
                 }
@@ -4491,14 +4498,14 @@ impl Client {
                 self.ask_chat_list(ui, server);
             }
             // A 200 is empty and the room it makes is named by the token in its
-            // 216, so the person to invite is remembered until that lands.
+            // 216, so the person to invite is remembered until that lands —
+            // by the KDX worker, which is the one thing that sees the 216.
             rooms::DialogAction::PrivateChat { server, user_id } => {
-                let Some((op, payload)) = request else { return };
-                if !self.send_raw(server, op, payload) {
+                let Some(cmd) = command else { return };
+                if !self.send_cmd(server, cmd) {
                     self.status(ui, "not connected");
                     return;
                 }
-                self.pending_invite = Some((server, user_id));
                 let who = self
                     .server(server)
                     .map(|st| st.user_name(user_id))
@@ -4506,8 +4513,8 @@ impl Client {
                 self.status(ui, &format!("making a private room for {who}…"));
             }
             rooms::DialogAction::SetTopic { server, chat_id, .. } => {
-                let Some((op, payload)) = request else { return };
-                if !self.send_raw(server, op, payload) {
+                let Some(cmd) = command else { return };
+                if !self.send_cmd(server, cmd) {
                     self.status(ui, "not connected");
                     return;
                 }
@@ -4523,8 +4530,8 @@ impl Client {
                 chat_id,
                 users,
             } => {
-                let Some((op, payload)) = request else { return };
-                if !self.send_raw(server, op, payload) {
+                let Some(cmd) = command else { return };
+                if !self.send_cmd(server, cmd) {
                     self.status(ui, "not connected");
                     return;
                 }
@@ -5093,38 +5100,6 @@ impl Client {
     /// The room reference for the 211 is the `u32be` at `+0x08` of the 216 —
     /// the first word of the chat's 8-byte token, which is what
     /// `ChatWindowInfo::chat_id` carries and **not** a chat id from a 215.
-    fn apply_private_chat_frame(&mut self, ui: &mut Ui, s: ServerId, msgtype: u32, payload: &[u8]) {
-        if msgtype != session::PRIVATE_CHAT {
-            return;
-        }
-        let Some((server, user_id)) = self.pending_invite else {
-            // A 216 nobody asked for: somebody else made a private room and
-            // invited us, which `state::apply` handles as an ordinary room.
-            return;
-        };
-        if server != s {
-            return;
-        }
-        self.pending_invite = None;
-        let Some(info) = kdx_net::messages::parse_private_chat(payload) else {
-            self.status(ui, "that 216 did not parse");
-            return;
-        };
-        let who = self
-            .server(s)
-            .map(|st| st.user_name(user_id))
-            .unwrap_or_else(|| format!("user {user_id}"));
-        if !self.send_raw(
-            s,
-            session::CHAT_INVITE,
-            kdx_net::messages::build_chat_invite(info.chat_id, &[user_id]),
-        ) {
-            self.status(ui, "not connected");
-            return;
-        }
-        self.status(ui, &format!("asked {who} into a private room"));
-    }
-
     /// The frames the Folder Access editor waits for.
     fn apply_folderacl_frame(&mut self, ui: &mut Ui, s: ServerId, msgtype: u32, payload: &[u8]) {
         if folderacl::server() != Some(s) || !folderacl::is_open(ui) {
@@ -6640,12 +6615,9 @@ impl Client {
             self.status(ui, "that row is no longer there");
             return;
         };
-        if self.pending_invite.is_some() {
-            // Two 200s in flight would leave two 216s and no way to tell which
-            // answered which — the reply carries no reference to the request.
-            self.status(ui, "one private room at a time; the last one is still coming");
-            return;
-        }
+        // One at a time is the worker's rule now (`session::drain_cmds`): two
+        // 200s in flight would leave two 216s and no way to tell which
+        // answered which, and it is the worker that sees the 216.
         self.on_dialog_action(ui, rooms::DialogAction::PrivateChat { server, user_id });
     }
 

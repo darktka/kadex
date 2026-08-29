@@ -215,6 +215,23 @@ pub enum NetCmd {
     /// used to travel as a [`NetCmd::Raw`] and had to stop, because a raw
     /// KDX payload means nothing to a Hotline server.
     Pm { to: u32, text: String },
+    /// Set a room's topic: 209 on KDX (§7.6), 120 Set Chat Subject on
+    /// Hotline. No reply either way; the push that follows says so to
+    /// every member, the setter included.
+    Topic { chat_id: u32, topic: String },
+    /// Ask people into a room we are in: 211 on KDX, one 113 per user on
+    /// Hotline.
+    Invite { chat_id: u32, users: Vec<u32> },
+    /// Make a private room and invite one person into it. On KDX this is
+    /// the 200 → 216 → 211 dance the shell used to do by hand — the 200 is
+    /// empty and the room is named only by its 216, so the invitee is
+    /// remembered by the worker until then, and one at a time. On Hotline it
+    /// is a single 112 Invite New Chat.
+    NewPrivateChat { invite: u32 },
+    /// Ask for the room list: 214 on KDX, answered by a 215. A Hotline
+    /// server has no room list; its worker answers from what it knows —
+    /// the private chats it has been invited to or made.
+    RoomList,
     /// The seam every deferred feature uses: files, news and accounts all
     /// send a built payload and read the answer out of [`NetEvent::Frame`].
     /// **KDX only**: a Hotline worker answers one with a [`NetEvent::Error`]
@@ -762,6 +779,8 @@ pub(crate) fn pump<W: Wake>(mut conn: Conn, cmds: &Receiver<NetCmd>, out: &mut O
     };
 
     let mut burst = 0usize;
+    // Who a [`NetCmd::NewPrivateChat`] is for, until its 216 names the room.
+    let mut invitee: Option<u32> = None;
     loop {
         if out.is_gone() {
             // The UI has dropped its receiver: the client is shutting down and
@@ -770,7 +789,7 @@ pub(crate) fn pump<W: Wake>(mut conn: Conn, cmds: &Receiver<NetCmd>, out: &mut O
             return;
         }
 
-        match drain_cmds(&mut conn, cmds) {
+        match drain_cmds(&mut conn, cmds, out, &mut invitee) {
             CmdOutcome::Ran => {}
             CmdOutcome::Hangup => {
                 let _ = conn.shutdown();
@@ -831,6 +850,23 @@ pub(crate) fn pump<W: Wake>(mut conn: Conn, cmds: &Receiver<NetCmd>, out: &mut O
         }
         match conn.read_frame() {
             Ok((hdr, payload)) => {
+                // The second half of a `NewPrivateChat`: the 216 names the
+                // room the empty 200 made, and the person it was for is
+                // invited into it now. The 216 still goes up as a frame.
+                if hdr.msgtype == PRIVATE_CHAT {
+                    if let Some(uid) = invitee.take() {
+                        if let Some(info) = messages::parse_private_chat(&payload) {
+                            if let Err(e) = conn.send_message(
+                                CHAT_INVITE,
+                                &messages::build_chat_invite(info.chat_id, &[uid]),
+                            ) {
+                                out.send(NetEvent::Closed { why: format!("{e}") });
+                                out.flush();
+                                return;
+                            }
+                        }
+                    }
+                }
                 // The 105's own arm is in `decode`, which has no `Conn`. The
                 // transfer key and our user id live on the connection, so they
                 // are lifted here — AFTER the `ServerInfo`, so that a shell
@@ -888,10 +924,30 @@ enum CmdOutcome {
 /// being a thread: [`Conn::connect_with`] leaves `CONNECT_TIMEOUT` (30 s) on
 /// the write side, so a peer that stops reading costs this worker half a minute
 /// and the UI nothing at all.
-fn drain_cmds(conn: &mut Conn, cmds: &Receiver<NetCmd>) -> CmdOutcome {
+fn drain_cmds<W: Wake>(
+    conn: &mut Conn,
+    cmds: &Receiver<NetCmd>,
+    out: &mut Out<W>,
+    invitee: &mut Option<u32>,
+) -> CmdOutcome {
     loop {
         match cmds.try_recv() {
             Ok(NetCmd::Close) => return CmdOutcome::Hangup,
+            // A second 200 before the first 216 would leave two replies and no
+            // way to tell which is which — the reply carries no reference to
+            // the request beyond the frame's own. Refused, and said so.
+            Ok(NetCmd::NewPrivateChat { .. }) if invitee.is_some() => {
+                out.send(NetEvent::Error {
+                    opcode: CREATE_PRIVATE_CHAT,
+                    text: "one private room at a time; the last one is still coming".to_string(),
+                });
+            }
+            Ok(NetCmd::NewPrivateChat { invite }) => {
+                if let Err(e) = conn.send_message(CREATE_PRIVATE_CHAT, &[]) {
+                    return CmdOutcome::Broken(format!("{e}"));
+                }
+                *invitee = Some(invite);
+            }
             Ok(c) => {
                 if let Err(e) = send_cmd(conn, c) {
                     return CmdOutcome::Broken(format!("{e}"));
@@ -906,6 +962,16 @@ fn drain_cmds(conn: &mut Conn, cmds: &Receiver<NetCmd>) -> CmdOutcome {
 /// One command as one §3 frame.
 fn send_cmd(conn: &mut Conn, c: NetCmd) -> Result<(), ConnError> {
     match c {
+        NetCmd::Topic { chat_id, topic } => conn.send_message(
+            SET_CHAT_TOPIC,
+            &messages::build_set_chat_topic(chat_id, &topic),
+        ),
+        NetCmd::Invite { chat_id, users } => {
+            conn.send_message(CHAT_INVITE, &messages::build_chat_invite(chat_id, &users))
+        }
+        NetCmd::RoomList => conn.send_message(GET_CHAT_LIST, &messages::build_get_chat_list()),
+        // Handled by `drain_cmds`, which never gets here with one.
+        NetCmd::NewPrivateChat { .. } => Ok(()),
         NetCmd::Chat { chat_id, text } => conn.send_message(
             op::SEND_CHAT_TEXT,
             &messages::build_chat_text(chat_id, &text),
@@ -1310,6 +1376,52 @@ mod tests {
                 let _ = j.join();
             }
         }
+    }
+
+    /// **The 216's token is what the 211 is addressed by**, and the pair is
+    /// one flow the worker runs: a `NewPrivateChat` is an empty 200, and the
+    /// 211 for the person goes out into whatever room the 216 names. One at
+    /// a time, because two 200s in flight would leave two 216s and no way
+    /// to tell which answered which.
+    #[test]
+    fn a_new_private_chat_is_a_200_then_a_211_into_the_216s_token() {
+        let mut p = Pumped::start(Duration::from_secs(5), |_| {});
+        p.cmd.send(NetCmd::NewPrivateChat { invite: 12 }).unwrap();
+        let (hdr, payload) = p.peer.read_frame().expect("the 200");
+        assert_eq!(hdr.msgtype, CREATE_PRIVATE_CHAT);
+        assert!(payload.is_empty(), "a 200 carries no payload at all");
+
+        // A second one before the 216: refused, and said so, and not sent.
+        p.cmd.send(NetCmd::NewPrivateChat { invite: 13 }).unwrap();
+        match p.next("the refusal") {
+            NetEvent::Error { opcode, text } => {
+                assert_eq!(opcode, CREATE_PRIVATE_CHAT);
+                assert!(text.contains("one private room at a time"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // The 216 names the room; the 211 goes into it, for the first person.
+        p.peer
+            .send_message(
+                PRIVATE_CHAT,
+                &messages::build_chat_window_info(0xDEAD_BEEF, "Private", &[], 0),
+            )
+            .unwrap();
+        let (hdr, payload) = p.peer.read_frame().expect("the 211");
+        assert_eq!(hdr.msgtype, CHAT_INVITE);
+        let inv = messages::parse_chat_invite(&payload).expect("parses");
+        assert_eq!(inv.0, 0xDEAD_BEEF, "addressed by the 216's token");
+        assert_eq!(inv.1, vec![12], "for the person who was clicked, not the refused one");
+        // The 216 itself still reached the UI, as a frame.
+        let ev = p.next("the 216");
+        assert!(matches!(ev, NetEvent::Frame { msgtype, .. } if msgtype == PRIVATE_CHAT), "{ev:?}");
+
+        // And now another may be made.
+        p.cmd.send(NetCmd::NewPrivateChat { invite: 13 }).unwrap();
+        let (hdr, _) = p.peer.read_frame().expect("a second 200");
+        assert_eq!(hdr.msgtype, CREATE_PRIVATE_CHAT);
+        p.finish();
     }
 
     fn dial_to(host: &str, port: u16) -> (Receiver<Inbound>, SessionHandle) {

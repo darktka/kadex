@@ -10,13 +10,13 @@
 //!
 //! # The same rules as the KDX worker
 //!
-//! **Every transaction is handed up.** [`decode`] has an arm for what this
-//! build understands and delivers the rest as [`NetEvent::Hotline`] — never
-//! as [`NetEvent::Frame`], whose `msgtype` the shell reads as a KDX opcode.
-//! **One thread, blocking.** The read loop peeks with a short timeout so the
-//! command queue is looked at every [`POLL`], and gives a transaction that
-//! has begun the long [`FRAME_TIMEOUT`]. **It never reconnects**; that is a
-//! person's decision.
+//! **Every transaction is handed up.** [`Session::handle`] has an arm for
+//! what this build understands and delivers the rest as
+//! [`NetEvent::Hotline`] — never as [`NetEvent::Frame`], whose `msgtype` the
+//! shell reads as a KDX opcode. **One thread, blocking.** The read loop
+//! peeks with a short timeout so the command queue is looked at every
+//! [`POLL`], and gives a transaction that has begun the long
+//! [`FRAME_TIMEOUT`]. **It never reconnects**; that is a person's decision.
 //!
 //! # What maps onto what
 //!
@@ -28,22 +28,43 @@
 //! | 106 Chat Message | `ChatLine` — the server wrote the name in (§6.1) |
 //! | 104 Server Message with a sender | `Pm` |
 //! | 104 without one (a broadcast, a ban notice) | `ChatLine` in the public chat, marked `***` |
+//! | 113 Invite To Chat | `ChatInvitation`, and a `ChatList` that now offers the room |
+//! | the 112 reply (we made a room), the 115 reply (we joined one) | `ChatInfo` |
+//! | 117 / 118 Notify Chat Change/Delete User | `ChatJoined` / `ChatParted` |
+//! | 119 Notify Chat Subject | `ChatTopic` |
 //! | an error reply | `Error` |
+//!
+//! # Private chats are rooms
+//!
+//! A Hotline private chat (§8) is invitation-only and has no name, only a
+//! subject; the shell's rooms are listed, joined and topic'd. The join is
+//! the same act — a 115 for a 202 — so a private chat is a room whose name
+//! is `"Private chat"` and whose topic is its subject, and the room LIST,
+//! which Hotline has no request for, is what this worker has been invited
+//! to or made ([`Session::known`]): a [`NetCmd::RoomList`] is answered from
+//! it without a wire exchange. A 113 lands as a `ChatInvitation` — a notice
+//! in the public transcript, nothing opened — and adds the room to the list,
+//! so Rooms… ▸ Join is the way in, as it is on KDX.
+//!
+//! A reply carries no type and no chat id (§3.2), so the worker remembers
+//! what it asked ([`Session::asked`]) to know what a reply is for.
 //!
 //! A Hotline user id is a u16 and a chat id four bytes; both ride in the
 //! `u32` the events carry. The public chat, which has no id on the wire, is
 //! [`PUBLIC_CHAT`] here so that the public tab is the same tab either way.
 
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
-use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use hotline_net::{self as hl, Conn, Error, Login};
 use hotline_proto::{field, tran, Field, Transaction, UserEntry};
-use kdx_net::messages::{UserRecord, DEFAULT_BACKGROUND, DEFAULT_FOREGROUND, PUBLIC_CHAT};
+use kdx_net::messages::{
+    ChatListEntry, UserRecord, CHAT_FLAG_PRIVATE, DEFAULT_BACKGROUND, DEFAULT_FOREGROUND, PUBLIC_CHAT,
+};
 
 use crate::session::{Dial, NetCmd, NetEvent, Out, Wake, FRAME_TIMEOUT, MAX_BURST, POLL};
 
@@ -59,6 +80,14 @@ pub const ICON: u16 = 128;
 /// names of users who may disconnect others in red). KDX carries a colour
 /// per user; Hotline carries a flag, and this is the flag as a colour.
 pub const ADMIN_FOREGROUND: [u8; 3] = [0xcc, 0x00, 0x00];
+
+/// What a private chat is called as a room: it has no name of its own (§8),
+/// only a subject, which is the room's topic.
+pub const PRIVATE_CHAT_NAME: &str = "Private chat";
+
+/// Who a 119's topic is credited to. A Hotline subject change names no
+/// setter (§8), and the shell's `ChatTopic` wants one.
+const TOPIC_SETTER: &str = "someone";
 
 /// Dial, log in, hand the welcome up, then pump.
 pub(crate) fn worker<W: Wake>(d: Dial, cmds: &Receiver<NetCmd>, mut out: Out<W>, trace: Option<PathBuf>) {
@@ -130,19 +159,22 @@ pub(crate) fn worker<W: Wake>(d: Dial, cmds: &Receiver<NetCmd>, mut out: Out<W>,
         out.send(NetEvent::Greeting(mac_lines(text)));
     }
     out.send(NetEvent::Users(welcome.users.iter().map(record).collect()));
+    let mut session = Session::default();
     // Whatever arrived during the login sequence — a 301 for somebody who
     // came in meanwhile, the 122 banner — in the order it came.
     for t in welcome.pending {
-        out.send(decode(t));
+        for ev in session.handle(t) {
+            out.send(ev);
+        }
     }
     out.flush();
 
-    pump(conn, cmds, &mut out);
+    pump(conn, cmds, &mut out, session);
 }
 
 /// The read/write loop. Ends by returning, always after exactly one
 /// [`NetEvent::Closed`]. The shape is `session::pump`'s.
-pub(crate) fn pump<W: Wake>(mut conn: Conn, cmds: &Receiver<NetCmd>, out: &mut Out<W>) {
+pub(crate) fn pump<W: Wake>(mut conn: Conn, cmds: &Receiver<NetCmd>, out: &mut Out<W>, mut session: Session) {
     let peeker = match conn.try_clone_stream() {
         Ok(s) => s,
         Err(e) => {
@@ -172,23 +204,31 @@ pub(crate) fn pump<W: Wake>(mut conn: Conn, cmds: &Receiver<NetCmd>, out: &mut O
                     out.flush();
                     return;
                 }
-                Ok(c) => {
-                    if let Err(e) = send_cmd(&mut conn, out, c) {
+                Ok(c) => match session.send_cmd(&mut conn, c) {
+                    Ok(evs) => {
+                        for ev in evs {
+                            out.send(ev);
+                        }
+                    }
+                    Err(e) => {
                         out.send(NetEvent::Closed { why: format!("{e}") });
                         out.flush();
                         return;
                     }
-                }
+                },
                 Err(TryRecvError::Empty) => break,
             }
         }
 
         if last_alive.elapsed() >= KEEPALIVE {
-            if let Err(e) = hl::keep_alive(&mut conn) {
-                out.send(NetEvent::Closed { why: format!("{e}") });
-                out.flush();
-                return;
-            }
+            match hl::keep_alive(&mut conn) {
+                Ok(id) => session.asked.insert(id, Asked::KeepAlive),
+                Err(e) => {
+                    out.send(NetEvent::Closed { why: format!("{e}") });
+                    out.flush();
+                    return;
+                }
+            };
             last_alive = Instant::now();
         }
 
@@ -230,8 +270,10 @@ pub(crate) fn pump<W: Wake>(mut conn: Conn, cmds: &Receiver<NetCmd>, out: &mut O
         }
         match conn.read() {
             Ok(t) => {
-                out.send(decode(t));
-                burst += 1;
+                for ev in session.handle(t) {
+                    out.send(ev);
+                    burst += 1;
+                }
                 if burst >= MAX_BURST {
                     out.flush();
                     burst = 0;
@@ -246,50 +288,254 @@ pub(crate) fn pump<W: Wake>(mut conn: Conn, cmds: &Receiver<NetCmd>, out: &mut O
     }
 }
 
-/// One command as one transaction.
-fn send_cmd<W: Wake>(conn: &mut Conn, out: &mut Out<W>, c: NetCmd) -> Result<(), Error> {
-    match c {
-        NetCmd::Chat { chat_id, text } => {
-            // The public chat has no id on the wire (§6.1); a private chat's
-            // four bytes ride in the u32.
-            let mut fields = vec![Field::text(field::DATA, &text)];
-            if chat_id != PUBLIC_CHAT {
-                fields.push(Field::new(field::CHAT_ID, chat_id.to_be_bytes()));
-            }
-            conn.send(tran::CHAT_SEND, fields)?;
-        }
-        NetCmd::Join { chat_id } => {
-            conn.send(tran::JOIN_CHAT, vec![Field::new(field::CHAT_ID, chat_id.to_be_bytes())])?;
-        }
-        NetCmd::Leave { chat_id } => {
-            conn.send(tran::LEAVE_CHAT, vec![Field::new(field::CHAT_ID, chat_id.to_be_bytes())])?;
-        }
-        NetCmd::Pm { to, text } => {
-            conn.send(
-                tran::SEND_INSTANT_MSG,
-                vec![Field::u16(field::USER_ID, to as u16), Field::text(field::DATA, &text)],
-            )?;
-        }
-        // KDX bytes for a KDX feature. Not sent — a Hotline server would
-        // read them as a malformed transaction — and not dropped silently
-        // either: the window that asked gets a refusal it can show.
-        NetCmd::Raw { msgtype, .. } => {
-            out.send(NetEvent::Error {
-                opcode: msgtype,
-                text: "not available on a Hotline server yet".to_string(),
-            });
-        }
-        NetCmd::Close => {}
-    }
-    Ok(())
+/// What a request in flight was, so its reply — which carries no type — can
+/// be read (§3.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// A 115 for this chat.
+    Join(u32),
+    /// A 112, inviting this user into the room it makes.
+    NewChat(u32),
+    KeepAlive,
+    /// Anything else whose reply is not read specially.
+    Other,
 }
 
-/// One transaction as one event. Nothing returns nothing.
+/// The little the worker has to remember between transactions.
+#[derive(Default)]
+pub(crate) struct Session {
+    /// Requests whose replies are still to come, by id.
+    pub(crate) asked: HashMap<u32, Asked>,
+    /// The private chats this session has been invited to or made — the
+    /// room list a Hotline server never sends.
+    pub(crate) known: Vec<ChatListEntry>,
+    /// Our own user id, learned from the first 112 reply (its 103). Not
+    /// needed for anything the login tells us.
+    pub(crate) my_id: Option<u32>,
+}
+
+impl Session {
+    /// One command as one or more transactions, and whatever the shell is
+    /// owed straight back (a room list, a refusal).
+    fn send_cmd(&mut self, conn: &mut Conn, c: NetCmd) -> Result<Vec<NetEvent>, Error> {
+        let mut evs = Vec::new();
+        match c {
+            NetCmd::Chat { chat_id, text } => {
+                // The public chat has no id on the wire (§6.1); a private
+                // chat's four bytes ride in the u32.
+                let mut fields = vec![Field::text(field::DATA, &text)];
+                if chat_id != PUBLIC_CHAT {
+                    fields.push(Field::new(field::CHAT_ID, chat_id.to_be_bytes()));
+                }
+                conn.send(tran::CHAT_SEND, fields)?;
+            }
+            NetCmd::Join { chat_id } => {
+                let id = conn.send(tran::JOIN_CHAT, vec![Field::new(field::CHAT_ID, chat_id.to_be_bytes())])?;
+                self.asked.insert(id, Asked::Join(chat_id));
+            }
+            NetCmd::Leave { chat_id } => {
+                conn.send(tran::LEAVE_CHAT, vec![Field::new(field::CHAT_ID, chat_id.to_be_bytes())])?;
+                self.known.retain(|r| r.chat_id != chat_id);
+                evs.push(NetEvent::ChatList(self.known.clone()));
+            }
+            NetCmd::Pm { to, text } => {
+                let id = conn.send(
+                    tran::SEND_INSTANT_MSG,
+                    vec![Field::u16(field::USER_ID, to as u16), Field::text(field::DATA, &text)],
+                )?;
+                self.asked.insert(id, Asked::Other);
+            }
+            NetCmd::Topic { chat_id, topic } => {
+                // The public chat has no subject to set (§8); the shell offers
+                // Topic… on every room and the server would ignore it, so say
+                // so instead.
+                if chat_id == PUBLIC_CHAT {
+                    evs.push(NetEvent::Error {
+                        opcode: tran::SET_CHAT_SUBJECT as u32,
+                        text: "a Hotline public chat has no topic".to_string(),
+                    });
+                } else {
+                    conn.send(
+                        tran::SET_CHAT_SUBJECT,
+                        vec![
+                            Field::new(field::CHAT_ID, chat_id.to_be_bytes()),
+                            Field::text(field::CHAT_SUBJECT, &topic),
+                        ],
+                    )?;
+                }
+            }
+            NetCmd::Invite { chat_id, users } => {
+                if chat_id == PUBLIC_CHAT {
+                    // Inviting into the public chat is making a private one
+                    // with those people (§8): there is no invitation into a
+                    // room everyone is already in.
+                    for u in users {
+                        let id = conn.send(tran::INVITE_NEW_CHAT, vec![Field::u16(field::USER_ID, u as u16)])?;
+                        self.asked.insert(id, Asked::NewChat(u));
+                    }
+                } else {
+                    for u in users {
+                        let id = conn.send(
+                            tran::INVITE_TO_CHAT,
+                            vec![Field::u16(field::USER_ID, u as u16), Field::new(field::CHAT_ID, chat_id.to_be_bytes())],
+                        )?;
+                        self.asked.insert(id, Asked::Other);
+                    }
+                }
+            }
+            NetCmd::NewPrivateChat { invite } => {
+                let id = conn.send(tran::INVITE_NEW_CHAT, vec![Field::u16(field::USER_ID, invite as u16)])?;
+                self.asked.insert(id, Asked::NewChat(invite));
+            }
+            // No wire exchange: the list is what this worker knows.
+            NetCmd::RoomList => evs.push(NetEvent::ChatList(self.known.clone())),
+            // KDX bytes for a KDX feature. Not sent — a Hotline server would
+            // read them as a malformed transaction — and not dropped silently
+            // either: the window that asked gets a refusal it can show.
+            NetCmd::Raw { msgtype, .. } => {
+                evs.push(NetEvent::Error {
+                    opcode: msgtype,
+                    text: "not available on a Hotline server yet".to_string(),
+                });
+            }
+            NetCmd::Close => {}
+        }
+        Ok(evs)
+    }
+
+    /// One transaction as the events it means. Nothing returns nothing: a
+    /// transaction with no arm is a [`NetEvent::Hotline`].
+    pub(crate) fn handle(&mut self, t: Transaction) -> Vec<NetEvent> {
+        if t.is_reply {
+            let asked = self.asked.remove(&t.id);
+            if let Some(text) = t.error_text() {
+                return vec![NetEvent::Error { opcode: 0, text }];
+            }
+            return match asked {
+                // §8: the subject, and one 300 per member.
+                Some(Asked::Join(chat_id)) => {
+                    let subject = text(&t, field::CHAT_SUBJECT);
+                    let members: Vec<u32> = t
+                        .each(field::USER_NAME_WITH_INFO)
+                        .filter_map(|f| UserEntry::decode(&f.data).ok())
+                        .map(|u| u.id as u32)
+                        .collect();
+                    self.remember(chat_id, &subject, members.len());
+                    let mut evs = vec![NetEvent::ChatInfo {
+                        chat_id,
+                        name: PRIVATE_CHAT_NAME.to_string(),
+                        members,
+                    }];
+                    if !subject.is_empty() {
+                        evs.push(topic_event(chat_id, &subject));
+                    }
+                    evs.push(NetEvent::ChatList(self.known.clone()));
+                    evs
+                }
+                // §8: the room it made, with us in it, and our own id.
+                Some(Asked::NewChat(_)) => match int(&t, field::CHAT_ID) {
+                    Some(chat_id) => {
+                        let me = int(&t, field::USER_ID);
+                        if me.is_some() {
+                            self.my_id = me;
+                        }
+                        self.remember(chat_id, "", 1);
+                        vec![
+                            NetEvent::ChatInfo {
+                                chat_id,
+                                name: PRIVATE_CHAT_NAME.to_string(),
+                                members: me.into_iter().collect(),
+                            },
+                            NetEvent::ChatList(self.known.clone()),
+                        ]
+                    }
+                    None => vec![NetEvent::Hotline(t)],
+                },
+                _ => vec![NetEvent::Hotline(t)],
+            };
+        }
+        match t.ty {
+            // §8: somebody asking us in. A notice, nothing opened, and the
+            // room offered in the list.
+            tran::INVITE_TO_CHAT => match (int(&t, field::CHAT_ID), int(&t, field::USER_ID)) {
+                (Some(chat_id), Some(inviter)) => {
+                    let who = text(&t, field::USER_NAME);
+                    let label = if who.is_empty() { String::new() } else { format!("invited by {who}") };
+                    self.remember(chat_id, &label, 0);
+                    vec![
+                        NetEvent::ChatInvitation { chat_id, inviter, name: String::new() },
+                        NetEvent::ChatList(self.known.clone()),
+                    ]
+                }
+                _ => vec![NetEvent::Hotline(t)],
+            },
+            tran::NOTIFY_CHAT_CHANGE_USER => match (int(&t, field::CHAT_ID), int(&t, field::USER_ID)) {
+                (Some(chat_id), Some(user)) => {
+                    if let Some(r) = self.known.iter_mut().find(|r| r.chat_id == chat_id) {
+                        r.members = r.members.saturating_add(1);
+                    }
+                    vec![NetEvent::ChatJoined { chat_id, user }]
+                }
+                _ => vec![NetEvent::Hotline(t)],
+            },
+            tran::NOTIFY_CHAT_DELETE_USER => match (int(&t, field::CHAT_ID), int(&t, field::USER_ID)) {
+                (Some(chat_id), Some(user)) => {
+                    if let Some(r) = self.known.iter_mut().find(|r| r.chat_id == chat_id) {
+                        r.members = r.members.saturating_sub(1);
+                    }
+                    vec![NetEvent::ChatParted { chat_id, user }]
+                }
+                _ => vec![NetEvent::Hotline(t)],
+            },
+            tran::NOTIFY_CHAT_SUBJECT => match int(&t, field::CHAT_ID) {
+                Some(chat_id) => {
+                    let subject = text(&t, field::CHAT_SUBJECT);
+                    if let Some(r) = self.known.iter_mut().find(|r| r.chat_id == chat_id) {
+                        r.description = subject.clone();
+                    }
+                    vec![topic_event(chat_id, &subject)]
+                }
+                None => vec![NetEvent::Hotline(t)],
+            },
+            _ => vec![decode(t)],
+        }
+    }
+
+    /// Add or update a room in the list this worker keeps.
+    fn remember(&mut self, chat_id: u32, description: &str, members: usize) {
+        match self.known.iter_mut().find(|r| r.chat_id == chat_id) {
+            Some(r) => {
+                r.members = members as u16;
+                if !description.is_empty() {
+                    r.description = description.to_string();
+                }
+            }
+            None => self.known.push(ChatListEntry {
+                chat_id,
+                token: 0,
+                flags: CHAT_FLAG_PRIVATE,
+                members: members as u16,
+                name: PRIVATE_CHAT_NAME.to_string(),
+                description: description.to_string(),
+            }),
+        }
+    }
+}
+
+/// A 119, or a 115 reply's subject, as the topic of the room.
+fn topic_event(chat_id: u32, subject: &str) -> NetEvent {
+    NetEvent::ChatTopic {
+        chat_id,
+        user: 0,
+        topic: subject.to_string(),
+        nickname: TOPIC_SETTER.to_string(),
+    }
+}
+
+/// One transaction as one event, for what needs no memory of what was
+/// asked: pushes about users, chat lines, messages.
 pub(crate) fn decode(t: Transaction) -> NetEvent {
     if t.is_reply {
-        // A reply to something this worker sent: a keep-alive's, a chat's
-        // (none), a join's. An error is worth showing; the rest is kept for
-        // the features that will ask.
         return match t.error_text() {
             Some(text) => NetEvent::Error { opcode: 0, text },
             None => NetEvent::Hotline(t),
@@ -393,13 +639,6 @@ fn trace_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     Ok(f)
 }
 
-// Keep the type in scope for the `peek` above without a use that clippy
-// would call unused on some platforms.
-#[allow(dead_code)]
-fn _peeker_is_a_stream(s: &TcpStream) -> &TcpStream {
-    s
-}
-
 #[cfg(test)]
 mod tests {
     //! A fake Hotline server on a loopback listener, the way `hotline-net`'s
@@ -409,7 +648,7 @@ mod tests {
     use crate::session::{Inbound, Protocol};
     use hotline_proto::{flags, obfuscate, CLIENT_HANDSHAKE, HEADER_LEN};
     use std::io::Read;
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -439,6 +678,42 @@ mod tests {
         UserEntry { id, icon: 145, flags, name: name.as_bytes().to_vec() }
     }
 
+    /// The handshake and the login sequence, as `admin`, with `users` in
+    /// the 300. Returns the socket for the test's own script.
+    fn accept_and_login(listener: TcpListener, users: &[UserEntry]) -> (TcpStream, Transaction, Transaction) {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut hs = [0u8; 12];
+        s.read_exact(&mut hs).unwrap();
+        assert_eq!(hs, CLIENT_HANDSHAKE);
+        s.write_all(b"TRTP\0\0\0\0").unwrap();
+        let login = srv_read(&mut s);
+        srv_write(
+            &mut s,
+            &Transaction::reply(
+                login.id,
+                vec![
+                    Field::u16(field::VERSION, 190),
+                    Field::u16(field::COMMUNITY_BANNER_ID, 0),
+                    Field::text(field::SERVER_NAME, "Fake Hotline"),
+                ],
+            ),
+        );
+        srv_write(&mut s, &Transaction::request(tran::USER_ACCESS, 0xA1, vec![Field::new(field::USER_ACCESS, [0u8; 8])]));
+        srv_write(
+            &mut s,
+            &Transaction::request(tran::SHOW_AGREEMENT, 0xA2, vec![Field::text(field::DATA, "Be kind.\rBe brief.\r")]),
+        );
+        let agreed = srv_read(&mut s);
+        srv_write(&mut s, &Transaction::reply(agreed.id, vec![]));
+        let t = srv_read(&mut s);
+        let fields = users
+            .iter()
+            .map(|u| Field::new(field::USER_NAME_WITH_INFO, u.encode()))
+            .collect();
+        srv_write(&mut s, &Transaction::reply(t.id, fields));
+        (s, login, agreed)
+    }
+
     /// What the fake server saw from the client, for the test to check.
     #[derive(Default)]
     struct Seen {
@@ -453,45 +728,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let h = thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let mut seen = Seen::default();
-            let mut hs = [0u8; 12];
-            s.read_exact(&mut hs).unwrap();
-            assert_eq!(hs, CLIENT_HANDSHAKE);
-            s.write_all(b"TRTP\0\0\0\0").unwrap();
-
-            let t = srv_read(&mut s);
-            srv_write(
-                &mut s,
-                &Transaction::reply(
-                    t.id,
-                    vec![
-                        Field::u16(field::VERSION, 190),
-                        Field::u16(field::COMMUNITY_BANNER_ID, 0),
-                        Field::text(field::SERVER_NAME, "Fake Hotline"),
-                    ],
-                ),
-            );
-            seen.login = Some(t);
-            srv_write(&mut s, &Transaction::request(tran::USER_ACCESS, 0xA1, vec![Field::new(field::USER_ACCESS, [0u8; 8])]));
-            srv_write(
-                &mut s,
-                &Transaction::request(tran::SHOW_AGREEMENT, 0xA2, vec![Field::text(field::DATA, "Be kind.\rBe brief.\r")]),
-            );
-            let t = srv_read(&mut s);
-            srv_write(&mut s, &Transaction::reply(t.id, vec![]));
-            seen.agreed = Some(t);
-            let t = srv_read(&mut s);
-            srv_write(
-                &mut s,
-                &Transaction::reply(
-                    t.id,
-                    vec![
-                        Field::new(field::USER_NAME_WITH_INFO, entry(1, "sysop", flags::ADMIN).encode()),
-                        Field::new(field::USER_NAME_WITH_INFO, entry(2, "wren", flags::AWAY).encode()),
-                    ],
-                ),
-            );
+            let (mut s, login, agreed) =
+                accept_and_login(listener, &[entry(1, "sysop", flags::ADMIN), entry(2, "wren", flags::AWAY)]);
+            let mut seen = Seen { login: Some(login), agreed: Some(agreed), ..Seen::default() };
 
             // Pushes: an arrival, a chat line, a PM, a broadcast, a departure,
             // and a transaction nothing decodes.
@@ -662,6 +901,215 @@ mod tests {
         // A burst of pushes woke the UI a handful of times, not once per event.
         let n = *wakes.lock().unwrap();
         assert!(n >= 1 && n < 8, "{n} wakes");
+    }
+
+    /// §8 end to end through the worker: we make a room and invite, we are
+    /// invited and join, the members come and go, the subject changes, a
+    /// line is said in the room, we leave — every one of them the shell's
+    /// own room event.
+    #[test]
+    fn private_chats_are_rooms() {
+        const MINE: [u8; 4] = [0xde, 0xad, 0xbe, 0xef];
+        const THEIRS: [u8; 4] = [0x01, 0x02, 0x03, 0x04];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut s, _, _) = accept_and_login(listener, &[entry(2, "kdx", 0), entry(9, "rook", 0)]);
+            let mut seen: Vec<Transaction> = Vec::new();
+
+            // 1. The client makes a room for rook: a 112, answered with the
+            //    room and our own id (§8).
+            let t = srv_read(&mut s);
+            assert_eq!(t.ty, tran::INVITE_NEW_CHAT);
+            assert_eq!(t.field(field::USER_ID).unwrap().as_int(), Some(9));
+            seen.push(t.clone());
+            srv_write(
+                &mut s,
+                &Transaction::reply(
+                    t.id,
+                    vec![
+                        Field::new(field::CHAT_ID, MINE),
+                        Field::text(field::USER_NAME, "kdx"),
+                        Field::u16(field::USER_ID, 2),
+                        Field::u16(field::USER_ICON_ID, 128),
+                        Field::u16(field::USER_FLAGS, 0),
+                    ],
+                ),
+            );
+            // 2. rook is invited into THEIR room, and asks us in: a 113 push.
+            srv_write(
+                &mut s,
+                &Transaction::request(
+                    tran::INVITE_TO_CHAT,
+                    0xC1,
+                    vec![
+                        Field::new(field::CHAT_ID, THEIRS),
+                        Field::text(field::USER_NAME, "rook"),
+                        Field::u16(field::USER_ID, 9),
+                    ],
+                ),
+            );
+            // 3. The client joins it: a 115, answered with the subject and
+            //    the members.
+            let t = srv_read(&mut s);
+            assert_eq!(t.ty, tran::JOIN_CHAT);
+            assert_eq!(t.field(field::CHAT_ID).unwrap().data, THEIRS);
+            seen.push(t.clone());
+            srv_write(
+                &mut s,
+                &Transaction::reply(
+                    t.id,
+                    vec![
+                        Field::text(field::CHAT_SUBJECT, "plans"),
+                        Field::new(field::USER_NAME_WITH_INFO, entry(9, "rook", 0).encode()),
+                        Field::new(field::USER_NAME_WITH_INFO, entry(2, "kdx", 0).encode()),
+                    ],
+                ),
+            );
+            // 4. Pushes in that room: a line, a join, a subject, a leave.
+            srv_write(
+                &mut s,
+                &Transaction::request(
+                    tran::CHAT_MSG,
+                    0xC2,
+                    vec![Field::new(field::CHAT_ID, THEIRS), Field::text(field::DATA, "\r         rook:  in here")],
+                ),
+            );
+            srv_write(
+                &mut s,
+                &Transaction::request(
+                    tran::NOTIFY_CHAT_CHANGE_USER,
+                    0xC3,
+                    vec![
+                        Field::new(field::CHAT_ID, THEIRS),
+                        Field::text(field::USER_NAME, "sysop"),
+                        Field::u16(field::USER_ID, 1),
+                        Field::u16(field::USER_ICON_ID, 1),
+                        Field::u16(field::USER_FLAGS, 2),
+                    ],
+                ),
+            );
+            srv_write(
+                &mut s,
+                &Transaction::request(
+                    tran::NOTIFY_CHAT_SUBJECT,
+                    0xC4,
+                    vec![Field::new(field::CHAT_ID, THEIRS), Field::text(field::CHAT_SUBJECT, "new plans")],
+                ),
+            );
+            srv_write(
+                &mut s,
+                &Transaction::request(
+                    tran::NOTIFY_CHAT_DELETE_USER,
+                    0xC5,
+                    vec![Field::new(field::CHAT_ID, THEIRS), Field::u16(field::USER_ID, 1)],
+                ),
+            );
+            // 5. The client sets the subject, says a line in the room, and
+            //    leaves it.
+            for _ in 0..3 {
+                seen.push(srv_read(&mut s));
+            }
+            let mut one = [0u8; 1];
+            let _ = s.read(&mut one);
+            seen
+        });
+
+        let (tx, rx) = mpsc::channel();
+        let (ctx, crx) = mpsc::channel();
+        let out = Out::new(1, tx, Counter(Arc::new(Mutex::new(0))));
+        let w = thread::spawn(move || worker(dial(port), &crx, out, None));
+        for _ in 0..4 {
+            let _ = next(&rx); // Opened, ServerInfo, Greeting, Users
+        }
+        let mine = u32::from_be_bytes(MINE);
+        let theirs = u32::from_be_bytes(THEIRS);
+
+        // 1. Making a room: the reply is the room, with us in it.
+        ctx.send(NetCmd::NewPrivateChat { invite: 9 }).unwrap();
+        match next(&rx) {
+            NetEvent::ChatInfo { chat_id, name, members } => {
+                assert_eq!(chat_id, mine);
+                assert_eq!(name, PRIVATE_CHAT_NAME);
+                assert_eq!(members, vec![2], "our own id, from the reply's 103");
+            }
+            other => panic!("{other:?}"),
+        }
+        match next(&rx) {
+            NetEvent::ChatList(list) => {
+                assert_eq!(list.len(), 1);
+                assert!(list[0].chat_id == mine && list[0].is_private() && list[0].members == 1);
+            }
+            other => panic!("{other:?}"),
+        }
+        // 2. The invitation: a notice and the list, nothing joined.
+        match next(&rx) {
+            NetEvent::ChatInvitation { chat_id, inviter, .. } => assert!(chat_id == theirs && inviter == 9),
+            other => panic!("{other:?}"),
+        }
+        match next(&rx) {
+            NetEvent::ChatList(list) => {
+                assert_eq!(list.len(), 2);
+                let r = list.iter().find(|r| r.chat_id == theirs).expect("offered");
+                assert_eq!(r.description, "invited by rook");
+            }
+            other => panic!("{other:?}"),
+        }
+        // 3. Joining: the room's info, its subject as the topic, the list.
+        ctx.send(NetCmd::Join { chat_id: theirs }).unwrap();
+        match next(&rx) {
+            NetEvent::ChatInfo { chat_id, members, .. } => {
+                assert_eq!(chat_id, theirs);
+                assert_eq!(members, vec![9, 2]);
+            }
+            other => panic!("{other:?}"),
+        }
+        match next(&rx) {
+            NetEvent::ChatTopic { chat_id, topic, .. } => assert!(chat_id == theirs && topic == "plans"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(next(&rx), NetEvent::ChatList(_)));
+        // 4. The room's pushes.
+        match next(&rx) {
+            NetEvent::ChatLine { chat_id, text } => assert!(chat_id == theirs && text == "rook:  in here"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(next(&rx), NetEvent::ChatJoined { chat_id, user: 1 } if chat_id == theirs));
+        match next(&rx) {
+            NetEvent::ChatTopic { chat_id, topic, nickname, .. } => {
+                assert!(chat_id == theirs && topic == "new plans");
+                assert_eq!(nickname, TOPIC_SETTER);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(next(&rx), NetEvent::ChatParted { chat_id, user: 1 } if chat_id == theirs));
+        // 5. Our own subject, line and leave, as the wire has them.
+        ctx.send(NetCmd::Topic { chat_id: theirs, topic: "settled".into() }).unwrap();
+        ctx.send(NetCmd::Chat { chat_id: theirs, text: "agreed".into() }).unwrap();
+        ctx.send(NetCmd::Leave { chat_id: theirs }).unwrap();
+        match next(&rx) {
+            NetEvent::ChatList(list) => assert!(list.iter().all(|r| r.chat_id != theirs), "left rooms are not offered"),
+            other => panic!("{other:?}"),
+        }
+        // A topic on the public chat is refused rather than sent.
+        ctx.send(NetCmd::Topic { chat_id: PUBLIC_CHAT, topic: "x".into() }).unwrap();
+        assert!(matches!(next(&rx), NetEvent::Error { .. }));
+        ctx.send(NetCmd::Close).unwrap();
+        let _ = next(&rx);
+        w.join().unwrap();
+
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 5);
+        let subject = &seen[2];
+        assert_eq!(subject.ty, tran::SET_CHAT_SUBJECT);
+        assert_eq!(subject.field(field::CHAT_ID).unwrap().data, THEIRS);
+        assert_eq!(subject.field(field::CHAT_SUBJECT).unwrap().as_text(), "settled");
+        let line = &seen[3];
+        assert_eq!(line.ty, tran::CHAT_SEND);
+        assert_eq!(line.field(field::CHAT_ID).unwrap().data, THEIRS, "a room line carries the id");
+        let leave = &seen[4];
+        assert_eq!(leave.ty, tran::LEAVE_CHAT);
+        assert_eq!(leave.field(field::CHAT_ID).unwrap().data, THEIRS);
     }
 
     #[test]
