@@ -199,6 +199,113 @@ fn the_client_logs_into_mobius_and_holds_a_conversation() {
     assert!(!line.starts_with('<'), "a KDX-style byline was added to a server-formatted line: {line}");
     assert!(line.contains("ünïcödé"), "unicode did not survive Mobius: {line}");
 
+    // --- 4a. a private chat, from the other side ---------------------------
+    //
+    // A second, raw session invites us (§8). The invitation is a notice in
+    // the public transcript and a row in Rooms…; Join opens the room's tab,
+    // the other side's line lands in it, its subject becomes the topic, and
+    // its leaving says so.
+    std::thread::sleep(Duration::from_secs(3));
+    let mut b = hotline_net::Conn::connect(MOBIUS).expect("a second connection");
+    let wb = hotline_net::login(
+        &mut b,
+        &hotline_net::Login { login: "guest".into(), password: String::new(), name: "kdx-b".into(), icon: 128 },
+    )
+    .expect("B logged in");
+    let b_id = wb.users.iter().find(|u| u.name == b"kdx-b").map(|u| u.id).expect("B's id");
+    let a_id = c.server(1).unwrap().users.iter().find(|u| u.name == "integrator").map(|u| u.user_id).expect("our id");
+    log.push_str(&format!("\nB (id {b_id}) is on; we are id {a_id}\n"));
+    let _ = b.set_timeout(Duration::from_secs(5));
+    let mut aside = Vec::new();
+    let id = b.send(hotline_proto::tran::INVITE_NEW_CHAT, vec![hotline_proto::Field::u16(hotline_proto::field::USER_ID, a_id as u16)]).unwrap();
+    let reply = b.read_reply(id, &mut aside).expect("the 112 reply");
+    let chat = reply.field(hotline_proto::field::CHAT_ID).and_then(hotline_proto::Field::as_int).expect("a chat id");
+
+    assert!(
+        pump_until(&mut c, &mut ui, "the invitation", |c, _| c
+            .server(1)
+            .and_then(|s| s.chats.get(&kdx_net::messages::PUBLIC_CHAT))
+            .is_some_and(|r| r.rows.iter().any(|(t, _)| t.contains("invites you")))),
+        "no invitation notice: {:?}",
+        rows(&ui, ids::chat_log(1))
+    );
+    let note = rows(&ui, ids::chat_log(1)).into_iter().find(|t| t.contains("invites you")).unwrap();
+    log.push_str(&format!("{note}\n"));
+    assert!(note.contains("kdx-b"), "{note}");
+
+    // Rooms… offers it; Join opens its tab.
+    c.on_frame(&mut ui, &[Event { id: ids::srv_btn(1, 0), kind: kdx_ui::EventKind::Clicked }]);
+    assert!(ui.windows().window(ids::rooms_win(1)).is_some(), "Rooms… opened nothing");
+    assert!(
+        pump_until(&mut c, &mut ui, "the room list", |_, ui| ui
+            .windows()
+            .window(ids::rooms_win(1))
+            .and_then(|w| find(&w.content, ids::rooms_list(1)))
+            .and_then(|w| w.as_any().downcast_ref::<ListView>())
+            .is_some_and(|lv| lv.rows().iter().any(|r| r.iter().any(|cell| cell.as_str().contains("Private chat"))))),
+        "the private chat is not offered in Rooms…"
+    );
+    if let Some(w) = ui.windows_mut().window_mut(ids::rooms_win(1)) {
+        if let Some(lv) = kdx_ui::widgets::widget_mut::<ListView>(w.content_mut(), ids::rooms_list(1)) {
+            lv.set_selected(Some(0));
+        }
+    }
+    c.on_frame(&mut ui, &[Event { id: ids::rooms_list(1), kind: kdx_ui::EventKind::Selected(0) }]);
+    c.on_frame(&mut ui, &[Event { id: ids::rooms_btn(1, 0), kind: kdx_ui::EventKind::Clicked }]);
+    assert!(
+        pump_until(&mut c, &mut ui, "the room tab", |c, ui| ui
+            .windows()
+            .window(ids::CHAT_WIN)
+            .is_some_and(|w| find(&w.content, ids::room_win(1, 0)).is_some())
+            && c.server(1).and_then(|s| s.chats.get(&chat)).is_some_and(|r| r.joined && r.members.len() == 2)),
+        "no room tab with both members: {:?}",
+        c.server(1).and_then(|s| s.chats.get(&chat)).map(|r| (r.joined, r.members.clone()))
+    );
+    log.push_str(&format!("joined chat {chat:#x}: members {:?}\n", c.server(1).unwrap().chats[&chat].members));
+    // B hears us arrive.
+    let seen117 = loop {
+        match b.read() {
+            Ok(t) if t.ty == hotline_proto::tran::NOTIFY_CHAT_CHANGE_USER => break true,
+            Ok(_) => continue,
+            Err(_) => break false,
+        }
+    };
+    assert!(seen117, "B never got the 117 for our join");
+
+    // B speaks in the room, sets its subject, and leaves.
+    let chat_bytes = chat.to_be_bytes();
+    b.send(
+        hotline_proto::tran::CHAT_SEND,
+        vec![hotline_proto::Field::text(hotline_proto::field::DATA, "in the room"), hotline_proto::Field::new(hotline_proto::field::CHAT_ID, chat_bytes)],
+    )
+    .unwrap();
+    b.send(
+        hotline_proto::tran::SET_CHAT_SUBJECT,
+        vec![hotline_proto::Field::new(hotline_proto::field::CHAT_ID, chat_bytes), hotline_proto::Field::text(hotline_proto::field::CHAT_SUBJECT, "plans")],
+    )
+    .unwrap();
+    assert!(
+        pump_until(&mut c, &mut ui, "the room line and subject", |c, _| c
+            .server(1)
+            .and_then(|s| s.chats.get(&chat))
+            .is_some_and(|r| r.topic == "plans" && r.rows.iter().any(|(t, _)| t.contains("kdx-b:  in the room")))),
+        "the room did not get the line and the subject: {:?}",
+        c.server(1).and_then(|s| s.chats.get(&chat)).map(|r| (r.topic.clone(), r.rows.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>()))
+    );
+    b.send(hotline_proto::tran::LEAVE_CHAT, vec![hotline_proto::Field::new(hotline_proto::field::CHAT_ID, chat_bytes)]).unwrap();
+    assert!(
+        pump_until(&mut c, &mut ui, "B leaving the room", |c, _| c
+            .server(1)
+            .and_then(|s| s.chats.get(&chat))
+            .is_some_and(|r| r.members.len() == 1 && r.rows.iter().any(|(t, _)| t.contains("kdx-b left")))),
+        "the room did not see B leave"
+    );
+    log.push_str("the room's transcript:\n");
+    for (t, _) in &c.server(1).unwrap().chats[&chat].rows {
+        log.push_str(&format!("  | {t}\n"));
+    }
+    drop(b);
+
     // --- 5. the picture ------------------------------------------------------
     let shot = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../captures/hotline/gui-hotline.png");
     let _ = std::fs::create_dir_all(shot.parent().unwrap());
