@@ -81,6 +81,13 @@ pub const ICON: u16 = 128;
 /// per user; Hotline carries a flag, and this is the flag as a colour.
 pub const ADMIN_FOREGROUND: [u8; 3] = [0xcc, 0x00, 0x00];
 
+/// What an away user's name is coloured. The SERVER sets the flag (§5.1a):
+/// five minutes without a transaction other than a keep-alive, and a 301
+/// says so to everyone; the vendor client "turns the user grey". Grey wins
+/// over admin red — a person who is not there is not there, whoever they
+/// are — and the status column says `away` beside it.
+pub const AWAY_FOREGROUND: [u8; 3] = [0x80, 0x80, 0x80];
+
 /// What a private chat is called as a room: it has no name of its own (§8),
 /// only a subject, which is the room's topic.
 pub const PRIVATE_CHAT_NAME: &str = "Private chat";
@@ -599,7 +606,13 @@ pub(crate) fn record(u: &UserEntry) -> UserRecord {
     UserRecord {
         user_id: u.id as u32,
         dcc_port: 0,
-        foreground: if u.is_admin() { ADMIN_FOREGROUND } else { DEFAULT_FOREGROUND },
+        foreground: if u.is_away() {
+            AWAY_FOREGROUND
+        } else if u.is_admin() {
+            ADMIN_FOREGROUND
+        } else {
+            DEFAULT_FOREGROUND
+        },
         background: DEFAULT_BACKGROUND,
         name: u.name(),
         status: if u.is_away() { "away".to_string() } else { String::new() },
@@ -832,8 +845,12 @@ mod tests {
                 assert_eq!(list[0].name, "sysop");
                 assert_eq!(list[0].foreground, ADMIN_FOREGROUND, "an admin is red");
                 assert_eq!(list[1].name, "wren");
-                assert_eq!(list[1].foreground, DEFAULT_FOREGROUND);
+                assert_eq!(list[1].foreground, AWAY_FOREGROUND, "an away user is grey");
                 assert_eq!(list[1].status, "away");
+                // Grey wins over red: an away admin is away.
+                let both = record(&entry(3, "x", flags::ADMIN | flags::AWAY));
+                assert_eq!(both.foreground, AWAY_FOREGROUND);
+                assert_eq!(record(&entry(4, "y", 0)).foreground, DEFAULT_FOREGROUND);
             }
             other => panic!("{other:?}"),
         }

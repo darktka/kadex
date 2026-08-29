@@ -18,6 +18,8 @@
 //! an error and not a hang; a caller that wants to wait for pushes sets a
 //! long one and treats [`Error::Timeout`] as "nothing yet".
 
+pub mod transfer;
+
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -63,6 +65,8 @@ pub enum Error {
     /// The login sequence did not go as §4 says, and this is where it went
     /// wrong.
     Protocol(String),
+    /// A transfer's caller said stop ([`transfer::copy_fork`]).
+    Cancelled,
 }
 
 impl fmt::Display for Error {
@@ -76,6 +80,7 @@ impl fmt::Display for Error {
             Error::TooLong(n) => write!(f, "a transaction of {n} bytes is past the {MAX_TRANSACTION} this client reads"),
             Error::Refused(text) => write!(f, "the server refused: {text}"),
             Error::Protocol(what) => write!(f, "{what}"),
+            Error::Cancelled => write!(f, "cancelled"),
         }
     }
 }
