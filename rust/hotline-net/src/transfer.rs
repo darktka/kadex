@@ -190,6 +190,117 @@ pub fn write_prefix<W: Write>(w: &mut W, info: &InfoFork, data_size: u32) -> Res
     Ok(())
 }
 
+// ===========================================================================
+// §9.7 folders: a conversation per item on the second connection
+// ===========================================================================
+
+/// The two-byte actions the client answers a folder item with, and the
+/// server answers an uploaded item with.
+pub const ACTION_SEND: [u8; 2] = [0, 1];
+pub const ACTION_RESUME: [u8; 2] = [0, 2];
+pub const ACTION_NEXT: [u8; 2] = [0, 3];
+
+/// One item the server announces in a folder download (§9.7): its path
+/// relative to the folder, and whether it is a folder itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderItem {
+    pub is_folder: bool,
+    pub path: Vec<Vec<u8>>,
+}
+
+/// The fields of a 210 Download Folder / 213 Upload Folder request.
+pub fn folder_download_fields(path: &[&[u8]], name: &[u8]) -> Result<Vec<Field>, Error> {
+    download_fields(path, name, None)
+}
+
+/// A 213: the folder's name, where it goes, the total of its files' bytes
+/// and how many items (files and folders, the folder itself excluded).
+pub fn folder_upload_fields(path: &[&[u8]], name: &[u8], total_bytes: u32, items: u16) -> Result<Vec<Field>, Error> {
+    let mut fields = vec![
+        Field::new(field::FILE_NAME, name),
+        Field::int(field::TRANSFER_SIZE, total_bytes),
+        Field::u16(field::FOLDER_ITEM_COUNT, items),
+        Field::u16(field::FILE_TRANSFER_OPTIONS, 1),
+    ];
+    if !path.is_empty() {
+        fields.push(Field::new(field::FILE_PATH, encode_file_path(path)?));
+    }
+    Ok(fields)
+}
+
+/// Read one item header of a folder download: `size u16`, `type u16`, and
+/// a §9.1 path of `size - 2` bytes.
+pub fn read_folder_item<R: Read>(r: &mut R) -> Result<FolderItem, Error> {
+    let mut head = [0u8; 4];
+    r.read_exact(&mut head)?;
+    let size = u16::from_be_bytes([head[0], head[1]]) as usize;
+    let kind = u16::from_be_bytes([head[2], head[3]]);
+    if size < 2 {
+        return Err(Error::Protocol(format!("a folder item header of {size} bytes")));
+    }
+    let mut path = vec![0u8; size - 2];
+    r.read_exact(&mut path)?;
+    let path = hotline_proto::files::decode_file_path(&path)?;
+    Ok(FolderItem { is_folder: kind == 1, path })
+}
+
+/// Write one item header of a folder upload: `data_size u16` (the item's
+/// bytes after it), `is_folder u16`, `count u16`, then the components as
+/// `00 00 len name` — the §9.1 shape without its leading count, which is
+/// the separate word before it here.
+pub fn write_folder_item<W: Write>(w: &mut W, item: &FolderItem) -> Result<(), Error> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&(if item.is_folder { 1u16 } else { 0 }).to_be_bytes());
+    body.extend_from_slice(&(item.path.len() as u16).to_be_bytes());
+    for c in &item.path {
+        if c.len() > 255 {
+            return Err(Error::Protocol("a folder item name over 255 bytes".to_string()));
+        }
+        body.extend_from_slice(&[0, 0, c.len() as u8]);
+        body.extend_from_slice(c);
+    }
+    let mut out = Vec::with_capacity(2 + body.len());
+    out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    out.extend_from_slice(&body);
+    w.write_all(&out)?;
+    Ok(())
+}
+
+/// Read the two-byte action the peer answers with.
+pub fn read_action<R: Read>(r: &mut R) -> Result<[u8; 2], Error> {
+    let mut a = [0u8; 2];
+    r.read_exact(&mut a)?;
+    Ok(a)
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+
+    /// A folder item header round-trips through the upload writer and the
+    /// download reader — they are the same shape but for the leading word.
+    #[test]
+    fn a_folder_item_round_trips() {
+        let item = FolderItem { is_folder: false, path: vec![b"sub".to_vec(), b"a b.txt".to_vec()] };
+        let mut up = Vec::new();
+        write_folder_item(&mut up, &item).unwrap();
+        // data_size(2) | is_folder(2) | count(2) | 00 00 03 sub | 00 00 07 a b.txt
+        assert_eq!(&up[..2], &[0, 4 + 6 + 10]);
+        assert_eq!(&up[2..4], &[0, 0]);
+        assert_eq!(&up[4..6], &[0, 2]);
+        // The download form: size = 2 + path bytes, type, then the §9.1 path
+        // with its count.
+        let path = hotline_proto::files::encode_file_path(&[b"sub", b"a b.txt"]).unwrap();
+        let mut down = Vec::new();
+        down.extend_from_slice(&((2 + path.len()) as u16).to_be_bytes());
+        down.extend_from_slice(&[0, 1]);
+        down.extend_from_slice(&path);
+        let got = read_folder_item(&mut &down[..]).unwrap();
+        assert_eq!(got, FolderItem { is_folder: true, ..item.clone() });
+        assert_eq!(read_action(&mut &ACTION_NEXT[..]).unwrap(), ACTION_NEXT);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

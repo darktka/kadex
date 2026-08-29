@@ -247,6 +247,11 @@ pub enum NetCmd {
     /// The upload twin: a 203 for a file of `size` bytes named `name`,
     /// into the folder `dest` (§9.6).
     Upload { id: u64, dest: Vec<String>, name: String, size: u64 },
+    /// A whole folder down: a 210 (§9.7). Hotline only, like `Download`.
+    DownloadFolder { id: u64, path: Vec<String>, name: String },
+    /// A whole folder up: a 213 declaring its files' `total` bytes and how
+    /// many `items` (files and folders) follow (§9.7).
+    UploadFolder { id: u64, dest: Vec<String>, name: String, total: u64, items: u16 },
     /// The list of newsgroups: 605 on KDX (§7.6), answered by a 606
     /// `Frame`; a walk of 370s on Hotline (`hotline-protocol.md` §10.3),
     /// answered by a [`NetEvent::NewsGroups`].
@@ -436,6 +441,10 @@ pub enum NetEvent {
         file_size: u32,
         /// The 203 of an upload reply: where to resume from.
         resume_from: Option<u32>,
+        /// A folder transfer (§9.7): a conversation per item on the second
+        /// connection rather than one stream, and `items` of them.
+        folder: bool,
+        items: u16,
     },
     /// The server refused the transfer `id` (§3.5), in its own words.
     TransferRefused { id: u64, why: String },
@@ -1023,7 +1032,10 @@ fn drain_cmds<W: Wake>(
             // A KDX transfer is the shell's own §7.4 link; nothing asks a KDX
             // worker for a ticket. Answered rather than dropped, so a shell
             // that did would see it.
-            Ok(NetCmd::Download { id, .. }) | Ok(NetCmd::Upload { id, .. }) => {
+            Ok(NetCmd::Download { id, .. })
+            | Ok(NetCmd::Upload { id, .. })
+            | Ok(NetCmd::DownloadFolder { id, .. })
+            | Ok(NetCmd::UploadFolder { id, .. }) => {
                 out.send(NetEvent::TransferRefused {
                     id,
                     why: "a KDX transfer needs no ticket; the shell opens the link itself".to_string(),
@@ -1070,9 +1082,12 @@ fn send_cmd(conn: &mut Conn, c: NetCmd) -> Result<(), ConnError> {
             &kdx_net::news::build_delete_news_message(group, message),
         ),
         // Handled by `drain_cmds`, which never gets here with one.
-        NetCmd::NewPrivateChat { .. } | NetCmd::ListFiles { .. } | NetCmd::Download { .. } | NetCmd::Upload { .. } => {
-            Ok(())
-        }
+        NetCmd::NewPrivateChat { .. }
+        | NetCmd::ListFiles { .. }
+        | NetCmd::Download { .. }
+        | NetCmd::Upload { .. }
+        | NetCmd::DownloadFolder { .. }
+        | NetCmd::UploadFolder { .. } => Ok(()),
         NetCmd::Chat { chat_id, text } => conn.send_message(
             op::SEND_CHAT_TEXT,
             &messages::build_chat_text(chat_id, &text),

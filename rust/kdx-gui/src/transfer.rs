@@ -275,6 +275,9 @@ pub struct Transfer {
     /// A `dup(2)` of the transfer socket, sent up in [`TransferEvent::Started`]
     /// so the UI thread can shut a blocked read down. `None` until then.
     sock: Option<TcpStream>,
+    /// A whole folder rather than one file (Hotline, §9.7): `local` is a
+    /// directory, and the ticket decides the thread that runs it.
+    pub folder: bool,
 }
 
 impl std::fmt::Debug for Transfer {
@@ -322,6 +325,7 @@ impl Transfer {
             cancel: Arc::new(AtomicBool::new(false)),
             pause: Arc::new(AtomicBool::new(false)),
             sock: None,
+            folder: false,
         }
     }
 
@@ -933,6 +937,315 @@ fn run_hotline_upload(
     });
     copied.map_err(|e| format!("the upload failed after {} bytes: {e}", done_of(done)))?;
     done.store(size, Ordering::Relaxed);
+    let _ = s.shutdown(Shutdown::Write);
+    Ok(())
+}
+
+// --- folders (§9.7) ---------------------------------------------------------
+
+/// One item of a local folder about to go up: its path relative to the
+/// folder, whether it is a folder, and its bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalItem {
+    pub rel: Vec<String>,
+    pub is_folder: bool,
+    pub size: u64,
+}
+
+/// Walk a local folder the way a 213 wants it declared: every folder
+/// before what is in it, hidden entries skipped, and the files' bytes
+/// summed. Symlinks are not followed.
+pub fn walk_folder(root: &Path) -> io::Result<(Vec<LocalItem>, u64)> {
+    fn walk(dir: &Path, rel: &[String], out: &mut Vec<LocalItem>, total: &mut u64) -> io::Result<()> {
+        let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<io::Result<_>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || name.len() > 255 {
+                continue;
+            }
+            let md = e.metadata()?;
+            let mut here = rel.to_vec();
+            here.push(name);
+            if md.is_dir() {
+                out.push(LocalItem { rel: here.clone(), is_folder: true, size: 0 });
+                walk(&e.path(), &here, out, total)?;
+            } else if md.is_file() {
+                *total += md.len();
+                out.push(LocalItem { rel: here, is_folder: false, size: md.len() });
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    let mut total = 0;
+    walk(root, &[], &mut out, &mut total)?;
+    Ok((out, total))
+}
+
+/// A path component the server named, checked before it names anything on
+/// this disk: no separators, no `.`/`..`, nothing empty. §7.3's
+/// `../../.ssh/authorized_keys` rule, applied to a folder download.
+fn safe_component(c: &[u8]) -> Result<String, String> {
+    let s = String::from_utf8_lossy(c).into_owned();
+    if s.is_empty() || s == "." || s == ".." || s.contains('/') || s.contains('\\') || s.contains('\0') {
+        return Err(format!("the server named an item {s:?}, which no file here may be called"));
+    }
+    Ok(s)
+}
+
+/// Start a Hotline folder download. **Returns at once**. `local` is the
+/// folder to create and fill; `items` is the ticket's 220.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_hotline_folder_download(
+    id: TransferId,
+    host: String,
+    port: u16,
+    reference: u32,
+    transfer_size: u32,
+    items: u16,
+    local: PathBuf,
+    done: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
+    out: Sender<XferMsg>,
+    waker: Waker,
+) -> io::Result<()> {
+    let spare = (out.clone(), waker.clone());
+    let spawned = thread::Builder::new()
+        .name(format!("hotline-xfer-{id}"))
+        .spawn(move || {
+            let outcome = run_hotline_folder_download(
+                &host, port, reference, transfer_size, items, &local, id, &done, &cancel, &pause, &out, &waker,
+            );
+            finish(id, outcome, &done, &cancel, &out, &waker);
+        });
+    match spawned {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            spawn_failed(id, &e, &spare.0, &spare.1);
+            Err(e)
+        }
+    }
+}
+
+/// Start a Hotline folder upload. **Returns at once**. `local` is the
+/// folder; it is walked again on the thread, in the same order the 213
+/// was declared from.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_hotline_folder_upload(
+    id: TransferId,
+    host: String,
+    port: u16,
+    reference: u32,
+    local: PathBuf,
+    done: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
+    out: Sender<XferMsg>,
+    waker: Waker,
+) -> io::Result<()> {
+    let spare = (out.clone(), waker.clone());
+    let spawned = thread::Builder::new()
+        .name(format!("hotline-xfer-{id}"))
+        .spawn(move || {
+            let outcome =
+                run_hotline_folder_upload(&host, port, reference, &local, id, &done, &cancel, &pause, &out, &waker);
+            finish(id, outcome, &done, &cancel, &out, &waker);
+        });
+    match spawned {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            spawn_failed(id, &e, &spare.0, &spare.1);
+            Err(e)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_hotline_folder_download(
+    host: &str,
+    port: u16,
+    reference: u32,
+    transfer_size: u32,
+    items: u16,
+    local: &Path,
+    id: TransferId,
+    done: &Arc<AtomicU64>,
+    cancel: &Arc<AtomicBool>,
+    pause: &Arc<AtomicBool>,
+    out: &Sender<XferMsg>,
+    waker: &Waker,
+) -> Result<(), String> {
+    use hotline_net::transfer as hx;
+    use std::io::Read;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled before the link was opened".to_string());
+    }
+    fs::create_dir_all(local).map_err(|e| format!("cannot create {}: {e}", local.display()))?;
+    let mut s = hx::connect((host, port), reference, transfer_size)
+        .map_err(|e| format!("cannot open the transfer connection to {host}:{port}: {e}"))?;
+    let sock = s.try_clone().map_err(|e| format!("cannot duplicate the transfer socket: {e}"))?;
+    let _ = out.send(XferMsg {
+        id,
+        what: TransferEvent::Started { size: transfer_size as u64, sock },
+    });
+    waker.wake();
+    // The conversation opens with an action from this side (§9.7).
+    s.write_all(&hx::ACTION_SEND).map_err(|e| format!("{e}"))?;
+    let mut got = 0u64;
+    for n in 0..items {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".to_string());
+        }
+        while pause.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+            std::thread::sleep(PAUSE_TICK);
+        }
+        let item = hx::read_folder_item(&mut s).map_err(|e| format!("item {n}: {e}"))?;
+        let mut path = local.to_path_buf();
+        for c in &item.path {
+            path.push(safe_component(c)?);
+        }
+        if item.is_folder {
+            fs::create_dir_all(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+            s.write_all(&hx::ACTION_NEXT).map_err(|e| format!("{e}"))?;
+            continue;
+        }
+        s.write_all(&hx::ACTION_SEND).map_err(|e| format!("{e}"))?;
+        // The u32 before the container is the item's whole size; the
+        // container says how much of it is data.
+        let mut size = [0u8; 4];
+        s.read_exact(&mut size).map_err(|e| format!("item {n}: {e}"))?;
+        let inc = hx::read_container(&mut s).map_err(|e| format!("item {n}: {e}"))?;
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
+        let part = part_path(&path);
+        let file = File::create(&part).map_err(|e| format!("cannot create {}: {e}", part.display()))?;
+        let mut sink = Sink {
+            inner: BufWriter::new(file),
+            done: Arc::clone(done),
+            cancel: Arc::clone(cancel),
+            pause: Arc::clone(pause),
+            n: got,
+        };
+        let copied = hx::copy_fork(&mut s, &mut sink, inc.data_size as u64, |_| true);
+        let flushed = sink.flush();
+        drop(sink);
+        copied.map_err(|e| format!("{}: the transfer failed after {} bytes: {e}", path.display(), done_of(done)))?;
+        flushed.map_err(|e| format!("cannot write to {}: {e}", part.display()))?;
+        got += inc.data_size as u64;
+        if inc.fork_count == 3 {
+            let _ = hx::skip_trailer(&mut s, 3);
+        }
+        fs::rename(&part, &path).map_err(|e| format!("cannot rename {} to {}: {e}", part.display(), path.display()))?;
+        s.write_all(&hx::ACTION_NEXT).map_err(|e| format!("{e}"))?;
+    }
+    let _ = s.shutdown(Shutdown::Both);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_hotline_folder_upload(
+    host: &str,
+    port: u16,
+    reference: u32,
+    local: &Path,
+    id: TransferId,
+    done: &Arc<AtomicU64>,
+    cancel: &Arc<AtomicBool>,
+    pause: &Arc<AtomicBool>,
+    out: &Sender<XferMsg>,
+    waker: &Waker,
+) -> Result<(), String> {
+    use hotline_net::transfer as hx;
+    use hotline_proto::files::{type_for_name, upload_transfer_size, InfoFork};
+    use std::io::{Read, Seek, SeekFrom};
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled before the link was opened".to_string());
+    }
+    let (items, total) = walk_folder(local).map_err(|e| format!("cannot read {}: {e}", local.display()))?;
+    let total32 = u32::try_from(total).map_err(|_| "a folder of over 4 GiB (§9.2)".to_string())?;
+    let mut s = hx::connect((host, port), reference, total32)
+        .map_err(|e| format!("cannot open the transfer connection to {host}:{port}: {e}"))?;
+    let sock = s.try_clone().map_err(|e| format!("cannot duplicate the transfer socket: {e}"))?;
+    let _ = out.send(XferMsg {
+        id,
+        what: TransferEvent::Started { size: total, sock },
+    });
+    waker.wake();
+    // The server opens with 00 03 (§9.7).
+    let first = hx::read_action(&mut s).map_err(|e| format!("{e}"))?;
+    if first != hx::ACTION_NEXT {
+        return Err(format!("the server opened the folder upload with {first:?}, not 00 03"));
+    }
+    let mut sent = 0u64;
+    for item in &items {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".to_string());
+        }
+        while pause.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+            std::thread::sleep(PAUSE_TICK);
+        }
+        let wire = hx::FolderItem {
+            is_folder: item.is_folder,
+            path: item.rel.iter().map(|c| c.as_bytes().to_vec()).collect(),
+        };
+        hx::write_folder_item(&mut s, &wire).map_err(|e| format!("{e}"))?;
+        let action = hx::read_action(&mut s).map_err(|e| format!("{e}"))?;
+        if item.is_folder {
+            continue;
+        }
+        let mut offset = 0u64;
+        match action {
+            hx::ACTION_SEND => {}
+            hx::ACTION_RESUME => {
+                let mut len = [0u8; 2];
+                s.read_exact(&mut len).map_err(|e| format!("{e}"))?;
+                let mut rflt = vec![0u8; u16::from_be_bytes(len) as usize];
+                s.read_exact(&mut rflt).map_err(|e| format!("{e}"))?;
+                offset = hotline_proto::files::resume_offset(&rflt).unwrap_or(0) as u64;
+            }
+            // The server has it already.
+            _ => {
+                sent += item.size;
+                done.store(sent, Ordering::Relaxed);
+                continue;
+            }
+        }
+        let path = item.rel.iter().fold(local.to_path_buf(), |p, c| p.join(c));
+        let name = item.rel.last().cloned().unwrap_or_default();
+        let (t, cr) = type_for_name(name.as_bytes());
+        let mtime = fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let info = InfoFork::new(name.as_bytes(), t, cr, mtime);
+        let offset = offset.min(item.size);
+        let remaining = (item.size - offset) as u32;
+        let mut file = File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        file.seek(SeekFrom::Start(offset)).map_err(|e| format!("{e}"))?;
+        // The item's whole size first, then the container and the data.
+        s.write_all(&upload_transfer_size(&info, remaining).to_be_bytes()).map_err(|e| format!("{e}"))?;
+        hx::write_prefix(&mut s, &info, remaining).map_err(|e| format!("{e}"))?;
+        let base = sent + offset;
+        let mut reader = (&mut file).take(remaining as u64);
+        hx::copy_fork(&mut reader, &mut s, remaining as u64, |d| {
+            done.store(base + d, Ordering::Relaxed);
+            !cancel.load(Ordering::Relaxed)
+        })
+        .map_err(|e| format!("{}: the upload failed after {} bytes: {e}", path.display(), done_of(done)))?;
+        sent += item.size;
+        done.store(sent, Ordering::Relaxed);
+        let after = hx::read_action(&mut s).map_err(|e| format!("{e}"))?;
+        if after != hx::ACTION_NEXT {
+            return Err(format!("the server answered {after:?} after {}, not 00 03", path.display()));
+        }
+    }
+    done.store(total, Ordering::Relaxed);
     let _ = s.shutdown(Shutdown::Write);
     Ok(())
 }

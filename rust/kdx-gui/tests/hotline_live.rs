@@ -442,6 +442,79 @@ fn the_client_logs_into_mobius_and_holds_a_conversation() {
     );
     log.push_str(&format!("downloaded {PROBE} to {}: {} bytes, equal\n", target.display(), got.len()));
 
+    // --- 4c. a folder, up through the dialog and down through the browser --
+    //
+    // §9.7: the Upload dialog takes a directory on a Hotline server, the
+    // browser lists it, and Download on its row brings the whole tree back.
+    const UP: &str = "kdx gui folder";
+    let src = home.join(UP);
+    let _ = std::fs::remove_dir_all(&src);
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::write(src.join("a.txt"), b"alpha\r").unwrap();
+    std::fs::write(src.join("b.txt"), b"beta, a longer one\r").unwrap();
+    std::fs::write(src.join("sub").join("c.txt"), b"gamma in a subfolder\r").unwrap();
+    {
+        // Tidy an earlier run's copy off the server first (raw, as admin).
+        let mut aside2 = Vec::new();
+        // B closed a moment ago: the per-address limit (§12) again.
+        std::thread::sleep(Duration::from_secs(3));
+        let mut b2 = hotline_net::Conn::connect(MOBIUS).expect("a tidying connection");
+        hotline_net::login(&mut b2, &hotline_net::Login { login: "admin".into(), password: "admin".into(), name: "kdx-tidy".into(), icon: 128 })
+            .expect("tidy login");
+        let id = b2.send(hotline_proto::tran::DELETE_FILE, vec![hotline_proto::Field::new(hotline_proto::field::FILE_NAME, UP)]).unwrap();
+        let _ = b2.read_reply(id, &mut aside2);
+    }
+    c.on_frame(&mut ui, &[Event { id: ids::files_btn(1, 4), kind: kdx_ui::EventKind::Clicked }]);
+    assert!(ui.windows().window(ids::upload_win(1)).is_some(), "Upload opened no dialog");
+    if let Some(w) = ui.windows_mut().window_mut(ids::upload_win(1)) {
+        if let Some(f) = kdx_ui::widgets::widget_mut::<kdx_ui::widgets::TextField>(w.content_mut(), ids::upload_local(1)) {
+            f.set_value(src.display().to_string());
+        }
+    }
+    c.on_frame(&mut ui, &[Event { id: ids::upload_btn(1), kind: kdx_ui::EventKind::Clicked }]);
+    assert!(ui.windows().window(ids::upload_win(1)).is_none(), "the dialog stayed open: {:?}", {
+        ui.windows().window(ids::upload_win(1)).and_then(|w| find(&w.content, ids::upload_msg(1))).and_then(|l| l.as_any().downcast_ref::<kdx_ui::widgets::Label>()).map(|l| l.text().to_string())
+    });
+    // Refresh the listing until the folder shows, with its three entries.
+    let mut listed = false;
+    for _ in 0..40 {
+        c.on_frame(&mut ui, &[Event { id: ids::files_btn(1, 1), kind: kdx_ui::EventKind::Clicked }]);
+        pump_until(&mut c, &mut ui, "a listing", |c, _| c.server(1).is_some_and(|s| s.listing_note.is_none()));
+        std::thread::sleep(Duration::from_millis(250));
+        c.on_frame(&mut ui, &[]);
+        if c.server(1).is_some_and(|s| s.listing.iter().any(|it| it.name == UP && it.is_folder())) {
+            listed = true;
+            break;
+        }
+    }
+    assert!(listed, "the uploaded folder never appeared: {:?}", c.server(1).map(|s| s.listing.iter().map(|it| it.name.clone()).collect::<Vec<_>>()));
+    log.push_str(&format!("uploaded the folder {UP}; it is listed\n"));
+
+    // Select its row and press Download.
+    let row = c.server(1).unwrap().listing.iter().position(|it| it.name == UP).unwrap();
+    let list_row = {
+        // The browser draws an `[ up ]` row above the listing when it is not
+        // at the root; at the root the rows and the listing line up.
+        let at_root = c.server(1).unwrap().path.is_empty();
+        if at_root { row } else { row + 1 }
+    };
+    if let Some(w) = ui.windows_mut().window_mut(ids::files_win(1)) {
+        if let Some(lv) = kdx_ui::widgets::widget_mut::<ListView>(w.content_mut(), ids::files_list(1)) {
+            lv.set_selected(Some(list_row));
+        }
+    }
+    let target_dir = kdx_gui::transfer::downloads_dir().join(UP);
+    let _ = std::fs::remove_dir_all(&target_dir);
+    c.on_frame(&mut ui, &[Event { id: ids::files_btn(1, 3), kind: kdx_ui::EventKind::Clicked }]);
+    assert!(
+        pump_until(&mut c, &mut ui, "the folder download", |_, _| std::fs::read(target_dir.join("sub").join("c.txt")).map(|d| d == b"gamma in a subfolder\r").unwrap_or(false)
+            && std::fs::read(target_dir.join("a.txt")).map(|d| d == b"alpha\r").unwrap_or(false)
+            && std::fs::read(target_dir.join("b.txt")).map(|d| d == b"beta, a longer one\r").unwrap_or(false)),
+        "the folder did not come back under {}",
+        target_dir.display()
+    );
+    log.push_str(&format!("downloaded the folder to {}: three files, equal\n", target_dir.display()));
+
     // --- 5. the picture ------------------------------------------------------
     let shot = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../captures/hotline/gui-hotline.png");
     let _ = std::fs::create_dir_all(shot.parent().unwrap());

@@ -1051,8 +1051,8 @@ impl Client {
             // spawned here rather than in the worker, for `transfer.rs`'s
             // reason: a transfer is not a protocol event on the control link.
             match &msg.ev {
-                NetEvent::TransferTicket { id, dir, reference, transfer_size, resume_from, .. } => {
-                    self.on_ticket(msg.server, *id, *dir, *reference, *transfer_size, *resume_from);
+                NetEvent::TransferTicket { id, dir, reference, transfer_size, resume_from, folder, items, .. } => {
+                    self.on_ticket(msg.server, *id, *dir, *reference, *transfer_size, *resume_from, *folder, *items);
                 }
                 NetEvent::TransferRefused { id, why } => {
                     let _ = self.xfer_tx.send(XferMsg {
@@ -3720,8 +3720,9 @@ impl Client {
                     path,
                     item: hit,
                 });
+                let folders = self.server(s).is_some_and(|st| st.protocol == session::Protocol::Hotline);
                 ui.windows_mut()
-                    .open_menu(ids::files_win(s), at, menu::files_context_menu(on));
+                    .open_menu(ids::files_win(s), at, menu::files_context_menu_for(on, folders));
             }
         }
     }
@@ -3765,6 +3766,12 @@ impl Client {
             files::set_status(ui, win, NO_CREDS_YET);
             return;
         }
+        // A folder comes down whole on Hotline (§9.7); KDX has no such thing.
+        let folder = it.is_folder();
+        if folder && st.protocol != session::Protocol::Hotline {
+            files::set_status(ui, win, "a folder cannot be downloaded whole on a KDX server; open it");
+            return;
+        }
         // The WIRE name, unclipped: the path that goes out has to name the file
         // the server has. `Transfer::name` is the clipped one, because that is
         // the one that gets drawn.
@@ -3786,15 +3793,18 @@ impl Client {
         let shown = text::clip(&leaf, text::CLIP_CELL);
         let id = self.next_transfer;
         self.next_transfer += 1;
-        self.transfers.push(Transfer::new(
+        let mut t = Transfer::new(
             id,
             s,
             transfer::Dir::Down,
             shown.clone(),
             remote,
             local,
-            size,
-        ));
+            // A folder's size is not known until the ticket says.
+            if folder { 0 } else { size },
+        );
+        t.folder = folder;
+        self.transfers.push(t);
         let at = self.transfers.len() - 1;
         match self.spawn_at(at) {
             Ok(()) => {
@@ -3841,7 +3851,8 @@ impl Client {
                 );
                 let id = self.next_transfer;
                 self.next_transfer += 1;
-                self.transfers.push(Transfer::new(
+                let folder = local.is_dir();
+                let mut t = Transfer::new(
                     id,
                     s,
                     transfer::Dir::Up,
@@ -3849,7 +3860,9 @@ impl Client {
                     dest,
                     local,
                     size,
-                ));
+                );
+                t.folder = folder;
+                self.transfers.push(t);
                 let at = self.transfers.len() - 1;
                 match self.spawn_at(at) {
                     Ok(()) => {
@@ -3888,20 +3901,34 @@ impl Client {
         // this road too, and gets a fresh ticket.
         if self.server(server).is_some_and(|st| st.protocol == session::Protocol::Hotline) {
             let size = t.size;
-            let cmd = match dir {
-                transfer::Dir::Down => {
+            let folder = t.folder;
+            let name = local
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let cmd = match (dir, folder) {
+                (transfer::Dir::Down, false) => {
                     let mut path = remote.clone();
                     let name = path.pop().unwrap_or_default();
                     NetCmd::Download { id, path, name }
                 }
-                transfer::Dir::Up => NetCmd::Upload {
-                    id,
-                    dest: remote.clone(),
-                    name: local
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default(),
-                    size,
+                (transfer::Dir::Down, true) => {
+                    let mut path = remote.clone();
+                    let name = path.pop().unwrap_or_default();
+                    NetCmd::DownloadFolder { id, path, name }
+                }
+                (transfer::Dir::Up, false) => NetCmd::Upload { id, dest: remote.clone(), name, size },
+                // The 213 declares what the walk finds now; the thread walks
+                // again in the same order.
+                (transfer::Dir::Up, true) => match transfer::walk_folder(&local) {
+                    Ok((items, total)) => NetCmd::UploadFolder {
+                        id,
+                        dest: remote.clone(),
+                        name,
+                        total,
+                        items: items.len().min(u16::MAX as usize) as u16,
+                    },
+                    Err(e) => return Err(format!("cannot read {}: {e}", local.display())),
                 },
             };
             return if self.send_cmd(server, cmd) {
@@ -3944,6 +3971,8 @@ impl Client {
         reference: u32,
         transfer_size: u32,
         resume_from: Option<u32>,
+        folder: bool,
+        items: u16,
     ) {
         let Some(t) = self.transfers.iter().find(|t| t.id == id && t.server == s) else {
             // A ticket for a row that is gone — cancelled while the 202 was in
@@ -3959,13 +3988,19 @@ impl Client {
         };
         let out = self.xfer_tx.clone();
         let waker = self.waker.clone();
-        let started = match dir {
-            transfer::Dir::Down => transfer::spawn_hotline_download(
+        let started = match (dir, folder) {
+            (transfer::Dir::Down, false) => transfer::spawn_hotline_download(
                 id, host, port, reference, transfer_size, local, done, cancel, pause, out, waker,
             ),
-            transfer::Dir::Up => transfer::spawn_hotline_upload(
+            (transfer::Dir::Up, false) => transfer::spawn_hotline_upload(
                 id, host, port, reference, local, resume_from, done, cancel, pause, out, waker,
             ),
+            (transfer::Dir::Down, true) => transfer::spawn_hotline_folder_download(
+                id, host, port, reference, transfer_size, items, local, done, cancel, pause, out, waker,
+            ),
+            (transfer::Dir::Up, true) => {
+                transfer::spawn_hotline_folder_upload(id, host, port, reference, local, done, cancel, pause, out, waker)
+            }
         };
         // A spawn failure has already been reported on the channel as a
         // `Failed`, so the row says it; nothing more to do here.

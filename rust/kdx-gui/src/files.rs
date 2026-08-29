@@ -1126,7 +1126,9 @@ pub fn on_event(ui: &mut Ui, st: &ServerState, e: &Event) -> Action {
         },
         EventKind::Clicked if e.id == ids::files_btn(s, B_DOWNLOAD) => match selected(ui, s) {
             Some(row) => match item_of(st, row) {
-                Some(i) if st.listing[i].is_folder() => {
+                // A Hotline server sends a folder whole (`hotline-protocol.md`
+                // §9.7); a KDX one has no such thing.
+                Some(i) if st.listing[i].is_folder() && st.protocol != crate::session::Protocol::Hotline => {
                     Action::Status("that is a folder; open it instead".to_string())
                 }
                 Some(i) => Action::Download { item: i },
@@ -1249,6 +1251,7 @@ pub enum UploadAction {
 pub fn open_upload(ui: &mut Ui, st: &ServerState, _ev: &mut Vec<Event>) -> WidgetId {
     let th = ui.theme().clone();
     let s = st.id;
+    UPLOAD_FOLDERS.with(|f| f.set(st.protocol == crate::session::Protocol::Hotline));
     let mut w = Window::new(
         ids::upload_win(s),
         UPLOAD_GEOM,
@@ -1408,12 +1411,25 @@ pub fn check_local(typed: &str) -> Result<(PathBuf, u64), String> {
     let p = PathBuf::from(t);
     let md = std::fs::metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?;
     if md.is_dir() {
+        // A Hotline server takes a folder whole (`hotline-protocol.md`
+        // §9.7); the size is its files' bytes together.
+        if UPLOAD_FOLDERS.with(|f| f.get()) {
+            let (_, total) = crate::transfer::walk_folder(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+            return Ok((p, total));
+        }
         return Err(format!(
             "{} is a folder; §7.4 uploads one file at a time",
             p.display()
         ));
     }
     Ok((p, md.len()))
+}
+
+thread_local! {
+    /// Whether the open upload dialog's server takes folders — set by
+    /// [`open_upload`] from the server's protocol, read by [`check_local`],
+    /// which has no server to ask.
+    static UPLOAD_FOLDERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 // =============================================================================

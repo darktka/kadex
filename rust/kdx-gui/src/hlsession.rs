@@ -323,8 +323,9 @@ pub(crate) enum Asked {
     NewChat(u32),
     /// A 200, for a folder's listing.
     List,
-    /// A 202 or 203, for the transfer the shell numbered `id`.
-    Transfer { id: u64, dir: Dir },
+    /// A 202 or 203 — or a 210 or 213 when `folder` — for the transfer the
+    /// shell numbered `id`.
+    Transfer { id: u64, dir: Dir, folder: bool },
     /// A 370 for the items under this path, one step of a walk (§10.3).
     NewsCats(Vec<String>),
     /// A 371 for this group's articles (§10.4).
@@ -478,7 +479,33 @@ impl Session {
                 match hx::download_fields(&parts, name.as_bytes(), None) {
                     Ok(fields) => {
                         let req = conn.send(tran::DOWNLOAD_FILE, fields)?;
-                        self.asked.insert(req, Asked::Transfer { id, dir: Dir::Down });
+                        self.asked.insert(req, Asked::Transfer { id, dir: Dir::Down, folder: false });
+                    }
+                    Err(e) => evs.push(NetEvent::TransferRefused { id, why: format!("{e}") }),
+                }
+            }
+            // §9.7: a 210; the ticket carries the item count.
+            NetCmd::DownloadFolder { id, path, name } => {
+                let parts: Vec<&[u8]> = path.iter().map(String::as_bytes).collect();
+                match hx::folder_download_fields(&parts, name.as_bytes()) {
+                    Ok(fields) => {
+                        let req = conn.send(tran::DOWNLOAD_FLDR, fields)?;
+                        self.asked.insert(req, Asked::Transfer { id, dir: Dir::Down, folder: true });
+                    }
+                    Err(e) => evs.push(NetEvent::TransferRefused { id, why: format!("{e}") }),
+                }
+            }
+            // §9.7: a 213 declaring the total and the item count.
+            NetCmd::UploadFolder { id, dest, name, total, items } => {
+                let Ok(total) = u32::try_from(total) else {
+                    evs.push(NetEvent::TransferRefused { id, why: "a folder of over 4 GiB (§9.2)".to_string() });
+                    return Ok(evs);
+                };
+                let parts: Vec<&[u8]> = dest.iter().map(String::as_bytes).collect();
+                match hx::folder_upload_fields(&parts, name.as_bytes(), total, items) {
+                    Ok(fields) => {
+                        let req = conn.send(tran::UPLOAD_FLDR, fields)?;
+                        self.asked.insert(req, Asked::Transfer { id, dir: Dir::Up, folder: true });
                     }
                     Err(e) => evs.push(NetEvent::TransferRefused { id, why: format!("{e}") }),
                 }
@@ -500,7 +527,7 @@ impl Session {
                 match hx::upload_fields(&parts, name.as_bytes(), &info, data_size) {
                     Ok(fields) => {
                         let req = conn.send(tran::UPLOAD_FILE, fields)?;
-                        self.asked.insert(req, Asked::Transfer { id, dir: Dir::Up });
+                        self.asked.insert(req, Asked::Transfer { id, dir: Dir::Up, folder: false });
                     }
                     Err(e) => evs.push(NetEvent::TransferRefused { id, why: format!("{e}") }),
                 }
@@ -751,8 +778,8 @@ impl Session {
                         .map(|e| item_of(&e))
                         .collect(),
                 )],
-                // §9.4, §9.6: the ticket for the second connection.
-                Some(Asked::Transfer { id, dir }) => match Ticket::from_reply(&t) {
+                // §9.4, §9.6, §9.7: the ticket for the second connection.
+                Some(Asked::Transfer { id, dir, folder }) => match Ticket::from_reply(&t) {
                     Ok(tk) => vec![NetEvent::TransferTicket {
                         id,
                         dir,
@@ -760,6 +787,8 @@ impl Session {
                         transfer_size: tk.transfer_size,
                         file_size: tk.file_size,
                         resume_from: tk.resume_from,
+                        folder,
+                        items: int(&t, field::FOLDER_ITEM_COUNT).unwrap_or(0) as u16,
                     }],
                     Err(e) => vec![NetEvent::TransferRefused { id, why: format!("{e}") }],
                 },

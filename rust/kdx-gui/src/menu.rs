@@ -1127,10 +1127,20 @@ pub enum FileTarget {
 /// **`Launch…` is on a file and never on a folder**, and it is in a group of
 /// its own — see the comment where it is added.
 pub fn files_context_menu(on: Option<FileTarget>) -> Vec<MenuItem> {
+    files_context_menu_for(on, false)
+}
+
+/// [`files_context_menu`] for a server whose protocol can carry a whole
+/// folder (Hotline, `hotline-protocol.md` §9.7): a folder row offers
+/// `Download Folder` under `Open`.
+pub fn files_context_menu_for(on: Option<FileTarget>, folders: bool) -> Vec<MenuItem> {
     let mut items = Vec::new();
     match on {
         Some(FileTarget::Folder) => {
             items.push(MenuItem::new("Open", act::FILE_OPEN).icon(MenuIcon::File));
+            if folders {
+                items.push(MenuItem::new("Download Folder", act::FILE_DOWNLOAD).icon(MenuIcon::Down));
+            }
         }
         Some(FileTarget::File) => {
             items.push(MenuItem::new("Download", act::FILE_DOWNLOAD).icon(MenuIcon::Down));
