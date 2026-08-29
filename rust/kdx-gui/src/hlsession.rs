@@ -63,7 +63,9 @@ use std::time::{Duration, Instant};
 use hotline_net::transfer::{self as hx, Ticket};
 use hotline_net::{self as hl, Conn, Error, Login};
 use hotline_proto::files::{encode_file_path, type_for_name, FileEntry, InfoFork};
-use hotline_proto::news::{decode_article_list, news_time_to_unix, ArticleEntry, NewsCategory, TEXT_PLAIN};
+use hotline_proto::news::{
+    board_date_to_unix, decode_article_list, news_time_to_unix, split_board, ArticleEntry, NewsCategory, TEXT_PLAIN,
+};
 use hotline_proto::{encode_path, field, tran, Field, Transaction, UserEntry};
 use kdx_net::files::{
     FileItem, FOLDER_SIZE, FOLDER_WORD, KIND_FILE, KIND_FOLDER, SUBTYPE_FILE, SUBTYPE_PLAIN_FOLDER,
@@ -342,6 +344,8 @@ pub(crate) enum Asked {
     NewsChanged(u32),
     /// A 382 or 380; the tree is walked again when the reply lands.
     NewsTreeChanged,
+    /// A 101 for the flat board (§10.1).
+    Board,
     KeepAlive,
     /// Anything else whose reply is not read specially.
     Other,
@@ -366,13 +370,23 @@ pub(crate) struct Session {
 /// category with thousands is not something to page through anyway.
 pub const NEWS_BOARD_MAX: usize = 100;
 
+/// The flat message board (§10.1) as the first group of the tree: its
+/// posts are the board's text cut on the server's rule, numbered oldest
+/// first; a post is a 103; nothing on it can be deleted.
+pub const BOARD_GROUP: u32 = 1;
+/// The board's name in the tree.
+pub const BOARD_NAME: &str = "Message Board";
+
 /// The news tree as this worker knows it (§10.7): the categories it has
 /// found, numbered as the shell's groups, and the boards it is assembling.
 #[derive(Default)]
 pub(crate) struct News {
-    /// Group id − 1 → the category's path. A path keeps its number across
-    /// refreshes, so a board stays keyed the same way.
+    /// Group id − 2 → the category's path (group 1 is [`BOARD_GROUP`]). A
+    /// path keeps its number across refreshes, so a board stays keyed the
+    /// same way.
     pub(crate) paths: Vec<Vec<String>>,
+    /// Posts on the flat board, as of its last reading.
+    board_count: u16,
     /// 370s outstanding in the walk that is running.
     walking: usize,
     /// What the walk has found so far: a category's path and its count.
@@ -586,10 +600,13 @@ impl Session {
                     Err(e) => evs.push(NetEvent::TransferRefused { id, why: format!("{e}") }),
                 }
             }
-            // §10.3: the walk begins at the root. One at a time.
+            // §10.3: the walk begins at the root, one at a time — with the
+            // flat board (§10.1) asked first, so its count is in before the
+            // walk ends on this one ordered link.
             NetCmd::NewsGroups => {
                 if self.news.walking == 0 {
                     self.news.found.clear();
+                    self.ask_board(conn)?;
                     self.ask_cats(conn, Vec::new())?;
                 }
             }
@@ -597,9 +614,16 @@ impl Session {
             NetCmd::NewsLoad { group } => {
                 self.ask_list(conn, group)?;
             }
+            // §10.1: a 103 onto the flat board, which has no titles — the
+            // title becomes the first line.
+            NetCmd::NewsPost { group, title, body, .. } if group == BOARD_GROUP => {
+                let text = if title.trim().is_empty() { body } else { format!("{title}\n\n{body}") };
+                let id = conn.send(tran::OLD_POST_NEWS, vec![Field::text(field::DATA, &text.replace('\n', "\r"))])?;
+                self.asked.insert(id, Asked::NewsChanged(group));
+            }
             // §10.5: a 410, threaded under `reply_to` when there is one.
             NetCmd::NewsPost { group, title, body, reply_to } => {
-                let Some(path) = self.news.paths.get(group as usize - 1).cloned() else {
+                let Some(path) = self.path_of(group) else {
                     evs.push(NetEvent::Error { opcode: tran::POST_NEWS_ART as u32, text: "no such newsgroup".to_string() });
                     return Ok(evs);
                 };
@@ -632,16 +656,26 @@ impl Session {
                 self.asked.insert(id, Asked::NewsTreeChanged);
             }
             NetCmd::NewsGroupDelete { group_id } => {
-                let Some(path) = self.news.paths.get(group_id as usize - 1).cloned() else {
-                    evs.push(NetEvent::Error { opcode: tran::DEL_NEWS_ITEM as u32, text: "no such newsgroup".to_string() });
+                let Some(path) = self.path_of(group_id) else {
+                    let text = if group_id == BOARD_GROUP {
+                        "the message board is the server's; it cannot be deleted".to_string()
+                    } else {
+                        "no such newsgroup".to_string()
+                    };
+                    evs.push(NetEvent::Error { opcode: tran::DEL_NEWS_ITEM as u32, text });
                     return Ok(evs);
                 };
                 let id = conn.send(tran::DEL_NEWS_ITEM, vec![Field::new(field::NEWS_PATH, news_path(&path))])?;
                 self.asked.insert(id, Asked::NewsTreeChanged);
             }
             NetCmd::NewsDelete { group, message } => {
-                let Some(path) = self.news.paths.get(group as usize - 1).cloned() else {
-                    evs.push(NetEvent::Error { opcode: tran::DEL_NEWS_ART as u32, text: "no such newsgroup".to_string() });
+                let Some(path) = self.path_of(group) else {
+                    let text = if group == BOARD_GROUP {
+                        "a message board post cannot be deleted (§10.1)".to_string()
+                    } else {
+                        "no such newsgroup".to_string()
+                    };
+                    evs.push(NetEvent::Error { opcode: tran::DEL_NEWS_ART as u32, text });
                     return Ok(evs);
                 };
                 let id = conn.send(
@@ -680,9 +714,25 @@ impl Session {
         Ok(())
     }
 
-    /// A 371 for one group.
+    /// The category behind a group number; `None` for the board and for a
+    /// number this walk never gave out.
+    fn path_of(&self, group: u32) -> Option<Vec<String>> {
+        self.news.paths.get((group as usize).checked_sub(2)?).cloned()
+    }
+
+    /// A 101 for the flat board.
+    fn ask_board(&mut self, conn: &mut Conn) -> Result<(), Error> {
+        let id = conn.send(tran::GET_MSGS, Vec::new())?;
+        self.asked.insert(id, Asked::Board);
+        Ok(())
+    }
+
+    /// A 371 for one group — or the board's 101.
     fn ask_list(&mut self, conn: &mut Conn, group: u32) -> Result<(), Error> {
-        let Some(path) = self.news.paths.get(group as usize - 1).cloned() else {
+        if group == BOARD_GROUP {
+            return self.ask_board(conn);
+        }
+        let Some(path) = self.path_of(group) else {
             return Ok(());
         };
         let id = conn.send(tran::GET_NEWS_ART_NAME_LIST, vec![Field::new(field::NEWS_PATH, news_path(&path))])?;
@@ -693,7 +743,14 @@ impl Session {
     /// The walk is over: number the categories and hand the tree up.
     fn groups_found(&mut self) -> NetEvent {
         let found = std::mem::take(&mut self.news.found);
-        let mut groups = Vec::with_capacity(found.len());
+        let mut groups = Vec::with_capacity(found.len() + 1);
+        groups.push(Newsgroup {
+            group_id: BOARD_GROUP,
+            timestamp: 0,
+            messages: self.news.board_count,
+            name: BOARD_NAME.to_string(),
+            description: String::new(),
+        });
         for (path, count) in found {
             let idx = match self.news.paths.iter().position(|p| *p == path) {
                 Some(i) => i,
@@ -703,7 +760,7 @@ impl Session {
                 }
             };
             groups.push(Newsgroup {
-                group_id: idx as u32 + 1,
+                group_id: idx as u32 + 2,
                 timestamp: 0,
                 messages: count,
                 name: path.join(" / "),
@@ -776,10 +833,25 @@ impl Session {
                         }
                         evs
                     }
+                    // Bit 20 withheld: the board is a group with no posts.
+                    Some(Asked::Board) => vec![
+                        NetEvent::Error { opcode: tran::GET_MSGS as u32, text },
+                        NetEvent::NewsMessages { group_id: BOARD_GROUP, messages: Vec::new() },
+                    ],
                     _ => vec![NetEvent::Error { opcode: 0, text }],
                 });
             }
             return Ok(match asked {
+                // §10.1: the board's one text, cut into posts.
+                Some(Asked::Board) => {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let messages = board_messages(&text(&t, field::DATA), now);
+                    self.news.board_count = messages.len().min(u16::MAX as usize) as u16;
+                    vec![NetEvent::NewsMessages { group_id: BOARD_GROUP, messages }]
+                }
                 // §10.3: categories are found, bundles are walked into.
                 Some(Asked::NewsCats(path)) => {
                     self.news.walking = self.news.walking.saturating_sub(1);
@@ -812,7 +884,7 @@ impl Session {
                     if entries.is_empty() {
                         vec![NetEvent::NewsMessages { group_id: group, messages: Vec::new() }]
                     } else {
-                        let path = self.news.paths.get(group as usize - 1).cloned().unwrap_or_default();
+                        let path = self.path_of(group).unwrap_or_default();
                         let ids: Vec<u32> = entries.iter().map(|e| e.id).collect();
                         self.news.loading.insert(
                             group,
@@ -984,6 +1056,13 @@ impl Session {
             });
         }
         let evs = match t.ty {
+            // §10.1: somebody's post on the flat board, already formatted.
+            // The board is read again rather than spliced, so what the
+            // window shows is what a fresh 101 would say.
+            tran::NEW_MSG => {
+                self.ask_board(conn)?;
+                Vec::new()
+            }
             // §8: somebody asking us in. A notice, nothing opened, and the
             // room offered in the list.
             tran::INVITE_TO_CHAT => match (int(&t, field::CHAT_ID), int(&t, field::USER_ID)) {
@@ -1198,6 +1277,31 @@ fn mac_lines(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+/// The flat board's text as the shell's posts (§10.1): oldest first and
+/// numbered from 1 in that order, since the text has the newest at the
+/// front; the title is the first line, the date the server's year-less
+/// one against `now`, and a chunk that is not in the server's shape is
+/// a post by nobody.
+pub(crate) fn board_messages(board: &str, now_unix: i64) -> Vec<NewsMessage> {
+    let mut posts = split_board(board);
+    posts.reverse();
+    posts
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| NewsMessage {
+            id: i as u32 + 1,
+            timestamp: board_date_to_unix(&p.date, now_unix)
+                .map(|s| (s * 1000 + KDX_EPOCH_TO_UNIX_MS as i64).max(0) as u64)
+                .unwrap_or(0),
+            group_id: BOARD_GROUP,
+            from: p.from,
+            login: String::new(),
+            title: p.text.lines().next().unwrap_or_default().to_string(),
+            body: p.text,
+        })
+        .collect()
+}
+
 /// A 106's text as a transcript line: the leading `\r` and the padding the
 /// server right-aligns a short name with (§6.1) are for a fixed-pitch
 /// transcript this client does not have, so they go; the name stays.
@@ -1222,6 +1326,26 @@ mod tests {
     //! tests have one, driving the real worker through the real `Out`.
 
     use super::*;
+
+    /// §10.1 as the News window sees it: newest-first text becomes
+    /// oldest-first posts, numbered from 1, titled by their first line.
+    #[test]
+    fn the_board_becomes_posts_oldest_first() {
+        let board = "From kdx-news (Aug29 07:37):\r\rboard post from kdx\r\r\
+                     __________________________________________________________\r\
+                     From Adam Hinkley (Nov04 12:05):\r\rWelcome to...\r\rThis is the NEWS area.\r\
+                     __________________________________________________________\r";
+        // 2026-08-29 12:00:00 UTC, so Nov04 is last year's.
+        let now = 1_787_961_600;
+        let posts = board_messages(board, now);
+        assert_eq!(posts.len(), 2);
+        assert_eq!((posts[0].id, posts[0].from.as_str(), posts[0].title.as_str()), (1, "Adam Hinkley", "Welcome to..."));
+        assert_eq!(posts[0].body, "Welcome to...\n\nThis is the NEWS area.");
+        assert_eq!((posts[1].id, posts[1].from.as_str(), posts[1].title.as_str()), (2, "kdx-news", "board post from kdx"));
+        assert!(posts[0].timestamp < posts[1].timestamp, "last November before this August");
+        assert!(posts.iter().all(|p| p.group_id == BOARD_GROUP));
+        assert!(board_messages("", now).is_empty());
+    }
     use crate::session::{Inbound, Protocol};
     use hotline_proto::{flags, obfuscate, CLIENT_HANDSHAKE, HEADER_LEN};
     use std::io::Read;

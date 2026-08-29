@@ -193,6 +193,96 @@ pub fn news_time_to_unix(b: &[u8]) -> Option<i64> {
     Some(jan_first_unix(year) + secs)
 }
 
+/// One post of the flat message board (§10.1), as this client cuts the
+/// board's one text: the server's own formatting is a `From <name>
+/// (<date>):` line, the text, and a rule of underscores. A chunk without
+/// that first line is kept whole as `text`, with `from` and `date` empty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardPost {
+    pub from: String,
+    pub date: String,
+    pub text: String,
+}
+
+/// Cut a 101 reply's board into posts, **in the order the text has them**
+/// — newest first, since a server writes new posts at the front.
+pub fn split_board(board: &str) -> Vec<BoardPost> {
+    let is_rule = |line: &str| {
+        let t = line.trim();
+        t.len() >= 8 && t.bytes().all(|b| b == b'_')
+    };
+    let mut posts = Vec::new();
+    let mut chunk = String::new();
+    let mut flush = |chunk: &mut String| {
+        let body = chunk.trim_matches(|c| c == '\r' || c == '\n');
+        if !body.is_empty() {
+            posts.push(cut_post(body));
+        }
+        chunk.clear();
+    };
+    for line in board.split(['\r', '\n']) {
+        if is_rule(line) {
+            flush(&mut chunk);
+        } else {
+            chunk.push_str(line);
+            chunk.push('\n');
+        }
+    }
+    flush(&mut chunk);
+    posts
+}
+
+/// `From <name> (<date>):` and the rest, or the whole thing as text.
+fn cut_post(body: &str) -> BoardPost {
+    let (first, rest) = body.split_once('\n').unwrap_or((body, ""));
+    let head = first.trim_end();
+    if let Some(named) = head.strip_prefix("From ").and_then(|h| h.strip_suffix("):")) {
+        if let Some((from, date)) = named.rsplit_once(" (") {
+            return BoardPost {
+                from: from.to_string(),
+                date: date.to_string(),
+                text: rest.trim_matches('\n').to_string(),
+            };
+        }
+    }
+    BoardPost { from: String::new(), date: String::new(), text: body.to_string() }
+}
+
+/// A board post's date — Mobius writes `Jan02 15:04`, no year — as Unix
+/// seconds, taking the year from `now` and the one before it when that
+/// would put the post in the future. `None` for a shape this does not
+/// know, which a client shows as no date rather than a wrong one.
+pub fn board_date_to_unix(date: &str, now_unix: i64) -> Option<i64> {
+    let (day_part, clock) = date.trim().split_once(' ')?;
+    let (mon, day) = day_part.split_at(day_part.len().checked_sub(2)?);
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let m = MONTHS.iter().position(|x| x.eq_ignore_ascii_case(mon))? as i64;
+    let d: i64 = day.parse().ok()?;
+    let (hh, mm) = clock.split_once(':')?;
+    let (h, mi): (i64, i64) = (hh.parse().ok()?, mm.parse().ok()?);
+    if !(1..=31).contains(&d) || h > 23 || mi > 59 {
+        return None;
+    }
+    let year = year_of(now_unix);
+    let at = |year: i64| {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let lens = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        let days: i64 = lens[..m as usize].iter().sum::<i64>() + d - 1;
+        jan_first_unix(year) + days * 86_400 + h * 3_600 + mi * 60
+    };
+    let t = at(year);
+    Some(if t > now_unix + 86_400 { at(year - 1) } else { t })
+}
+
+/// The calendar year `unix` falls in.
+fn year_of(unix: i64) -> i64 {
+    let mut year = 1970 + unix / (366 * 86_400);
+    while jan_first_unix(year + 1) <= unix {
+        year += 1;
+    }
+    year
+}
+
 /// Midnight, January 1 of `year`, as Unix seconds.
 fn jan_first_unix(year: i64) -> i64 {
     // Days from 1970-01-01 to year-01-01: the years, plus a leap day for
@@ -206,6 +296,42 @@ fn jan_first_unix(year: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// §10.1: the board as Mobius writes it, newest first, cut on the rule.
+    #[test]
+    fn the_board_is_cut_on_the_rule() {
+        let board = "From kdx-news (Aug29 07:37):\r\rboard post from kdx\r\r\
+                     __________________________________________________________\r\
+                     From Adam Hinkley (Nov04 12:05):\r\rWelcome to...\r\rThis is the NEWS area.\r\
+                     __________________________________________________________\r";
+        let posts = split_board(board);
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[0], BoardPost { from: "kdx-news".into(), date: "Aug29 07:37".into(), text: "board post from kdx".into() });
+        assert_eq!(posts[1].from, "Adam Hinkley");
+        assert_eq!(posts[1].text, "Welcome to...\n\nThis is the NEWS area.");
+        // A name with a parenthesis of its own: the LAST " (" is the date's.
+        let odd = split_board("From a (b) c (Jan02 15:04):\rhi\r");
+        assert_eq!(odd[0].from, "a (b) c");
+        // Not the server's shape: kept whole, unnamed.
+        let plain = split_board("just some text\rmore\r________\r");
+        assert_eq!(plain, vec![BoardPost { from: String::new(), date: String::new(), text: "just some text\nmore".into() }]);
+        assert!(split_board("").is_empty());
+    }
+
+    /// A year-less date takes this year, or last year when this year would
+    /// be tomorrow or later.
+    #[test]
+    fn board_dates_take_the_year_from_now() {
+        // 2026-08-29 12:00:00 UTC.
+        let now = jan_first_unix(2026) + (31 + 28 + 31 + 30 + 31 + 30 + 31 + 28) * 86_400 + 12 * 3_600;
+        assert_eq!(board_date_to_unix("Aug29 07:37", now), Some(now - 12 * 3_600 + 7 * 3_600 + 37 * 60));
+        assert_eq!(board_date_to_unix("Nov04 12:05", now), Some(jan_first_unix(2025) + (365 - 31 - 30 + 3) * 86_400 + 12 * 3_600 + 5 * 60));
+        assert_eq!(board_date_to_unix("Jan02 15:04", now), Some(jan_first_unix(2026) + 86_400 + 15 * 3_600 + 4 * 60));
+        assert_eq!(board_date_to_unix("yesterday", now), None);
+        assert_eq!(board_date_to_unix("Foo02 15:04", now), None);
+        assert_eq!(year_of(now), 2026);
+        assert_eq!(year_of(jan_first_unix(2000) - 1), 1999);
+    }
 
     /// §10.3: a bundle is 5 bytes and a name; a category has 24 more.
     #[test]
