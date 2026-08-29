@@ -242,8 +242,10 @@ pub enum NetCmd {
     /// reply is a [`NetEvent::TransferTicket`] for the transfer `id` the
     /// shell already has a row for. **Hotline only** — a KDX transfer needs
     /// no ticket; the shell opens its §7.4 link itself with the credentials
-    /// the 105 gave it.
-    Download { id: u64, path: Vec<String>, name: String },
+    /// the 105 gave it. `resume_from` is how many bytes of the data fork
+    /// the local `.part` already holds: the 202 carries a 203 RFLT for it
+    /// and the server sends the rest (§9.6), which KDX cannot (§7.4).
+    Download { id: u64, path: Vec<String>, name: String, resume_from: Option<u32> },
     /// The upload twin: a 203 for a file of `size` bytes named `name`,
     /// into the folder `dest` (§9.6).
     Upload { id: u64, dest: Vec<String>, name: String, size: u64 },

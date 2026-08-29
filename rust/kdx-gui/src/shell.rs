@@ -3816,6 +3816,9 @@ impl Client {
             if folder { 0 } else { size },
         );
         t.folder = folder;
+        // A Hotline file download continues from its `.part` (§9.4); a KDX
+        // one and a folder start over.
+        t.resumable = !folder && self.server(s).is_some_and(|st| st.protocol == session::Protocol::Hotline);
         self.transfers.push(t);
         let at = self.transfers.len() - 1;
         match self.spawn_at(at) {
@@ -3919,10 +3922,18 @@ impl Client {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
             let cmd = match (dir, folder) {
+                // Whatever the `.part` already holds is asked to be skipped
+                // (§9.4's 203): a Retry continues, and so does a download
+                // started again after the client was closed on it.
                 (transfer::Dir::Down, false) => {
                     let mut path = remote.clone();
                     let name = path.pop().unwrap_or_default();
-                    NetCmd::Download { id, path, name }
+                    let resume_from = std::fs::metadata(transfer::part_path(&local))
+                        .ok()
+                        .map(|m| m.len())
+                        .filter(|n| *n > 0)
+                        .and_then(|n| u32::try_from(n).ok());
+                    NetCmd::Download { id, path, name, resume_from }
                 }
                 (transfer::Dir::Down, true) => {
                     let mut path = remote.clone();
@@ -4002,7 +4013,7 @@ impl Client {
         let waker = self.waker.clone();
         let started = match (dir, folder) {
             (transfer::Dir::Down, false) => transfer::spawn_hotline_download(
-                id, host, port, reference, transfer_size, local, done, cancel, pause, out, waker,
+                id, host, port, reference, transfer_size, local, resume_from, done, cancel, pause, out, waker,
             ),
             (transfer::Dir::Up, false) => transfer::spawn_hotline_upload(
                 id, host, port, reference, local, resume_from, done, cancel, pause, out, waker,

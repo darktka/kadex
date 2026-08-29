@@ -278,6 +278,10 @@ pub struct Transfer {
     /// A whole folder rather than one file (Hotline, §9.7): `local` is a
     /// directory, and the ticket decides the thread that runs it.
     pub folder: bool,
+    /// A download that continues from its `.part` on Retry (Hotline, §9.4's
+    /// 203). A KDX download restarts (§7.4); this only says which sentence
+    /// the window uses, the shell decides what goes on the wire.
+    pub resumable: bool,
 }
 
 impl std::fmt::Debug for Transfer {
@@ -326,6 +330,7 @@ impl Transfer {
             pause: Arc::new(AtomicBool::new(false)),
             sock: None,
             folder: false,
+            resumable: false,
         }
     }
 
@@ -396,9 +401,13 @@ impl Transfer {
     /// how many bytes it already holds (416, §7.4) and the rest is sent from
     /// there. A download cannot: the 412 request has no offset the server
     /// honours, so continuing one means fetching it again from the start.*
+    /// A Hotline download is the exception: its 202 carries an offset the
+    /// server honours (`hotline-protocol.md` §9.4), so [`Transfer::resumable`]
+    /// rows continue too.
     pub fn resume_note(&self) -> &'static str {
         match self.dir {
             Dir::Up => "continues where it stopped",
+            Dir::Down if self.resumable => "continues where it stopped",
             Dir::Down => "restarts from the beginning",
         }
     }
@@ -737,7 +746,9 @@ impl From<&Creds> for Link {
 // object around the data instead of a §7.4 frame.
 
 /// Start a Hotline download. **Returns at once**; see [`spawn_download`].
-/// `port` is the transfer port, the transaction port plus one.
+/// `port` is the transfer port, the transaction port plus one. `resume_from`
+/// is the offset the 202 asked to continue from: the `.part` holds that
+/// many bytes already and the server sends the rest.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_hotline_download(
     id: TransferId,
@@ -746,6 +757,7 @@ pub fn spawn_hotline_download(
     reference: u32,
     transfer_size: u32,
     local: PathBuf,
+    resume_from: Option<u32>,
     done: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
     pause: Arc<AtomicBool>,
@@ -757,7 +769,7 @@ pub fn spawn_hotline_download(
         .name(format!("hotline-xfer-{id}"))
         .spawn(move || {
             let outcome = run_hotline_download(
-                &host, port, reference, transfer_size, &local, id, &done, &cancel, &pause, &out, &waker,
+                &host, port, reference, transfer_size, &local, resume_from, id, &done, &cancel, &pause, &out, &waker,
             );
             finish(id, outcome, &done, &cancel, &out, &waker);
         });
@@ -811,6 +823,7 @@ fn run_hotline_download(
     reference: u32,
     transfer_size: u32,
     local: &Path,
+    resume_from: Option<u32>,
     id: TransferId,
     done: &Arc<AtomicU64>,
     cancel: &Arc<AtomicBool>,
@@ -828,12 +841,31 @@ fn run_hotline_download(
             fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
     }
+    // A resume appends to the `.part`, which must still be what the 202
+    // said it was — a file that changed underneath would be spliced wrong.
+    let offset = u64::from(resume_from.unwrap_or(0));
+    if offset > 0 {
+        let have = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        if have != offset {
+            return Err(format!(
+                "{} holds {have} bytes, not the {offset} the server was asked to skip; Retry asks again",
+                part.display()
+            ));
+        }
+    }
     let mut s = hx::connect((host, port), reference, transfer_size)
         .map_err(|e| format!("cannot open the transfer connection to {host}:{port}: {e}"))?;
     // The container first: what the file is called and how many data bytes
-    // follow. §9.5.
+    // there are (§9.5) — the whole fork even on a resume, of which the
+    // server sends what is past the offset (§9.4).
     let inc = hx::read_container(&mut s).map_err(|e| format!("the transfer did not begin with a file: {e}"))?;
     let size = inc.data_size as u64;
+    if offset > size {
+        return Err(format!(
+            "the server's file is {size} bytes and {} already holds {offset}; remove it and Retry",
+            part.display()
+        ));
+    }
     let sock = s.try_clone().map_err(|e| format!("cannot duplicate the transfer socket: {e}"))?;
     let _ = out.send(XferMsg {
         id,
@@ -841,24 +873,33 @@ fn run_hotline_download(
     });
     waker.wake();
 
-    let file = File::create(&part).map_err(|e| format!("cannot create {}: {e}", part.display()))?;
+    let file = if offset > 0 {
+        fs::OpenOptions::new().append(true).open(&part)
+    } else {
+        File::create(&part)
+    }
+    .map_err(|e| format!("cannot open {}: {e}", part.display()))?;
+    done.store(offset, Ordering::Relaxed);
     let mut sink = Sink {
         inner: BufWriter::new(file),
         done: Arc::clone(done),
         cancel: Arc::clone(cancel),
         pause: Arc::clone(pause),
-        n: 0,
+        n: offset,
     };
     // The sink is what stops a cancelled copy and what parks a paused one;
     // the step has nothing to add.
-    let copied = hx::copy_fork(&mut s, &mut sink, size, |_| true);
+    let copied = hx::copy_fork(&mut s, &mut sink, size - offset, |_| true);
     let flushed = sink.flush();
     drop(sink);
     copied.map_err(|e| format!("the transfer failed after {} bytes: {e}", done_of(done)))?;
     flushed.map_err(|e| format!("cannot write to {}: {e}", part.display()))?;
     // The MACR header and any resource fork after the data (§9.4): read and
-    // dropped, and not worth failing over — the data is complete.
-    let _ = hx::skip_trailer(&mut s, inc.fork_count);
+    // dropped, and not worth failing over — the data is complete. A resume
+    // gets no MACR header (§9.6), and nothing this client wants after it.
+    if offset == 0 {
+        let _ = hx::skip_trailer(&mut s, inc.fork_count);
+    }
     let _ = s.shutdown(Shutdown::Both);
 
     fs::rename(&part, local).map_err(|e| {
@@ -1847,6 +1888,92 @@ mod tests {
         let mk = |dir| Transfer::new(1, 1, dir, String::new(), Vec::new(), PathBuf::new(), 0);
         assert!(mk(Dir::Up).resume_note().contains("continues"));
         assert!(mk(Dir::Down).resume_note().contains("restarts"));
+        // A Hotline download is the one that continues (§9.4's 203).
+        let mut hl = mk(Dir::Down);
+        hl.resumable = true;
+        assert!(hl.resume_note().contains("continues"));
+    }
+
+    /// A resumed Hotline download: the `.part` is appended to, the counter
+    /// starts at the offset, and the container's DATA size is the whole
+    /// fork of which only the rest arrives (§9.4, Mobius `DownloadHandler`).
+    #[test]
+    fn a_resumed_hotline_download_appends_to_the_part_file() {
+        use hotline_proto::files::InfoFork;
+        use std::io::Read;
+
+        let dir = std::env::temp_dir().join(format!("kdx-gui-resume-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("a temp dir");
+        let local = dir.join("song.txt");
+        fs::write(part_path(&local), b"0123").expect("the partial file");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let port = listener.local_addr().expect("addr").port();
+        let server = thread::spawn(move || {
+            let (mut c, _) = listener.accept().expect("accept");
+            let mut hdr = [0u8; 16];
+            c.read_exact(&mut hdr).expect("the HTXF header");
+            assert_eq!(&hdr[..4], b"HTXF");
+            let info = InfoFork::new(b"song.txt", *b"TEXT", *b"ttxt", 0);
+            hotline_net::transfer::write_prefix(&mut c, &info, 10).expect("the container");
+            c.write_all(b"456789").expect("the rest of the data");
+            // No MACR header on a resume; the server just closes.
+        });
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let done = Arc::new(AtomicU64::new(0));
+        let outcome = run_hotline_download(
+            "127.0.0.1",
+            port,
+            7,
+            0,
+            &local,
+            Some(4),
+            1,
+            &done,
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(AtomicBool::new(false)),
+            &tx,
+            &Waker::default(),
+        );
+        server.join().expect("the fake server");
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(fs::read(&local).expect("the file"), b"0123456789");
+        assert!(!part_path(&local).exists(), "the .part was renamed away");
+        assert_eq!(done.load(Ordering::Relaxed), 10);
+        match rx.try_recv() {
+            Ok(XferMsg { what: TransferEvent::Started { size, .. }, .. }) => assert_eq!(size, 10, "the whole fork"),
+            other => panic!("{other:?}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The offset in the 202 is a promise about the `.part`; one that no
+    /// longer holds is refused before a byte is asked for.
+    #[test]
+    fn a_resume_whose_part_file_changed_is_refused_before_connecting() {
+        let dir = std::env::temp_dir().join(format!("kdx-gui-resume-bad-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("a temp dir");
+        let local = dir.join("song.txt");
+        fs::write(part_path(&local), b"01").expect("the partial file");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let outcome = run_hotline_download(
+            "127.0.0.1",
+            1,
+            7,
+            0,
+            &local,
+            Some(4),
+            1,
+            &Arc::new(AtomicU64::new(0)),
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(AtomicBool::new(false)),
+            &tx,
+            &Waker::default(),
+        );
+        let why = outcome.expect_err("a refusal");
+        assert!(why.contains("holds 2 bytes, not the 4"), "{why}");
+        let _ = fs::remove_dir_all(&dir);
         assert_eq!(Dir::Down.arrow(), "\u{2193}");
         assert_eq!(Dir::Up.arrow(), "\u{2191}");
     }

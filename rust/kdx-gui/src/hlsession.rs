@@ -324,8 +324,9 @@ pub(crate) enum Asked {
     /// A 200, for a folder's listing.
     List,
     /// A 202 or 203 — or a 210 or 213 when `folder` — for the transfer the
-    /// shell numbered `id`.
-    Transfer { id: u64, dir: Dir, folder: bool },
+    /// shell numbered `id`. `resume` is the offset a 202 asked to continue
+    /// from, which its reply does not repeat.
+    Transfer { id: u64, dir: Dir, folder: bool, resume: Option<u32> },
     /// A 204/205/207/208/209 (§9.3): what it was for, and the folder to
     /// list again when it went through.
     FileOp { verb: &'static str, refresh: Vec<String> },
@@ -481,12 +482,14 @@ impl Session {
                 self.asked.insert(id, Asked::List);
             }
             // §9.4: a 202; the ticket comes back as a reply.
-            NetCmd::Download { id, path, name } => {
+            NetCmd::Download { id, path, name, resume_from } => {
                 let parts: Vec<&[u8]> = path.iter().map(String::as_bytes).collect();
-                match hx::download_fields(&parts, name.as_bytes(), None) {
+                match hx::download_fields(&parts, name.as_bytes(), resume_from) {
                     Ok(fields) => {
                         let req = conn.send(tran::DOWNLOAD_FILE, fields)?;
-                        self.asked.insert(req, Asked::Transfer { id, dir: Dir::Down, folder: false });
+                        // The reply does not echo the RFLT; the offset rides
+                        // along here so the ticket can say it.
+                        self.asked.insert(req, Asked::Transfer { id, dir: Dir::Down, folder: false, resume: resume_from });
                     }
                     Err(e) => evs.push(NetEvent::TransferRefused { id, why: format!("{e}") }),
                 }
@@ -541,7 +544,7 @@ impl Session {
                 match hx::folder_download_fields(&parts, name.as_bytes()) {
                     Ok(fields) => {
                         let req = conn.send(tran::DOWNLOAD_FLDR, fields)?;
-                        self.asked.insert(req, Asked::Transfer { id, dir: Dir::Down, folder: true });
+                        self.asked.insert(req, Asked::Transfer { id, dir: Dir::Down, folder: true, resume: None });
                     }
                     Err(e) => evs.push(NetEvent::TransferRefused { id, why: format!("{e}") }),
                 }
@@ -556,7 +559,7 @@ impl Session {
                 match hx::folder_upload_fields(&parts, name.as_bytes(), total, items) {
                     Ok(fields) => {
                         let req = conn.send(tran::UPLOAD_FLDR, fields)?;
-                        self.asked.insert(req, Asked::Transfer { id, dir: Dir::Up, folder: true });
+                        self.asked.insert(req, Asked::Transfer { id, dir: Dir::Up, folder: true, resume: None });
                     }
                     Err(e) => evs.push(NetEvent::TransferRefused { id, why: format!("{e}") }),
                 }
@@ -578,7 +581,7 @@ impl Session {
                 match hx::upload_fields(&parts, name.as_bytes(), &info, data_size) {
                     Ok(fields) => {
                         let req = conn.send(tran::UPLOAD_FILE, fields)?;
-                        self.asked.insert(req, Asked::Transfer { id, dir: Dir::Up, folder: false });
+                        self.asked.insert(req, Asked::Transfer { id, dir: Dir::Up, folder: false, resume: None });
                     }
                     Err(e) => evs.push(NetEvent::TransferRefused { id, why: format!("{e}") }),
                 }
@@ -922,14 +925,16 @@ impl Session {
                         .collect(),
                 )],
                 // §9.4, §9.6, §9.7: the ticket for the second connection.
-                Some(Asked::Transfer { id, dir, folder }) => match Ticket::from_reply(&t) {
+                Some(Asked::Transfer { id, dir, folder, resume }) => match Ticket::from_reply(&t) {
+                    // An upload's offset is the server's (its 203); a
+                    // download's is the one this client asked for.
                     Ok(tk) => vec![NetEvent::TransferTicket {
                         id,
                         dir,
                         reference: tk.reference,
                         transfer_size: tk.transfer_size,
                         file_size: tk.file_size,
-                        resume_from: tk.resume_from,
+                        resume_from: tk.resume_from.or(resume),
                         folder,
                         items: int(&t, field::FOLDER_ITEM_COUNT).unwrap_or(0) as u16,
                     }],
