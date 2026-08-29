@@ -1315,6 +1315,18 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
         // server that this state keeps.
         NetEvent::TransferTicket { .. } | NetEvent::TransferRefused { .. } => Change::default(),
 
+        // A file operation's outcome, into STATE for the browser's status
+        // line — the shell's own reason at its type-1 arm: the label is
+        // rewritten from state on every redraw.
+        NetEvent::FileOpNote(text) => {
+            st.fileop_note = Some(text.clone());
+            st.status = text.clone();
+            Change {
+                status: true,
+                ..Change::default()
+            }
+        }
+
         // News is the shell's, for `apply_news_frame`'s reasons: the tree
         // spans servers and a change to it has no `Change` flag. The shell
         // folds these in beside the 606 and 608 it parses itself.

@@ -55,7 +55,7 @@ use kdx_ui::window::Window;
 use kdx_ui::{Point, Rect, Widget, WidgetId};
 
 use crate::ids;
-use crate::session::ServerId;
+use crate::session::{NetCmd, ServerId};
 use crate::text as gtext;
 
 // =============================================================================
@@ -835,43 +835,49 @@ impl Action {
     /// name this client clipped to `CLIP_CELL` on the way in cannot overflow
     /// one — so a `None` means something upstream skipped the clip, and
     /// sending a shortened name would act on a file nobody asked about.
-    pub fn request(&self) -> Option<(u32, Vec<u8>)> {
+    pub fn command(&self) -> Option<NetCmd> {
         match self {
-            Action::CreateFolder { parent, name, .. } => Some((
-                netfiles::op::CREATE_FOLDER,
-                netfiles::build_create_folder(parent, name, "").ok()?,
-            )),
-            Action::Rename { path, new_name, .. } => Some((
-                netfiles::op::SET_FILE_INFO,
-                netfiles::build_set_file_info(path, new_name).ok()?,
-            )),
+            // The four writes are commands the worker renders — a 402/411/
+            // 407-403/405 on KDX, a 205/207/208-209/204 on Hotline — and a
+            // body that will not encode is the worker's to refuse.
+            Action::CreateFolder { parent, name, .. } => Some(NetCmd::FileNewFolder {
+                parent: parent.clone(),
+                name: name.clone(),
+            }),
+            Action::Rename { path, new_name, .. } => Some(NetCmd::FileRename {
+                path: path.clone(),
+                new_name: new_name.clone(),
+            }),
             Action::MoveTo {
                 dest,
                 parent,
                 name,
                 alias,
                 ..
-            } => Some((
-                if *alias {
-                    netfiles::op::CREATE_ALIAS
-                } else {
-                    netfiles::op::MOVE
-                },
-                netfiles::build_fs_move(dest, parent, std::slice::from_ref(name)).ok()?,
-            )),
-            Action::Launch { path, .. } => Some((
-                netfiles::op::LAUNCH_FILE,
-                netfiles::build_launch_file(path).ok()?,
-            )),
-            Action::Trash { parent, name, .. } => Some((
-                netfiles::op::MOVE_TO_TRASH,
-                netfiles::build_fs_items(parent, std::slice::from_ref(name)).ok()?,
-            )),
-            Action::Search { term, .. } => Some((
-                netfiles::op::FILE_SEARCH,
-                netfiles::build_file_search(term),
-            )),
-            Action::Catalog { .. } => Some((netfiles::op::GENERATE_CATALOG, Vec::new())),
+            } => Some(NetCmd::FileMove {
+                parent: parent.clone(),
+                name: name.clone(),
+                dest: dest.clone(),
+                alias: *alias,
+            }),
+            Action::Trash { parent, name, .. } => Some(NetCmd::FileTrash {
+                parent: parent.clone(),
+                name: name.clone(),
+            }),
+            // KDX's own three stay raw: a 420 runs a program (§7.11), and the
+            // search and the catalog are §7.9's.
+            Action::Launch { path, .. } => Some(NetCmd::Raw {
+                msgtype: netfiles::op::LAUNCH_FILE,
+                payload: netfiles::build_launch_file(path).ok()?,
+            }),
+            Action::Search { term, .. } => Some(NetCmd::Raw {
+                msgtype: netfiles::op::FILE_SEARCH,
+                payload: netfiles::build_file_search(term),
+            }),
+            Action::Catalog { .. } => Some(NetCmd::Raw {
+                msgtype: netfiles::op::GENERATE_CATALOG,
+                payload: Vec::new(),
+            }),
             // Spelled out for [`Action::server`]'s reason, which is the same
             // reason and was found the same way: the three that put nothing on
             // the wire are named, so a fourth cannot join them by accident.

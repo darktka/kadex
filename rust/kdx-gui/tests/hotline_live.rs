@@ -515,6 +515,51 @@ fn the_client_logs_into_mobius_and_holds_a_conversation() {
     );
     log.push_str(&format!("downloaded the folder to {}: three files, equal\n", target_dir.display()));
 
+    // --- 4d. the file operations, through their forms ----------------------
+    //
+    // §9.3: New Folder (205), Rename (207 with a 211), Delete (204), each
+    // followed by the re-listing the worker asks for, which is how the
+    // browser learns a write went through.
+    const OP: &str = "kdx op folder";
+    const OP2: &str = "kdx op renamed";
+    let listed = |c: &Client, name: &str| c.server(1).is_some_and(|s| s.listing.iter().any(|it| it.name == name));
+    {
+        let mut ev = Vec::new();
+        kdx_gui::fileops::open_name(&mut ui, 1, &[], None, &mut ev);
+        c.on_frame(&mut ui, &ev);
+    }
+    if let Some(w) = ui.windows_mut().window_mut(ids::FILE_NAME_WIN) {
+        if let Some(f) = kdx_ui::widgets::widget_mut::<kdx_ui::widgets::TextField>(w.content_mut(), ids::FILE_NAME_WIN + 0x02) {
+            f.set_value(OP);
+        }
+    }
+    c.on_frame(&mut ui, &[Event { id: ids::FILE_NAME_WIN + 0x03, kind: kdx_ui::EventKind::Clicked }]);
+    assert!(pump_until(&mut c, &mut ui, "the new folder", |c, _| listed(c, OP)), "New Folder made nothing: {:?}", c.server(1).map(|s| s.listing.iter().map(|it| it.name.clone()).collect::<Vec<_>>()));
+    log.push_str(&format!("made the folder {OP}\n"));
+
+    {
+        let mut ev = Vec::new();
+        kdx_gui::fileops::open_name(&mut ui, 1, &[], Some(OP), &mut ev);
+        c.on_frame(&mut ui, &ev);
+    }
+    if let Some(w) = ui.windows_mut().window_mut(ids::FILE_NAME_WIN) {
+        if let Some(f) = kdx_ui::widgets::widget_mut::<kdx_ui::widgets::TextField>(w.content_mut(), ids::FILE_NAME_WIN + 0x02) {
+            f.set_value(OP2);
+        }
+    }
+    c.on_frame(&mut ui, &[Event { id: ids::FILE_NAME_WIN + 0x03, kind: kdx_ui::EventKind::Clicked }]);
+    assert!(pump_until(&mut c, &mut ui, "the rename", |c, _| listed(c, OP2) && !listed(c, OP)), "Rename changed nothing");
+    log.push_str(&format!("renamed it to {OP2}\n"));
+
+    {
+        let mut ev = Vec::new();
+        kdx_gui::fileops::open_delete(&mut ui, 1, &[], OP2, true, &mut ev);
+        c.on_frame(&mut ui, &ev);
+    }
+    c.on_frame(&mut ui, &[Event { id: ids::FILE_DELETE_WIN + 0x03, kind: kdx_ui::EventKind::Clicked }]);
+    assert!(pump_until(&mut c, &mut ui, "the delete", |c, _| !listed(c, OP2)), "Delete removed nothing");
+    log.push_str("deleted it\n");
+
     // --- 5. the picture ------------------------------------------------------
     let shot = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../captures/hotline/gui-hotline.png");
     let _ = std::fs::create_dir_all(shot.parent().unwrap());

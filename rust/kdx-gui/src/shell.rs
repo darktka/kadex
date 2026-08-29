@@ -5465,29 +5465,24 @@ impl Client {
         let Some(server) = action.server() else {
             return;
         };
-        let Some((msgtype, payload)) = action.request() else {
+        let Some(cmd) = action.command() else {
             return;
         };
-        if !self.send_raw(server, msgtype, payload) {
+        let catalog = matches!(cmd, NetCmd::Raw { msgtype: netfiles::op::GENERATE_CATALOG, .. });
+        if !self.send_cmd(server, cmd) {
             self.status(ui, "not connected");
             return;
         }
         // The forms shut on send; the search window stays, because its answer
         // is what it exists to show.
         let mut ev = Vec::new();
-        match msgtype {
-            netfiles::op::CREATE_FOLDER | netfiles::op::SET_FILE_INFO => {
+        match &action {
+            fileops::Action::CreateFolder { .. } | fileops::Action::Rename { .. } => {
                 ui.windows_mut().close_window(ids::FILE_NAME_WIN, &mut ev)
             }
-            netfiles::op::MOVE | netfiles::op::CREATE_ALIAS => {
-                ui.windows_mut().close_window(ids::FILE_DEST_WIN, &mut ev)
-            }
-            netfiles::op::MOVE_TO_TRASH => {
-                ui.windows_mut().close_window(ids::FILE_DELETE_WIN, &mut ev)
-            }
-            netfiles::op::LAUNCH_FILE => {
-                ui.windows_mut().close_window(ids::FILE_LAUNCH_WIN, &mut ev)
-            }
+            fileops::Action::MoveTo { .. } => ui.windows_mut().close_window(ids::FILE_DEST_WIN, &mut ev),
+            fileops::Action::Trash { .. } => ui.windows_mut().close_window(ids::FILE_DELETE_WIN, &mut ev),
+            fileops::Action::Launch { .. } => ui.windows_mut().close_window(ids::FILE_LAUNCH_WIN, &mut ev),
             _ => {}
         }
         self.scratch.append(&mut ev);
@@ -5500,7 +5495,7 @@ impl Client {
             files::set_status(ui, ids::files_win(server), &said);
             self.status(ui, &said);
         }
-        if msgtype == netfiles::op::GENERATE_CATALOG {
+        if catalog {
             fileops::set_message(ui, ids::FILE_SEARCH_WIN, "building the catalog…");
         }
     }

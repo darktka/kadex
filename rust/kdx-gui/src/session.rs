@@ -247,6 +247,17 @@ pub enum NetCmd {
     /// The upload twin: a 203 for a file of `size` bytes named `name`,
     /// into the folder `dest` (§9.6).
     Upload { id: u64, dest: Vec<String>, name: String, size: u64 },
+    /// Make a folder `name` in `parent`: 402 on KDX (§7.3), 205 on Hotline
+    /// (`hotline-protocol.md` §9.3).
+    FileNewFolder { parent: Vec<String>, name: String },
+    /// Rename the item at `path` (its own full path): 411 on KDX, 207 with
+    /// a 211 on Hotline.
+    FileRename { path: Vec<String>, new_name: String },
+    /// Move `name` out of `parent` into `dest` — or make an alias of it
+    /// there: 407/403 on KDX, 208/209 on Hotline.
+    FileMove { parent: Vec<String>, name: String, dest: Vec<String>, alias: bool },
+    /// Delete `name` in `parent`: 405 Move To Trash on KDX, 204 on Hotline.
+    FileTrash { parent: Vec<String>, name: String },
     /// A whole folder down: a 210 (§9.7). Hotline only, like `Download`.
     DownloadFolder { id: u64, path: Vec<String>, name: String },
     /// A whole folder up: a 213 declaring its files' `total` bytes and how
@@ -448,6 +459,11 @@ pub enum NetEvent {
     },
     /// The server refused the transfer `id` (§3.5), in its own words.
     TransferRefused { id: u64, why: String },
+    /// What became of a file operation, for the browser's status line: the
+    /// server's refusal in its words. A KDX write's outcome arrives as the
+    /// type-1 ack the shell reads; a Hotline one as this, and a success is
+    /// the re-listing that follows rather than a sentence.
+    FileOpNote(String),
     /// The newsgroups, already decoded — a Hotline worker's walk of the
     /// category tree (§10.3) as the records the News window's tree draws.
     /// KDX's 606 stays a [`NetEvent::Frame`], parsed by the shell.
@@ -1029,6 +1045,34 @@ fn drain_cmds<W: Wake>(
                     });
                 }
             },
+            // The four writes, as the §7.3 frames `fileops.rs` used to build.
+            // A body that will not encode — a name past a `u8` length — is
+            // an `Error` said, not a shortened name acted on.
+            Ok(NetCmd::FileNewFolder { parent, name }) => {
+                let body = kdx_net::files::build_create_folder(&parent, &name, "");
+                if let Err(o) = file_write(conn, out, kdx_net::files::op::CREATE_FOLDER, body) {
+                    return o;
+                }
+            }
+            Ok(NetCmd::FileRename { path, new_name }) => {
+                let body = kdx_net::files::build_set_file_info(&path, &new_name);
+                if let Err(o) = file_write(conn, out, kdx_net::files::op::SET_FILE_INFO, body) {
+                    return o;
+                }
+            }
+            Ok(NetCmd::FileMove { parent, name, dest, alias }) => {
+                let op = if alias { kdx_net::files::op::CREATE_ALIAS } else { kdx_net::files::op::MOVE };
+                let body = kdx_net::files::build_fs_move(&dest, &parent, std::slice::from_ref(&name));
+                if let Err(o) = file_write(conn, out, op, body) {
+                    return o;
+                }
+            }
+            Ok(NetCmd::FileTrash { parent, name }) => {
+                let body = kdx_net::files::build_fs_items(&parent, std::slice::from_ref(&name));
+                if let Err(o) = file_write(conn, out, kdx_net::files::op::MOVE_TO_TRASH, body) {
+                    return o;
+                }
+            }
             // A KDX transfer is the shell's own §7.4 link; nothing asks a KDX
             // worker for a ticket. Answered rather than dropped, so a shell
             // that did would see it.
@@ -1048,6 +1092,24 @@ fn drain_cmds<W: Wake>(
             }
             Err(TryRecvError::Empty) => return CmdOutcome::Ran,
             Err(TryRecvError::Disconnected) => return CmdOutcome::Hangup,
+        }
+    }
+}
+
+/// Send one §7.3 write, or say why its body would not encode.
+fn file_write<W: Wake, E: fmt::Display>(
+    conn: &mut Conn,
+    out: &mut Out<W>,
+    op: u32,
+    body: Result<Vec<u8>, E>,
+) -> Result<(), CmdOutcome> {
+    match body {
+        Ok(payload) => conn
+            .send_message(op, &payload)
+            .map_err(|e| CmdOutcome::Broken(format!("{e}"))),
+        Err(e) => {
+            out.send(NetEvent::FileOpNote(format!("that cannot be asked for: {e}")));
+            Ok(())
         }
     }
 }
@@ -1087,7 +1149,11 @@ fn send_cmd(conn: &mut Conn, c: NetCmd) -> Result<(), ConnError> {
         | NetCmd::Download { .. }
         | NetCmd::Upload { .. }
         | NetCmd::DownloadFolder { .. }
-        | NetCmd::UploadFolder { .. } => Ok(()),
+        | NetCmd::UploadFolder { .. }
+        | NetCmd::FileNewFolder { .. }
+        | NetCmd::FileRename { .. }
+        | NetCmd::FileMove { .. }
+        | NetCmd::FileTrash { .. } => Ok(()),
         NetCmd::Chat { chat_id, text } => conn.send_message(
             op::SEND_CHAT_TEXT,
             &messages::build_chat_text(chat_id, &text),

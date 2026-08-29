@@ -134,6 +134,24 @@ fn sent(rx: &Receiver<NetCmd>) -> Vec<(u32, Vec<u8>)> {
                 let payload = netfiles::build_get_file_list(&path).expect("a §7.3 path");
                 out.push((netfiles::op::GET_FILE_LIST, payload));
             }
+            // The four writes, as the 402/411/407-403/405 the KDX worker
+            // makes of them.
+            NetCmd::FileNewFolder { parent, name } => out.push((
+                netfiles::op::CREATE_FOLDER,
+                netfiles::build_create_folder(&parent, &name, "").expect("a §7.3 path"),
+            )),
+            NetCmd::FileRename { path, new_name } => out.push((
+                netfiles::op::SET_FILE_INFO,
+                netfiles::build_set_file_info(&path, &new_name).expect("a §7.3 path"),
+            )),
+            NetCmd::FileMove { parent, name, dest, alias } => out.push((
+                if alias { netfiles::op::CREATE_ALIAS } else { netfiles::op::MOVE },
+                netfiles::build_fs_move(&dest, &parent, std::slice::from_ref(&name)).expect("a §7.3 path"),
+            )),
+            NetCmd::FileTrash { parent, name } => out.push((
+                netfiles::op::MOVE_TO_TRASH,
+                netfiles::build_fs_items(&parent, std::slice::from_ref(&name)).expect("a §7.3 path"),
+            )),
             _ => {}
         }
     }

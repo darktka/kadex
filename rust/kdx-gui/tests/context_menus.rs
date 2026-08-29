@@ -315,6 +315,23 @@ fn sent(rx: &Receiver<NetCmd>) -> Vec<(u32, Vec<u8>)> {
                 let payload = kdx_net::files::build_get_file_list(&path).expect("a §7.3 path");
                 out.push((kdx_net::files::op::GET_FILE_LIST, payload));
             }
+            // The four file writes, as the KDX worker's 402/411/407-403/405.
+            NetCmd::FileNewFolder { parent, name } => out.push((
+                kdx_net::files::op::CREATE_FOLDER,
+                kdx_net::files::build_create_folder(&parent, &name, "").expect("a §7.3 path"),
+            )),
+            NetCmd::FileRename { path, new_name } => out.push((
+                kdx_net::files::op::SET_FILE_INFO,
+                kdx_net::files::build_set_file_info(&path, &new_name).expect("a §7.3 path"),
+            )),
+            NetCmd::FileMove { parent, name, dest, alias } => out.push((
+                if alias { kdx_net::files::op::CREATE_ALIAS } else { kdx_net::files::op::MOVE },
+                kdx_net::files::build_fs_move(&dest, &parent, std::slice::from_ref(&name)).expect("a §7.3 path"),
+            )),
+            NetCmd::FileTrash { parent, name } => out.push((
+                kdx_net::files::op::MOVE_TO_TRASH,
+                kdx_net::files::build_fs_items(&parent, std::slice::from_ref(&name)).expect("a §7.3 path"),
+            )),
             // The news commands, as the KDX worker's 605/607/611/612.
             NetCmd::NewsGroups => out.push((
                 kdx_net::news::op::GET_NEWSGROUP_LIST,

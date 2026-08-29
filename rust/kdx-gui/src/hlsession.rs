@@ -326,6 +326,9 @@ pub(crate) enum Asked {
     /// A 202 or 203 — or a 210 or 213 when `folder` — for the transfer the
     /// shell numbered `id`.
     Transfer { id: u64, dir: Dir, folder: bool },
+    /// A 204/205/207/208/209 (§9.3): what it was for, and the folder to
+    /// list again when it went through.
+    FileOp { verb: &'static str, refresh: Vec<String> },
     /// A 370 for the items under this path, one step of a walk (§10.3).
     NewsCats(Vec<String>),
     /// A 371 for this group's articles (§10.4).
@@ -483,6 +486,39 @@ impl Session {
                     }
                     Err(e) => evs.push(NetEvent::TransferRefused { id, why: format!("{e}") }),
                 }
+            }
+            // §9.3: the four writes. Each is a name and the folder it is in;
+            // the reply is empty, and the folder is listed again when it
+            // comes.
+            NetCmd::FileNewFolder { parent, name } => {
+                let mut fields = vec![Field::text(field::FILE_NAME, &name)];
+                push_path(&mut fields, field::FILE_PATH, &parent);
+                let req = conn.send(tran::NEW_FOLDER, fields)?;
+                self.asked.insert(req, Asked::FileOp { verb: "make that folder", refresh: parent });
+            }
+            NetCmd::FileRename { path, new_name } => {
+                let mut parent = path.clone();
+                let Some(name) = parent.pop() else {
+                    return Ok(evs);
+                };
+                let mut fields = vec![Field::text(field::FILE_NAME, &name), Field::text(field::FILE_NEW_NAME, &new_name)];
+                push_path(&mut fields, field::FILE_PATH, &parent);
+                let req = conn.send(tran::SET_FILE_INFO, fields)?;
+                self.asked.insert(req, Asked::FileOp { verb: "rename it", refresh: parent });
+            }
+            NetCmd::FileMove { parent, name, dest, alias } => {
+                let mut fields = vec![Field::text(field::FILE_NAME, &name)];
+                push_path(&mut fields, field::FILE_PATH, &parent);
+                push_path(&mut fields, field::FILE_NEW_PATH, &dest);
+                let (ty, verb) = if alias { (tran::MAKE_FILE_ALIAS, "alias it") } else { (tran::MOVE_FILE, "move it") };
+                let req = conn.send(ty, fields)?;
+                self.asked.insert(req, Asked::FileOp { verb, refresh: parent });
+            }
+            NetCmd::FileTrash { parent, name } => {
+                let mut fields = vec![Field::text(field::FILE_NAME, &name)];
+                push_path(&mut fields, field::FILE_PATH, &parent);
+                let req = conn.send(tran::DELETE_FILE, fields)?;
+                self.asked.insert(req, Asked::FileOp { verb: "delete it", refresh: parent });
             }
             // §9.7: a 210; the ticket carries the item count.
             NetCmd::DownloadFolder { id, path, name } => {
@@ -674,6 +710,9 @@ impl Session {
                 // line's; a refused step of a walk or a board still ends it.
                 return Ok(match asked {
                     Some(Asked::Transfer { id, .. }) => vec![NetEvent::TransferRefused { id, why: text }],
+                    Some(Asked::FileOp { verb, .. }) => {
+                        vec![NetEvent::FileOpNote(format!("the server would not {verb}: {text}"))]
+                    }
                     Some(Asked::NewsCats(_)) => {
                         self.news.walking = self.news.walking.saturating_sub(1);
                         let mut evs = vec![NetEvent::Error { opcode: tran::GET_NEWS_CAT_NAME_LIST as u32, text }];
@@ -760,6 +799,15 @@ impl Session {
                         }
                     }
                     evs
+                }
+                // A write went through: no push says so (§9.3), so the folder
+                // is listed again, which is how the browser learns.
+                Some(Asked::FileOp { refresh, .. }) => {
+                    let mut fields = Vec::new();
+                    push_path(&mut fields, field::FILE_PATH, &refresh);
+                    let req = conn.send(tran::GET_FILE_NAME_LIST, fields)?;
+                    self.asked.insert(req, Asked::List);
+                    Vec::new()
                 }
                 // A post or a delete went through: nothing is pushed for it
                 // (§10.5), so the board and the counts are read again.
@@ -901,6 +949,21 @@ impl Session {
                 description: description.to_string(),
             }),
         }
+    }
+}
+
+/// Add a §9.1 file path field for `path`, unless it is the root, which is
+/// no field at all. A component over 255 bytes cannot be carried and the
+/// field is left off — the server then acts at the root, which is wrong;
+/// but a name that long never leaves the browser, which clips at
+/// `CLIP_CELL`.
+fn push_path(fields: &mut Vec<Field>, id: u16, path: &[String]) {
+    if path.is_empty() {
+        return;
+    }
+    let parts: Vec<&[u8]> = path.iter().map(String::as_bytes).collect();
+    if let Ok(p) = encode_file_path(&parts) {
+        fields.push(Field::new(id, p));
     }
 }
 
