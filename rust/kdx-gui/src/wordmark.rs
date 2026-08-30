@@ -1,4 +1,4 @@
-//! The KDX wordmark, drawn rather than stored.
+//! The Kadex mark — a single "K" monogram, drawn rather than stored.
 //!
 //! **Ours, and drawn rather than traced.** Haxial's own mark is almost
 //! certainly still under copyright — abandonware is not public domain, and
@@ -38,13 +38,12 @@
 //! right — generalised from a rectangle to any shape, which is what a
 //! diagonal-legged K needs.
 //!
-//! The letters are convex quadrilaterals in a space where the cap height is
-//! 1.0, so one description serves 16 px and 1024 px alike. They are built from
-//! the stroke width rather than being frozen at one, because of the only thing
-//! about a wordmark that is genuinely hard: **three letters across a 16-pixel
-//! square is three pixels a letter.** At that size a 0.20 stroke is 0.8 px and
-//! a mask sampled at pixel centres drops parts of it altogether — a K with no
-//! leg. So the stroke is widened at small sizes until it is at least
+//! The letter is convex quadrilaterals in a space where the cap height is 1.0,
+//! so one description serves 16 px and 1024 px alike. It is built from the
+//! stroke width rather than being frozen at one, because of the only thing
+//! about a small mark that is genuinely hard: **at 16 px a 0.20 stroke is
+//! 0.8 px**, and a mask sampled at pixel centres drops parts of it altogether —
+//! a K with no leg. So the stroke is widened at small sizes until it is at least
 //! [`MIN_STROKE_PX`] wide, and the bevel is dropped below [`BEVEL_MIN_STROKE`]
 //! px, because a bevel needs a face left over between its two edges.
 
@@ -71,7 +70,7 @@ pub const STROKE: f32 = 0.20;
 pub const MIN_STROKE_PX: f32 = 1.25;
 
 /// The heaviest the stroke may get while rescuing a small size. Past this the
-/// counters close up and "KDX" becomes three blobs, which is worse than thin.
+/// K's counters close up and it becomes a blob, which is worse than thin.
 pub const MAX_STROKE: f32 = 0.34;
 
 /// A bevel needs a highlight, a face and a shadow. Below three pixels of stroke
@@ -83,19 +82,8 @@ pub const BEVEL_MIN_STROKE: i32 = 3;
 /// fourteen pixels the letters have to live in.
 pub const WELL_MIN_TILE: i32 = 56;
 
-/// The gap between letters, in cap heights. Wide, because the sidebar's label
-/// is `"K D X"` with spaces in it and this mark is meant to read as that.
-pub const GAP: f32 = 0.22;
-
-/// Advance widths, without the gap.
+/// The K's advance width, in cap heights.
 pub const W_K: f32 = 0.80;
-pub const W_D: f32 = 0.76;
-pub const W_X: f32 = 0.78;
-
-/// How deep the D's corners are cut. A hard-edged octagonal bowl rather than a
-/// curve: this toolkit has no curve primitive and never wanted one, and a
-/// chamfer is what the era did with the same constraint.
-pub const D_CHAMFER: f32 = 0.26;
 
 /// `K`, from the stroke width up: a stem, an arm and a leg, the two diagonals
 /// meeting the stem a hair past the middle so the junction does not bulge.
@@ -122,59 +110,11 @@ pub fn letter_k(s: f32) -> Vec<Quad> {
     ]
 }
 
-/// `D`, as a stem, two bars, a right stem and two 45-degree chamfers. The
-/// chamfers are given a vertical thickness of `1.4 * s` because a 45-degree
-/// stroke measured vertically is `sqrt(2)` times its perpendicular width, and
-/// without that correction the diagonals read thinner than the bars they join.
-pub fn letter_d(s: f32) -> Vec<Quad> {
-    let w = W_D;
-    let d = D_CHAMFER;
-    let v = s * 1.4;
-    vec![
-        [(0.0, 0.0), (s, 0.0), (s, 1.0), (0.0, 1.0)],
-        [(0.0, 0.0), (w - d, 0.0), (w - d, s), (0.0, s)],
-        [(0.0, 1.0 - s), (w - d, 1.0 - s), (w - d, 1.0), (0.0, 1.0)],
-        [(w - d, 0.0), (w, d), (w, d + v), (w - d, v)],
-        [(w - s, d), (w, d), (w, 1.0 - d), (w - s, 1.0 - d)],
-        [
-            (w, 1.0 - d - v),
-            (w, 1.0 - d),
-            (w - d, 1.0),
-            (w - d, 1.0 - v),
-        ],
-    ]
-}
-
-/// `X`: two crossing strokes, thickness measured horizontally, which is how a
-/// bitmap face draws a diagonal and why the ends come out flat and hard.
-pub fn letter_x(s: f32) -> Vec<Quad> {
-    let w = W_X;
-    vec![
-        [(0.0, 0.0), (s, 0.0), (w, 1.0), (w - s, 1.0)],
-        [(w - s, 0.0), (w, 0.0), (s, 1.0), (0.0, 1.0)],
-    ]
-}
-
-/// The whole mark, laid out left to right, in cap-height units.
+/// The whole mark — a single `K` — and its width, in cap-height units. Once
+/// three letters laid out left to right; now the one, so there is no layout
+/// left to do and `letter_k` already lives in `[0, W_K] × [0, 1]`.
 pub fn wordmark(s: f32) -> (Vec<Quad>, f32) {
-    let mut out = Vec::new();
-    let mut x = 0.0f32;
-    for (w, quads) in [
-        (W_K, letter_k(s)),
-        (W_D, letter_d(s)),
-        (W_X, letter_x(s)),
-    ] {
-        for q in quads {
-            out.push([
-                (q[0].0 + x, q[0].1),
-                (q[1].0 + x, q[1].1),
-                (q[2].0 + x, q[2].1),
-                (q[3].0 + x, q[3].1),
-            ]);
-        }
-        x += w + GAP;
-    }
-    (out, x - GAP)
+    (letter_k(s), W_K)
 }
 
 /// The mark's total width for a cap height of 1.0. Used to fit it to a box
@@ -462,10 +402,10 @@ mod tests {
         assert!(img.pixels.iter().all(|&i| (i as usize) < 4), "an index with no colour");
 
         let face = img.pixels.iter().filter(|&&i| i == 1).count();
-        assert!(face > 200, "only {face} pixels of wordmark in a 162x52 well");
-        assert!(face < 162 * 52 / 2, "{face} pixels is not a wordmark, it is a fill");
+        assert!(face > 100, "only {face} pixels of monogram in a 162x52 well");
+        assert!(face < 162 * 52 / 2, "{face} pixels is not a letter, it is a fill");
 
-        // Spread over both axes: three letters across, one cap tall.
+        // Spread over both axes: one K, taller than it is wide but no rule.
         let rows: Vec<usize> = (0..img.h)
             .filter(|y| (0..img.w).any(|x| img.pixels[y * img.w + x] == 1))
             .collect();
@@ -473,7 +413,7 @@ mod tests {
             .filter(|x| (0..img.h).any(|y| img.pixels[y * img.w + x] == 1))
             .collect();
         assert!(rows.len() > 12, "the mark is {} rows tall", rows.len());
-        assert!(cols.len() > 60, "the mark is {} columns wide", cols.len());
+        assert!(cols.len() > 10, "the mark is {} columns wide", cols.len());
         // Centred, to within a couple of pixels either way.
         let left = cols.first().copied().unwrap_or(0);
         let right = img.w - 1 - cols.last().copied().unwrap_or(0);

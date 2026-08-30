@@ -998,7 +998,7 @@ fn golden_connect() {
     // The previous update, kept because the reason still holds: the line that
     // read "A tracker is a directory of servers — a later slice" is a
     // **checkbox**, and the slice arrived.
-    assert_golden("gui-connect", &buf, 0xc587aebd7a05fce1);
+    assert_golden("gui-connect", &buf, 0x5f2fc9c3ebfa6059);
 }
 
 #[test]

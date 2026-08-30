@@ -1,4 +1,4 @@
-//! The application icon — **our** KDX wordmark, drawn with `kdx-ui`.
+//! The application icon — **our** Kadex mark, a "K" monogram, drawn with `kdx-ui`.
 //!
 //! ```text
 //! cargo run -p kdx-gui --example appicon                    # the evidence sheet
@@ -45,11 +45,10 @@
 //! a rectangle to any shape, which is what a diagonal-legged K needs.
 //!
 //! The letters themselves are convex quadrilaterals in a space where the cap
-//! height is 1.0, so one description serves 16 px and 1024 px alike. They are
+//! height is 1.0, so one description serves 16 px and 1024 px alike. It is
 //! built from the stroke width rather than being frozen at one, because of the
-//! only thing about a wordmark icon that is genuinely hard: **three letters
-//! across a 16-pixel square is three pixels a letter.** At that size a 0.20
-//! stroke is 0.8 px, and a mask sampled at pixel centres drops parts of it
+//! only thing about a small mark that is genuinely hard: **at 16 px a 0.20
+//! stroke is 0.8 px**, and a mask sampled at pixel centres drops parts of it
 //! altogether — a K with no leg. So the stroke is widened at small sizes until
 //! it is at least [`MIN_STROKE_PX`] wide, the bevel is dropped below
 //! [`BEVEL_MIN_STROKE`] px (a bevel needs a face left over between its two
@@ -406,8 +405,8 @@ fn sheet(th: &Theme) {
     let _ = buf.write_png(&out("app-icon-sheet"));
 
     // THE SIZES THAT DECIDE IT. 16 and 32 are the Dock's smallest and the
-    // Finder's list view, and they are where a wordmark icon fails: three
-    // letters across sixteen pixels is five pixels a letter. Each is shown at
+    // Finder's list view, and they are where a small mark fails: a single
+    // letter across sixteen pixels still has to keep its leg. Each is shown at
     // 1:1 and again magnified with nearest-neighbour to 256 px, because a
     // 16-pixel square on a Retina display is too small to judge by eye and
     // magnifying it is the only way to see which pixels were actually set.
