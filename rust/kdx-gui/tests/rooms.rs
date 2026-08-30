@@ -860,9 +860,9 @@ fn every_new_window_is_titled_the_way_this_client_titles_windows() {
     // A named room is a tab now, not a window — the one Chat window is titled by
     // what it is, and the room's address-and-id lives on its tab.
     assert_eq!(title(ids::CHAT_WIN), "Chat");
-    assert_eq!(title(ids::NEW_ROOM_WIN), "KDX New Chat Room");
-    assert_eq!(title(ids::TOPIC_WIN), "KDX Chat Topic");
-    assert_eq!(title(ids::INVITE_WIN), "KDX Invite To Chat");
+    assert_eq!(title(ids::NEW_ROOM_WIN), "Kadex New Chat Room");
+    assert_eq!(title(ids::TOPIC_WIN), "Kadex Chat Topic");
+    assert_eq!(title(ids::INVITE_WIN), "Kadex Invite To Chat");
 }
 
 /// A room's tab panel survives every size the Chat window can be dragged to.

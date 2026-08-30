@@ -698,7 +698,7 @@ impl Client {
                     theme_note = Some(format!("wearing {label}"));
                 }
                 Err(why) => {
-                    theme_note = Some(format!("appearance: {why} \u{2014} wearing the KDX default"))
+                    theme_note = Some(format!("appearance: {why} \u{2014} wearing the Kadex default"))
                 }
             }
         }
@@ -1827,7 +1827,7 @@ impl Client {
         let mut win = Window::new(
             ids::SIDEBAR_WIN,
             Rect::new(SIDEBAR_ORIGIN.x, SIDEBAR_ORIGIN.y, 164, 308),
-            "KDX",
+            "Kadex",
         )
             .closable(false)
             .maximizable(false)
@@ -6436,7 +6436,7 @@ impl Client {
             }
             appearance::Action::Default => {
                 self.set_theme(ui, Theme::default(), None);
-                appearance::set_status(ui, "wearing the KDX default");
+                appearance::set_status(ui, "wearing the Kadex default");
             }
             appearance::Action::Use(row) => {
                 // The "(no .hap files in that folder)" line is a message, not a
@@ -6975,7 +6975,7 @@ mod tests {
         let c = Client::new_headless(&mut ui, Args::default());
         drop(c);
         let w = ui.windows().window(ids::SIDEBAR_WIN).unwrap();
-        assert_eq!(w.title, "KDX");
+        assert_eq!(w.title, "Kadex");
         assert!(!w.closable && !w.resizable && !w.maximizable);
         for i in 0..ids::SIDEBAR_ITEMS.len() {
             let b = kdx_ui::widgets::find(&w.content, ids::sb_item(i))
@@ -7351,11 +7351,11 @@ mod tests {
                 .title
                 .clone()
         };
-        assert_eq!(title(ids::SIDEBAR_WIN), "KDX");
-        assert_eq!(title(ids::BOOK_WIN), "KDX Address Book");
-        assert_eq!(title(ids::MESSAGES_WIN), "KDX Private Messages");
-        assert_eq!(title(ids::TRANSFERS_WIN), "KDX File Transfers");
-        assert_eq!(title(ids::NEWS_WIN), "KDX News");
+        assert_eq!(title(ids::SIDEBAR_WIN), "Kadex");
+        assert_eq!(title(ids::BOOK_WIN), "Kadex Address Book");
+        assert_eq!(title(ids::MESSAGES_WIN), "Kadex Private Messages");
+        assert_eq!(title(ids::TRANSFERS_WIN), "Kadex File Transfers");
+        assert_eq!(title(ids::NEWS_WIN), "Kadex News");
         // The public chat is a tab in the one Chat window now, titled by what
         // it is; the board's address lives on its tab, not a window title.
         assert_eq!(title(ids::CHAT_WIN), "Chat");

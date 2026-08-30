@@ -174,7 +174,7 @@ pub fn open(ui: &mut Ui, ts: &[Transfer], ev: &mut Vec<Event>) -> WidgetId {
     let mut win = Window::new(
         WIN,
         Rect::new(ORIGIN.x, ORIGIN.y, WIN_W, WIN_H),
-        "KDX File Transfers",
+        "Kadex File Transfers",
     );
     win.min_w = MIN_W;
     win.min_h = MIN_H;

@@ -132,7 +132,7 @@ pub fn open_settings(ui: &mut Ui, server: ServerId, ev: &mut Vec<Event>) -> Widg
     let th = ui.theme().clone();
     SETTINGS.with(|t| *t.borrow_mut() = None);
     const H: i32 = 240;
-    let mut win = form(ui, SET, "KDX Server Settings", H, ev);
+    let mut win = form(ui, SET, "Kadex Server Settings", H, ev);
     {
         let c: &mut Panel = win.content_mut();
         for (i, (t, id)) in [
@@ -262,7 +262,7 @@ pub fn open_password(ui: &mut Ui, server: ServerId, ev: &mut Vec<Event>) -> Widg
     let th = ui.theme().clone();
     REPASSING.with(|t| *t.borrow_mut() = Some(server));
     const H: i32 = 180;
-    let mut win = form(ui, PW, "KDX Change Password", H, ev);
+    let mut win = form(ui, PW, "Kadex Change Password", H, ev);
     {
         let c: &mut Panel = win.content_mut();
         for (i, (t, id)) in [("New password", P_NEW), ("Again", P_AGAIN)]
@@ -354,7 +354,7 @@ pub fn open_kick(
         })
     });
     const H: i32 = 232;
-    let mut win = form(ui, KICK, "KDX Disconnect User", H, ev);
+    let mut win = form(ui, KICK, "Kadex Disconnect User", H, ev);
     {
         let c: &mut Panel = win.content_mut();
         c.base_mut().add(Box::new(
@@ -436,7 +436,7 @@ pub fn open_broadcast(ui: &mut Ui, server: ServerId, ev: &mut Vec<Event>) -> Wid
     let th = ui.theme().clone();
     CASTING.with(|t| *t.borrow_mut() = Some(server));
     const H: i32 = 150;
-    let mut win = form(ui, CAST, "KDX Broadcast", H, ev);
+    let mut win = form(ui, CAST, "Kadex Broadcast", H, ev);
     {
         let c: &mut Panel = win.content_mut();
         c.base_mut().add(Box::new(
@@ -481,7 +481,7 @@ pub fn open_empty_trash(ui: &mut Ui, server: ServerId, ev: &mut Vec<Event>) -> W
     let th = ui.theme().clone();
     EMPTYING.with(|t| *t.borrow_mut() = Some(server));
     const H: i32 = 136;
-    let mut win = form(ui, TRASH, "KDX Empty Trash", H, ev);
+    let mut win = form(ui, TRASH, "Kadex Empty Trash", H, ev);
     {
         let c: &mut Panel = win.content_mut();
         c.base_mut().add(Box::new(

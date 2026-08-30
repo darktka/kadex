@@ -1,6 +1,6 @@
 #!/bin/sh
 #
-# Build the KDX server on Linux and put the binary where a shell can find it.
+# Build the Kadex server on Linux and put the binary where a shell can find it.
 #
 #     ./install-server-linux.sh              build and install into ~/.local
 #     ./install-server-linux.sh --prefix DIR ... somewhere else
@@ -9,17 +9,17 @@
 #
 # WHY THIS EXISTS, AND WHY IT IS NOT install-linux.sh
 #
-# `cargo build` gives you a binary at target/release/kdxd. That is the whole
+# `cargo build` gives you a binary at target/release/kadexd. That is the whole
 # server: it needs no icon, no .desktop entry and no menu, because a daemon has
 # no window and nothing launches it from a dock — a service manager or a shell
 # does, by the name on PATH. So this is install-linux.sh with three of its four
-# sections gone: it builds the binary, copies it to ~/.local/bin/kdxd, and
+# sections gone: it builds the binary, copies it to ~/.local/bin/kadexd, and
 # reports the handful of things about the environment that a *server* cares
 # about, which are not the ones the client cares about.
 #
 # The rules it does keep are that one's rules, because they are good ones:
 #
-# * A STALE INSTALL IS WORSE THAN NO INSTALL. ~/.local/bin/kdxd is on PATH and
+# * A STALE INSTALL IS WORSE THAN NO INSTALL. ~/.local/bin/kadexd is on PATH and
 #   answers to its name for as long as it sits there, so this compiles and
 #   installs in that order and has no install-only mode to reach for by mistake.
 # * Nothing is written unless it changed, so a second run on an unchanged tree
@@ -33,7 +33,7 @@
 #   is restarted, and which user owns it are the operator's policy, not this
 #   script's — and a --store passphrase belongs in that unit's secret handling
 #   (see the note at the end), not in anything this writes.
-# * No config file. kdxd is configured by flags and two secret files
+# * No config file. kadexd is configured by flags and two secret files
 #   (--admin-password-file, --store-passphrase-file); it reads no config of its
 #   own, so there is none to install.
 
@@ -48,10 +48,10 @@ case "$(uname -s)" in
         # Unlike the client, the server has no macOS bundle to point at — it is
         # the same binary there. But this script's one Linux-specific act is
         # writing under the XDG ~/.local layout, which macOS does not read, so
-        # it would install a kdxd that nothing on a Mac finds by the usual
+        # it would install a kadexd that nothing on a Mac finds by the usual
         # means. `cargo build --release -p kdx-server` is the honest answer.
         echo "install-server-linux.sh: on macOS just build it: cargo build --release -p kdx-server" >&2
-        echo "  the binary is target/release/kdxd; there is no bundle for a daemon." >&2
+        echo "  the binary is target/release/kadexd; there is no bundle for a daemon." >&2
         exit 2
         ;;
     *)
@@ -74,10 +74,10 @@ while [ $# -gt 0 ]; do
 done
 
 BIN=kdx-server
-# The installed command. `kdxd` and not `kdx-server`: the crate name is a Rust
-# workspace detail, and the binary the crate produces is already named kdxd
+# The installed command. `kadexd` and not `kdx-server`: the crate name is a Rust
+# workspace detail, and the binary the crate produces is already named kadexd
 # (its [[bin]]), which is the name its own --help and man-page voice use.
-CMD=kdxd
+CMD=kadexd
 
 BINDIR=$PREFIX/bin
 
@@ -91,7 +91,7 @@ note() { printf '  %s\n' "$*"; }
 # clipboard, no display server, no URL opener. It cares about exactly two
 # things, and both are things somebody otherwise discovers at the wrong moment:
 # whether the name it was installed as is reachable, and whether the default
-# port is already taken by something else (very often a stray earlier kdxd).
+# port is already taken by something else (very often a stray earlier kadexd).
 
 report_environment() {
     echo "==> environment"
@@ -102,7 +102,7 @@ report_environment() {
     esac
 
     # The default listen port (protocol.md §3: 10700/tcp). If something already
-    # holds it, `kdxd` will fail to bind with "address already in use" and the
+    # holds it, `kadexd` will fail to bind with "address already in use" and the
     # operator will stare at a server that will not start — most often because a
     # previous run is still up. Report it here so that is not a surprise. `ss`
     # is iproute2 and near-universal; `lsof` is the fallback; if neither is
@@ -168,13 +168,13 @@ else
 fi
 
 echo
-echo "kdxd $VERSION installed under $PREFIX"
+echo "kadexd $VERSION installed under $PREFIX"
 echo "  run it:  $CMD --help          (or $BINDIR/$CMD --help)"
 echo "  a quick start, in-memory, with an owner and a share:"
-echo "      $CMD --name 'My Server' --root ~/kdx-files \\"
-echo "           --admin admin --admin-password-file ~/.kdx-admin-pw"
+echo "      $CMD --name 'My Server' --root ~/kadex-files \\"
+echo "           --admin admin --admin-password-file ~/.kadex-admin-pw"
 echo "  to keep accounts across restarts, add --store and a passphrase:"
-echo "      KDX_STORE_PASSPHRASE=... $CMD --store ~/kdx.store ..."
+echo "      KDX_STORE_PASSPHRASE=... $CMD --store ~/kadex.store ..."
 echo "      (never pass a passphrase as an argument — 'ps' shows it to every user)"
 echo "  remove:  $0 --uninstall"
 echo

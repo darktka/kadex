@@ -2661,7 +2661,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            name: "KDX Server".to_string(),
+            name: "Kadex Server".to_string(),
             description: String::new(),
             greeting: String::new(),
             port: PORT,
@@ -3018,7 +3018,7 @@ impl Account {
     /// observed to require for 505 and nothing else tried; no editor row
     /// obviously corresponds, so it is recorded without a name and is therefore
     /// not in `BITS` either. The consequence was that the *only* account
-    /// `kdxd --admin` can create was refused its own class list — which is what
+    /// `kadexd --admin` can create was refused its own class list — which is what
     /// made **Create Newsgroup** fail in the vendor client, since the client
     /// asks for the class list to fill the newsgroup's access masks before it
     /// will send the 604. `STOCK_ADMINISTRATOR` byte 9 is `0xe0` and carries
@@ -3206,7 +3206,7 @@ pub fn stock_classes() -> Vec<AccountClass> {
 /// protects an administrator from itself. Keeping the guard meant refusing a
 /// 508 the vendor accepts, on the theory that the operator would be locked
 /// out — which they are not: the built-in owner is protected by its own two
-/// bits and outlives every ordinary administrator, and `kdxd --admin` can seed
+/// bits and outlives every ordinary administrator, and `kadexd --admin` can seed
 /// a new one into an existing store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountError {

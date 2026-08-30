@@ -998,7 +998,7 @@ fn golden_connect() {
     // The previous update, kept because the reason still holds: the line that
     // read "A tracker is a directory of servers — a later slice" is a
     // **checkbox**, and the slice arrived.
-    assert_golden("gui-connect", &buf, 0xdac60b499e7786e3);
+    assert_golden("gui-connect", &buf, 0xc587aebd7a05fce1);
 }
 
 #[test]
@@ -1024,7 +1024,7 @@ fn golden_server() {
     // `No topic` because this fixture's room has none. The log, the user list
     // and the entry are untouched: the 22 px came off the bottom of the frame
     // and not off the transcript. That change IS the slice.
-    assert_golden("gui-server", &buf, 0x5f3f7a8bf6ee61e6);
+    assert_golden("gui-server", &buf, 0xb336c8368067e412);
 }
 
 #[test]
@@ -1056,7 +1056,7 @@ fn golden_menu() {
     // last one, and slice 22 built it. The one grey row left is `Show Greeting`,
     // and that is a *state* rather than a deferral — this server sent no 107, so
     // there is nothing to show.
-    assert_golden("gui-menu", &buf, 0xe4ef8928f5337482);
+    assert_golden("gui-menu", &buf, 0xdc98081df7044e76);
 }
 
 /// The whole client drawn twice as big: a doubled contact sheet at
@@ -1093,7 +1093,7 @@ fn golden_scale_2x() {
     // The button row and the topic line are the new things to check here, and
     // they are drawn at exactly twice the size with the same layout — which is
     // what this picture is for.
-    assert_golden("gui-scale-2x", &buf, 0xa8b324ce61e90c74);
+    assert_golden("gui-scale-2x", &buf, 0x476dd669ad1d6fd1);
 }
 
 /// The layouts are the same at both scales, which is the property the picture

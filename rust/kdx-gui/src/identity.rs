@@ -374,7 +374,7 @@ pub fn open(
     let mut win = Window::new(
         WIN,
         Rect::new(260, 110, WIN_W, g.content_h),
-        "KDX Settings",
+        "Kadex Settings",
     )
     // A form has nothing to expand into: every row is a label and a fixed
     // field, and the icon preview is 64 pixels whatever the window is. The
@@ -907,7 +907,7 @@ mod tests {
         forget();
         open(&mut ui, &stock(), true, true, &mut ev);
         let w = ui.windows().window(WIN).expect("the window");
-        assert_eq!(w.title, "KDX Settings");
+        assert_eq!(w.title, "Kadex Settings");
         assert!(!w.resizable);
         for id in [
             F_NAME, F_DESC, F_FG, F_BG, F_FILE, SW_FG, SW_BG, PREVIEW, STATUS, CB_HISTORY,

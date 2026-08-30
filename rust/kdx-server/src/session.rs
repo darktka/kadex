@@ -3055,7 +3055,7 @@ fn on_802_get_process_list(
     if !sess.may(privileges::bit::VIEW_PROCESSES) {
         return r.denied();
     }
-    let rows = [("kdxd", "kdxd (this server)")];
+    let rows = [("kadexd", "kadexd (this server)")];
     r.reply(PROCESS_LIST, &records::build_process_list(&rows))
 }
 
@@ -3725,7 +3725,7 @@ fn on_154_send_broadcast(
 /// 421 Empty Trash (§7.3) — the one that really deletes.
 ///
 /// Slice 9 built the trash and left this unimplemented on purpose, which meant
-/// a `kdxd` accumulated every deletion with no way to clear it but a shell.
+/// a `kadexd` accumulated every deletion with no way to clear it but a shell.
 /// `files_srv::TRASH_DIR` is a dotfile inside the share, so it is unreachable
 /// through a listing and through a path both — which is why this cannot go
 /// through the [`FileService`] path seam and takes its own method.
@@ -4241,7 +4241,7 @@ fn on_505_get_account_class_list(
 // 512 Get Account List  ignored                    -> 513 Account List
 // ```
 //
-// All five were falling through to `_ => r.denied()`, which is why `kdxd`
+// All five were falling through to `_ => r.denied()`, which is why `kadexd`
 // could create no account but the `--admin` owner and why §7.8's ACL matrix
 // was unreachable from the shipping binary. It is the same defect shape as 604
 // and 112 before them, and it reads the same way from the client: an
@@ -4496,7 +4496,7 @@ fn on_507_create_account(
 /// its two sessions (`p2-delete.txt` 4b) — and `State::delete_account` used to
 /// refuse both. It no longer does. The consequence is real and is the vendor's:
 /// a server whose last administrator deletes itself needs its store hand-edited
-/// to get one back, and `kdxd --admin` is how that is done.
+/// to get one back, and `kadexd --admin` is how that is done.
 ///
 /// The one guard left that is not measured is `is_owner`, and it is
 /// `State::delete_account`'s to explain: whether the vendor's built-in owner
@@ -9038,7 +9038,7 @@ mod tests {
     }
 
     /// 507 was falling through to `_ => r.denied()`, so the only account a
-    /// `kdxd` could ever hold was the `--admin` owner.
+    /// `kadexd` could ever hold was the `--admin` owner.
     ///
     /// The success path asserts the silence as hard as the ack: a stock server
     /// pushes **nothing** for a create, not even to the client that sent it

@@ -211,7 +211,7 @@ pub fn open(ui: &mut Ui, server: ServerId, ev: &mut Vec<Event>) -> WidgetId {
         })
     });
 
-    let mut win = Window::new(WIN, Rect::new(150, 80, W, H), "KDX Accounts");
+    let mut win = Window::new(WIN, Rect::new(150, 80, W, H), "Kadex Accounts");
     win.min_w = 600;
     win.min_h = 400;
     {

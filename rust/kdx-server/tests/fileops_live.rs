@@ -1,4 +1,4 @@
-//! The six §7.3 file writes, driven against a **running `kdxd`** and then
+//! The six §7.3 file writes, driven against a **running `kadexd`** and then
 //! checked on the disk it served from.
 //!
 //! # Why the disk and not just the wire
@@ -13,7 +13,7 @@
 //!
 //! # What this is not
 //!
-//! It is not the vendor. `kdxd` is our own server, so agreement here is our
+//! It is not the vendor. `kadexd` is our own server, so agreement here is our
 //! parser agreeing with our handler — which is exactly what the evidence
 //! standard warns about, and why the *wire formats* these use are pinned
 //! separately in `kdx-net/tests/vectors.rs` against the Python, which is itself
@@ -28,7 +28,7 @@
 //! creates, renames, moves, aliases, deletes and searches; it must only ever be
 //! pointed at a server this test started.
 //!
-//! **A missing fixture is not a broken port.** With no `kdxd` built this prints
+//! **A missing fixture is not a broken port.** With no `kadexd` built this prints
 //! `SKIP` and returns, as the other live tests do.
 //!
 //!     cargo test -p kdx-server --test fileops_live -- --nocapture
@@ -50,7 +50,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 
 // --- the fixture ------------------------------------------------------------
 
-/// A running `kdxd` and the share it serves, both cleaned up when this drops.
+/// A running `kadexd` and the share it serves, both cleaned up when this drops.
 ///
 /// In a guard rather than at the end of the test, because a failing assertion
 /// unwinds and a daemon left listening outlives the run that started it.
@@ -79,10 +79,10 @@ fn profile_dir() -> Option<PathBuf> {
 /// accident (the evidence standard's rule 5).
 fn start(what: &str) -> Option<Kdxd> {
     let dir = profile_dir()?;
-    let bin = dir.join(if cfg!(windows) { "kdxd.exe" } else { "kdxd" });
+    let bin = dir.join(if cfg!(windows) { "kadexd.exe" } else { "kadexd" });
     if !bin.exists() {
         println!(
-            "SKIP: no kdxd at {} — build it with `cargo build -p kdx-server`",
+            "SKIP: no kadexd at {} — build it with `cargo build -p kdx-server`",
             bin.display()
         );
         return None;
@@ -124,14 +124,14 @@ fn start(what: &str) -> Option<Kdxd> {
 
     match rx.recv_timeout(PATIENCE) {
         Ok(addr) if !addr.is_empty() => {
-            println!("kdxd listening on {addr}, sharing {}", root.display());
+            println!("kadexd listening on {addr}, sharing {}", root.display());
             Some(Kdxd { child, addr, root })
         }
         _ => {
             let _ = child.kill();
             let _ = child.wait();
             let _ = fs::remove_dir_all(&root);
-            panic!("kdxd never said where it was listening");
+            panic!("kadexd never said where it was listening");
         }
     }
 }
@@ -144,7 +144,7 @@ fn login(addr: &str) -> Conn {
         "admin",
         b"adminpass",
     )
-    .expect("kdxd accepts the admin login");
+    .expect("kadexd accepts the admin login");
     conn.set_read_timeout(Some(PATIENCE)).expect("a deadline");
     // The server pushes a user list, a 105 and a chat window unprompted; a
     // request's own answer is found by its opcode, not by its position.
@@ -511,9 +511,9 @@ fn walk(root: &Path, at: &Path, out: &mut Vec<String>) {
 /// Start a server that also seeds the accounts named in `accounts`.
 fn start_with(what: &str, accounts: &[&str]) -> Option<Kdxd> {
     let dir = profile_dir()?;
-    let bin = dir.join(if cfg!(windows) { "kdxd.exe" } else { "kdxd" });
+    let bin = dir.join(if cfg!(windows) { "kadexd.exe" } else { "kadexd" });
     if !bin.exists() {
-        println!("SKIP: no kdxd at {}", bin.display());
+        println!("SKIP: no kadexd at {}", bin.display());
         return None;
     }
     let root = dir.join(format!("fileops-{what}-{}", std::process::id()));
@@ -555,7 +555,7 @@ fn start_with(what: &str, accounts: &[&str]) -> Option<Kdxd> {
         Ok(addr) if !addr.is_empty() => Some(Kdxd { child, addr, root }),
         _ => {
             let _ = child.kill();
-            panic!("kdxd never said where it was listening");
+            panic!("kadexd never said where it was listening");
         }
     }
 }

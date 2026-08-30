@@ -650,7 +650,7 @@ pub fn open_inbox(ui: &mut Ui, states: &[ServerState], ev: &mut Vec<Event>) -> W
         return WIN;
     }
     let th = ui.theme().clone();
-    let mut win = Window::new(WIN, INBOX_GEOM, "KDX Private Messages");
+    let mut win = Window::new(WIN, INBOX_GEOM, "Kadex Private Messages");
     win.min_w = INBOX_MIN_W;
     win.min_h = INBOX_MIN_H;
 

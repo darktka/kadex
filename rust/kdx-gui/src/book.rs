@@ -290,7 +290,7 @@ pub fn open(ui: &mut Ui, ev: &mut Vec<Event>) -> WidgetId {
         return WIN;
     }
     let th = ui.theme().clone();
-    let mut win = Window::new(WIN, GEOM, "KDX Address Book");
+    let mut win = Window::new(WIN, GEOM, "Kadex Address Book");
 
     let list = ListView::new(
         LIST,
@@ -560,9 +560,9 @@ fn open_editor(ui: &mut Ui, entry: Option<(usize, Entry)>, ev: &mut Vec<Event>) 
     let e = entry.map(|(_, e)| e).unwrap_or_default();
     let adding = e.address.is_empty();
     let title = if adding {
-        "KDX Address Book Entry"
+        "Kadex Address Book Entry"
     } else {
-        "KDX Edit Entry"
+        "Kadex Edit Entry"
     };
     let mut win = Window::new(EDIT_WIN, EDIT_GEOM, title);
     let values = [
@@ -893,7 +893,7 @@ mod tests {
         assert_eq!(field(0), "The Board");
         assert_eq!(field(1), "kdx.example:10700");
         assert_eq!(field(4), "wren");
-        assert_eq!(w.title, "KDX Edit Entry");
+        assert_eq!(w.title, "Kadex Edit Entry");
 
         let act = on_event(&mut ui, &Event::new(E_CANCEL, EventKind::Clicked), &mut ev);
         assert_eq!(act, Action::None);

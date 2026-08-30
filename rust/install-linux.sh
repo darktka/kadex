@@ -1,6 +1,6 @@
 #!/bin/sh
 #
-# Build the KDX client on Linux and put it where a desktop can find it: the
+# Build the Kadex client on Linux and put it where a desktop can find it: the
 # release binary, the icon at six sizes, and a .desktop entry.
 #
 #     ./install-linux.sh              build and install into ~/.local
@@ -83,17 +83,17 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-APP_NAME=KDX
+APP_NAME=Kadex
 BIN=kdx-gui
-# The installed command. `kdx` and not `kdx-gui`: the crate name is a Rust
+# The installed command. `kadex` and not `kdx-gui`: the crate name is a Rust
 # workspace detail, and what somebody types is the name of the program.
-CMD=kdx
-# Reverse-DNS from the repository this is built out of, and the same string
-# build-macos-app.sh uses for CFBundleIdentifier — NOT the vendor's, which
-# would collide with a real KDX install and would be a claim to be their
-# software, which this is not. On Linux it is also the .desktop basename, so
-# the two platforms agree on one identifier for one application.
-APP_ID=com.github.tim.reverse-kdx
+CMD=kadex
+# Reverse-DNS for this application, and the same string build-macos-app.sh uses
+# for CFBundleIdentifier — NOT the vendor's, which would collide with a real KDX
+# install and would be a claim to be their software, which this is not. On Linux
+# it is also the .desktop basename, so the two platforms agree on one identifier
+# for one application.
+APP_ID=com.github.tim.kadex
 
 BINDIR=$PREFIX/bin
 DATADIR=$PREFIX/share
@@ -157,7 +157,7 @@ report_environment() {
         note "display:   X11 ($DISPLAY)"
     else
         note "display:   none — \$DISPLAY and \$WAYLAND_DISPLAY are both unset."
-        note "           The client needs one; the tests and kdxd do not."
+        note "           The client needs one; the tests and kadexd do not."
     fi
 
     case ":${PATH}:" in
@@ -266,13 +266,13 @@ cat > "$DESKTOP" <<EOF
 Type=Application
 Version=1.0
 Name=$APP_NAME
-GenericName=KDX Client
-Comment=A clean-room client for the KDX protocol. Not affiliated with Haxial.
+GenericName=KDX & Hotline Client
+Comment=A clean-room client for the KDX and Hotline protocols. Not affiliated with Haxial.
 Exec=$BINDIR/$CMD %u
 Icon=$APP_ID
 Terminal=false
 Categories=Network;Chat;InstantMessaging;
-Keywords=KDX;Haxial;chat;files;
+Keywords=Kadex;KDX;Hotline;Haxial;chat;files;
 StartupNotify=true
 StartupWMClass=$BIN
 X-KDX-Version=$VERSION

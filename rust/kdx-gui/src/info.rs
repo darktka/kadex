@@ -109,7 +109,7 @@ pub fn open(ui: &mut Ui, subject: Subject, what: &str, ev: &mut Vec<Event>) -> W
     let th = ui.theme().clone();
     ASKED.with(|a| *a.borrow_mut() = Some(subject));
 
-    let mut win = Window::new(WIN, Rect::new(300, 160, WIN_W, WIN_H), "KDX Get Info");
+    let mut win = Window::new(WIN, Rect::new(300, 160, WIN_W, WIN_H), "Kadex Get Info");
     win.min_w = 320;
     win.min_h = 200;
     {

@@ -1,6 +1,6 @@
 //! The server's persistent state, encrypted at rest.
 //!
-//! `kdxd` used to forget everything on exit: [`crate::state::MemoryStore`] is a
+//! `kadexd` used to forget everything on exit: [`crate::state::MemoryStore`] is a
 //! `Store` whose `load` is `None` and whose `save` throws the snapshot away,
 //! and the trait beside it said *"the seam that lets a sealed on-disk store
 //! arrive later"*. This is that store.
@@ -148,7 +148,7 @@ impl std::fmt::Display for StoreError {
             Self::NotAStore => write!(f, "not a KDX store file (no {:?} magic)", "KDXSTORE"),
             Self::PythonStore => write!(
                 f,
-                "this is impl/kdxsrv's store (version 1, a JSON payload) and kdxd \
+                "this is impl/kdxsrv's store (version 1, a JSON payload) and kadexd \
                  reads version {VERSION}; the two servers do not share a state file"
             ),
             Self::Version(v) => write!(f, "store version {v} is not supported (this build reads {VERSION})"),
@@ -560,7 +560,7 @@ pub fn decode(payload: &[u8]) -> Result<Snapshot, StoreError> {
     let mut r = Reader::new(payload);
     if r.take(SNAP_MAGIC.len())? != SNAP_MAGIC {
         return Err(StoreError::Corrupt(
-            "the payload is not a kdxd snapshot (no KDXSNAP magic)",
+            "the payload is not a kadexd snapshot (no KDXSNAP magic)",
         ));
     }
     let name = r.string()?;
@@ -879,7 +879,7 @@ mod tests {
         fn new(tag: &str) -> Dir {
             let mut p = std::env::temp_dir();
             p.push(format!(
-                "kdxd-store-{tag}-{}-{:?}",
+                "kadexd-store-{tag}-{}-{:?}",
                 std::process::id(),
                 std::thread::current().id()
             ));

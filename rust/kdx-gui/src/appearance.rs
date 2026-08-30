@@ -122,7 +122,7 @@ pub fn open(ui: &mut Ui, wearing: Option<&str>, ev: &mut Vec<Event>) -> WidgetId
     ui.windows_mut().close_window(WIN, ev);
     let th = ui.theme().clone();
     let dir = store::appearances_dir();
-    let mut win = Window::new(WIN, Rect::new(240, 110, W, H), "KDX Appearance");
+    let mut win = Window::new(WIN, Rect::new(240, 110, W, H), "Kadex Appearance");
     win.min_w = 380;
     win.min_h = 260;
     {
@@ -165,7 +165,7 @@ pub fn open(ui: &mut Ui, wearing: Option<&str>, ev: &mut Vec<Event>) -> WidgetId
                 Point::new(10, H - 68),
                 match wearing {
                     Some(w) => format!("wearing {w}"),
-                    None => "wearing the KDX default".to_string(),
+                    None => "wearing the Kadex default".to_string(),
                 },
             )
             .color(th.text_dim)
@@ -179,7 +179,7 @@ pub fn open(ui: &mut Ui, wearing: Option<&str>, ev: &mut Vec<Event>) -> WidgetId
             A_DEFAULT,
             Point::new(132, H - 44),
             120,
-            "KDX Default",
+            "Kadex Default",
             &th,
         )));
         c.base_mut().add(Box::new(Button::new(

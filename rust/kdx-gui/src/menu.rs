@@ -2251,7 +2251,7 @@ mod tests {
         use kdx_ui::{Rect, Widget};
 
         let th = ui.theme().clone();
-        let mut w = Window::new(WIN, Rect::new(10, 10, 164, 308), "KDX");
+        let mut w = Window::new(WIN, Rect::new(10, 10, 164, 308), "Kadex");
         let mut p = Panel::new(0x0001_00FF, Rect::new(0, 0, 164, 308));
         p.base_mut().add(Box::new(Button::new(
             BTN,

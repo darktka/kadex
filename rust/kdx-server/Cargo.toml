@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "kdxd"
+name = "kadexd"
 path = "src/main.rs"
 
 # std only, as everywhere else in this port. The one thing that would tempt a

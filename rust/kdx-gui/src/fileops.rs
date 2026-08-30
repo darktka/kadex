@@ -260,9 +260,9 @@ pub fn open_name(
         ui,
         NAME_WIN,
         if renaming {
-            "KDX Rename"
+            "Kadex Rename"
         } else {
-            "KDX New Folder"
+            "Kadex New Folder"
         },
         FORM_H,
         ev,
@@ -341,9 +341,9 @@ pub fn open_dest(
         ui,
         DEST_WIN,
         if alias {
-            "KDX Make Alias"
+            "Kadex Make Alias"
         } else {
-            "KDX Move Item"
+            "Kadex Move Item"
         },
         DEST_H,
         ev,
@@ -434,7 +434,7 @@ pub fn open_delete(
         })
     });
 
-    let mut win = Window::new(DEL_WIN, Rect::new(340, 210, DEL_W, DEL_H), "KDX Delete");
+    let mut win = Window::new(DEL_WIN, Rect::new(340, 210, DEL_W, DEL_H), "Kadex Delete");
     win.resizable = false;
     win.maximizable = false;
     {
@@ -531,7 +531,7 @@ pub fn open_launch(
     let mut win = Window::new(
         LAUNCH_WIN,
         Rect::new(340, 210, LAUNCH_W, LAUNCH_H),
-        "KDX Launch On Server",
+        "Kadex Launch On Server",
     );
     win.resizable = false;
     win.maximizable = false;
@@ -605,7 +605,7 @@ pub fn open_search(ui: &mut Ui, server: ServerId, ev: &mut Vec<Event>) -> Widget
     let mut win = Window::new(
         SEARCH_WIN,
         Rect::new(300, 120, SEARCH_W, SEARCH_H),
-        "KDX File Search",
+        "Kadex File Search",
     );
     win.min_w = 360;
     win.min_h = 240;

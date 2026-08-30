@@ -135,7 +135,7 @@ pub fn open(
     let mut win = Window::new(
         WIN,
         Rect::new(260, 130, WIN_W, WIN_H),
-        format!("KDX Room Settings — {}", gtext::clip(name, gtext::CLIP_TITLE)),
+        format!("Kadex Room Settings — {}", gtext::clip(name, gtext::CLIP_TITLE)),
     );
     win.resizable = false;
     win.maximizable = false;

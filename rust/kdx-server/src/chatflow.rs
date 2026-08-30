@@ -1,7 +1,7 @@
 //! End-to-end tests for the one property a chat server has to have: **a line
 //! this server accepted is a line every member of the room receives.**
 //!
-//! This module exists because slice 6's verifier used `kdxd` as a fixture and
+//! This module exists because slice 6's verifier used `kadexd` as a fixture and
 //! found it losing relayed chat — *"a raw observer saw 92 of 15,556 lines, and
 //! 30 of a paced 250"* — and none of the four mechanisms that could have been
 //! responsible ([`crate::session::Budget`], [`crate::state::OUTBOX_MAX_BYTES`],
@@ -13,9 +13,9 @@
 //! # Why the server is started in-process
 //!
 //! The verifier's own scripts (`rust/target/artifacts/verify/loss_control.rs`)
-//! spawn `target/release/kdxd` and parse its log for the bound port. That works
+//! spawn `target/release/kadexd` and parse its log for the bound port. That works
 //! and it is not reproducible from `cargo test`: it needs a release build that
-//! may not exist, and a test that silently prints `SKIP: no kdxd` is a test
+//! may not exist, and a test that silently prints `SKIP: no kadexd` is a test
 //! that passes when the server is broken. [`Server::start`] binds a loopback
 //! port, builds the same [`State`](crate::state::State) `main` builds, and runs
 //! [`crate::accept_loop`] on a thread — the real handshake, the real session
@@ -47,7 +47,7 @@ use crate::Stop;
 // the fixture
 // ===========================================================================
 
-/// A `kdxd` on a loopback port, stopped when it is dropped.
+/// A `kadexd` on a loopback port, stopped when it is dropped.
 struct Server {
     port: u16,
     state: Arc<State>,
@@ -74,7 +74,7 @@ impl Server {
             let state = Arc::clone(&state);
             let stop = Arc::clone(&stop);
             thread::Builder::new()
-                .name("kdxd-test-accept".into())
+                .name("kadexd-test-accept".into())
                 .spawn(move || {
                     let _ = crate::accept_loop(&listener, &state, None, &stop);
                 })
@@ -309,7 +309,7 @@ fn a_paced_run_arrives_whole() {
     let srv = Server::start();
     let t = run(&srv, 250, Duration::from_millis(3), 1);
     let body = format!(
-        "kdxd chat relay, 250 lines paced 3 ms apart, one observer\n\
+        "kadexd chat relay, 250 lines paced 3 ms apart, one observer\n\
          \n\
          sent           {}\n\
          acked   0/0    {}\n\
@@ -357,7 +357,7 @@ fn a_flood_is_refused_and_never_silently_dropped() {
     // measure this server takes. Shouting at full frame size is.
     let t = run(&srv, 400, Duration::ZERO, 16 << 10);
     let body = format!(
-        "kdxd chat relay, 400 lines of 16 KiB as fast as one connection can send them\n\
+        "kadexd chat relay, 400 lines of 16 KiB as fast as one connection can send them\n\
          \n\
          sent           {}\n\
          acked   0/0    {}\n\
@@ -612,7 +612,7 @@ fn browsing_the_share_does_not_silence_you_in_chat() {
     artifact(
         "chat-crosstalk.txt",
         &format!(
-            "kdxd: {browsed} x 400 Get File List, then one 207 Send Chat Text\n\
+            "kadexd: {browsed} x 400 Get File List, then one 207 Send Chat Text\n\
              \n\
              the 207 was answered {verdict:?}   (want Some((0, 0)))\n\
              the observer heard it: {heard}\n\
@@ -707,7 +707,7 @@ fn four_shouters_and_one_observer() {
     let sent: usize = hands.into_iter().map(|h| h.join().unwrap_or(0)).sum();
     thread::sleep(Duration::from_millis(500));
     let body = format!(
-        "kdxd: 4 connections shouting 200-byte lines for 5 s, 1 observer\n\
+        "kadexd: 4 connections shouting 200-byte lines for 5 s, 1 observer\n\
          \n\
          207s sent      {sent}\n\
          acked   0/0    {}\n\

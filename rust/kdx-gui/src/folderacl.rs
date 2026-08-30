@@ -125,7 +125,7 @@ pub fn open(ui: &mut Ui, server: ServerId, ev: &mut Vec<Event>) -> WidgetId {
         })
     });
 
-    let mut win = Window::new(WIN, Rect::new(200, 90, WIN_W, WIN_H), "KDX Folder Access");
+    let mut win = Window::new(WIN, Rect::new(200, 90, WIN_W, WIN_H), "Kadex Folder Access");
     win.min_w = 560;
     win.min_h = 420;
     {

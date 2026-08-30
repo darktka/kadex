@@ -1,6 +1,6 @@
 #!/bin/sh
 #
-# Build the KDX client for macOS: the release binary AND the KDX.app bundle
+# Build the Kadex client for macOS: the release binary AND the Kadex.app bundle
 # around it, in one command.
 #
 #     ./build-macos-app.sh            build both
@@ -62,11 +62,11 @@ for a in "$@"; do
     esac
 done
 
-APP_NAME=KDX
-# Reverse-DNS from the repository this is built out of. NOT the vendor's:
-# Haxial's own identifier would collide with a real KDX install and would be a
-# claim to be their software, which this is not.
-BUNDLE_ID=com.github.tim.reverse-kdx
+APP_NAME=Kadex
+# Reverse-DNS for this application. NOT the vendor's: Haxial's own identifier
+# would collide with a real KDX install and would be a claim to be their
+# software, which this is not.
+BUNDLE_ID=com.github.tim.kadex
 BIN=kdx-gui
 
 # Respect CARGO_TARGET_DIR the way cargo does, so a shared target directory
@@ -179,9 +179,9 @@ cat > "$TMP" <<PLIST
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
-	<string>A clean-room KDX client. Not affiliated with Haxial.</string>
+	<string>Kadex: a clean-room client for the KDX and Hotline protocols. Not affiliated with Haxial.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>KDX voice chat sends your microphone to the person you called, and to nobody else: a call is a direct connection between the two clients (protocol.md section 9), so it does not pass through a server.</string>
+	<string>Kadex voice chat sends your microphone to the person you called, and to nobody else: a call is a direct connection between the two clients (protocol.md section 9), so it does not pass through a server.</string>
 </dict>
 </plist>
 PLIST
@@ -203,7 +203,7 @@ if install_if_changed "$ICNS" "$APP/Contents/Resources/$APP_NAME.icns"; then
     note "$APP_NAME.icns"
 fi
 
-# The executable is named KDX, not kdx-gui: CFBundleExecutable has to match the
+# The executable is named Kadex, not kdx-gui: CFBundleExecutable has to match the
 # file, and the process name a person sees in Activity Monitor and in a crash
 # report comes from the file rather than from the plist.
 if install_if_changed "$TARGET_DIR/release/$BIN" "$APP/Contents/MacOS/$APP_NAME"; then

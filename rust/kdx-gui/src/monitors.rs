@@ -55,8 +55,8 @@ impl Which {
 
     fn title(self) -> &'static str {
         match self {
-            Which::Connections => "KDX Connection Monitor",
-            Which::Processes => "KDX Process Monitor",
+            Which::Connections => "Kadex Connection Monitor",
+            Which::Processes => "Kadex Process Monitor",
         }
     }
 

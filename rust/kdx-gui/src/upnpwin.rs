@@ -67,7 +67,7 @@ pub fn is_open(ui: &Ui) -> bool {
 pub fn open(ui: &mut Ui, ev: &mut Vec<Event>) -> WidgetId {
     ui.windows_mut().close_window(WIN, ev);
     let th = ui.theme().clone();
-    let mut win = Window::new(WIN, Rect::new(240, 120, W, H), "KDX UPnP Journal");
+    let mut win = Window::new(WIN, Rect::new(240, 120, W, H), "Kadex UPnP Journal");
     win.min_w = 420;
     win.min_h = 240;
     {

@@ -605,7 +605,7 @@ pub fn open_new(ui: &mut Ui, server: ServerId, ev: &mut Vec<Event>) -> WidgetId 
     let mut w = Window::new(
         ids::NEW_ROOM_WIN,
         Rect::new(320, 200, DIALOG_W, 168),
-        "KDX New Chat Room",
+        "Kadex New Chat Room",
     );
     w.resizable = false;
     w.maximizable = false;
@@ -716,7 +716,7 @@ pub fn open_topic(
     let mut w = Window::new(
         ids::TOPIC_WIN,
         Rect::new(340, 240, DIALOG_W, 138),
-        "KDX Chat Topic",
+        "Kadex Chat Topic",
     );
     w.resizable = false;
     w.maximizable = false;
@@ -870,7 +870,7 @@ pub fn open_invite(
     let mut w = Window::new(
         ids::INVITE_WIN,
         Rect::new(360, 180, DIALOG_W, 236),
-        "KDX Invite To Chat",
+        "Kadex Invite To Chat",
     );
     w.resizable = false;
     w.maximizable = false;
@@ -1059,7 +1059,7 @@ pub fn open_delete(
 
     const W: i32 = 380;
     const H: i32 = 128;
-    let mut win = Window::new(DEL_WIN, Rect::new(340, 210, W, H), "KDX Delete Room");
+    let mut win = Window::new(DEL_WIN, Rect::new(340, 210, W, H), "Kadex Delete Room");
     win.resizable = false;
     win.maximizable = false;
     {

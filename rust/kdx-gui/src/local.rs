@@ -130,7 +130,7 @@ pub fn open_history(ui: &mut Ui, ev: &mut Vec<Event>) -> WidgetId {
 
     const W: i32 = 720;
     const H: i32 = 480;
-    let mut win = Window::new(HIST, Rect::new(180, 100, W, H), "KDX History");
+    let mut win = Window::new(HIST, Rect::new(180, 100, W, H), "Kadex History");
     win.min_w = 460;
     win.min_h = 300;
     {
@@ -233,7 +233,7 @@ pub fn open_all_servers(ui: &mut Ui, servers: &[ServerState], ev: &mut Vec<Event
     let th = ui.theme().clone();
     const W: i32 = 560;
     const H: i32 = 300;
-    let mut win = Window::new(ALL, Rect::new(240, 140, W, H), "KDX All Servers");
+    let mut win = Window::new(ALL, Rect::new(240, 140, W, H), "Kadex All Servers");
     win.min_w = 380;
     win.min_h = 200;
     {

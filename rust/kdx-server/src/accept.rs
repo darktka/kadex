@@ -55,7 +55,7 @@ pub use responder::{
 /// belongs next to it — see [`Gate`].
 pub const DEFAULT_MAX_IN_FLIGHT: usize = 64;
 
-/// What `kdxd` looks up a key with. Named here so the trait object in
+/// What `kadexd` looks up a key with. Named here so the trait object in
 /// `main.rs` keeps its old spelling.
 pub use kdx_net::accept::KeyLookup;
 

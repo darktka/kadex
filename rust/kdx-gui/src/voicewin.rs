@@ -89,7 +89,7 @@ pub fn is_open(ui: &Ui) -> bool {
 pub fn open(ui: &mut Ui, ev: &mut Vec<Event>) -> WidgetId {
     ui.windows_mut().close_window(WIN, ev);
     let th = ui.theme().clone();
-    let mut win = Window::new(WIN, Rect::new(300, 160, W, H), "KDX Voice Controls");
+    let mut win = Window::new(WIN, Rect::new(300, 160, W, H), "Kadex Voice Controls");
     win.min_w = 380;
     win.min_h = 260;
     {

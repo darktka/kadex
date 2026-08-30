@@ -1473,7 +1473,7 @@ fn trace_writer(path: &Path) -> io::Result<Trace> {
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(
         f,
-        "# KDX session trace: direction, opcode, length, payload hex"
+        "# Kadex session trace: direction, opcode, length, payload hex"
     )?;
     Ok(Box::new(move |dir: Dir, msgtype: i64, payload: &[u8]| {
         let name = u32::try_from(msgtype)
@@ -2165,7 +2165,7 @@ mod tests {
             t(Dir::Tx, i64::from(op::SEND_CHAT_TEXT), &[0xde, 0xad]);
         }
         let body = fs::read_to_string(&path).expect("read it back");
-        assert!(body.starts_with("# KDX session trace"), "{body}");
+        assert!(body.starts_with("# Kadex session trace"), "{body}");
         assert!(body.contains("TX 207  "), "{body}");
         assert!(body.contains("Send Chat Text"), "{body}");
         assert!(body.contains("len=2"), "{body}");

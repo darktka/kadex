@@ -1,4 +1,4 @@
-//! `kdxd` — the daemon that ties the KDX server together (protocol.md §3, §4,
+//! `kadexd` — the daemon that ties the KDX server together (protocol.md §3, §4,
 //! §6, §7.10).
 //!
 //! This file owns four things and deliberately nothing else: the command line,
@@ -650,7 +650,7 @@ fn main() -> ExitCode {
             ExitCode::from(EXIT_OK)
         }
         Ok(Action::Version) => {
-            println!("kdxd {VERSION}");
+            println!("kadexd {VERSION}");
             ExitCode::from(EXIT_OK)
         }
         Ok(Action::Run(a)) => match run(*a) {
@@ -662,16 +662,16 @@ fn main() -> ExitCode {
         },
         Err(e) => {
             fail(&e);
-            note("try `kdxd --help`.");
+            note("try `kadexd --help`.");
             ExitCode::from(EXIT_USAGE)
         }
     }
 }
 
 const USAGE: &str = "\
-kdxd — a KDX server (protocol.md)
+kadexd — a KDX server (protocol.md)
 
-Usage: kdxd [OPTIONS]
+Usage: kadexd [OPTIONS]
 
 Options:
   --listen ADDR:PORT      where to listen (default 0.0.0.0:10700). A bare port
@@ -814,7 +814,7 @@ fn parse(args: &[String]) -> Result<Action, String> {
                 return Err(if other.starts_with('-') {
                     format!("unknown option {other:?}")
                 } else {
-                    format!("unexpected argument {other:?}; kdxd takes options only")
+                    format!("unexpected argument {other:?}; kadexd takes options only")
                 })
             }
         }
@@ -1166,12 +1166,12 @@ fn run(a: Args) -> Result<(), String> {
     // janitor exits on its own within `STOP_POLL`, and the console is parked in
     // a blocking read on stdin that nothing but input can wake — joining it
     // would hang `quit` until someone pressed return a second time.
-    spawn_named("kdxd-janitor", {
+    spawn_named("kadexd-janitor", {
         let state = Arc::clone(&state);
         let stop = Arc::clone(&stop);
         move || janitor(&state, &stop)
     });
-    spawn_named("kdxd-console", {
+    spawn_named("kadexd-console", {
         let state = Arc::clone(&state);
         let stop = Arc::clone(&stop);
         move || console(&state, &stop)
@@ -1414,7 +1414,7 @@ fn accept_loop(
         let st = Arc::clone(state);
         let sh = share.map(Arc::clone);
         let spawned = thread::Builder::new()
-            .name(format!("kdxd-session {peer}"))
+            .name(format!("kadexd-session {peer}"))
             // The admission moves into the thread, which frees both halves as
             // soon as the handshake is over — not when the session is (see
             // [`GATE`]).
@@ -2505,7 +2505,7 @@ mod tests {
         fn new(tag: &str, body: &str) -> TempFile {
             let mut p = std::env::temp_dir();
             p.push(format!(
-                "kdxd-arg-{tag}-{}-{:?}",
+                "kadexd-arg-{tag}-{}-{:?}",
                 std::process::id(),
                 std::thread::current().id()
             ));
@@ -3102,7 +3102,7 @@ mod tests {
         //   * §7.5 byte 9 `0x40` is what the 505 Get Account Class List
         //     handler tests (`session.rs`). `privileges::ALL` is folded from
         //     `BITS`, which deliberately omits this position because its label
-        //     is inferred — so the only account kdxd could create was refused
+        //     is inferred — so the only account kadexd could create was refused
         //     its own class list, and the vendor client's Create Newsgroup
         //     stayed greyed out. The stock Administrator class carries byte
         //     9 = 0xe0, so a real server's administrator holds it.
@@ -3247,7 +3247,7 @@ mod tests {
         // Both would make one of them vanish silently.
         assert!(parse(&args(&["--greeting", "x", "--greeting-file", "y"])).is_err());
         // A file that is not there fails the start, not the first login.
-        assert!(parse(&args(&["--greeting-file", "/no/such/kdxd-greeting"])).is_err());
+        assert!(parse(&args(&["--greeting-file", "/no/such/kadexd-greeting"])).is_err());
     }
 
     #[test]
@@ -3609,7 +3609,7 @@ mod tests {
         fn new(tag: &str) -> TempDir {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let n = N.fetch_add(1, Ordering::Relaxed);
-            let p = std::env::temp_dir().join(format!("kdxd-{}-{tag}-{n}", std::process::id()));
+            let p = std::env::temp_dir().join(format!("kadexd-{}-{tag}-{n}", std::process::id()));
             let _ = std::fs::remove_dir_all(&p);
             std::fs::create_dir_all(&p).expect("a temp dir");
             TempDir(p)

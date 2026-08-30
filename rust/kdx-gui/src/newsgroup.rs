@@ -409,9 +409,9 @@ pub fn open(
         WIN,
         Rect::new(300, 140, WIN_W, WIN_H),
         if editing == 0 {
-            "KDX New Newsgroup"
+            "Kadex New Newsgroup"
         } else {
-            "KDX Edit Newsgroup"
+            "Kadex Edit Newsgroup"
         },
     );
     // A form has nothing to expand into, and the grid is 32 rows at the most —
@@ -720,7 +720,7 @@ pub fn open_delete(
     let mut win = Window::new(
         DELETE_WIN,
         Rect::new(340, 210, DELETE_W, DELETE_H),
-        "KDX Delete Newsgroup",
+        "Kadex Delete Newsgroup",
     );
     win.resizable = false;
     win.maximizable = false;

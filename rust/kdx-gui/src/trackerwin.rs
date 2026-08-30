@@ -69,7 +69,7 @@ pub fn is_open(ui: &Ui) -> bool {
 pub fn open(ui: &mut Ui, where_from: &str, ev: &mut Vec<Event>) -> WidgetId {
     ui.windows_mut().close_window(WIN, ev);
     let th = ui.theme().clone();
-    let mut win = Window::new(WIN, Rect::new(150, 100, W, H), "KDX Servers");
+    let mut win = Window::new(WIN, Rect::new(150, 100, W, H), "Kadex Servers");
     win.min_w = 520;
     win.min_h = 300;
     {

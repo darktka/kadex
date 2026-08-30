@@ -208,7 +208,7 @@ pub enum Action {
 // =============================================================================
 
 /// The window's geometry, `connect_window` verbatim: `Window(220, 60, 402, 262,
-/// title="KDX Connect")`.
+/// title="Kadex Connect")`.
 const GEOM: Rect = Rect::new(220, 60, 400, 242);
 
 /// The four rows, top to bottom. The order is load-bearing: the address book
@@ -264,7 +264,7 @@ pub fn close(ui: &mut Ui, ev: &mut Vec<Event>) {
 }
 
 fn build(th: &Theme, ident: &Identity) -> Window {
-    let mut win = Window::new(WIN, GEOM, "KDX Connect");
+    let mut win = Window::new(WIN, GEOM, "Kadex Connect");
     let c: &mut Panel = win.content_mut();
 
     // The Python's defaults, minus the pre-filled admin login. `127.0.0.1`

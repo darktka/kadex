@@ -480,19 +480,19 @@ fn the_default_button_puts_it_back() {
     assert_eq!(
         ui.theme().theme_values(),
         Theme::default().theme_values(),
-        "KDX Default did not restore the theme"
+        "Kadex Default did not restore the theme"
     );
     assert_eq!(
         witness(&ui),
         plain,
-        "KDX Default did not repaint what was already open"
+        "Kadex Default did not repaint what was already open"
     );
     assert!(
         !settings_text(&root).contains("appearance = "),
         "the settings file still names an appearance:\n{}",
         settings_text(&root)
     );
-    assert_eq!(label_text(&ui, A_STATUS), "wearing the KDX default");
+    assert_eq!(label_text(&ui, A_STATUS), "wearing the Kadex default");
 }
 
 /// The choice survives a restart — which is the only thing the setting is for.

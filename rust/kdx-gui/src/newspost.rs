@@ -277,9 +277,9 @@ pub fn open(
         WIN,
         Rect::new(300, 150, WIN_W, WIN_H),
         if reply_to.is_some() {
-            "KDX Reply"
+            "Kadex Reply"
         } else {
-            "KDX Post News Message"
+            "Kadex Post News Message"
         },
     );
     win.min_w = MIN_W;

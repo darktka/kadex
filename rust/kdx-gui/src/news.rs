@@ -663,7 +663,7 @@ pub fn open(ui: &mut Ui, servers: &[&ServerState], ev: &mut Vec<Event>) -> Widge
     let mut win = Window::new(
         WIN,
         Rect::new(180, 40, WIN_W, WIN_H),
-        "KDX News",
+        "Kadex News",
     );
     win.min_w = MIN_W;
     win.min_h = MIN_H;
