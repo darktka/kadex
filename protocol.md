@@ -4521,55 +4521,70 @@ carrying the field0 of the 702 that asked for it. This matters because a client
 may have several group requests outstanding.
 
 **Registration (server -> tracker) is UDP.** A server with "Register with
-Trackers" ticked sends a **128-byte UDP datagram to the tracker's port**
-(10800), repeated every few minutes (about seven, measured between two
-registrations that differed only in the user count). Its Trackers settings panel supplies a name,
-comments, address, login, password and the groups to register in.
+Trackers" ticked sends a **UDP datagram to the tracker's port** (10800) at
+startup and then every ~7 minutes. Its length varies with the strings it
+carries — 80 bytes for a short name, 128 for the vectors in
+`captures/tracker/udp-reg-*.bin`. The Trackers settings panel supplies a name,
+comments, login, password and the groups; the tracker's own address is *not* in
+the datagram — the tracker records the packet's source IP as the server's, like
+Hotline.
 
-`CONFIRMED` — the datagram is **ECB with the KDX block cipher**: two
-registrations differing only in content differ in exactly two of the eight
-16-byte blocks, and identical content produces identical bytes, which is the
-signature of ECB with no per-message nonce. `captures/tracker/udp-reg-*.bin`.
+`CONFIRMED 2026-08-30` — **the datagram is obfuscated with a keyless keystream,
+not the block cipher.** There is no key at all. `KDXServer.lexe` fcn
+`0x0804a454(dst, src, len)` XORs each little-endian 32-bit word with
+`bswap32(state)`, where `state` starts at a baked-in seed and steps through an
+LCG (in-place twin at `0x0804a4b4`):
 
-`OPEN` — **the key is not one we hold, and it is not a cheap derivation.**
-`tools/tracker/keysearch.py` tries 56 candidates against a captured datagram in
-both cipher directions — the guest key (which the *client* uses for its TCP link
-to the same tracker), `master_key` of the tracker login, password, program
-names, "Haxial", "KDX", the server name, the story blob and its digest, all
-zeros, all ones — and scores each decryption for looking like a registration
-record. Nothing rises above noise: the best candidate scores 62 where a random
-wrong key scores about 47, and no decryption contains readable text. Rerun it
-with new guesses before reaching for a debugger; it costs seconds.
+```
+state = 0xa5a16c4a
+for word i in 0 .. len//4:
+    out[i] = in[i] XOR bswap32(state)
+    state  = (state * 0x41d28485 + 0x322b) mod 2**32
+```
 
-`CONFIRMED` (negative) — **the tracker side is a dead end, and replaying a
-captured datagram gets nowhere.** Running `KDXTrackerServ.lexe` under gdb with
-breakpoints on its block cipher — located by matching the server's cipher
-prologue, one hit each, so there is no second inlined copy — and replaying
-`captures/tracker/udp-reg-*.bin` into port 10800: `recvfrom` fires, the tracker
-reads all 128 bytes, and **neither the encrypt nor the decrypt core is called**,
-across both distinct datagrams, repeated sends, and source ports 10700/10701/1024.
-The directory does not change. A normal TCP tracker read fires both cores many
-times, so the hooks and the addresses are right. Whatever rejects a replayed
-registration runs on the raw bytes before the cipher, so there is nothing to
-watch on the tracker: it never processes them. This does not weaken the ECB
-finding above — that was read off the captured ciphertext and never depended on
-the tracker decrypting anything (`captures/rust-tracker-key/EVIDENCE.txt`).
+The seed and constants are constants, so the keystream is identical for every
+server and every datagram, and XOR makes it its own inverse.
+`tools/tracker/registration.py` builds and parses one; it decodes both a
+datagram caught live and the older `udp-reg-*.bin` to clean `%KDX` records, and
+re-encoding round-trips exactly. **The datagram layout:**
 
-**The route that will settle it** is therefore the server side, unchanged: the
-server encrypts through the same block cipher as everything else, and
-`tools/frida/cipherpair.gdb` already captures a `(ctx, plaintext, ciphertext)`
-triple from it *and* dumps the expanded key. Run a server with **no clients
-connected** and the registration is the only cipher traffic there is, so the
-triple is unambiguous. That yields three things at once: the datagram's
-plaintext layout (the actual prize — the format is what registration needs), a
-definitive oracle for testing key derivations offline, and the expanded key
-schedule itself. The one piece of scaffolding it needs is a server configured to
-*Register with Trackers*, which is set through the vendor client's *Server
-Settings → Trackers* panel — a GUI step, and the reason this is still open: it
-takes the vendor client driven on a screen, not a headless probe.
+```
++0x00  "%KDX"                 magic
++0x04  version u16 = 0x0010   then reserved
++0x08  16-byte id             per server run — the ONLY field that differs
+                              between two registrations of the same server
+                              (which is udp-reg-2 differing from udp-reg-0/1)
++0x18  port u16               transaction port 10700 (0x29cc), in a u32
++0x1c  ...                    user count, TLS port, ... — zero on an idle
+                              single-volume server
++0x34  u8 login_len
++0x35  u8 name_len
++0x36  u8 desc_len
++0x38  u8 group_len
++0x40  login, name, description, group   concatenated, in that order
+```
 
-Reading a tracker, which is what the manual describes and what a client needs,
-is complete; only *registering* a server is blocked.
+How it was caught: the vendor SERVER runs fine natively (only the client
+segfaults on a modern host), so a fresh server was configured to register with a
+local `KDXTrackerServ` (via the vendor client's *Server Settings → Trackers*,
+which grew `KDXServer.stg` from 476 to 532 bytes), then run alone under gdb with
+no clients — the registration was the only traffic. It fires at **startup**, not
+only on the timer. `sendto` carried an 80-byte datagram to :10800 and **none of
+the three known cipher routines was called** (ENC `0x0806565c`, DEC `0x08066024`,
+HDR `0x0804a510`); the transform was read from the `0x0804a454` call just before
+the send (`captures/tracker/EVIDENCE-solved.txt`, `udp-reg-live-80.bin`).
+
+This retires the earlier `ECB with the KDX block cipher` reading: a fixed
+keystream is deterministic and per-position too, so "identical content ->
+identical bytes, two blocks differ" was the keystream's signature mistaken for
+ECB-no-nonce. It also explains the tracker-side dead end — replaying a datagram
+never hit the tracker's block cipher (`captures/rust-tracker-key/EVIDENCE.txt`)
+because **registration never uses the block cipher at all**.
+
+Both directions are now complete: reading a tracker (the TCP 700–703 the manual
+describes) and **registering a server** (this UDP datagram). A clean-room server
+can register — fill the record, apply the keystream, send 80–128 bytes to the
+tracker's :10800.
 
 `CONFIRMED` — **the greeting (message of the day) is the section after the
 strings**, and it is what §6.7a's writer used to refuse to touch. Recovered by
