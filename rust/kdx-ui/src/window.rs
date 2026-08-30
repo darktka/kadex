@@ -1872,7 +1872,7 @@ impl WindowSet {
             let dock = Window::new(
                 DOCK_WINDOW_ID,
                 Rect::new(20, self.screen.1 - 200, 210, 8),
-                "KDX Dock",
+                "Kadex Dock",
             )
             .closable(false)
             .minimizable(false)
@@ -3959,6 +3959,6 @@ mod tests {
         // inside the crate that nothing else uses and nobody would find.
         let path = artifact_path("sheet.png");
         let buf = ui.render_sheet(Some(&path));
-        assert_golden("sheet", &buf, 0x5ac0_0461_63d2_e22b);
+        assert_golden("sheet", &buf, 0xe715_40cb_fb4f_421e);
     }
 }
