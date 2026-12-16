@@ -9,7 +9,7 @@ members = [
 edition = "2021"
 rust-version = "1.75"
 license = "MIT"
-repository = "https://github.com/tim/reverse_KDX"
+repository = "https://github.com/darktka/kadex"
 
 [profile.release]
 lto = true

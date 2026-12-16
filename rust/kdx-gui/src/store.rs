@@ -1025,14 +1025,14 @@ mod tests {
         // Local time and no zone — exactly what `kdxlog.py` writes.
         fs::write(
             dir.join("public.log"),
-            "2026-08-21T09:14:02\tmsg\tTim\tso the transfer worked after all\n\
+            "2026-08-21T09:14:02\tmsg\twren\tso the transfer worked after all\n\
              2026-08-21T09:14:35\tsys\t\t* Someone joined *\n",
         )
         .unwrap();
         let log = Log::new(&d, "kdx.example_10700", "public");
         let rows = log.all();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].who, "Tim");
+        assert_eq!(rows[0].who, "wren");
         assert_eq!(rows[1].kind, LogKind::Note);
     }
 

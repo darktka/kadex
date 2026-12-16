@@ -93,7 +93,7 @@ CMD=kadex
 # install and would be a claim to be their software, which this is not. On Linux
 # it is also the .desktop basename, so the two platforms agree on one identifier
 # for one application.
-APP_ID=com.github.tim.kadex
+APP_ID=com.github.darktka.kadex
 
 BINDIR=$PREFIX/bin
 DATADIR=$PREFIX/share

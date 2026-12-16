@@ -2,7 +2,7 @@
 
 A port of `impl/` to Rust, for the reason the project exists in the first
 place: KDX was a thing you downloaded and ran, and a single binary with no
-runtime is that. Decided in `IDEAS.md` §8; started 2026-08-21.
+runtime is that. Decided in `docs/IDEAS.md` §8; started 2026-08-21.
 
 ## Where it is
 
@@ -68,7 +68,7 @@ see *Building the client on macOS* below for the one thing cargo cannot do.
 **On Linux, `./install-linux.sh`** does the same job through the freedesktop
 mechanisms instead, and `./install-linux.sh --check` reports what the machine is
 missing: voice, the clipboard and Open URL are all helper programs there, where
-macOS links a framework. `MOVING-TO-LINUX.md` at the repository root is the rest
+macOS links a framework. `docs/MOVING-TO-LINUX.md` at the repository root is the rest
 of it.
 
 It keeps `~/.kdx`: `settings.conf` (`key = value` lines, not JSON),
@@ -651,7 +651,7 @@ real store's cost byte to check.
 
 ## The IRC bridge, first half: `kdxrelay`
 
-`IRC-RELAY.md`'s program, ported from `impl/kdxrelay.py`. One KDX room
+`docs/IRC-RELAY.md`'s program, ported from `impl/kdxrelay.py`. One KDX room
 mirrored into one IRC channel, both ways, with the speaker's name on it and
 `/me` crossing as an action.
 
@@ -717,7 +717,7 @@ that gets kicked.
 
 ## The IRC bridge, second half: `kdxirc`
 
-`IRC-GATEWAY.md`'s program, ported from `impl/kdxirc.py`. Not a bot this time:
+`docs/IRC-GATEWAY.md`'s program, ported from `impl/kdxirc.py`. Not a bot this time:
 an **IRC server** that speaks KDX out the back, so any IRC client is a full KDX
 user — rooms are channels, users are nicks, private messages are queries.
 
@@ -783,7 +783,7 @@ leaving, and the backlog replayed on the next join:
 gives `kdxrelay` TLS without a crate has no server-side twin, because `openssl
 s_server` cannot be handed an already-accepted socket — it binds a port of its
 own and accepts for itself, which is a different program and not a filter. The
-honest answer is a terminator in front, and `IRC-GATEWAY.md` gives the stunnel
+honest answer is a terminator in front, and `docs/IRC-GATEWAY.md` gives the stunnel
 recipe. That is also better advice than a self-signed certificate every IRC
 client refuses.
 
@@ -797,7 +797,7 @@ administrator's, so there was no topic to test with.
 
 ## Voice, on real Linux hardware at last
 
-`MOVING-TO-LINUX.md` named one thing the move was worth doing early for: the
+`docs/MOVING-TO-LINUX.md` named one thing the move was worth doing early for: the
 Linux voice path had never been run against a real device. macOS takes a
 hand-written CoreAudio backend; Linux pipes raw 11025 Hz mono `s16le` to
 `paplay`/`parecord`, and the plumbing around that was tested through an `sh`
@@ -920,7 +920,7 @@ plays all five through the same `play` the client calls.
 **The argument list is checked on this machine**: the exact `paplay --raw
 --rate=11025 --channels=1 --format=s16le` from `audio::PLAYERS`, handed the
 exact bytes `sounds::samples` produces, exits 0. That is half of what
-`MOVING-TO-LINUX.md` §3 says has never been done — the Linux audio path and the
+`docs/MOVING-TO-LINUX.md` §3 says has never been done — the Linux audio path and the
 Rust plumbing around it, run together for the first time. The other half is
 whether anybody can hear it, and that still wants a person and a headset.
 

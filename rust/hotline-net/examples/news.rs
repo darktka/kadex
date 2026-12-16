@@ -1,4 +1,4 @@
-//! News against Mobius in Docker — `hotline-protocol.md` §10:
+//! News against Mobius in Docker — `docs/hotline-protocol.md` §10:
 //!
 //! ```text
 //! cargo run -p hotline-net --example news -- 127.0.0.1 --trace-dir ../captures/hotline

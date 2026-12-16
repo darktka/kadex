@@ -1,4 +1,4 @@
-//! Put one local file on a Hotline server's root (`hotline-protocol.md`
+//! Put one local file on a Hotline server's root (`docs/hotline-protocol.md`
 //! §9.6), streamed: a 203, then the container and the data on port + 1.
 //! For seeding a test server with something big enough to cancel a
 //! download of and Retry.

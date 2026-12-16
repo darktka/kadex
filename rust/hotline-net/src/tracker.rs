@@ -1,5 +1,5 @@
 //! Asking a tracker for its listing, and telling one about a server
-//! (`hotline-protocol.md` §11). Both are one exchange and no session.
+//! (`docs/hotline-protocol.md` §11). Both are one exchange and no session.
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};

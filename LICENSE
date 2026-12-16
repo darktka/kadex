@@ -1,0 +1,35 @@
+MIT License
+
+Copyright (c) 2026 darktka
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+This licence covers the specification (protocol.md, docs/hotline-protocol.md),
+the implementations (impl/, rust/), and the tooling in this repository.
+
+It does not extend to:
+
+  * the Haxial KDX binaries, which are 2004 abandonware whose copyright was
+    never released and which are not distributed here;
+  * captured payloads containing other people's text, which appear under
+    captures/ as test vectors and remain the property of their authors;
+  * the Haxial name and marks, which belong to their authors. This project is
+    not affiliated with Haxial Software.

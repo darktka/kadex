@@ -290,7 +290,7 @@ fn a_tracker_is_browsed_from_the_connect_box() {
     assert!(status(&ui).contains("General"), "status was {:?}", status(&ui));
 }
 
-/// A **Hotline** tracker in the same browser (`hotline-protocol.md` §11):
+/// A **Hotline** tracker in the same browser (`docs/hotline-protocol.md` §11):
 /// `hotline://` with the Tracker box ticked, one group for the whole
 /// listing, and the servers in it read across two batches. Picking one
 /// fills the connect box with a `hotline://` address, so Connect dials

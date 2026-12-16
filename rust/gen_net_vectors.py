@@ -976,7 +976,7 @@ for count in (0, 1, 3):
 # constant offset walks into the middle of a string. Lengths are varied
 # deliberately - 2/5/9/3 in one row, an empty Mac type and creator in another,
 # both u8 caps in a third - because equal lengths let a wrong stride land
-# correctly by coincidence (HANDOFF.md, rule 5).
+# correctly by coincidence (docs/HANDOFF.md, rule 5).
 UPLOADS = [
     # dest, filename, size, mime, ftype, creator
     ([], "a.txt", 0, "text/plain", "", ""),

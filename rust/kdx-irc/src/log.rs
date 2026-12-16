@@ -9,7 +9,7 @@
 //! > ISO timestamp first so it sorts and so a date can be found with `grep`.
 //!
 //! ```text
-//! 2026-08-21T09:14:02Z  msg  Tim      so the transfer worked after all
+//! 2026-08-21T09:14:02Z  msg  wren     so the transfer worked after all
 //! 2026-08-21T09:14:35Z  msg  Someone  yes, second time
 //! ```
 //!
@@ -22,7 +22,7 @@
 //!
 //! So it is written twice and pinned by its tests to the exact bytes, column
 //! by column and character by character — which is what "the same format" has
-//! to mean for a file somebody greps. `IRC-RELAY.md` promises the bridged
+//! to mean for a file somebody greps. `docs/IRC-RELAY.md` promises the bridged
 //! conversation is readable afterwards *"in the same log format the client and
 //! the IRC gateway use"*, and that is a promise about the file and not about
 //! which function wrote it.
@@ -314,14 +314,14 @@ mod tests {
     fn a_line_is_the_pythons_four_tab_separated_columns() {
         let d = dir("format");
         let log = Log::open(&d, "kdx.example_10700", "#ourhouse");
-        assert!(log.append("Tim", "so the transfer worked", Kind::Msg, 1_787_303_642));
+        assert!(log.append("wren", "so the transfer worked", Kind::Msg, 1_787_303_642));
         assert!(log.append("Someone", "waves", Kind::Action, 1_787_303_675));
         assert!(log.append("", "reconnected", Kind::Note, 1_787_303_680));
 
         let got = fs::read_to_string(log.path()).expect("the file");
         assert_eq!(
             got,
-            "2026-08-21T09:14:02Z\tmsg\tTim\tso the transfer worked\n\
+            "2026-08-21T09:14:02Z\tmsg\twren\tso the transfer worked\n\
              2026-08-21T09:14:35Z\tact\tSomeone\twaves\n\
              2026-08-21T09:14:40Z\tsys\t\treconnected\n"
         );

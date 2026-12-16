@@ -1097,11 +1097,11 @@ mod clip_tests {
     use std::time::Instant;
 
     /// A string under the cap comes back as itself: this is on the path of
-    /// every nickname in every list, and a client that ellipsised `"tim"`
+    /// every nickname in every list, and a client that ellipsised `"darktka"`
     /// would be visibly wrong before it was ever slow.
     #[test]
     fn a_short_string_is_untouched() {
-        assert_eq!(clip("tim", CLIP_CELL), "tim");
+        assert_eq!(clip("darktka", CLIP_CELL), "darktka");
         assert_eq!(clip("", CLIP_CELL), "");
         assert_eq!(clip("exactly", 7), "exactly");
     }

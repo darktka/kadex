@@ -7,7 +7,7 @@
 //!
 //! Then point an IRC client at `127.0.0.1:6667` with the **server password**
 //! set to `login:password`, and you are on the KDX server: rooms are channels,
-//! users are nicks, private messages are queries. `IRC-GATEWAY.md` is the
+//! users are nicks, private messages are queries. `docs/IRC-GATEWAY.md` is the
 //! manual and `impl/kdxirc.py` is what this is a port of.
 //!
 //! # One KDX session per connection, and why that is the whole design
@@ -116,7 +116,7 @@ fn main() -> ExitCode {
 }
 
 const USAGE: &str = "\
-kdxirc — be an IRC server, speak KDX out the back (IRC-GATEWAY.md)
+kdxirc — be an IRC server, speak KDX out the back (docs/IRC-GATEWAY.md)
 
 Usage: kdxirc [OPTIONS]
 

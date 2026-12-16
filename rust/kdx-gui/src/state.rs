@@ -1194,7 +1194,7 @@ pub fn apply(st: &mut ServerState, ev: &NetEvent, c: &mut dyn Compose) -> Change
 
 
         // A line the server formatted itself (Hotline's 106,
-        // `hotline-protocol.md` §6.1). No prefix, no markdown: the name is in
+        // `docs/hotline-protocol.md` §6.1). No prefix, no markdown: the name is in
         // the text, and an emote line begins `*** `, which the markdown would
         // read as emphasis. Bounded like `Chat`'s body, for the same reason.
         NetEvent::ChatLine { chat_id, text } => {

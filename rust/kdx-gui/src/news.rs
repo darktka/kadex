@@ -1144,7 +1144,7 @@ pub enum Action {
 impl Action {
     /// What this action asks the session for, if anything. A command and
     /// not a frame: the KDX worker sends a 605/607/612 for these, a Hotline
-    /// worker its own transactions (`hotline-protocol.md` §10).
+    /// worker its own transactions (`docs/hotline-protocol.md` §10).
     pub fn command(&self) -> Option<NetCmd> {
         match *self {
             Action::Expand { fetch: true, .. } | Action::RefreshAll => Some(NetCmd::NewsGroups),

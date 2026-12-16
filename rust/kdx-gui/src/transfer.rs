@@ -402,7 +402,7 @@ impl Transfer {
     /// there. A download cannot: the 412 request has no offset the server
     /// honours, so continuing one means fetching it again from the start.*
     /// A Hotline download is the exception: its 202 carries an offset the
-    /// server honours (`hotline-protocol.md` §9.4), so [`Transfer::resumable`]
+    /// server honours (`docs/hotline-protocol.md` §9.4), so [`Transfer::resumable`]
     /// rows continue too.
     pub fn resume_note(&self) -> &'static str {
         match self.dir {
@@ -736,7 +736,7 @@ impl From<&Creds> for Link {
 }
 
 // =============================================================================
-// Hotline transfers (hotline-protocol.md §9.4–§9.6)
+// Hotline transfers (docs/hotline-protocol.md §9.4–§9.6)
 // =============================================================================
 //
 // The same engine — the sink, the atomics, the `XferMsg`s, the `.part` and

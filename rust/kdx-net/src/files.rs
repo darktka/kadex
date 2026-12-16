@@ -4618,7 +4618,7 @@ mod tests {
     /// The path block is found by **walking** the four strings, not by
     /// indexing a constant.
     ///
-    /// Rule 5 of `HANDOFF.md`: give the strings distinct lengths, or a wrong
+    /// Rule 5 of `docs/HANDOFF.md`: give the strings distinct lengths, or a wrong
     /// stride walks correctly by coincidence. 2/5/9/3 here, and the assertion
     /// is on the offset itself rather than only on what came out of it.
     #[test]

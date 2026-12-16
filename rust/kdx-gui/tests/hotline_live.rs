@@ -5,7 +5,7 @@
 //! KDX worker. `tests/live_client.rs` is the KDX twin of this file.
 //!
 //! **The server is Mobius in Docker on `127.0.0.1:5500`**
-//! (`hotline-protocol.md` §0), which this project runs; no public Hotline
+//! (`docs/hotline-protocol.md` §0), which this project runs; no public Hotline
 //! server is a target. If nothing answers on 5500 this prints `SKIP` and
 //! returns — a missing fixture is not a broken port.
 //!
@@ -96,7 +96,7 @@ fn click(ui: &mut Ui, win: kdx_ui::WidgetId, r: Rect, dx: i32, dy: i32, ev: &mut
 #[test]
 fn the_client_logs_into_mobius_and_holds_a_conversation() {
     if !mobius_is_up() {
-        println!("SKIP: nothing on {MOBIUS} — run Mobius in Docker first (hotline-protocol.md §0)");
+        println!("SKIP: nothing on {MOBIUS} — run Mobius in Docker first (docs/hotline-protocol.md §0)");
         return;
     }
     // The probe was a connection; the server's per-address limit (§12).
@@ -180,7 +180,7 @@ fn the_client_logs_into_mobius_and_holds_a_conversation() {
 
     // --- 4. and it comes back, formatted by the SERVER ----------------------
     //
-    // `hotline-protocol.md` §6.1: the 106 carries `name:  text`, and the
+    // `docs/hotline-protocol.md` §6.1: the 106 carries `name:  text`, and the
     // client shows it as it is — no `<name> ` of its own.
     assert!(
         pump_until(&mut c, &mut ui, "the server's echo", |_, ui| rows(ui, ids::chat_log(1))

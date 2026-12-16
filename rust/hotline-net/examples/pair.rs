@@ -1,5 +1,5 @@
 //! Two sessions on one server, in one process — the rest of
-//! `hotline-protocol.md` §13, against Mobius in Docker:
+//! `docs/hotline-protocol.md` §13, against Mobius in Docker:
 //!
 //! ```text
 //! cargo run -p hotline-net --example pair -- 127.0.0.1 --trace-dir ../captures/hotline

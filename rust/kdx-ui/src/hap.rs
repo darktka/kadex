@@ -667,7 +667,7 @@ mod tests {
     #[test]
     fn standard_hap_is_the_windows_classic_look() {
         // The file the three anchors were identified from. If this ever stops
-        // holding, the anchors are wrong and THEMES.md has to change with them.
+        // holding, the anchors are wrong and docs/THEMES.md has to change with them.
         let Some(dir) = vendor_dir() else {
             eprintln!("SKIP: no vendor/ appearances (vendor/ is gitignored)");
             return;

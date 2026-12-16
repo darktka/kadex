@@ -336,7 +336,7 @@ fn derive(passphrase: &[u8], env: &Envelope) -> Result<[u8; 32], StoreError> {
 /// A cursor that refuses rather than panicking.
 ///
 /// Every read is bounds-checked and the walk is required to land exactly on the
-/// end of the payload ([`Reader::finish`]) — `HANDOFF.md` rule 4, applied to a
+/// end of the payload ([`Reader::finish`]) — `docs/HANDOFF.md` rule 4, applied to a
 /// file instead of to a frame. A decoder that stops early looks perfectly
 /// healthy when you only print the first account.
 struct Reader<'a> {
@@ -912,7 +912,7 @@ mod tests {
 
     /// A snapshot with something in every field, and with **distinct string
     /// lengths** so a wrong stride cannot walk correctly by coincidence
-    /// (`HANDOFF.md` rule 5).
+    /// (`docs/HANDOFF.md` rule 5).
     fn full_snapshot() -> Snapshot {
         let state = State::in_memory(ServerConfig {
             name: "A Server".to_string(),

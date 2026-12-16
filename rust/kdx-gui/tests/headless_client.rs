@@ -664,7 +664,7 @@ fn a_rooms_history_is_replayed_once_and_marked_as_history() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("Public_Chat.log"),
-        "2026-08-20T09:14:02Z\tmsg\tTim\tso the transfer worked after all\n\
+        "2026-08-20T09:14:02Z\tmsg\twren\tso the transfer worked after all\n\
          2026-08-20T09:14:35Z\tsys\t\t* Someone joined *\n",
     )
     .unwrap();

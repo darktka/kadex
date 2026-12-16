@@ -2,7 +2,7 @@
 # Everything that can be checked without a vendor binary, a display or a
 # network, in one place.
 #
-# `MOVING-TO-LINUX.md` §6 asked for this: "there is still no Windows audio
+# `docs/MOVING-TO-LINUX.md` §6 asked for this: "there is still no Windows audio
 # backend in Rust, and no CI that compiles the Linux or Windows paths. The
 # Linux half of that is now checked by hand (§3); a container that runs
 # `cargo test` would make it permanent." This is that, as a script rather than
@@ -69,32 +69,43 @@ if [ "$WHAT" = all ] || [ "$WHAT" = rust ]; then
         run "cargo clippy --all-targets -D warnings" \
             cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 
-        # The no-dependency rule, checked rather than asserted. `kdxd` is the
+        # The no-dependency rule, checked rather than asserted. `kadexd` is the
         # one that matters: audio, the clipboard and the window toolkit all
         # live in kdx-gui precisely so that this line stays short.
         if cargo build --manifest-path rust/Cargo.toml --release -p kdx-server \
                 >/tmp/kdx-ci-step.log 2>&1; then
-            KDXD=rust/target/release/kdxd
-            if command -v ldd >/dev/null 2>&1; then
+            KDXD=rust/target/release/kadexd
+            if [ ! -f "$KDXD" ]; then
+                bad "cargo built kdx-server but $KDXD is not there"
+            elif command -v ldd >/dev/null 2>&1; then
                 # Anything outside libc, libgcc_s, the loader and the vdso is a
                 # third-party dependency that has crept into the daemon.
                 EXTRA=$(ldd "$KDXD" | awk '{print $1}' \
                     | grep -Ev '^(linux-vdso|libc|libm|libgcc_s|libdl|libpthread)\.so|^/lib64/ld-|^/lib/ld-' \
                     || true)
                 if [ -z "$EXTRA" ]; then
-                    ok "kdxd links nothing third-party"
+                    ok "kadexd links nothing third-party"
                 else
-                    bad "kdxd links something third-party: $EXTRA"
+                    bad "kadexd links something third-party: $EXTRA"
                 fi
             elif command -v otool >/dev/null 2>&1; then
-                EXTRA=$(otool -L "$KDXD" | tail -n +2 | grep -v libSystem || true)
-                if [ -z "$EXTRA" ]; then
-                    ok "kdxd links nothing but libSystem"
+                # otool exits 0 with the message on stdout when it cannot read
+                # the file, so the dependency line has to be produced before it
+                # is believed: an empty list from a failed run reads exactly
+                # like a clean one, and this step said "ok" for a while while
+                # the binary it was inspecting did not exist.
+                if ! DEPS=$(otool -L "$KDXD" 2>&1); then
+                    bad "otool could not read $KDXD: $DEPS"
                 else
-                    bad "kdxd links something third-party: $EXTRA"
+                    EXTRA=$(printf '%s\n' "$DEPS" | tail -n +2 | grep -v libSystem || true)
+                    if [ -z "$EXTRA" ]; then
+                        ok "kadexd links nothing but libSystem"
+                    else
+                        bad "kadexd links something third-party: $EXTRA"
+                    fi
                 fi
             else
-                skip "no ldd or otool: cannot check kdxd's dependencies"
+                skip "no ldd or otool: cannot check kadexd's dependencies"
             fi
         else
             bad "cargo build --release -p kdx-server"
@@ -187,7 +198,7 @@ if [ "$WHAT" = all ] || [ "$WHAT" = python ]; then
         done
         ok "$PASSED test file(s) passed, $SKIPPED skipped for want of a fixture"
         # A skip is not a failure, but a *new* skip usually means a fixture did
-        # not make it onto this machine - `MOVING-TO-LINUX.md` §2 says to
+        # not make it onto this machine - `docs/MOVING-TO-LINUX.md` §2 says to
         # compare the count after a move.
         printf '        (a skip means a missing capture, display or tool; compare the\n'
         printf '         count against another machine before trusting a green run)\n'

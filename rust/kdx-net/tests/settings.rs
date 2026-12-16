@@ -198,7 +198,7 @@ fn our_172_is_the_vendor_clients_172() {
 /// this is the blob that corrects §6.7 and a test that skips when a gitignored
 /// file is missing would let the correction rot. 256 bytes is a cheap fixture.
 ///
-/// Produced by `run/exp/sstg_capture.py`: it writes the three strings through a
+/// Produced by `probes/sstg_capture.py`: it writes the three strings through a
 /// 172 and reads the server's own re-serialisation back, so the layout here is
 /// the vendor's and not this project's.
 const VENDOR_171_WITH_ADDRESS: &str = "\

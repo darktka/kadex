@@ -5,7 +5,7 @@
 //!          --irc irc.example.net:6697 --irc-tls --channel #ourhouse
 //! ```
 //!
-//! `IRC-RELAY.md` is the manual and `impl/kdxrelay.py` is what this is a port
+//! `docs/IRC-RELAY.md` is the manual and `impl/kdxrelay.py` is what this is a port
 //! of. The short of it: this is a **bot**, not a server feature. The original
 //! KDX has *Make IRC Gateway* in a chat room's settings, implemented in the
 //! KDX server; this logs in as an ordinary user and needs no server change, so
@@ -27,7 +27,7 @@
 //!
 //! Chat, both ways, with the speaker's name on it. `/me` crosses as an action.
 //! Private messages, files and voice do **not**, and are not meant to: a relay
-//! is one room to one channel. `IRC-GATEWAY.md`'s program is the other one, for
+//! is one room to one channel. `docs/IRC-GATEWAY.md`'s program is the other one, for
 //! when an IRC client should be a full KDX user.
 
 use std::collections::HashMap;
@@ -79,7 +79,7 @@ fn main() -> ExitCode {
 }
 
 const USAGE: &str = "\
-kdxrelay — mirror a KDX room into an IRC channel, both ways (IRC-RELAY.md)
+kdxrelay — mirror a KDX room into an IRC channel, both ways (docs/IRC-RELAY.md)
 
 Usage: kdxrelay [OPTIONS]
 

@@ -4,7 +4,7 @@
 //! [`crate::session`] is the seam — a worker thread turns what the server
 //! sends into events, and `state::apply` folds them into a `ServerState`
 //! that the windows draw. This file is a second worker for that seam,
-//! speaking `hotline-protocol.md` instead of `protocol.md`; nothing above the
+//! speaking `docs/hotline-protocol.md` instead of `protocol.md`; nothing above the
 //! seam knows which one it is talking to, which is what puts a Hotline
 //! server's chat in the same tabbed window as a KDX one.
 //!
@@ -79,7 +79,7 @@ use kdx_net::news::{NewsMessage, Newsgroup};
 use crate::session::{Dial, NetCmd, NetEvent, Out, Wake, FRAME_TIMEOUT, MAX_BURST, POLL};
 use crate::transfer::Dir;
 
-/// How often a 500 Keep Alive goes out (`hotline-protocol.md` §4.5).
+/// How often a 500 Keep Alive goes out (`docs/hotline-protocol.md` §4.5).
 pub const KEEPALIVE: Duration = Duration::from_secs(300);
 
 /// The icon id this client claims. Hotline icons are numbers into a set the

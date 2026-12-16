@@ -7,7 +7,7 @@
 //! round-trips with itself while agreeing with nothing else.
 //!
 //! ECB, because that is what the protocol does. Not a recommendation: see
-//! IDEAS.md §0 on running KDX inside a tunnel.
+//! docs/IDEAS.md §0 on running KDX inside a tunnel.
 
 pub const BLOCK_LEN: usize = 16;
 
@@ -43,14 +43,14 @@ impl ExpandedKey {
     pub fn to_context(&self) -> Vec<u8> {
         let mut out = vec![0u8; 0x1100];
         for (box_i, base) in [0x000usize, 0x400, 0x800, 0xc00].iter().enumerate() {
-            for i in 0..256 {
+            for (i, word) in self.s[box_i].iter().enumerate() {
                 let o = base + i * 4;
-                out[o..o + 4].copy_from_slice(&self.s[box_i][i].to_le_bytes());
+                out[o..o + 4].copy_from_slice(&word.to_le_bytes());
             }
         }
-        for i in 0..64 {
+        for (i, word) in self.k.iter().enumerate() {
             let o = 0x1000 + i * 4;
-            out[o..o + 4].copy_from_slice(&self.k[i].to_le_bytes());
+            out[o..o + 4].copy_from_slice(&word.to_le_bytes());
         }
         out
     }

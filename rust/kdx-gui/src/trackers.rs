@@ -108,7 +108,7 @@ impl Tracker {
         }
     }
 
-    /// The same browser on a **Hotline** tracker (`hotline-protocol.md` §11).
+    /// The same browser on a **Hotline** tracker (`docs/hotline-protocol.md` §11).
     ///
     /// A Hotline tracker is one flat listing over one short connection —
     /// hello, the batches, close — with no groups and no link to hold. So

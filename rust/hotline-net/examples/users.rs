@@ -1,5 +1,5 @@
 //! Log in to a Hotline server and print who is there — the first milestone
-//! of `hotline-protocol.md` §13, run against Mobius in Docker:
+//! of `docs/hotline-protocol.md` §13, run against Mobius in Docker:
 //!
 //! ```text
 //! docker run --rm -p 5500:5500 -p 5501:5501 ghcr.io/jhalter/mobius-hotline-server:latest

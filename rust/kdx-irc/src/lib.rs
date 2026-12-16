@@ -4,9 +4,9 @@
 //!
 //! * **`kdxrelay`** is a bot. It logs in to a KDX server as an ordinary user
 //!   and to an IRC network as an ordinary client, and repeats each side to the
-//!   other. `IRC-RELAY.md` is its manual.
+//!   other. `docs/IRC-RELAY.md` is its manual.
 //! * **`kdxirc`** is an IRC *server* that speaks KDX out the back, so any IRC
-//!   client is a full KDX user. `IRC-GATEWAY.md` is its manual.
+//!   client is a full KDX user. `docs/IRC-GATEWAY.md` is its manual.
 //!
 //! # Why this exists at all
 //!

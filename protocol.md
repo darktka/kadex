@@ -745,7 +745,7 @@ is **3 to 8 characters**, which is what `impl/` enforces.
 
 `CONFIRMED` — **login names of 3 to 31 characters authenticate; 32 and longer
 are refused.** Swept end to end against a real 1.620 server: an account was
-created at each length and then logged into with it (`run/exp/loginsweep.py`).
+created at each length and then logged into with it (`probes/loginsweep.py`).
 Every length from 3 to 31 succeeded. 32, 33, 40 and 48 were created but refused
 the handshake with subtype `0x01`, and 64 could not be created at all — the
 ceiling is what a 32-byte field with a NUL terminator gives.
@@ -1582,7 +1582,7 @@ was non-zero, so that rule and the true one give the same answer and nothing
 could tell them apart.
 
 Driving a stock 1.620 server tells them apart (`captures/rust-sstg/EVIDENCE.txt`,
-`run/exp/sstg_map.py` and `sstg_offsets.py`). A marker written into each of the
+`probes/sstg_map.py` and `sstg_offsets.py`). A marker written into each of the
 twelve indices in turn, through a 172, and read back from the server's own
 re-serialisation:
 
@@ -2845,7 +2845,7 @@ set **in both slots** (plus *Can Login*, or it cannot connect), logging in as it
 and asking the server to do things names the bit by the operation it gates. A
 probe that writes the bit into the value slot alone measures nothing at all: the
 mask is what decides, and a zero mask inherits the class. That is a better oracle for an implementation than reading
-labels: it says what to enforce, not what to call it. `run/exp/bitprobe.py`.
+labels: it says what to enforce, not what to call it. `probes/bitprobe.py`.
 
 The two methods **agree where they overlap**, which is the useful part. A GUI
 pass had produced byte 6 `0x10`/`0x08`/`0x04` for Create Accounts / Modify
@@ -4511,7 +4511,7 @@ Two further facts, both from that session:
 That is the question to chase, not the timestamp offsets: with the row
 unselectable the pane never renders, so no amount of stamping candidate offsets
 can be read back. A probe that stamps a distinct year at ten candidate `u64`
-offsets is in `run/exp/serve.py` and is ready to read the moment a row can be
+offsets is in `probes/serve.py` and is ready to read the moment a row can be
 selected — it already shows the Size column picking up one of them (rendered as
 "7.6E"), which is how several unexplained header bytes will fall out.
 

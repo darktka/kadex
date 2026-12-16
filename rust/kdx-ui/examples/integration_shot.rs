@@ -186,7 +186,7 @@ fn main() {
             Label::new(30, Point::new(8, 16), "Login:").color(th.text),
         ));
         login.content_mut().base_mut().add(Box::new(
-            TextField::new(31, Point::new(78, 8), 152, &th).text("tim"),
+            TextField::new(31, Point::new(78, 8), 152, &th).text("darktka"),
         ));
         login.content_mut().base_mut().add(Box::new(
             Label::new(32, Point::new(8, 44), "Password:").color(th.text),

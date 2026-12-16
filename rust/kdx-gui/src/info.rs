@@ -228,7 +228,7 @@ pub fn show_file(ui: &mut Ui, path: &[String], item: &FileItem) {
     set_message(ui, "410 File/Folder Info");
 }
 
-/// Fill the window from a Hotline 303 (`hotline-protocol.md` §5.3): the
+/// Fill the window from a Hotline 303 (`docs/hotline-protocol.md` §5.3): the
 /// name, and then the server's own text one line per row — it is composed
 /// by the server (login, address, uptime, transfers) in no shape this
 /// client can name the rows of, so the rows carry it as it came.

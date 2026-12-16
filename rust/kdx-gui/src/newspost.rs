@@ -487,7 +487,7 @@ pub enum Action {
         /// The post this answers, if any. **Not on the KDX wire** — 611 has
         /// no parent field, and the module comment says why a reply is an
         /// ordinary post there. Carried for the Hotline worker, whose 410
-        /// threads under it (`hotline-protocol.md` §10.5).
+        /// threads under it (`docs/hotline-protocol.md` §10.5).
         reply_to: Option<u32>,
     },
     Close,

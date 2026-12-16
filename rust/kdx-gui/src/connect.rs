@@ -582,7 +582,7 @@ pub fn read_dial(ui: &mut Ui, ident: &Identity) -> Result<Dial, String> {
 pub const DEFAULT_PORT: u16 = 10700;
 
 /// An address with an optional scheme in front: `hotline://host[:port]` is
-/// a Hotline server (default port 5500, `hotline-protocol.md` §1), `kdx://`
+/// a Hotline server (default port 5500, `docs/hotline-protocol.md` §1), `kdx://`
 /// says KDX out loud, and a bare address is KDX as it always was. The scheme
 /// is the whole protocol selector — one more thing to type in the box that
 /// is already there, and no new widget.
@@ -592,7 +592,7 @@ pub fn parse_target(spec: &str) -> Result<(Protocol, String, u16), String> {
 
 /// [`parse_target`] for a tracker address: the same schemes, the trackers'
 /// default ports (10800 for KDX, `protocol.md` §7.9a; 5498 for Hotline,
-/// `hotline-protocol.md` §11).
+/// `docs/hotline-protocol.md` §11).
 pub fn parse_tracker_target(spec: &str) -> Result<(Protocol, String, u16), String> {
     parse_target_with(spec, kdx_net::tracker::TRACKER_PORT, hotline_net::tracker::DEFAULT_PORT)
 }
@@ -913,8 +913,8 @@ mod tests {
     fn the_name_falls_back_to_the_settings_then_to_the_account() {
         let mut ui = opened();
         // Typed wins.
-        set(&mut ui, F_NAME, " Tim ");
-        assert_eq!(read_dial(&mut ui, &ident()).expect("ok").nick, "Tim");
+        set(&mut ui, F_NAME, " wren ");
+        assert_eq!(read_dial(&mut ui, &ident()).expect("ok").nick, "wren");
         // Then the settings file.
         set(&mut ui, F_NAME, "");
         assert_eq!(read_dial(&mut ui, &ident()).expect("ok").nick, "kdxui");
@@ -1060,7 +1060,7 @@ mod tests {
                 address: "kdx.example:1234".to_string(),
                 login: String::new(),
                 password: "pw".to_string(),
-                nick: "Tim".to_string(),
+                nick: "wren".to_string(),
                 tracker: false,
             },
         );
@@ -1069,9 +1069,9 @@ mod tests {
         // skipped — that is `tracker_connect`'s stated reason.
         assert_eq!(field_text(&mut ui, F_LOGIN), "");
         assert_eq!(field_text(&mut ui, F_PASSWORD), "pw");
-        assert_eq!(field_text(&mut ui, F_NAME), "Tim");
+        assert_eq!(field_text(&mut ui, F_NAME), "wren");
         let d = read_dial(&mut ui, &ident()).expect("ok");
-        assert_eq!((d.login.as_str(), d.nick.as_str()), ("guest", "Tim"));
+        assert_eq!((d.login.as_str(), d.nick.as_str()), ("guest", "wren"));
     }
 
     /// A tracker entry ticks the box, and says what Connect will do.

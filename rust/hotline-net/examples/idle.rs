@@ -1,4 +1,4 @@
-//! The away flag on the wire — `hotline-protocol.md` §5.1a, §13 item 6,
+//! The away flag on the wire — `docs/hotline-protocol.md` §5.1a, §13 item 6,
 //! against Mobius in Docker. Six minutes:
 //!
 //! ```text

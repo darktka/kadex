@@ -1,4 +1,4 @@
-//! The transfer connection (`hotline-protocol.md` §9.4–§9.6): the second
+//! The transfer connection (`docs/hotline-protocol.md` §9.4–§9.6): the second
 //! socket to port + 1, the HTXF header, and the flattened file object read
 //! from it or written to it. The negotiation — the 202 or 203 and its
 //! reply — happens on the transaction connection and is the caller's;

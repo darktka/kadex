@@ -20,10 +20,10 @@ COPY . .
 # toolkit, which want a display stack this image has no use for.
 RUN cargo build --release -p kdx-server -p kdx-cli \
     && mkdir -p /out/var/lib/kdxd /out/srv/kdx \
-    && cp target/release/kdxd target/release/kdx /out/
+    && cp target/release/kadexd target/release/kdx /out/
 
 FROM scratch
-COPY --from=build /out/kdxd /out/kdx /usr/local/bin/
+COPY --from=build /out/kadexd /out/kdx /usr/local/bin/
 COPY --from=build --chown=65532:65532 /out/var/lib/kdxd /var/lib/kdxd
 COPY --from=build --chown=65532:65532 /out/srv/kdx /srv/kdx
 

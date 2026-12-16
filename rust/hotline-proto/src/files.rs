@@ -1,4 +1,4 @@
-//! Files on the wire (`hotline-protocol.md` §9): paths, listing entries,
+//! Files on the wire (`docs/hotline-protocol.md` §9): paths, listing entries,
 //! dates, the HTXF header, and the flattened file object a transfer
 //! carries. Byte layout only; `hotline-net::transfer` moves the bytes.
 

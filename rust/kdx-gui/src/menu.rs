@@ -1131,7 +1131,7 @@ pub fn files_context_menu(on: Option<FileTarget>) -> Vec<MenuItem> {
 }
 
 /// [`files_context_menu`] for a server whose protocol can carry a whole
-/// folder (Hotline, `hotline-protocol.md` §9.7): a folder row offers
+/// folder (Hotline, `docs/hotline-protocol.md` §9.7): a folder row offers
 /// `Download Folder` under `Open`.
 pub fn files_context_menu_for(on: Option<FileTarget>, folders: bool) -> Vec<MenuItem> {
     let mut items = Vec::new();

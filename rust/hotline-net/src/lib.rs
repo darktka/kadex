@@ -1,4 +1,4 @@
-//! A Hotline client connection, from `hotline-protocol.md` §1, §3 and §4:
+//! A Hotline client connection, from `docs/hotline-protocol.md` §1, §3 and §4:
 //! dial, shake hands, send requests, read whatever comes back — replies and
 //! pushes alike — and run the 1.5+ login sequence to a first user list.
 //!

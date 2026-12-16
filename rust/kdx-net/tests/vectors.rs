@@ -1221,7 +1221,7 @@ fn upload_request_matches_the_python() {
 
         // The walk lands exactly on the end of the payload: the strings, the
         // declared block and the header account for every byte. This is
-        // HANDOFF.md's rule 4 — a parser that stops early looks fine when you
+        // docs/HANDOFF.md's rule 4 — a parser that stops early looks fine when you
         // only print the first field.
         assert_eq!(
             head.path_at + head.path_len,

@@ -198,7 +198,7 @@ pub fn action(text: &str) -> String {
 /// A nickname that an IRC server will accept, from a name that came from KDX.
 ///
 /// RFC 2812 §2.3.1 allows letters, digits and `[]\`_^{|}-`, and not a leading
-/// digit. A KDX name is §2 UTF-8 and may be anything at all — *"Tim (away)"*,
+/// digit. A KDX name is §2 UTF-8 and may be anything at all — *"Wren (away)"*,
 /// an empty string, an emoji — so it is folded rather than refused: a person
 /// whose name does not survive is still a person whose messages have to be
 /// carried.
@@ -401,7 +401,7 @@ mod tests {
     fn a_kdx_name_becomes_a_nickname() {
         for (name, want) in [
             ("wren", "wren"),
-            ("Tim (away)", "Tim-away"),
+            ("Wren (away)", "Wren-away"),
             ("a  b", "a-b"),
             ("...", "kdx"),
             ("", "kdx"),

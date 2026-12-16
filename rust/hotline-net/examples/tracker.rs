@@ -1,4 +1,4 @@
-//! List a Hotline tracker (`hotline-protocol.md` §11.1):
+//! List a Hotline tracker (`docs/hotline-protocol.md` §11.1):
 //!
 //! ```text
 //! cargo run -p hotline-net --example tracker -- HOST[:PORT]

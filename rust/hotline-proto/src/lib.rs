@@ -1,6 +1,6 @@
 //! The Hotline wire format: the handshake, the transaction, the field, and
 //! the few structures that live inside fields. Written from
-//! `hotline-protocol.md` (§2, §3, §5.1), and nothing here touches a socket —
+//! `docs/hotline-protocol.md` (§2, §3, §5.1), and nothing here touches a socket —
 //! `hotline-net` does that.
 //!
 //! # Shape

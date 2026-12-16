@@ -1,7 +1,7 @@
-> **New here?** Read [HANDOFF.md](HANDOFF.md) first — it gives the
+> **New here?** Read [docs/HANDOFF.md](docs/HANDOFF.md) first — it gives the
 > reading order, current state, and the traps worth knowing.
 
-# CLAUDE.md — KDX Protocol Recovery Project
+# AGENTS.md — KDX Protocol Recovery Project
 
 ## What this project is
 

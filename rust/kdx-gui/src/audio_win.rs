@@ -5,7 +5,7 @@
 //! device rate, captures real signal in real time — first buffer at 0.22 s,
 //! then a steady 11165 frames/s against the 11025 it is configured for — and a
 //! mic → ADPCM → speaker round trip correlates 0.977 with what went in. See
-//! `WINDOWS-AUDIO-TEST.md` and `captures/rust-windows-audio/`.
+//! `docs/WINDOWS-AUDIO-TEST.md` and `captures/rust-windows-audio/`.
 //!
 //! **This Rust port was itself compiled and run on real Windows** on
 //! 2026-08-27 (Windows 11, rustc 1.98 windows-gnu), through a standalone

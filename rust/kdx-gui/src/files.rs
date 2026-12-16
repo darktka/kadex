@@ -886,7 +886,7 @@ pub fn refresh(ui: &mut Ui, window: WidgetId, st: &ServerState) {
     // password. `kdx-cli::do_files_get` checks the same thing before it opens a
     // socket; here the two buttons that would need the key are simply off.
     // A Hotline server has no 105 and no key: its transfers are ticketed by
-    // the worker when asked (`hotline-protocol.md` §9.4), so the link being
+    // the worker when asked (`docs/hotline-protocol.md` §9.4), so the link being
     // up is all the buttons wait for.
     let ready = st.transfer.is_some() || st.protocol == crate::session::Protocol::Hotline;
     let can_transfer = live && ready;
@@ -1126,7 +1126,7 @@ pub fn on_event(ui: &mut Ui, st: &ServerState, e: &Event) -> Action {
         },
         EventKind::Clicked if e.id == ids::files_btn(s, B_DOWNLOAD) => match selected(ui, s) {
             Some(row) => match item_of(st, row) {
-                // A Hotline server sends a folder whole (`hotline-protocol.md`
+                // A Hotline server sends a folder whole (`docs/hotline-protocol.md`
                 // §9.7); a KDX one has no such thing.
                 Some(i) if st.listing[i].is_folder() && st.protocol != crate::session::Protocol::Hotline => {
                     Action::Status("that is a folder; open it instead".to_string())
@@ -1411,7 +1411,7 @@ pub fn check_local(typed: &str) -> Result<(PathBuf, u64), String> {
     let p = PathBuf::from(t);
     let md = std::fs::metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?;
     if md.is_dir() {
-        // A Hotline server takes a folder whole (`hotline-protocol.md`
+        // A Hotline server takes a folder whole (`docs/hotline-protocol.md`
         // §9.7); the size is its files' bytes together.
         if UPLOAD_FOLDERS.with(|f| f.get()) {
             let (_, total) = crate::transfer::walk_folder(&p).map_err(|e| format!("{}: {e}", p.display()))?;

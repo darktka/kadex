@@ -1257,7 +1257,7 @@ mod tests {
     fn the_name_column_has_room_for_a_name_beside_the_picture() {
         let mut ui = ui();
         let st = state(LinkState::Up);
-        let id = open(&mut ui, &st, 0);
+        open(&mut ui, &st, 0);
         let w = ui.windows().window(ids::CHAT_WIN).unwrap();
         let lv = find(&w.content, ids::user_list(1))
             .unwrap()
@@ -1427,7 +1427,7 @@ mod tests {
     fn users_are_drawn_with_a_name_and_an_id() {
         let mut ui = ui();
         let st = state(LinkState::Up);
-        let id = open(&mut ui, &st, 0);
+        open(&mut ui, &st, 0);
         let w = ui.windows_mut().window_mut(ids::CHAT_WIN).unwrap();
         let lv = widget_mut::<ListView>(w.content_mut(), ids::user_list(1)).unwrap();
         assert_eq!(lv.rows().len(), 2);

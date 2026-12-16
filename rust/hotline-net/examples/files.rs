@@ -1,4 +1,4 @@
-//! Files against Mobius in Docker — `hotline-protocol.md` §9, §13 item 7:
+//! Files against Mobius in Docker — `docs/hotline-protocol.md` §9, §13 item 7:
 //!
 //! ```text
 //! cargo run -p hotline-net --example files -- 127.0.0.1 --trace-dir ../captures/hotline

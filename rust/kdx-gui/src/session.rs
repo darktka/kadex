@@ -235,7 +235,7 @@ pub enum NetCmd {
     /// the private chats it has been invited to or made.
     RoomList,
     /// List a folder: 400 on KDX (§7.3), 200 Get File Name List on
-    /// Hotline (`hotline-protocol.md` §9.2). The KDX answer is a 401
+    /// Hotline (`docs/hotline-protocol.md` §9.2). The KDX answer is a 401
     /// `Frame`; the Hotline one a [`NetEvent::Listing`].
     ListFiles { path: Vec<String> },
     /// Ask a Hotline server for a download ticket (§9.4): the 202 whose
@@ -250,7 +250,7 @@ pub enum NetCmd {
     /// into the folder `dest` (§9.6).
     Upload { id: u64, dest: Vec<String>, name: String, size: u64 },
     /// Make a folder `name` in `parent`: 402 on KDX (§7.3), 205 on Hotline
-    /// (`hotline-protocol.md` §9.3).
+    /// (`docs/hotline-protocol.md` §9.3).
     FileNewFolder { parent: Vec<String>, name: String },
     /// Rename the item at `path` (its own full path): 411 on KDX, 207 with
     /// a 211 on Hotline.
@@ -261,7 +261,7 @@ pub enum NetCmd {
     /// Delete `name` in `parent`: 405 Move To Trash on KDX, 204 on Hotline.
     FileTrash { parent: Vec<String>, name: String },
     /// Ask about a person: 152 on KDX (a 153 record back, which the shell
-    /// reads as a frame), 303 on Hotline (`hotline-protocol.md` §5.3, a
+    /// reads as a frame), 303 on Hotline (`docs/hotline-protocol.md` §5.3, a
     /// [`NetEvent::UserInfo`] back).
     UserInfo { user_id: u32 },
     /// Ask about the item at `path` (its own full path): 409 on KDX, whose
@@ -274,7 +274,7 @@ pub enum NetCmd {
     /// many `items` (files and folders) follow (§9.7).
     UploadFolder { id: u64, dest: Vec<String>, name: String, total: u64, items: u16 },
     /// The list of newsgroups: 605 on KDX (§7.6), answered by a 606
-    /// `Frame`; a walk of 370s on Hotline (`hotline-protocol.md` §10.3),
+    /// `Frame`; a walk of 370s on Hotline (`docs/hotline-protocol.md` §10.3),
     /// answered by a [`NetEvent::NewsGroups`].
     NewsGroups,
     /// One group's board: 607 on KDX (a 608 `Frame` back); a 371 and a 400
@@ -383,7 +383,7 @@ pub enum NetEvent {
     /// A chat line the **server** has already formatted, shown as it is —
     /// no `<who> ` prefix is added, because the name is inside the text.
     ///
-    /// Hotline's 106 Chat Message is this (`hotline-protocol.md` §6.1: the
+    /// Hotline's 106 Chat Message is this (`docs/hotline-protocol.md` §6.1: the
     /// server writes `name:  text` and the emote form, and a client that
     /// composed its own would show every name twice). KDX never sends one;
     /// its 208 carries a sender id and is [`NetEvent::Chat`].
@@ -451,7 +451,7 @@ pub enum NetEvent {
     /// would be read as a KDX private message.
     Hotline(hotline_proto::Transaction),
     /// A folder's listing, already decoded — Hotline's 200 reply
-    /// (`hotline-protocol.md` §9.2) as the records the browser draws. KDX's
+    /// (`docs/hotline-protocol.md` §9.2) as the records the browser draws. KDX's
     /// 401 stays a [`NetEvent::Frame`] for the reason `state::apply` gives
     /// at its arm; both land in the same `listing` through the same sort.
     Listing(Vec<FileItem>),
@@ -461,7 +461,7 @@ pub enum NetEvent {
     /// too. A KDX refusal of a 400 arrives as an [`NetEvent::Error`] with
     /// that opcode and `state::apply` treats it the same way.
     ListingRefused { why: String },
-    /// A Hotline 303's answer about `user_id` (`hotline-protocol.md` §5.3):
+    /// A Hotline 303's answer about `user_id` (`docs/hotline-protocol.md` §5.3):
     /// the name and the free text the server composed, or its refusal.
     UserInfo { user_id: u32, name: String, text: Result<String, String> },
     /// A Hotline server agreed to a transfer (§9.4, §9.6): the reference the

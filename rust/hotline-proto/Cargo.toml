@@ -1,7 +1,7 @@
 [package]
 name = "hotline-proto"
 version = "0.1.0"
-description = "Hotline transactions, fields and the handshake, from hotline-protocol.md"
+description = "Hotline transactions, fields and the handshake, from docs/hotline-protocol.md"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

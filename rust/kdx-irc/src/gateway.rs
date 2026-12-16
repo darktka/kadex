@@ -1,6 +1,6 @@
 //! One IRC connection, and the KDX session behind it.
 //!
-//! `impl/kdxirc.py::IRCClient`, ported. `IRC-GATEWAY.md` is the manual: point
+//! `impl/kdxirc.py::IRCClient`, ported. `docs/IRC-GATEWAY.md` is the manual: point
 //! any IRC client at this and you are on a KDX server — rooms are channels,
 //! users are nicks, private messages are queries.
 //!
@@ -280,7 +280,7 @@ impl Client {
     /// One line from the IRC client.
     ///
     /// Every command an ordinary client sends during a session, and the ones it
-    /// sends are the ones muscle memory expects: `IRC-GATEWAY.md` lists JOIN,
+    /// sends are the ones muscle memory expects: `docs/IRC-GATEWAY.md` lists JOIN,
     /// PART, LIST, NAMES, WHO, WHOIS, TOPIC, PRIVMSG, NOTICE, ME, AWAY, MOTD
     /// and PING. Anything else gets a 421, which is what a client shows as
     /// *"Unknown command"* rather than swallowing.
@@ -395,7 +395,7 @@ impl Client {
     /// Both halves are in: log in to KDX.
     ///
     /// The **server password** carries the KDX login, as `login:password`.
-    /// `IRC-GATEWAY.md` says why it is there and not in a command of its own:
+    /// `docs/IRC-GATEWAY.md` says why it is there and not in a command of its own:
     /// it is the one field every IRC client has a box for, and it is sent
     /// before anything else.
     ///

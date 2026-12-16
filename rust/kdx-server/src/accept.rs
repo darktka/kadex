@@ -163,17 +163,27 @@ impl Gate {
     /// A slot, or `None` if the cap is reached. The slot frees itself when it
     /// is dropped, including on a panic, so a handshake that dies cannot leak
     /// one.
+    ///
+    /// A compare-and-swap loop rather than `fetch_update`: the workspace pins
+    /// `rust-version = "1.75"` and the convenience forms that replaced it
+    /// (`try_update`) arrived in 1.85, which `clippy::incompatible_msrv` is
+    /// right to refuse.
     pub fn enter(&self) -> Option<Slot<'_>> {
-        self.in_flight
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                if n < self.cap {
-                    Some(n + 1)
-                } else {
-                    None
-                }
-            })
-            .ok()
-            .map(|_| Slot { gate: self })
+        let mut n = self.in_flight.load(Ordering::Relaxed);
+        loop {
+            if n >= self.cap {
+                return None;
+            }
+            match self.in_flight.compare_exchange_weak(
+                n,
+                n + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Slot { gate: self }),
+                Err(actual) => n = actual,
+            }
+        }
     }
 
     pub fn in_flight(&self) -> usize {

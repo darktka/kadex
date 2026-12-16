@@ -186,7 +186,7 @@ fn status_of(ui: &Ui, s: kdx_gui::session::ServerId) -> String {
         .unwrap_or_default()
 }
 
-fn rows(ui: &Ui, list: kdx_ui::WidgetId, server: kdx_gui::session::ServerId) -> Vec<String> {
+fn rows(ui: &Ui, list: kdx_ui::WidgetId, _server: kdx_gui::session::ServerId) -> Vec<String> {
     let Some(w) = ui.windows().window(ids::CHAT_WIN) else {
         return Vec::new();
     };
@@ -247,7 +247,7 @@ fn the_client_logs_into_our_own_kdxd_and_holds_a_conversation() {
         pump_until(&mut c, &mut ui, "the chat window", |_, ui| ui
             .windows()
             .window(ids::CHAT_WIN)
-            .map_or(false, |w| find(&w.content, ids::server_win(1)).is_some())),
+            .is_some_and(|w| find(&w.content, ids::server_win(1)).is_some())),
         "the client never opened a window for the connection"
     );
     let title = ui
@@ -552,7 +552,7 @@ fn the_client_makes_a_room_on_our_own_kdxd_and_talks_in_it() {
         pump_until(&mut c, &mut ui, "the chat window", |_, ui| ui
             .windows()
             .window(ids::CHAT_WIN)
-            .map_or(false, |w| find(&w.content, ids::server_win(1)).is_some())),
+            .is_some_and(|w| find(&w.content, ids::server_win(1)).is_some())),
         "the client never opened a window for the connection"
     );
 

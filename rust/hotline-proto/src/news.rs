@@ -1,4 +1,4 @@
-//! Threaded news on the wire (`hotline-protocol.md` §10): the category
+//! Threaded news on the wire (`docs/hotline-protocol.md` §10): the category
 //! list entry (323), the article list (321), the news date, and the
 //! flat message board's shape. Byte layout only.
 

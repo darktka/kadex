@@ -1,5 +1,5 @@
 //! Private chats between two sessions, against Mobius in Docker —
-//! `hotline-protocol.md` §8 on the wire:
+//! `docs/hotline-protocol.md` §8 on the wire:
 //!
 //! ```text
 //! cargo run -p hotline-net --example privchat -- 127.0.0.1 --trace-dir ../captures/hotline

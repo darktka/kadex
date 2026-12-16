@@ -3375,7 +3375,7 @@ impl Client {
         self.scratch.append(&mut ev);
         self.registry.remember(Role::Newsgroup, win);
 
-        // A Hotline category is a name and nothing else (`hotline-protocol.md`
+        // A Hotline category is a name and nothing else (`docs/hotline-protocol.md`
         // §10.3): no class list, no record to fetch, and the status line says
         // what the form's other boxes will come to instead of a refusal.
         if self.servers[i].protocol == session::Protocol::Hotline {

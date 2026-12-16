@@ -1,4 +1,4 @@
-//! The flat message board, live (`hotline-protocol.md` §10.1): post a
+//! The flat message board, live (`docs/hotline-protocol.md` §10.1): post a
 //! multi-line text with a 103 and read the board back with a 101, printing
 //! the bytes of the newest post escaped — which shows what the server
 //! did to the line breaks.

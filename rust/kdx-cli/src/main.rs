@@ -1519,8 +1519,8 @@ mod tests {
         // recognisable without saying it twice.
         let ctx = build_ctx(&stated("h", "admin", "pw", None), DEFAULT_PORT).expect("builds");
         assert_eq!(ctx.name, "admin");
-        let ctx = build_ctx(&stated("h", "admin", "pw", Some("Tim")), DEFAULT_PORT).expect("builds");
-        assert_eq!(ctx.name, "Tim");
+        let ctx = build_ctx(&stated("h", "admin", "pw", Some("wren")), DEFAULT_PORT).expect("builds");
+        assert_eq!(ctx.name, "wren");
     }
 
     #[test]

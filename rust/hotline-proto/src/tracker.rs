@@ -1,4 +1,4 @@
-//! A tracker's listing and a server's registration (`hotline-protocol.md`
+//! A tracker's listing and a server's registration (`docs/hotline-protocol.md`
 //! §11). Byte layout only; `hotline-net::tracker` asks and tells.
 
 use std::net::Ipv4Addr;

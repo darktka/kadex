@@ -3874,6 +3874,11 @@ mod tests {
     /// and a bar, an accent-coloured bar on the window with the keyboard, a
     /// flashing one on the window asking for attention, and a grip in every
     /// resizable corner.
+    ///
+    /// Re-blessed once more when the sample name in the private-message window
+    /// was changed from a real person's name to `darktka`: the only pixels that
+    /// moved are that line, and the sheet was looked at again before the hash
+    /// was changed — the picture is what makes a golden worth having.
     #[test]
     fn golden_sheet() {
         let mut ui = Ui::new(640, 460);
@@ -3901,7 +3906,7 @@ mod tests {
         flashing.content_mut().base_mut().add(Box::new(Label::new(
             20,
             Point::new(10, 24),
-            "tim: are you there?",
+            "darktka: are you there?",
         )));
         flashing.content_mut().base_mut().add(Box::new(
             Button::new(21, Point::new(10, 96), 90, "Reply", &th).default(true),
@@ -3959,6 +3964,6 @@ mod tests {
         // inside the crate that nothing else uses and nobody would find.
         let path = artifact_path("sheet.png");
         let buf = ui.render_sheet(Some(&path));
-        assert_golden("sheet", &buf, 0xe715_40cb_fb4f_421e);
+        assert_golden("sheet", &buf, 0x6063_849d_c733_e7a5);
     }
 }

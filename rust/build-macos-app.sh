@@ -66,7 +66,7 @@ APP_NAME=Kadex
 # Reverse-DNS for this application. NOT the vendor's: Haxial's own identifier
 # would collide with a real KDX install and would be a claim to be their
 # software, which this is not.
-BUNDLE_ID=com.github.tim.kadex
+BUNDLE_ID=com.github.darktka.kadex
 BIN=kdx-gui
 
 # Respect CARGO_TARGET_DIR the way cargo does, so a shared target directory
