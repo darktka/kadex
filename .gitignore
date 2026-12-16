@@ -17,3 +17,7 @@ rust/kdx-proto/tests/capture.txt
 # The store passphrase and the owner's password for a kdxd container
 # (docker/kdxd/README.md). Secrets, by definition not in git.
 docker/kdxd/secrets/
+
+# Some tests and examples write their screenshots and logs to captures/rust*/
+# as run output. It is never source and never committed.
+captures/
