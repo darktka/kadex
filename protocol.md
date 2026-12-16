@@ -8,7 +8,17 @@ builds. Every claim carries a confidence tag per `AGENTS.md`:
 - `GUESS` — plausible, untested; names the experiment that would settle it.
 
 Claims here come from two sources: static analysis of the binaries, and live
-captures of a real client talking to a real server (§6). Static analysis is
+captures of a real client talking to a real server (§6).
+
+> **Where the evidence lives.** This repository publishes the specification
+> and the Rust implementation. The recovery work that produced the evidence —
+> the capture corpus, the probe scripts it cites (e.g. `loginsweep.py` at §4,
+> `bitprobe.py` at §7.5, `serve.py` at §7.7a), the analysis tree and the
+> original Python reference implementation under `impl/` — is not part of this
+> repository. A citation such as `impl/kdx/handshake.py` or
+> `captures/rust5/...` names a file in that private working tree; the claim it
+> supports was reproduced against live servers and the bytes were verified
+> before the tag was written. Static analysis is
 authoritative about *what the code does* and silent about *what the bytes on the
 wire look like* — where a claim rests on one and not the other, the tag says so.
 

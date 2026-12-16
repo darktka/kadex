@@ -548,7 +548,7 @@ mod tests {
     /// The lengths where Poly1305's padding rule and ChaCha's block boundary
     /// both bite, in both the AAD and the message.
     ///
-    /// `docs/HANDOFF.md` rule 2 applied to a cipher: 0, 1, 15, 16, 17, 63, 64, 65,
+    /// The boundary rule applied to a cipher: 0, 1, 15, 16, 17, 63, 64, 65,
     /// 127, 128 and 129 are where a wrong pad, a missing `0x01` marker or an
     /// off-by-one block counter shows up, and nowhere else.
     #[test]

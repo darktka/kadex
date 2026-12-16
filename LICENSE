@@ -22,14 +22,12 @@ SOFTWARE.
 
 ---
 
-This licence covers the specification (protocol.md, docs/hotline-protocol.md),
-the implementations (impl/, rust/), and the tooling in this repository.
+This licence covers the specification (protocol.md, docs/), the Rust
+implementation (rust/) and the tooling in this repository.
 
 It does not extend to:
 
   * the Haxial KDX binaries, which are 2004 abandonware whose copyright was
     never released and which are not distributed here;
-  * captured payloads containing other people's text, which appear under
-    captures/ as test vectors and remain the property of their authors;
   * the Haxial name and marks, which belong to their authors. This project is
     not affiliated with Haxial Software.

@@ -1,9 +1,8 @@
 # Mirroring a KDX room into an IRC channel
 
-`impl/kdxrelay.py` is a bot. It logs in to a KDX server as an ordinary user
-and to an IRC network as an ordinary client, and repeats each side to the
-other. The KDX people use KDX, the IRC people use IRC, and nobody installs
-anything.
+`kdxrelay` is a bot. It logs in to a KDX server as an ordinary user and to an
+IRC network as an ordinary client, and repeats each side to the other. The KDX
+people use KDX, the IRC people use IRC, and nobody installs anything.
 
 This is the feature the original had. Its chat-room settings carry *Make IRC
 Gateway* — "allows a KDX chat room to become a gateway/portal to an IRC chat
@@ -12,7 +11,7 @@ server change and works against the stock vendor server.
 
 ## Running it
 
-    python3 impl/kdxrelay.py \
+    kdxrelay \
         --kdx kdx.example.net:10700 --login relay --password secret \
         --irc irc.example.net:6697 --irc-tls --channel #ourhouse
 
@@ -42,7 +41,7 @@ readable afterwards.
 
 Private messages, files and voice do **not** cross, and are not meant to. A
 relay is one room to one channel; if you want an IRC client to be a full KDX
-user, that is the other program — `impl/kdxirc.py`, `docs/IRC-GATEWAY.md`.
+user, that is the other program — `kdxirc`, `docs/IRC-GATEWAY.md`.
 
 ## Things worth knowing before you point it at a real network
 
@@ -60,12 +59,8 @@ user, that is the other program — `impl/kdxirc.py`, `docs/IRC-GATEWAY.md`.
 
 ## Testing it without bothering anyone
 
-`impl/tinyircd.py` is a throwaway IRC server — registration, JOIN, PRIVMSG
-and nothing else — so the relay can be exercised end to end without
-connecting to somebody else's network:
+Any throwaway IRC server — registration, JOIN, PRIVMSG and nothing else —
+lets the relay be exercised end to end without connecting to somebody else's
+network. Point it at one on localhost:
 
-    python3 impl/tinyircd.py 6667 &
-    python3 impl/kdxrelay.py --kdx 127.0.0.1:10700 --irc 127.0.0.1:6667
-
-`impl/relay_probe.py` is that as an automated check: both directions, actions,
-no echo loop, long-line splitting, and recovery after the IRC server vanishes.
+    kdxrelay --kdx 127.0.0.1:10700 --irc 127.0.0.1:6667

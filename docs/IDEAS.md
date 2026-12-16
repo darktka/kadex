@@ -37,7 +37,7 @@ Tailscale** and do not publish 10700. Everything below assumes that.
 
 ## 1. Local: cheap, invisible to the wire, high daily value
 
-- ~~**Persistent history.**~~ **Built** (`impl/kdxlog.py`, Commands → History).
+- ~~**Persistent history.**~~ **Built** (Commands → History).
   Chat and private messages are appended to plain tab-separated files under
   `~/.kdxui/history/<address>/`, the tail is replayed into a window when it
   opens, and everything is searchable. Keyed on the **address**, not the
@@ -95,7 +95,7 @@ So the original is **outbound and server-side**: the KDX *server* joins a remote
 IRC channel and relays a room into it. Two gateways are worth building, and
 they solve different problems.
 
-### 3a. Outbound: a KDX room mirrored into a remote IRC channel — **built** (`impl/kdxrelay.py`, `docs/IRC-RELAY.md`)
+### 3a. Outbound: a KDX room mirrored into a remote IRC channel — **built** (`kdxrelay`, `docs/IRC-RELAY.md`)
 
 What the original did, but as a **bot** using our own library, which means it
 works against the **stock vendor server** with no server change. Join a KDX
@@ -103,7 +103,7 @@ room, join an IRC channel, relay both ways.
 
 Worth doing because it costs little and restores a feature the community had.
 
-### 3b. Inbound: we *are* an IRC server — **built** (`impl/kdxirc.py`, `docs/IRC-GATEWAY.md`)
+### 3b. Inbound: we *are* an IRC server — **built** (`kdxirc`, `docs/IRC-GATEWAY.md`)
 
 The more valuable half, and where the extensions belong. Real IRC clients
 (including phones) connect to our gateway, which holds a KDX session per user.
@@ -191,9 +191,8 @@ permission on the server, and `/kick` can call the real one.
   server.
 - ~~**Voice is one-to-one.**~~ Done: the conference mesh is built (§9), with a
   Voice Information window, and Windows/macOS have native audio backends.
-  **macOS is verified on hardware** (`analysis/audio-macos.txt`); Windows is
-  not, and `impl/audio_check.py` plus `docs/WINDOWS-AUDIO-TEST.md` is what settles
-  it when a PC is available. UPnP now asks the router for the DCC port, as the
+  **macOS is verified on hardware**; Windows is not, and
+  `docs/WINDOWS-AUDIO-TEST.md` is what settles it when a PC is available. UPnP now asks the router for the DCC port, as the
   original client does.
 - ~~**Folder-access privileges are stored but not enforced.**~~ Done: listing,
   downloads, uploads and the management operations each check the privilege
@@ -236,11 +235,10 @@ kdx-rs/
 protocol is confirmed in *both* directions — our client drives the vendor
 server, the vendor client drives our server through login, files, news,
 accounts, downloads and uploads — so a port has an oracle to check itself
-against rather than a hope. And the verification transfers: `captures/` holds
-307 files and 15 MB of real bytes, the byte-vector tests port to any language
-unchanged, and the differential harness (`tools/mitm/`) can put a Rust
-implementation and the Python one either side of the same socket, which is how
-the accept-slice rule was found in the first place.
+against rather than a hope. And the verification transfers: the byte-vector
+tests port to any language unchanged, and the captures that back them were
+kept in the project's private working tree, which is how the accept-slice rule
+was found in the first place.
 
 **Why not yet.** The GUI is 6,843 of ~12,700 lines — over half — and it is the
 part with the least protocol risk and the most porting cost. Porting it while it

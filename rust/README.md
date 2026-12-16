@@ -1,8 +1,15 @@
 # The Rust port
 
-A port of `impl/` to Rust, for the reason the project exists in the first
-place: KDX was a thing you downloaded and ran, and a single binary with no
-runtime is that. Decided in `docs/IDEAS.md` §8; started 2026-08-21.
+A port of the Python reference implementation to Rust, for the reason the
+project exists in the first place: KDX was a thing you downloaded and ran, and
+a single binary with no runtime is that. Decided in `docs/IDEAS.md` §8;
+started 2026-08-21.
+
+> The Python reference under `impl/`, the capture corpus under `captures/` and
+> the analysis tree are this project's private working material and are **not
+> in this repository**; citations of them below name files there, not here.
+> What is here is the Rust workspace, the specification (`protocol.md`) and
+> the prose in `docs/`.
 
 ## Where it is
 
@@ -68,7 +75,7 @@ see *Building the client on macOS* below for the one thing cargo cannot do.
 **On Linux, `./install-linux.sh`** does the same job through the freedesktop
 mechanisms instead, and `./install-linux.sh --check` reports what the machine is
 missing: voice, the clipboard and Open URL are all helper programs there, where
-macOS links a framework. `docs/MOVING-TO-LINUX.md` at the repository root is the rest
+macOS links a framework. The distribution's audio stack is the rest
 of it.
 
 It keeps `~/.kdx`: `settings.conf` (`key = value` lines, not JSON),
@@ -797,7 +804,7 @@ administrator's, so there was no topic to test with.
 
 ## Voice, on real Linux hardware at last
 
-`docs/MOVING-TO-LINUX.md` named one thing the move was worth doing early for: the
+The port named one thing the move was worth doing early for: the
 Linux voice path had never been run against a real device. macOS takes a
 hand-written CoreAudio backend; Linux pipes raw 11025 Hz mono `s16le` to
 `paplay`/`parecord`, and the plumbing around that was tested through an `sh`
@@ -920,7 +927,7 @@ plays all five through the same `play` the client calls.
 **The argument list is checked on this machine**: the exact `paplay --raw
 --rate=11025 --channels=1 --format=s16le` from `audio::PLAYERS`, handed the
 exact bytes `sounds::samples` produces, exits 0. That is half of what
-`docs/MOVING-TO-LINUX.md` §3 says has never been done — the Linux audio path and the
+The port list says has never been done — the Linux audio path and the
 Rust plumbing around it, run together for the first time. The other half is
 whether anybody can hear it, and that still wants a person and a headset.
 
@@ -1750,12 +1757,10 @@ reference, and it goes there because a client that can only use whatever macOS
 calls the default is a client an external microphone is invisible to.
 
 `audio_mac.rs` asks CoreAudio directly - two more system frameworks
-(`CoreAudio`, `CoreFoundation`) and still no package. On the machine this was
-written on:
+(`CoreAudio`, `CoreFoundation`) and still no package. On a stock Mac:
 
     microphones:
-      MacBook Pro-Mikrofon  [BuiltInMicrophoneDevice]
-      BoomAudio  [GDAudioDevice_UID]
+      Built-in Microphone  [BuiltInMicrophoneDevice]
       ...
 
 **Stored by UID and not by name.** Two identical USB headsets give two devices

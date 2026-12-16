@@ -10,18 +10,15 @@ everything it can do is something that user is allowed to do. There is no
 service account with everybody's privileges and no way to act as anybody but
 yourself, which is what makes it safe to point at somebody else's board.
 
-Two implementations, same behaviour: `rust/kdx-irc` (the `kdxirc` binary) and
-`impl/kdxirc.py`. The Rust one is the current one; where they differ this file
-says so.
+`kdxirc` lives in `rust/kdx-irc` in this repository.
 
 ## Running it
 
     kdxirc --kdx kdx.example.net:10700
-    python3 impl/kdxirc.py --kdx kdx.example.net:10700
 
 It listens on **127.0.0.1:6667** by default — this machine only. `--listen
 0.0.0.0:6667` lets others in; read the warning at the bottom first. (`--bind`
-is accepted as well, which is what the Python calls it.)
+is accepted as well.)
 
 Then, in your client, put your KDX login and password in the **server
 password** as `login:password`:
@@ -92,11 +89,10 @@ every line lands in one file twice. A log is a record of what one client saw.
 
 ## TLS
 
-The Python can serve TLS with `--tls-cert`/`--tls-key`/`--tls-generate`. **The
-Rust `kdxirc` cannot**, and it is not an oversight: the trick that gives the
-*client* side TLS without a crate — spawning `openssl s_client`, as `kdxrelay`
-does — has no server-side twin. `openssl s_server` cannot be handed an
-already-accepted socket; it binds a port of its own, which is a different
+`kdxirc` cannot serve TLS itself, and it is not an oversight: the trick that
+gives the *client* side TLS without a crate — spawning `openssl s_client`, as
+`kdxrelay` does — has no server-side twin. `openssl s_server` cannot be handed
+an already-accepted socket; it binds a port of its own, which is a different
 program and not a filter.
 
 Put a terminator in front, which is better advice than a self-signed

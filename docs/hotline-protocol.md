@@ -10,7 +10,7 @@ this document is a *transcription*, and the discipline it borrows from
 - `SOURCE` — read from a published implementation or document, named in the
   entry. Not yet seen on the wire by this project.
 - `CONFIRMED` — seen on the wire against a reference server run by this
-  project (§0), in a capture kept under `captures/hotline/`.
+  project (§0), in a capture kept in the project's private working tree.
 - `GUESS` — an inference, with the experiment that would settle it.
 
 Why keep the tags at all when the sources are open: a document is not the
@@ -138,11 +138,11 @@ account may not do. Bit numbers:
 
 Bit 19 is unassigned. Mobius notes the 1.9 document puts *send private
 message* at bit 19; it is **40**, and this document follows Mobius.
-`CONFIRMED captures/hotline/first-login.txt`: the stock `admin` account's
+`CONFIRMED (private capture: hotline/first-login.txt)`: the stock `admin` account's
 354 is `ff ff ef ff 7f 80 00 00` — byte 2 = `ef` has exactly bit 19
 clear, byte 5 = `80` is bit 40 set and nothing after it, and byte 4 =
 `7f` leaves bit 32 (broadcast) clear on Mobius's default admin. And
-`CONFIRMED captures/hotline/pair-b.txt` from the second, differently
+`CONFIRMED (private capture: hotline/pair-b.txt)` from the second, differently
 privileged account: the stock `guest`'s 354 is `60 70 0c 20 03 80 00 00`,
 which under this table is exactly *upload file, download file* (byte 0 =
 bits 1, 2), *read chat, send chat, open chat* (byte 1 = bits 9, 10, 11),
@@ -167,7 +167,7 @@ client → server                          server → client
 ```
 
 The client's twelve bytes are the constant
-`54 52 54 50 48 4F 54 4C 00 01 00 02`. `CONFIRMED captures/hotline/pair-a.txt,
+`54 52 54 50 48 4F 54 4C 00 01 00 02`. `CONFIRMED (private capture: hotline/pair-a.txt),
 pair-b.txt`: those twelve out, `54 52 54 50 00 00 00 00` back, on both
 sessions. A non-zero error code means the
 connection is about to be closed by the server; the client should close it
@@ -195,7 +195,7 @@ two differ only when a transaction is split into parts; Mobius never splits
 and its reader takes `20 + total_size` as the whole transaction, so a client
 sends them equal and reads by `total_size`.
 
-`CONFIRMED captures/hotline/first-login.txt`: every transaction of a login
+`CONFIRMED (private capture: hotline/first-login.txt)`: every transaction of a login
 and a chat line, both directions, reads with this header — a 107's reply
 carries `total_size` = `data_size` = 0x23 = 2 + (4+2) + (4+2) + (4+17) for
 its three fields, a push's `id` is a random u32 of the server's, and each
@@ -363,10 +363,10 @@ fields:
 
 Reply: **160 Version** = the server's version (Mobius sends `0x00BE` = 190,
 i.e. 1.9), **161 Community Banner ID** = 0, **162 Server Name**.
-`CONFIRMED captures/hotline/first-login.txt`: exactly those three, in that
+`CONFIRMED (private capture: hotline/first-login.txt)`: exactly those three, in that
 order, `00 be`, `00 00`, `"My Hotline server"`; and a 107 of 105 + 106
 (both obfuscated, `9e 9b 92 96 91` for `admin`) + 160 = `00 be` was
-accepted with no 102 or 104 in it. `CONFIRMED captures/hotline/pair-b.txt`:
+accepted with no 102 or 104 in it. `CONFIRMED (private capture: hotline/pair-b.txt)`:
 a 107 with 105 = obfuscated `guest` and **106 of size 0** was accepted as
 the guest, so an empty password is sent as an empty field, not omitted.
 On a bad
@@ -390,9 +390,9 @@ and only adds the client to the user list after the reply is built — so a
    account has bit 27. In the 1.2.3 flow (§4.4) a no-agreement account gets
    no 109 at all.
 
-`CONFIRMED captures/hotline/first-login.txt` for the `admin` account: the
+`CONFIRMED (private capture: hotline/first-login.txt)` for the `admin` account: the
 354 first (`ff ff ef ff 7f 80 00 00` — bit 27 set, so) then a 109 whose
-only field is 152 = `01`, one byte. `CONFIRMED captures/hotline/pair-b.txt`
+only field is 152 = `01`, one byte. `CONFIRMED (private capture: hotline/pair-b.txt)`
 for the text form: the `guest` account (bit 27 clear) got the same 354
 first and then a 109 whose only field is 101 = `"This is an agreement.
 Say you agree.\r"` — the text ends in `\r`, the line ending §2.2 says, and
@@ -425,7 +425,7 @@ carried a 160 Version**:
 
   The server then announces the user to the others with a 301 and replies
   to the 121 with an empty reply. Only now is the user in the list.
-  `CONFIRMED captures/hotline/first-login.txt`: a 121 of 102 + 104 + 113
+  `CONFIRMED (private capture: hotline/first-login.txt)`: a 121 of 102 + 104 + 113
   got a reply of 22 bytes, no fields — **preceded** by a pushed **122
   Server Banner** with field 152 = `"JPEG"` (the banner's type; the
   server has a banner file), which is where the two names for id 152 in
@@ -485,10 +485,10 @@ order, each holding:
 
 The same 2-byte layout of flags is what a 301 carries in field 112.
 
-`CONFIRMED captures/hotline/first-login.txt` for one entry: `00 01 | 00 91
+`CONFIRMED (private capture: hotline/first-login.txt)` for one entry: `00 01 | 00 91
 | 00 02 | 00 03 | 6b 64 78` — id 1, the icon 145 the 121 sent, flags
 `0002` = *admin* for the `admin` account (whose 354 has bit 22), and
-`kdx`. `CONFIRMED captures/hotline/pair-b.txt` for two: a 300 reply of
+`kdx`. `CONFIRMED (private capture: hotline/pair-b.txt)` for two: a 300 reply of
 `param_count` 2, `01 2c 00 0b` + 11 bytes (id 7, icon 145, flags `0002`,
 `kdx`) then `01 2c 00 1a` + 26 bytes (id 8, icon 128, flags `0000`, the
 18-byte name) — the second entry begins exactly where the first's
@@ -511,7 +511,7 @@ connection alive still goes away — clears the bit and pushes another 301.
 So a client shows the flag it is told (the vendor client "turns the user
 grey") and never sends one.
 
-`CONFIRMED captures/hotline/idle-a.txt, idle-b.txt` (2026-08-29,
+`CONFIRMED (private capture: hotline/idle-a.txt), idle-b.txt` (2026-08-29,
 `hotline-net`'s `idle` example): a second session that sent a 500 every
 sixty seconds and nothing else was announced away by a 301 (103, 112 =
 `00 01`, 102, 104 — **112 before 102**, another order again) at 303 s; a
@@ -534,7 +534,7 @@ alone; it compares against its own list. Experiment: capture a rename
 
 **302** — a user left. Field: **103 User ID**.
 
-`CONFIRMED captures/hotline/pair-a.txt`: the first session, logged in and
+`CONFIRMED (private capture: hotline/pair-a.txt)`: the first session, logged in and
 idle, received a 301 when the second logged in — fields **in the order
 102, 103, 104, 112** (`"kdx-second-session"`, `00 08`, `00 80`, `00 00`),
 which is not the order the 121 sent them in, so a reader must look up by
@@ -574,11 +574,11 @@ bit 9, the sender included: field **101 Data** =
 "\r*** " + name + " " + text                       (emote)
 ```
 
-— i.e. `fmt "\r%13.13s:  %s"`. `CONFIRMED captures/hotline/first-login.txt`
+— i.e. `fmt "\r%13.13s:  %s"`. `CONFIRMED (private capture: hotline/first-login.txt)`
 for the plain form with a short name: a 105 of one field 101 =
 `"hello from kdx"` came back as a 106 of one field 101 = `0d` + ten
 spaces + `kdx:  hello from kdx` — 31 bytes, the name padded to 13 on the
-left. `CONFIRMED captures/hotline/pair-a.txt, pair-b.txt` for the other two
+left. `CONFIRMED (private capture: hotline/pair-a.txt), pair-b.txt` for the other two
 cases: the 18-byte name `kdx-second-session` came back as
 `"\rkdx-second-se:  hello from the second session"` — **cut to its first
 13 bytes**, no padding — and a 105 with **109 = `00 01`** (two bytes) came
@@ -639,7 +639,7 @@ subject, and members.
 If the invitee refuses private chat (§5.1 bit 3), the inviter gets a 104
 with 113 = `00 02` instead of the invitee getting a 113.
 
-`CONFIRMED captures/hotline/privchat-a.txt, privchat-b.txt` (2026-08-29,
+`CONFIRMED (private capture: hotline/privchat-a.txt), privchat-b.txt` (2026-08-29,
 `hotline-net`'s `privchat` example: A as `admin` invites B as `guest`, B
 joins, speaks, sets the subject, leaves), every row above that the run
 exercises: the **112 reply** is 114 (four random bytes, `8e a1 59 b7`),
@@ -877,7 +877,7 @@ send, `00 02` resume (then `u16` length and RFLT), or `00 03` for a file
 it already has, and for a send the client writes the `u32` whole size,
 the container and the data, and reads `00 03`.
 
-`CONFIRMED captures/hotline/folder.txt` (2026-08-29, `hotline-net`'s
+`CONFIRMED (private capture: hotline/folder.txt)` (2026-08-29, `hotline-net`'s
 `folder` example): a 213 for two files and a subfolder with one file
 (108 = 77, 220 = 4, 204 = 1) answered with a 107 alone; the server's
 opening `00 03`; each file taken with `00 01` and followed by `00 03`,
@@ -891,7 +891,7 @@ three-fork file are not exercised.
 
 ### 9.7a What the first run confirmed
 
-`CONFIRMED captures/hotline/files.txt, files-up.txt, files-down.txt`
+`CONFIRMED (private capture: hotline/files.txt), files-up.txt, files-down.txt`
 (2026-08-29, `hotline-net`'s `files` example, as `admin`, a 79-byte text
 file named `kdx probe.txt`): a **200** entry of `TEXT`, `ttxt`, size 79,
 script 0, the name with its space (§9.2); a **205** answered with an empty
@@ -1026,7 +1026,7 @@ which is why it is not redundant here.
 
 ### 10.6a What the first run confirmed
 
-`CONFIRMED captures/hotline/news.txt` (2026-08-29, `hotline-net`'s `news`
+`CONFIRMED (private capture: hotline/news.txt)` (2026-08-29, `hotline-net`'s `news`
 example, as `admin`): a fresh Mobius has **no categories** — the root 370
 answers with no 323 at all; a **382** at the root and a **381** at the root
 each got an empty reply and the next root 370 listed them as `00 03` +
@@ -1177,11 +1177,11 @@ listing carries no time.
 ## 13. What the first milestone confirms, and how
 
 Against Mobius in Docker (§0), with the capture kept. The first run
-(`captures/hotline/first-login.txt`, `hotline-net`'s `users` example, one
+(`private capture: hotline/first-login.txt`, `hotline-net`'s `users` example, one
 session as `admin`, 2026-08-29) confirmed the framing, the 107 and its
 reply, the 354 and the no-agreement 109, the 121 and its empty reply, a
 one-entry 300, and a plain short-named chat line; the entries above say
-so where they stand. The second run (`captures/hotline/pair-a.txt` and
+so where they stand. The second run (`private capture: hotline/pair-a.txt` and
 `pair-b.txt`, the `pair` example, 2026-08-29: `admin` and then a
 long-named `guest`, three seconds apart for §12's limit) confirmed the
 rest, all six checks passing; each entry above cites the trace. **The

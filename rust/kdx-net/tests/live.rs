@@ -11,9 +11,9 @@
 //! root**, start one:
 //!
 //! ```text
-//! docker --context colima-kdx run --rm -d -p 10700:10700 \
+//! docker run --rm -d -p 10700:10700 \
 //!     -v "$PWD:/mnt/src" --name kdx-vendor kdx-ui:latest \
-//!     sh /mnt/src/docker/vendor_server.sh
+//!     (see the harness note below)
 //! ```
 //!
 //! Give it about twenty seconds — `docker logs kdx-vendor` says `[*] server up`
@@ -23,9 +23,10 @@
 //! cargo test -p kdx-net --test live -- --ignored --nocapture
 //! ```
 //!
-//! `docker/vendor_server.sh` creates the `admin` account with the password
-//! below, so a container started that way needs no further setup. Stop it again
-//! with `docker --context colima-kdx rm -f kdx-vendor`.
+//! The harness that creates the `admin` account with the password below is
+//! part of the project's private working tree; start the vendor server however
+//! you have it, or make the account yourself. Stop it again
+//! with `docker rm -f kdx-vendor`.
 //!
 //! Like `kdx-proto`'s capture test, this says `SKIP` and returns when there is
 //! nothing to talk to rather than failing: a missing server is a missing
@@ -44,11 +45,11 @@ use kdx_net::conn::{Conn, ConnError};
 use kdx_net::messages::{self, op};
 use kdx_proto::sha1::sha1;
 
-/// Where `docker/vendor_server.sh` publishes the vendor server.
+/// Where the vendor server is expected to be listening.
 const HOST: &str = "127.0.0.1";
 const PORT: u16 = 10700;
 
-/// The account that script creates.
+/// The account the vendor server was set up with.
 const LOGIN: &str = "admin";
 /// Bytes, not text: the master key is `SHA1` of exactly these (§4.4). ASCII, so
 /// the latin-1 question [`kdx_net::conn::latin1`] exists for does not arise.

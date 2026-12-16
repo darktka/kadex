@@ -2300,7 +2300,7 @@ impl Drop for UploadSlot {
 /// and refuses** rather than renaming a short or long file into place.
 /// `impl/kdxsrv` renames whatever it got, which turns a client that died
 /// mid-frame into a plausible-looking truncated file in the share — the
-/// silent-wrong-output failure `docs/HANDOFF.md` is about. Keeping the partial also
+/// silent-wrong-output failure the evidence rules are about. Keeping the partial also
 /// leaves the transfer resumable, which renaming it does not.
 pub fn serve_upload(
     conn: &mut Conn,
@@ -4513,7 +4513,7 @@ declared={:<7} body on the wire={:<7} (413 size={})",
         // 200 003 bytes: past `UPLOAD_SLICE`, so the streaming read runs three
         // full buffers and a remainder, and not a multiple of 16, so the §3.2
         // padding of the last frame is a real trim rather than a no-op. Both
-        // are `docs/HANDOFF.md` rule 2 — a size too small cannot discriminate.
+        // are the boundary rule — a size too small cannot discriminate.
         let (_dir, tree) = share("upload");
         let body = body_of(200_003);
         let acl = stock_folder_access();
@@ -4563,7 +4563,7 @@ declared={:<7} body on the wire={:<7} (413 size={})",
         // §7.4: *"the 'one data frame' rule is a limit of the original
         // server's reader, not of the protocol — the original client sends
         // many 417 frames for a large file, so a server must loop."* This is
-        // that loop, and `docs/HANDOFF.md` rule 3: one iteration hides the whole
+        // that loop, and the one-iteration rule: one iteration hides the whole
         // question of how the frames join up.
         //
         // Four frames of deliberately different lengths — 1, 65 536, 3 and
@@ -4724,7 +4724,7 @@ declared={:<7} body on the wire={:<7} (413 size={})",
         // The terminator means "that was all of it", so at that point what
         // arrived must be what the 415 announced. `impl/kdxsrv` renames
         // whatever it got, which publishes a truncated file that looks whole —
-        // the silent-wrong-output failure `docs/HANDOFF.md` exists to prevent.
+        // the silent-wrong-output failure the evidence rules exist to prevent.
         let (_dir, tree) = share("upload-short");
         let acl = stock_folder_access();
         let who = uploader();

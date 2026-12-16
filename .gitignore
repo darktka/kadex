@@ -1,44 +1,18 @@
 # Original Haxial binaries — never redistributed from this repo.
 vendor/
 
-# Captures: labelled hexdumps and pcaps. Small ones may be committed
-# deliberately with `git add -f`; everything else stays local.
-captures/*
-!captures/.gitkeep
-!captures/*.md
-
-# Decompiler output. Analysis only — never a source for impl/.
-analysis/ghidra/
-analysis/strings-*.txt
-
 .DS_Store
-__pycache__/
-*.pyc
-
-# Persistent state and share directories for the real client and the real
-# server, run under docker/. Megabytes of somebody else's file trees and a
-# client profile; none of it is this project's code.
-#
-# `probes/` is the exception and is COMMITTED: 90 probe scripts this project
-# wrote, and protocol.md cites three of them by name as the evidence for
-# CONFIRMED entries (`loginsweep.py` at §4, `bitprobe.py` at §7.5, `serve.py`
-# at §7.7a), as does impl/tests/test_privileges.py. A clone that could not open
-# them could not check those claims, and the house rule is that evidence is
-# something anybody can go and look at. Nothing in there is a vendor byte, so
-# the redistribution rule has never applied to it.
-run/*
 
 # editor swap files
 *.swp
 
-# Build output and local toolchain state.
+# Build output.
 target/
 
-# Vendor bytes must not be redistributed, which is why captures/ is ignored -
-# and this file is extracted from it for the Rust tests, so it goes too. The
-# test skips when it is absent; `python3 rust/gen_vectors.py` recreates it.
+# `rust/gen_vectors.py` extracts this fixture from a capture; the capture is
+# not published, so the fixture is not either. The test skips when it is
+# absent.
 rust/kdx-proto/tests/capture.txt
-rust/target/
 
 # The store passphrase and the owner's password for a kdxd container
 # (docker/kdxd/README.md). Secrets, by definition not in git.

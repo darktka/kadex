@@ -449,7 +449,7 @@ const SINK_DRAIN_GRACE: Duration = Duration::from_secs(2);
 /// and be written to every tick regardless.
 ///
 /// The command lines are `audio.py`'s, which have run; the Linux path is
-/// exercised on hardware (`docs/MOVING-TO-LINUX.md`), and `tests/audio.rs` drives the
+/// exercised on hardware, and `tests/audio.rs` drives the
 /// plumbing through a `sh` stand-in.
 struct PipeSinkInner {
     /// Packed PCM waiting for the writer thread. Bounded; the oldest is dropped.
