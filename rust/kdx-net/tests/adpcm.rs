@@ -1,10 +1,10 @@
 //! The voice codec against **captured 1003 frames** (§9.3).
 //!
-//! `captures/voice-1003-8frames.bin` is the first eight 1003 payloads from a
-//! capture between two vendor clients with a 440 Hz tone fed into a virtual
-//! microphone. It is one of the few files in `captures/` committed on purpose —
-//! 22 080 bytes, no vendor code in it, and the only evidence that decides the
-//! question below. A correct decoder must produce 440 Hz from it.
+//! `voice-1003-8frames.bin`, beside this file, is the first eight 1003
+//! payloads from a capture between two vendor clients with a 440 Hz tone fed
+//! into a virtual microphone — 22 080 bytes, no vendor code in it, and the
+//! only evidence that decides the question below. A correct decoder must
+//! produce 440 Hz from it.
 //!
 //! # These are the ONSET frames, and that is the whole point
 //!
@@ -26,12 +26,12 @@ use kdx_net::adpcm::{decode_frame, encode_frame, FRAME_BYTES, FRAME_SAMPLES, IND
                      STEP_TABLE};
 
 fn capture() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../captures/voice-1003-8frames.bin")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/voice-1003-8frames.bin")
 }
 
 fn frames() -> Vec<Vec<u8>> {
     let data = std::fs::read(capture()).expect(
-        "captures/voice-1003-8frames.bin is committed deliberately — see this file's head",
+        "voice-1003-8frames.bin is committed beside this test — see this file's head",
     );
     data.chunks(FRAME_BYTES).map(|c| c.to_vec()).collect()
 }

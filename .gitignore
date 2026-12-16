@@ -9,9 +9,9 @@ vendor/
 # Build output.
 target/
 
-# `rust/gen_vectors.py` extracts this fixture from a capture; the capture is
-# not published, so the fixture is not either. The test skips when it is
-# absent.
+# `rust/gen_vectors.py` extracts this fixture from a captured session; the
+# capture is not published, so the fixture ships empty and the test that reads
+# it skips. `gen_vectors.py` regenerates it on a machine that has the capture.
 rust/kdx-proto/tests/capture.txt
 
 # The store passphrase and the owner's password for a kdxd container

@@ -7,26 +7,19 @@
 //! `KDXServer.lexe` on the other end of a socket, deciding for itself whether
 //! what we sent is a KDX login.
 //!
-//! It is `#[ignore]`d because it needs that server. From the **repository
-//! root**, start one:
+//! It is `#[ignore]`d because it needs that server — a vendor `KDXServer.lexe`
+//! listening on 10700 with an `admin` account (password `adminpass`). The
+//! project's harness for starting one in a container is not published; start
+//! the server however you have it.
 //!
-//! ```text
-//! docker run --rm -d -p 10700:10700 \
-//!     -v "$PWD:/mnt/src" --name kdx-vendor kdx-ui:latest \
-//!     (see the harness note below)
-//! ```
-//!
-//! Give it about twenty seconds — `docker logs kdx-vendor` says `[*] server up`
-//! when it is ready — and then, from `rust/`:
+//! Give it about twenty seconds — its log says `[*] server up` when it is
+//! ready — and then, from `rust/`:
 //!
 //! ```text
 //! cargo test -p kdx-net --test live -- --ignored --nocapture
 //! ```
 //!
-//! The harness that creates the `admin` account with the password below is
-//! part of the project's private working tree; start the vendor server however
-//! you have it, or make the account yourself. Stop it again
-//! with `docker rm -f kdx-vendor`.
+//! Stop the container again with `docker rm -f kdx-vendor`, if you used one.
 //!
 //! Like `kdx-proto`'s capture test, this says `SKIP` and returns when there is
 //! nothing to talk to rather than failing: a missing server is a missing

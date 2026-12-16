@@ -1,7 +1,8 @@
 //! §7.8's records, read from **bytes the vendor's own server sent**.
 //!
-//! Seven captured frames, all committed (`captures/fa-*.bin`, `git add -f`,
-//! since `captures/*` is gitignored):
+//! The captures live in the project's private working tree and are not
+//! published; a clone without them runs the table-driven tests only, and the
+//! capture tests below say SKIP. What they hold, for reference:
 //!
 //! | file | what it settles |
 //! |---|---|
@@ -37,6 +38,15 @@ fn cap(name: &str) -> Option<Vec<u8>> {
     std::fs::read(p).ok()
 }
 
+/// True when no captured bytes are available at all — a public clone, where
+/// the capture corpus is deliberately not published. The capture-driven tests
+/// say SKIP in that case, the same rule `kdx-proto`'s capture test uses.
+fn no_captures() -> bool {
+    ["fa-1107-fresh.bin", "fa-1104-UL.bin"]
+        .iter()
+        .all(|n| cap(n).is_none())
+}
+
 /// Every captured 1107 walks to the end and re-encodes to the bytes it came as.
 #[test]
 fn the_vendors_own_1107s_walk_and_re_encode() {
@@ -66,7 +76,13 @@ fn the_vendors_own_1107s_walk_and_re_encode() {
         );
         seen += 1;
     }
-    assert!(seen > 0, "no 1107 captures at all");
+    if seen == 0 {
+        if no_captures() {
+            println!("SKIP: no 1107 captures (the capture corpus is not published)");
+            return;
+        }
+        panic!("no 1107 captures at all");
+    }
 }
 
 /// **The number in a 1107 record is not a handle.**
@@ -119,7 +135,13 @@ fn the_vendors_own_1104s_re_encode() {
         assert_eq!(raw.len() % 4, 0, "{name}: a 1104 is padded to 4");
         seen += 1;
     }
-    assert!(seen > 0);
+    if seen == 0 {
+        if no_captures() {
+            println!("SKIP: no 1104 captures (the capture corpus is not published)");
+            return;
+        }
+        panic!("no 1104 captures at all");
+    }
 
     // The one that discriminates the length width.
     if let Some(raw) = cap("fa-1104-B255.bin") {

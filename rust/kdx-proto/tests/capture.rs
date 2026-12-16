@@ -1,12 +1,12 @@
 //! Decoding a real session, with the vendor's own key.
 //!
 //! `capture.txt` carries a session context and the frames that went with it,
-//! taken from `captures/` - bytes produced by the vendor's binaries, not by
-//! us. Passing the generated vectors only proves the port agrees with the
-//! Python it came from; this proves both agree with what a real KDX client
-//! actually put on the wire.
+//! extracted from a captured session - bytes produced by the vendor's
+//! binaries, not by us. Passing the generated vectors only proves the port
+//! agrees with the generator it came from; this proves both agree with what
+//! a real KDX client actually put on the wire.
 //!
-//! `captures/` is gitignored, so the file may be empty. The test says it
+//! The capture is not published, so the file ships empty. The test says it
 //! skipped rather than passing quietly.
 
 use kdx_proto::{cipher, frame};

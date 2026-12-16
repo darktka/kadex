@@ -1,5 +1,7 @@
 //! §7.5's account and class records, read from **bytes the vendor's own server
-//! sent**. Eleven committed captures.
+//! sent**. The captures live in the project's private working tree and are not
+//! published; a clone without them runs the table-driven tests only, and the
+//! capture tests below say SKIP.
 //!
 //! | file | what it settles |
 //! |---|---|
@@ -54,6 +56,22 @@ fn cap(name: &str) -> Option<Vec<u8>> {
     std::fs::read(p).ok()
 }
 
+
+/// True when no captured bytes are available at all — a public clone, where
+/// the capture corpus is deliberately not published. Every test that reads a
+/// capture says SKIP in that case rather than failing: a missing fixture is
+/// not a broken parser, the same rule `kdx-proto`'s capture test uses.
+fn no_captures() -> bool {
+    [
+        "acct-506-fresh.bin",
+        "acct-503-c0.bin",
+        "acct-510-eve.bin",
+        "acct-513-fresh.bin",
+    ]
+    .iter()
+    .all(|n| cap(n).is_none())
+}
+
 /// Every captured 513 walks to the end and re-encodes.
 #[test]
 fn the_vendors_own_513s_walk_and_re_encode() {
@@ -86,7 +104,13 @@ fn the_vendors_own_513s_walk_and_re_encode() {
         }
         seen += 1;
     }
-    assert!(seen > 0, "no 513 captures");
+    if seen == 0 {
+        if no_captures() {
+            println!("SKIP: no 513 captures (the capture corpus is not published)");
+            return;
+        }
+        panic!("no 513 captures");
+    }
 }
 
 /// The 506 the vendor ships, and the id-is-the-index rule.
@@ -147,7 +171,13 @@ fn a_503_carries_the_id_and_the_second_string() {
         );
         seen += 1;
     }
-    assert!(seen > 0, "no 503 captures");
+    if seen == 0 {
+        if no_captures() {
+            println!("SKIP: no 503 captures (the capture corpus is not published)");
+            return;
+        }
+        panic!("no 503 captures");
+    }
 
     // The renamed one is the capture that proves the second string exists at
     // all: a stock class has never been changed, so it comes back empty and a
@@ -248,7 +278,13 @@ fn the_vendors_own_510s_re_encode_with_both_bitmaps() {
         );
         seen += 1;
     }
-    assert!(seen > 0, "no 510 captures");
+    if seen == 0 {
+        if no_captures() {
+            println!("SKIP: no 510 captures (the capture corpus is not published)");
+            return;
+        }
+        panic!("no 510 captures");
+    }
 }
 
 /// The captured type-1.

@@ -1,11 +1,11 @@
 //! §6.7b's 153 User Info, read from **bytes the vendor's own server sent**.
 //!
-//! `captures/user-153-*.bin` are four real 153 payloads, and they are in git
-//! (`git add -f`, since `captures/*` is gitignored) precisely so a test can
-//! load them. That is the evidence standard's first rule: a test vector is
-//! bytes the server sent, and a payload built from the parser's own model
-//! passes exactly when the parser is self-consistent — including when it is
-//! wrong.
+//! The captures live in the project's private working tree and are not
+//! published; a clone without them runs the table-driven tests only, and the
+//! capture tests below say SKIP. That is the evidence standard's first rule
+//! applied in public: a test vector is bytes the server sent, and a payload
+//! built from the parser's own model passes exactly when the parser is
+//! self-consistent — including when it is wrong.
 //!
 //! # What each capture is for
 //!
@@ -26,6 +26,15 @@ fn cap(name: &str) -> Option<Vec<u8>> {
         .join("../../captures")
         .join(name);
     std::fs::read(p).ok()
+}
+
+/// True when no captured bytes are available at all — a public clone, where
+/// the capture corpus is deliberately not published. The capture-driven tests
+/// say SKIP in that case, the same rule `kdx-proto`'s capture test uses.
+fn no_captures() -> bool {
+    ["user-153-uid1.bin", "user-153-dave.bin"]
+        .iter()
+        .all(|n| cap(n).is_none())
 }
 
 /// Every capture parses, the walk lands exactly, and what comes out re-encodes
@@ -65,7 +74,13 @@ fn the_vendors_own_153s_parse_and_re_encode() {
         );
         seen += 1;
     }
-    assert!(seen > 0, "no 153 captures at all — check `git ls-files captures/`");
+    if seen == 0 {
+        if no_captures() {
+            println!("SKIP: no 153 captures (the capture corpus is not published)");
+            return;
+        }
+        panic!("no 153 captures at all");
+    }
 }
 
 /// **The five strings are in the right order**, which only the `dave` capture
